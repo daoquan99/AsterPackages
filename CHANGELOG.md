@@ -5,15 +5,34 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
 ## [Unreleased] — 0.1.0-preview.1
 
 ### Added
-- Repository foundation: central package management, analyzers, deterministic builds, multi-target net8.0/net10.0/net11.0, architecture tests, CI matrix.
-- `Aster.Mediator`: request/response, notifications (sequential/parallel), ordered pipeline behaviors, explicit assembly scanning, MS.DI integration.
-- `Aster.Mapping`: convention + explicit mapping, nested/collection mapping, lossless numeric conversions, safe enum conversions, converters, startup validation, compiled delegates, `MaxDepth`.
-- `Aster.Messaging.*` (Phase 3): envelope, contract registry (allow-list), consumers, publish/send, named transports, capability model, InMemory transport, transport contract suite.
-- Messaging runtime extension points: `ITransportEnvelopePublisher`, `IMessageEnvelopeFactory`, `IConsumeMiddleware`, `IMessageBusState`.
-- `Aster.Messaging.Transport.RabbitMQ` (Phase 4, preview).
+- Repository foundation: central package management, analyzers (warnings are errors), deterministic builds,
+  multi-target net8.0/net10.0/net11.0, PublicAPI tracking, architecture tests (assembly, csproj, evaluated and transitive
+  dependency graph), CI matrix.
+- `Aster.Mediator`: request/response and no-response requests, notifications (sequential / parallel), ordered pipeline
+  behaviors (open and closed), explicit assembly scanning, native `Microsoft.Extensions.DependencyInjection` integration,
+  cached dispatch (no per-call reflection).
+- `Aster.Mapping`: convention + explicit mapping (`ForMember`/`MapFrom`/`Ignore`/`ReverseMap`), nested and collection
+  mapping, lossless numeric conversions only, exact-name enum conversions, custom converters, startup validation that
+  reports every error at once, compiled delegates, `MaxDepth` (1..1024) with stack guard.
+- `Aster.Messaging.Abstractions`, `Aster.Messaging.Transport.Abstractions`, `Aster.Messaging`: envelope, versioned
+  contract ids, allow-list contract registry, consumers, publish/send, named transports, capability model, static and
+  start-time validation, per-message DI scope, deterministic lifecycle (start barrier, two-phase stop/dispose).
+- `Aster.Messaging.Transport.InMemory`: deterministic non-durable transport and the shared transport contract suite.
+- Runtime extension points: `ITransportEnvelopePublisher`, `IMessageEnvelopeFactory`, `IConsumeMiddleware`,
+  `AddAsterConsumeMiddleware<T>`, `IMessageBusState` (incl. `GetTransportCapabilities`), `TransportUnavailableException`.
+- `Aster.Messaging.Transport.RabbitMQ` (RabbitMQ.Client 7): publisher confirms, mandatory routing for send,
+  quorum queues with dead-letter arguments, explicit dead-lettering with reason headers, connection/channel/consumer
+  recovery, `StartupConnectMode`, TLS (TLS 1.2+).
+- `Aster.Messaging.Persistence.Abstractions`, `.EFCore`, `.SqlServer`: transactional outbox (`IOutboxPublisher<TDbContext>`)
+  shared by multiple module DbContexts, per-destination deliveries, lease-based atomic claim, dispatcher with backoff,
+  circuit and poison handling, transactional inbox middleware, cleanup store, messaging-schema migrations.
+- `samples/Mediator.Sample`, `samples/Mapping.Sample`, `samples/ModularMonolith.Sample` (two modules, outbox → broker → inbox).
 
 ### Changed (behavior)
-- Reserved headers: `aster-*` (case-insensitive), `traceparent` and `tracestate` are now rejected in `MessageOptions.Headers`
+- Reserved headers: `aster-*` (case-insensitive), `traceparent` and `tracestate` are rejected in `MessageOptions.Headers`
   on every transport (`ArgumentException`); `tracestate` is propagated from `Activity.Current`.
 - On transport stop, messages that were queued but not yet started are not processed (in-memory: discarded; durable
   brokers: returned to the broker).
+- `MessagingRuntime` disposal never throws: cleanup failures are logged (EventId 2003, exception type only);
+  `StopAsync` still reports cleanup failures as `AggregateException`.
+- Outbox dispatcher refuses to start when a transport in the topology has publisher confirms disabled.

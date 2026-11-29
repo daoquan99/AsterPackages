@@ -51,3 +51,48 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
   - allow-list assembly dẫn xuất từ một nguồn duy nhất;
   - project nằm ngoài `src` không được packable.
 - **Kết quả:** 39/39 pass ở cả net8, net10 và net11. Test phủ định: chèn reference qua `Directory.Build.targets` thì 2 test fail, sau đó đã hoàn nguyên. Wave 0 **[approved]**.
+- **Scaffolding Pha 4–5 (67e1a8f):** security [approved] (0 P0/P1), QA [approved] (63/63, version per-TFM đúng, 0 vulnerable). P2 đã xử lý ngay: guard TFM lạ (`Directory.Build.targets`), thu hẹp IVT theo §6.5, cấm tạo/bóc `SimulatedCrashException` trong src, EF ids tường minh + bỏ prefix chết, SqlClient không được expose, Aster refs cấp assembly dùng allow-list trực tiếp. Còn mở (C1–C4): kiểm lại khi adapter có code thật (Pha 3 QA), mixed M.E 8/10 trên net8.
+- **Mapping:** fix1 → security vòng 2 [approved] (0 P0/P1). fix2 cho 2 NIT (`[Flags]`→string hồi quy, enum default ctor param) đang chạy.
+- **Mediator:** polish P2 merged (43 test); codex review polish đang chạy.
+- **Messaging:** 3 P1 xác nhận chéo (shutdown deadlock A→B, drain backlog sau Stop, race startup) + 9 P2 → fix1 đang chạy. [ruling] R1: §8.3 thắng test-plan (bỏ message chưa bắt đầu khi Stop); R2: contextual publish được phép khi Stopping cho in-flight handler.
+- **Git identity:** máy không còn `user.email` toàn cục; merge cục bộ dùng `-c user.name/user.email` theo identity đã có trong lịch sử repo; worker dùng fallback `dotnet-factory@localhost`. Không sửa cấu hình git của người dùng.
+- **Messaging vòng phản biện 2 (đã chạm trần 2 vòng):** Claude security nêu B1 (R2 không có hiệu lực trên InMemory, test dùng publisher giả) và B2 (startup gate tự ACK). Codex nêu B2, dispose tuần tự gây deadlock, Stop chen giữa lúc Start làm rò tài nguyên, và test race phụ thuộc lịch thread.
+  - **[ruling]** Ghi vào queue đang dừng thì "chấp nhận rồi bỏ" (nhất quán R1).
+  - **[ruling]** Gate bị huỷ thì ném OCE; rollback dùng token đã huỷ để đi nhánh abandon.
+  - **[ruling]** Dispose chạy 2 pha, chờ tối đa 30s.
+  - **[ruling]** Stop phải chờ Start đang dở xong rồi mới chạy.
+  - Đây là vòng sửa 2/3, chạy trong lane w4 (sau runtime additions) để tránh conflict trên `MessagingRuntime.cs`.
+- **Quota (19:34):** codex `gpt-6.1-sol` hết usage limit, reset lúc 20:49. Đã báo người dùng. Fallback cho review lane RabbitMQ: agent Claude `qa-verifier` (sonnet) thay codex review; Claude `security-code-reviewer` (opus) thay codex security. Không dùng agy vì agy đã build lane này (luật không tự review).
+- **RabbitMQ merge:** trên integration có 1 FAIL/TFM ở `Stop_QueuedNotStarted_Discarded`, test thuộc contract suite mới. Adapter vẫn xử lý các message đã prefetch dù Stop đã được gọi. Lỗi nằm ở transport, contract đúng. Hướng sửa: basic.cancel trước, rồi Nack(requeue) các message đã prefetch nhưng chưa xử lý.
+- **Messaging [approved]**, sau vòng sửa 2/3. Claude security (opus) đã kiểm vòng 3: 0 P0/P1, B1 và B2 đóng. Số test: unit 146/147/147, contract 40 ×3 TFM.
+  - Còn mở: chờ codex xác minh lại 2 P1 do chính codex phát hiện (dispose 2 pha; Stop chen giữa lúc Start). Việc này đợi codex có lại quota sau 20:49.
+  - P2 dồn sang tài liệu Release: worker bị bỏ sau 30s; với InMemory, "Confirmed ≠ processed"; `AddAsterConsumeMiddleware` dùng TryAddScoped.
+- **Wave 1 hoàn tất:** Mediator [approved] với 47 test, Mapping [approved] với 138 test.
+- **Quota (≈20:50).** Người dùng báo đã login lại agy và codex có quota trở lại. Ngay sau đó agy hết quota (429 RESOURCE_EXHAUSTED, log không có giờ reset) khi đang chạy giữa task `w4-persistence-core`.
+  - Phần đang làm dở đã được commit vào `f6bfca9` (37 file). Đã báo người dùng.
+  - Chuyển sang codex với task `w4-persistence-core2`, làm tiếp từ commit dở chứ không làm lại từ đầu.
+  - Theo luật không tự review, phần Pha 5 do codex build sẽ được review bởi agent Claude (agy đang hết quota).
+- **Quota (≈21:00):** codex hết usage limit lần 2, reset 01:55 ngày 30/11; task `w4-persistence-core2` dừng mà chưa thay đổi gì. agy cũng đang hết quota. Đã báo người dùng.
+  - Builder chuyển sang agent Claude `backend-engineer` cho 3 lane: RabbitMQ fix2, Messaging fix3 và Pha 5 (`w4-persistence-core3`, làm tiếp từ `f6bfca9`).
+  - Reviewer khi cả hai CLI đều hết quota: Claude `security-code-reviewer` (opus) và `qa-verifier` (sonnet).
+- **Codex review RabbitMQ fix1:** #1 và #4 bị **rejected** vì base cũ. Lane chưa merge Messaging fix2, trong khi integration đã sửa xong ở `MessagingRuntime.cs:956` (throw) và `:578-617` (dispose 2 pha). #2 (timestamp poison) và #3 (oversized làm mất payload) được **xác nhận**.
+  - [ruling] cho #3: oversized thì `BasicReject(requeue:false)` sang DLX, giữ nguyên payload.
+- **Codex xác minh Messaging fix2:** phát hiện P1 mới, rollback bỏ sót consumer có `Start()` lỗi sau khi đã nhận message (`MessagingRuntime.cs:320-321`). Đã xác nhận, đưa vào vòng sửa 3/3 `w5-msg-fix3`.
+- **Integration sau RabbitMQ fix1:** toàn bộ xanh. RabbitMQ 79/0/2, Messaging 146/147/147, contract 40, arch 65.
+- **Pha 5 review.** Claude security (opus) báo 0 P0, 1 P1 (thiếu fail-fast khi transport tắt PublisherConfirms; sửa cần API runtime nên nằm ngoài lane), 9 P2. QA (sonnet) không có BLOCKER, còn 3 P2 test yếu và chưa có test sample.
+  - **[ruling]** Merge lane w4 vào integration (SQL 53/54/54, toàn bộ xanh).
+  - Mở lane `w6-finish` trên agy để làm: P1 qua `IMessageBusState.GetTransportCapabilities`, P2 shutdown/phân loại lỗi bằng `TransportUnavailableException`/test thiếu/thứ tự claim/index cleanup, polish Dispose không ném lỗi (guideline .NET), và sample ModularMonolith.
+  - **Release bị chặn đến khi P1 đóng.**
+- **RabbitMQ:** người dùng dừng agent Claude fix2 và chọn làm tiếp. Agent đã dừng không resume được. Người dùng cho phép mở agent mới, sau đó báo agy còn quota nên chuyển sang agy (`w3-rabbitmq-fix2`), làm tiếp trên ~493 dòng còn dở và thêm P1 "Stop sau khi Start lỗi".
+- **Quota (00:15 ngày 30/11):** agy hết quota giữa task `w6-finish`, phần dở đã commit ở `a0049d5` (36 file). Theo quy tắc mới của người dùng, chạy lại agy bằng account mới với `w6-finish2` (-NewSession), làm tiếp từ commit dở.
+- **RabbitMQ [approved] vòng 3** (fix2 `2832d16`, agy). Claude opus security và Claude sonnet chất lượng đều xác nhận 0 P0/P1. Kết quả test: broker 84/0/2 trên net10 (cả hai reviewer tự chạy), worker chạy 3 TFM ×2. Các P2 sau chuyển sang mục doc của Release: cancel timeout 2s khi broker treo, oversized chỉ có x-death, đóng channel chạy nền.
+- **w6-finish review.** QA (sonnet) cho [approved], còn 4 P2. Claude security (opus) báo **F1 (P1)**: dispatcher giờ phân loại lỗi theo exception type, nhưng adapter RabbitMQ vẫn ném `MessagingException` trần khi mất kết nối, nên broker sập thì outbox bị dead-letter sau ~8,5 phút.
+  - **Ghi nhận lỗi quy trình:** tôi (Coordinator) đã merge w6 vào integration trước khi có kết quả review. Từ giờ chỉ merge sau khi review xong.
+  - **[ruling]** Sửa theo hướng (a): adapter ném `TransportUnavailableException`, kèm test chạy trên broker thật xác nhận "broker down thì attempt không tăng".
+  - Gộp thêm các P2: `.env` chưa nằm trong gitignore, sample bền hơn và không bị lost update, `--help`, các test P2 của QA.
+  - Lane `w7-release-fix` trên agy, vòng sửa 1/3. Release và merge vào `main` bị chặn tới khi F1 đóng.
+- **Release (30/11).** Lane w7 được [approved] bởi cả opus và sonnet, F1 đã đóng. Kiểm chứng cuối trên integration `b5450d3`: 7 suite × 3 TFM xanh.
+  - Pack: 10 nupkg + 10 snupkg, đã kiểm nội dung từng gói.
+  - Benchmark ShortRun đã chạy.
+  - README, CHANGELOG và báo cáo bàn giao `docs/delivery/2026-11-30-aster.md` đã viết xong.
+  - Bước cuối: `ai-lanes finish`, merge integration vào main cục bộ, không push.
