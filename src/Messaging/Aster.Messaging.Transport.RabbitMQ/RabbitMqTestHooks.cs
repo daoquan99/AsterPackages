@@ -9,5 +9,7 @@ internal sealed class RabbitMqTestHooks
 
     public Func<Task>? BeforeDeadLetterPublish { get; set; }
 
+    public Func<CancellationToken, Task>? BeforeBasicPublish { get; set; }
+
     public Action<int>? OnConnectAttempt { get; set; }
 }

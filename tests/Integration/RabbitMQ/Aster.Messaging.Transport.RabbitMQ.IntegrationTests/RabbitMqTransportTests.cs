@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Reflection;
+using System.Security.Authentication;
 using System.Text;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -657,7 +658,7 @@ public sealed class RabbitMqTransportTests
     public async Task Consume_DeadLetterRepublishFails_RejectToBrokerDlx_NoHotLoop()
     {
         // Part 1: DLQ queue deleted -> republish returns unroutable -> BasicReject(requeue: false) -> no hot-loop.
-        var (uri1, _) = await _fixture.CreateIsolatedVhostAsync();
+        var (uri1, vhost1) = await _fixture.CreateIsolatedVhostAsync();
         await using (var transport = new RabbitMqTransport().ConnectionString(uri1))
         {
             await transport.Start("rmq");
@@ -699,6 +700,48 @@ public sealed class RabbitMqTransportTests
 
             await sentinelDone.Task.WaitAsync(SafetyTimeout);
             Assert.Equal(1, Volatile.Read(ref failAttempts));
+
+            // Verify broker at-least-once quorum DLX retained the rejected message while DLQ was missing (messages_dlx == 1).
+            using (var info = await _fixture.WaitForQueueInfoAsync(
+                vhost1,
+                epName,
+                root => root.TryGetProperty("messages_dlx", out var d) && d.GetInt32() == 1,
+                SafetyTimeout))
+            {
+                Assert.Equal(1, info.RootElement.GetProperty("messages_dlx").GetInt32());
+            }
+
+            // Recreate the DLQ and binding; RabbitMQ quorum queue at-least-once DLX delivers the retained message to the DLQ.
+            var dlqRedelivered = NewTcs<IReadOnlyBasicProperties>();
+            await using (var conn = await factory.CreateConnectionAsync())
+            await using (var ch = await conn.CreateChannelAsync())
+            {
+                var dlqName = $"{epName}.dead-letter";
+                await ch.QueueDeclareAsync(
+                    dlqName,
+                    durable: true,
+                    exclusive: false,
+                    autoDelete: false,
+                    arguments: new Dictionary<string, object?> { ["x-queue-type"] = "quorum" });
+                await ch.QueueBindAsync(dlqName, "aster.dead-letter", epName);
+
+                var dlqConsumer = new global::RabbitMQ.Client.Events.AsyncEventingBasicConsumer(ch);
+                dlqConsumer.ReceivedAsync += async (_, ea) =>
+                {
+                    if (ea.BasicProperties.MessageId == "fail-nodlq")
+                    {
+                        dlqRedelivered.TrySetResult(ea.BasicProperties);
+                    }
+
+                    await ch.BasicAckAsync(ea.DeliveryTag, false);
+                };
+                await ch.BasicConsumeAsync(dlqName, autoAck: false, dlqConsumer);
+
+                var dlqProps = await dlqRedelivered.Task.WaitAsync(SafetyTimeout);
+                Assert.Equal("fail-nodlq", dlqProps.MessageId);
+                Assert.NotNull(dlqProps.Headers);
+                Assert.True(dlqProps.Headers.ContainsKey("x-death"));
+            }
 
             await transport.Stop();
         }
@@ -928,7 +971,7 @@ public sealed class RabbitMqTransportTests
         const int prefetch = 2;
         const int total = 8;
 
-        var (uri, _) = await _fixture.CreateIsolatedVhostAsync();
+        var (uri, vhost) = await _fixture.CreateIsolatedVhostAsync();
         await using var transport = new RabbitMqTransport().ConnectionString(uri);
         await transport.Start("rmq");
 
@@ -972,7 +1015,17 @@ public sealed class RabbitMqTransportTests
         await consumer.Start();
         await reachedPrefetch.Task.WaitAsync(SafetyTimeout);
 
-        // Verify via broker that at most `prefetch` deliveries are unacked (in-flight) while blocked.
+        // Verify via RabbitMQ Management API that broker messages_unacknowledged equals prefetch (2).
+        using (var info = await _fixture.WaitForQueueInfoAsync(
+            vhost,
+            epName,
+            root => root.TryGetProperty("messages_unacknowledged", out var u) && u.GetInt32() > 0,
+            SafetyTimeout))
+        {
+            var unacked = info.RootElement.GetProperty("messages_unacknowledged").GetInt32();
+            Assert.Equal(prefetch, unacked);
+        }
+
         Assert.Equal(prefetch, Volatile.Read(ref inFlight));
         Assert.Equal(prefetch, Volatile.Read(ref maxObserved));
 
@@ -989,7 +1042,7 @@ public sealed class RabbitMqTransportTests
         const int limit = 3;
         const int total = 12;
 
-        var (uri, _) = await _fixture.CreateIsolatedVhostAsync();
+        var (uri, vhost) = await _fixture.CreateIsolatedVhostAsync();
         await using var transport = new RabbitMqTransport().ConnectionString(uri);
         await transport.Start("rmq");
 
@@ -1022,14 +1075,31 @@ public sealed class RabbitMqTransportTests
                 allDone.TrySetResult();
             }
         });
-        await consumer.Start();
 
+        // Publish all 12 messages BEFORE starting consumer so all 12 are immediately queued and pushed to the consumer channel.
         for (var i = 0; i < total; i++)
         {
             await transport.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: $"c-{i}"), epName);
         }
 
+        await consumer.Start();
         await reachedLimit.Task.WaitAsync(SafetyTimeout);
+
+        // Wait until broker Management API reports messages_unacknowledged >= limit (with prefetch=16, broker pushes all 12 unacked)
+        // while client-side handler concurrency stays strictly capped at limit (3).
+        using (var info = await _fixture.WaitForQueueInfoAsync(
+            vhost,
+            epName,
+            root => root.TryGetProperty("messages_unacknowledged", out var u) && u.GetInt32() >= limit,
+            SafetyTimeout))
+        {
+            var unacked = info.RootElement.GetProperty("messages_unacknowledged").GetInt32();
+            Assert.True(unacked >= limit && unacked <= total, $"Expected broker unacked in [{limit}..{total}], got {unacked}.");
+        }
+
+        Assert.Equal(limit, Volatile.Read(ref inFlight));
+        Assert.Equal(limit, Volatile.Read(ref maxObserved));
+
         releaseGate.TrySetResult();
         await allDone.Task.WaitAsync(SafetyTimeout);
 
@@ -1086,6 +1156,7 @@ public sealed class RabbitMqTransportTests
         var results = await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(60));
         Assert.All(results, r => Assert.True(r.Confirmed));
         Assert.Equal(1, transport.MaxObservedConcurrentChannelUsage);
+        Assert.True(transport.UsedPublisherChannelCount > 1, $"Expected >1 publisher channels used from pool of 4, got {transport.UsedPublisherChannelCount}.");
 
         await transport.Stop();
     }
@@ -1096,7 +1167,8 @@ public sealed class RabbitMqTransportTests
     public async Task Recovery_QueueDeletedWhileConsuming_ConsumerRecreated()
     {
         var (uri, _) = await _fixture.CreateIsolatedVhostAsync();
-        await using var transport = new RabbitMqTransport().ConnectionString(uri);
+        var logger = new CapturingLogger<RabbitMqTransport>();
+        await using var transport = new RabbitMqTransport(logger).ConnectionString(uri);
         await transport.Start("rmq");
 
         var contract = new MessageContractId(UniqueName("evt.qdel"), 1);
@@ -1132,19 +1204,15 @@ public sealed class RabbitMqTransportTests
             await ch.QueueDeleteAsync(epName);
         }
 
-        // Wait until the consumer recovers and re-declares the queue, then publish "after-delete".
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        while (!afterDeleteReceived.Task.IsCompleted)
-        {
-            deadline.Token.ThrowIfCancellationRequested();
-            var sendRes = await transport.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: "after-delete"), epName, deadline.Token);
-            if (sendRes.Routed)
-            {
-                break;
-            }
+        // Wait event-driven via TCS until consumer recovery logs completion (queue re-declared + consumer re-attached).
+        await logger.WaitForEntryAsync(
+            e => e.Message.Contains("Consumer recovered", StringComparison.Ordinal)
+                && e.Message.Contains(epName, StringComparison.Ordinal),
+            TimeSpan.FromSeconds(30));
 
-            await Task.Delay(100, deadline.Token);
-        }
+        var sendRes = await transport.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: "after-delete"), epName);
+        Assert.True(sendRes.Confirmed);
+        Assert.True(sendRes.Routed);
 
         await afterDeleteReceived.Task.WaitAsync(SafetyTimeout);
         await transport.Stop();
@@ -1160,12 +1228,33 @@ public sealed class RabbitMqTransportTests
 
         var contract = new MessageContractId(UniqueName("evt.exdel"), 1);
         var exchangeName = $"aster.{contract.Name}.v{contract.Version}";
+        var epName = UniqueName("exdel-ep");
+        var ep = new EndpointDefinition(epName, "rmq", [contract], null, 1, true);
+        await transport.Provisioner.Provision(ep);
 
-        // First publish declares and caches exchange.
+        var ex1Received = NewTcs();
+        var ex2Received = NewTcs();
+        await using var consumer = transport.CreateConsumer(ep, (m, _) =>
+        {
+            if (m.Envelope.MessageId == "ex-1")
+            {
+                ex1Received.TrySetResult();
+            }
+            else if (m.Envelope.MessageId == "ex-2")
+            {
+                ex2Received.TrySetResult();
+            }
+
+            return Task.CompletedTask;
+        });
+        await consumer.Start();
+
+        // First publish declares and caches exchange, and delivers to consumer.
         var res1 = await transport.Publisher.Publish(CreateEnvelope(contract.Name, contract.Version, messageId: "ex-1"));
         Assert.True(res1.Confirmed);
+        await ex1Received.Task.WaitAsync(SafetyTimeout);
 
-        // Delete the exchange out-of-band on the broker.
+        // Delete the exchange out-of-band on the broker (also removes exchange->queue bindings on broker).
         var factory = new ConnectionFactory { Uri = new Uri(uri) };
         await using (var conn = await factory.CreateConnectionAsync())
         await using (var ch = await conn.CreateChannelAsync())
@@ -1173,9 +1262,11 @@ public sealed class RabbitMqTransportTests
             await ch.ExchangeDeleteAsync(exchangeName);
         }
 
-        // Next publish encounters 404 channel shutdown -> clears topology cache, recreates publisher channel, re-declares exchange.
+        // Next publish encounters 404 channel shutdown -> clears topology cache, recreates publisher channel,
+        // re-declares exchange AND re-binds provisioned endpoints so consumer receives the event.
         var res2 = await transport.Publisher.Publish(CreateEnvelope(contract.Name, contract.Version, messageId: "ex-2"));
         Assert.True(res2.Confirmed);
+        await ex2Received.Task.WaitAsync(SafetyTimeout);
 
         // And subsequent publish continues normally.
         var res3 = await transport.Publisher.Publish(CreateEnvelope(contract.Name, contract.Version, messageId: "ex-3"));
@@ -1373,18 +1464,555 @@ public sealed class RabbitMqTransportTests
         await sentinelDone.Task.WaitAsync(SafetyTimeout);
         Assert.Equal(0, Volatile.Read(ref handled));
 
-        // Oversized message must be rejected to broker DLX without hot-loop (quorum at-least-once DLX delivers asynchronously).
-        var dlqReceived = NewTcs<string?>();
+        // Oversized message must be dead-lettered with empty body + reason/original-size headers without copying oversized payload.
+        var dlqReceived = NewTcs<(IReadOnlyBasicProperties Props, int BodyLength)>();
         var rawConsumer = new global::RabbitMQ.Client.Events.AsyncEventingBasicConsumer(ch);
         rawConsumer.ReceivedAsync += async (_, ea) =>
         {
-            dlqReceived.TrySetResult(ea.BasicProperties.MessageId);
+            dlqReceived.TrySetResult((ea.BasicProperties, ea.Body.Length));
             await ch.BasicAckAsync(ea.DeliveryTag, false);
         };
         await ch.BasicConsumeAsync($"{epName}.dead-letter", autoAck: false, rawConsumer);
 
-        var dlqMessageId = await dlqReceived.Task.WaitAsync(SafetyTimeout);
-        Assert.Equal("too-big-1", dlqMessageId);
+        var (dlqProps, dlqBodyLen) = await dlqReceived.Task.WaitAsync(SafetyTimeout);
+        Assert.Equal("too-big-1", dlqProps.MessageId);
+        Assert.Equal(0, dlqBodyLen);
+        Assert.Equal("rejected", ReadAmqpHeaderString(dlqProps.Headers, "aster-dead-letter-reason"));
+        Assert.Equal(typeof(MessageRejectedException).FullName, ReadAmqpHeaderString(dlqProps.Headers, "aster-exception-type"));
+        Assert.Equal(epName, ReadAmqpHeaderString(dlqProps.Headers, "aster-original-endpoint"));
+        Assert.Equal("256", ReadAmqpHeaderString(dlqProps.Headers, "aster-original-size"));
+
+        await transport.Stop();
+    }
+
+    // --- Review Fix1 Tests (P1 + P2) ---
+
+    [Fact]
+    public async Task Stop_QueuedNotStarted_RequeuedToBroker_SecondTransportReceivesOnce_NoDlq()
+    {
+        var (uri, _) = await _fixture.CreateIsolatedVhostAsync();
+        var contract = new MessageContractId(UniqueName("evt.stoprequeue"), 1);
+        var epName = UniqueName("stoprequeue-ep");
+        var ep = new EndpointDefinition(epName, "rmq", [contract], null, 1, true);
+
+        await using (var transport1 = new RabbitMqTransport().ConnectionString(uri))
+        {
+            await transport1.Start("rmq");
+            await transport1.Provisioner.Provision(ep);
+
+            var firstEntered = NewTcs();
+            var releaseFirst = NewTcs();
+            var processed1 = new ConcurrentQueue<string>();
+
+            await using var consumer1 = transport1.CreateConsumer(ep, async (m, _) =>
+            {
+                processed1.Enqueue(m.Envelope.MessageId);
+                if (m.Envelope.MessageId == "inflight-1")
+                {
+                    firstEntered.TrySetResult();
+                    await releaseFirst.Task;
+                }
+            });
+            await consumer1.Start();
+
+            await transport1.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: "inflight-1"), epName);
+            await firstEntered.Task.WaitAsync(SafetyTimeout);
+
+            await transport1.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: "queued-1"), epName);
+            await transport1.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: "queued-2"), epName);
+            await transport1.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: "queued-3"), epName);
+
+            var stopTask = transport1.Stop();
+            Assert.False(stopTask.IsCompleted);
+
+            releaseFirst.TrySetResult();
+            await stopTask.WaitAsync(SafetyTimeout);
+
+            Assert.Equal(["inflight-1"], processed1.ToArray());
+        }
+
+        // Second transport must receive queued-1..3 exactly once each; DLQ must remain empty.
+        await using (var transport2 = new RabbitMqTransport().ConnectionString(uri))
+        {
+            await transport2.Start("rmq");
+            await transport2.Provisioner.Provision(ep);
+
+            var processed2 = new ConcurrentQueue<string>();
+            var sentinelDone = NewTcs();
+            await using var consumer2 = transport2.CreateConsumer(ep, (m, _) =>
+            {
+                if (m.Envelope.MessageId == "sentinel")
+                {
+                    sentinelDone.TrySetResult();
+                }
+                else
+                {
+                    processed2.Enqueue(m.Envelope.MessageId);
+                }
+
+                return Task.CompletedTask;
+            });
+            await consumer2.Start();
+
+            await transport2.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: "sentinel"), epName);
+            await sentinelDone.Task.WaitAsync(SafetyTimeout);
+
+            var items = processed2.ToArray();
+            Assert.Equal(3, items.Length);
+            Assert.Equal(["queued-1", "queued-2", "queued-3"], items.OrderBy(x => x, StringComparer.Ordinal).ToArray());
+
+            var factory = new ConnectionFactory { Uri = new Uri(uri) };
+            await using var conn = await factory.CreateConnectionAsync();
+            await using var ch = await conn.CreateChannelAsync();
+            Assert.Null(await ch.BasicGetAsync($"{epName}.dead-letter", autoAck: true));
+
+            await transport2.Stop();
+        }
+    }
+
+    [Fact]
+    public async Task Stop_Graceful_WaitsForInFlight_AcksAndDoesNotRedeliver()
+    {
+        var (uri, _) = await _fixture.CreateIsolatedVhostAsync();
+        var contract = new MessageContractId(UniqueName("evt.graceful"), 1);
+        var epName = UniqueName("graceful-ep");
+        var ep = new EndpointDefinition(epName, "rmq", [contract], null, 1, true);
+
+        await using (var transport1 = new RabbitMqTransport().ConnectionString(uri))
+        {
+            await transport1.Start("rmq");
+            await transport1.Provisioner.Provision(ep);
+
+            var entered = NewTcs();
+            var release = NewTcs();
+            await using var consumer1 = transport1.CreateConsumer(ep, async (_, _) =>
+            {
+                entered.TrySetResult();
+                await release.Task;
+            });
+            await consumer1.Start();
+
+            await transport1.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: "graceful-1"), epName);
+            await entered.Task.WaitAsync(SafetyTimeout);
+
+            var stopTask = transport1.Stop();
+            Assert.False(stopTask.IsCompleted);
+
+            release.TrySetResult();
+            await stopTask.WaitAsync(SafetyTimeout);
+        }
+
+        // Verify graceful-1 was acked and is NOT redelivered to a new consumer.
+        await using (var transport2 = new RabbitMqTransport().ConnectionString(uri))
+        {
+            await transport2.Start("rmq");
+            await transport2.Provisioner.Provision(ep);
+
+            var received = new ConcurrentQueue<string>();
+            var sentinelDone = NewTcs();
+            await using var consumer2 = transport2.CreateConsumer(ep, (m, _) =>
+            {
+                if (m.Envelope.MessageId == "sentinel")
+                {
+                    sentinelDone.TrySetResult();
+                }
+                else
+                {
+                    received.Enqueue(m.Envelope.MessageId);
+                }
+
+                return Task.CompletedTask;
+            });
+            await consumer2.Start();
+
+            await transport2.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: "sentinel"), epName);
+            await sentinelDone.Task.WaitAsync(SafetyTimeout);
+
+            Assert.Empty(received);
+            await transport2.Stop();
+        }
+    }
+
+    [Fact]
+    public async Task Send_NackWithoutReturn_RejectPublishOverflow_ThrowsMessagingExceptionNotUnroutable()
+    {
+        var (uri, _) = await _fixture.CreateIsolatedVhostAsync();
+        var fullQueue = UniqueName("full-reject-q");
+
+        // Declare a durable queue with x-max-length=0 and x-overflow=reject-publish so broker NACKs without basic.return.
+        var factory = new ConnectionFactory { Uri = new Uri(uri) };
+        await using (var conn = await factory.CreateConnectionAsync())
+        await using (var ch = await conn.CreateChannelAsync())
+        {
+            await ch.QueueDeclareAsync(
+                fullQueue,
+                durable: true,
+                exclusive: false,
+                autoDelete: false,
+                arguments: new Dictionary<string, object?>
+                {
+                    ["x-max-length"] = 0,
+                    ["x-overflow"] = "reject-publish",
+                });
+        }
+
+        // Direct transport Send must return Confirmed=false, Routed=true.
+        await using (var transport = new RabbitMqTransport().ConnectionString(uri))
+        {
+            await transport.Start("rmq");
+            var res = await transport.Publisher.Send(CreateEnvelope(UniqueName("cmd.nack"), 1), fullQueue);
+            Assert.False(res.Confirmed);
+            Assert.True(res.Routed);
+            await transport.Stop();
+        }
+
+        // Runtime ISendEndpoint.Send must throw MessagingException, NOT UnroutableMessageException.
+        var services = new ServiceCollection();
+        services.AddAsterMessaging(m =>
+        {
+            m.AddTransport<RabbitMqTransport>("rmq", t => t.ConnectionString(uri));
+            m.AddMessageContract<SampleOrderCreated>();
+        });
+
+        await using var provider = services.BuildServiceProvider();
+        var hosted = provider.GetServices<IHostedService>().ToArray();
+        foreach (var h in hosted)
+        {
+            await h.StartAsync(CancellationToken.None);
+        }
+
+        try
+        {
+            var sendProvider = provider.GetRequiredService<ISendEndpointProvider>();
+            var sendEp = await sendProvider.GetSendEndpoint(new EndpointAddress(fullQueue));
+            var ex = await Assert.ThrowsAsync<MessagingException>(() => sendEp.Send(new SampleOrderCreated("ord-full")));
+            Assert.IsNotType<UnroutableMessageException>(ex);
+        }
+        finally
+        {
+            foreach (var h in hosted)
+            {
+                await h.StopAsync(CancellationToken.None);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Start_BackgroundMode_ConfigurePermissionMissingInitially_RetriesAndAttachesWhenGranted()
+    {
+        // Create vhost where configure permission is initially denied (only read/write granted -> declare gets 403 ACCESS_REFUSED).
+        var (uri, vhost) = await _fixture.CreateIsolatedVhostWithPermissionsAsync(configure: "^$", write: ".*", read: ".*");
+        var logger = new CapturingLogger<RabbitMqTransport>();
+
+        await using var transport = new RabbitMqTransport(logger).ConnectionString(uri);
+        transport.StartupConnectMode = StartupConnectMode.Background;
+        transport.InitialConnectRetryDelay = TimeSpan.FromMilliseconds(100);
+        await transport.Start("rmq");
+
+        var contract = new MessageContractId(UniqueName("evt.bgperm"), 1);
+        var epName = UniqueName("bgperm-ep");
+        var ep = new EndpointDefinition(epName, "rmq", [contract], null, 1, true);
+
+        // Queue endpoint + consumer while configure is denied; background retry must keep retrying with real attempt >= 1.
+        await transport.Provisioner.Provision(ep);
+        var received = NewTcs<string>();
+        await using var consumer = transport.CreateConsumer(ep, (m, _) =>
+        {
+            received.TrySetResult(m.Envelope.MessageId);
+            return Task.CompletedTask;
+        });
+        await consumer.Start();
+
+        // Wait until at least one provision/attach retry warning is logged (event-driven via TCS, no blind Sleep).
+        var failLog = await logger.WaitForEntryAsync(
+            e => e.Level == LogLevel.Warning && e.Message.Contains("attempt 1", StringComparison.OrdinalIgnoreCase),
+            SafetyTimeout);
+        Assert.DoesNotContain("attempt 0", failLog.Message, StringComparison.OrdinalIgnoreCase);
+
+        // Now grant configure permission -> background retry provisions topology and attaches consumer.
+        await _fixture.SetVhostPermissionsAsync(vhost, configure: ".*", write: ".*", read: ".*");
+
+        // Wait until consumer attaches on broker, then send message.
+        using (var info = await _fixture.WaitForQueueInfoAsync(
+            vhost,
+            epName,
+            root => root.TryGetProperty("consumers", out var c) && c.GetInt32() == 1,
+            TimeSpan.FromSeconds(30)))
+        {
+            Assert.Equal(1, info.RootElement.GetProperty("consumers").GetInt32());
+        }
+
+        var sendRes = await transport.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: "after-grant"), epName);
+        Assert.True(sendRes.Confirmed);
+        Assert.True(sendRes.Routed);
+        Assert.Equal("after-grant", await received.Task.WaitAsync(SafetyTimeout));
+
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task Consume_AckFailsAfterHandlerSucceeds_LogsWarning_NoDeadLetter()
+    {
+        var (uri, _) = await _fixture.CreateIsolatedVhostAsync();
+        var logger = new CapturingLogger<RabbitMqTransport>();
+        var failOnce = 0;
+
+        await using var transport = new RabbitMqTransport(logger).ConnectionString(uri);
+        transport.TestHooks = new RabbitMqTestHooks
+        {
+            AfterHandlerBeforeAck = m =>
+            {
+                if (m.Envelope.MessageId == "ack-fail-1" && Interlocked.Increment(ref failOnce) == 1)
+                {
+                    throw new IOException("simulated ack failure");
+                }
+
+                return Task.CompletedTask;
+            },
+        };
+        await transport.Start("rmq");
+
+        var contract = new MessageContractId(UniqueName("evt.ackfail"), 1);
+        var epName = UniqueName("ackfail-ep");
+        var ep = new EndpointDefinition(epName, "rmq", [contract], null, 1, true);
+        await transport.Provisioner.Provision(ep);
+
+        var handled = 0;
+        var sentinelDone = NewTcs();
+        await using var consumer = transport.CreateConsumer(ep, (m, _) =>
+        {
+            if (m.Envelope.MessageId == "ack-fail-1")
+            {
+                Interlocked.Increment(ref handled);
+            }
+            else if (m.Envelope.MessageId == "sentinel")
+            {
+                sentinelDone.TrySetResult();
+            }
+
+            return Task.CompletedTask;
+        });
+        await consumer.Start();
+
+        await transport.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: "ack-fail-1"), epName);
+        await transport.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: "sentinel"), epName);
+
+        await sentinelDone.Task.WaitAsync(SafetyTimeout);
+        Assert.Equal(1, Volatile.Read(ref handled));
+
+        // Ack failure must log Warning and must NOT dead-letter.
+        await logger.WaitForEntryAsync(
+            e => e.Level == LogLevel.Warning && e.Message.Contains("ack-fail-1", StringComparison.Ordinal),
+            SafetyTimeout);
+
+        var factory = new ConnectionFactory { Uri = new Uri(uri) };
+        await using var conn = await factory.CreateConnectionAsync();
+        await using var ch = await conn.CreateChannelAsync();
+        Assert.Null(await ch.BasicGetAsync($"{epName}.dead-letter", autoAck: true));
+
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task Publish_Timeout_ThrowsMessagingExceptionWithTimeoutInner()
+    {
+        const string secretPass = "TimeoutSecretPass_4455!";
+        var (uri, _) = await _fixture.CreateIsolatedVhostAsync();
+        var never = NewTcs();
+
+        await using var transport = new RabbitMqTransport().ConnectionString(uri);
+        transport.PublishTimeout = TimeSpan.FromMilliseconds(100);
+        transport.TestHooks = new RabbitMqTestHooks
+        {
+            BeforeBasicPublish = ct => never.Task.WaitAsync(ct),
+        };
+        await transport.Start("rmq");
+
+        var pubEx = await Assert.ThrowsAsync<MessagingException>(() =>
+            transport.Publisher.Publish(CreateEnvelope(UniqueName("evt.to"), 1)));
+        Assert.IsType<TimeoutException>(pubEx.InnerException);
+        Assert.Contains("timed out", pubEx.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(secretPass, pubEx.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("amqp://", pubEx.ToString(), StringComparison.OrdinalIgnoreCase);
+
+        var sendEx = await Assert.ThrowsAsync<MessagingException>(() =>
+            transport.Publisher.Send(CreateEnvelope(UniqueName("cmd.to"), 1), UniqueName("ep")));
+        Assert.IsType<TimeoutException>(sendEx.InnerException);
+        Assert.Contains("timed out", sendEx.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("amqp://", sendEx.ToString(), StringComparison.OrdinalIgnoreCase);
+
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task Publish_HeaderKeyOver255Utf8Bytes_Throws()
+    {
+        var (uri, _) = await _fixture.CreateIsolatedVhostAsync();
+        await using var transport = new RabbitMqTransport().ConnectionString(uri);
+        await transport.Start("rmq");
+
+        // 128 CJK characters = 384 UTF-8 bytes (> 255 AMQP shortstr limit).
+        var cjkKey = new string('\u4E2D', 128);
+        var envCjk = CreateEnvelope(headers: new Dictionary<string, string>(StringComparer.Ordinal) { [cjkKey] = "v" });
+        await Assert.ThrowsAsync<ArgumentException>(() => transport.Publisher.Publish(envCjk));
+        await Assert.ThrowsAsync<ArgumentException>(() => transport.Publisher.Send(envCjk, UniqueName("ep")));
+
+        // "x-" + 248 ASCII chars = 250 bytes raw, 258 bytes after "aster-u-" wire prefix (> 255).
+        var escapedXKey = "x-" + new string('a', 248);
+        var envX = CreateEnvelope(headers: new Dictionary<string, string>(StringComparer.Ordinal) { [escapedXKey] = "v" });
+        await Assert.ThrowsAsync<ArgumentException>(() => transport.Publisher.Publish(envX));
+        await Assert.ThrowsAsync<ArgumentException>(() => transport.Publisher.Send(envX, UniqueName("ep")));
+
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task Tls_WeakProtocolOrNonTlsScheme_ThrowsConfigurationException()
+    {
+        const string secretPass = "TlsSecretPass_3344!";
+
+        using var startTimeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        // ConfigureTls with non-TLS amqp:// URI -> MessagingConfigurationException (no credentials).
+        await using (var nonTls = new RabbitMqTransport()
+            .ConnectionString($"amqp://user:{secretPass}@127.0.0.1:5672/")
+            .ConfigureTls(o => o.ServerName = "broker.local"))
+        {
+            var ex = await Assert.ThrowsAsync<MessagingConfigurationException>(() => nonTls.Start("rmq", startTimeoutCts.Token));
+            Assert.DoesNotContain(secretPass, ex.ToString(), StringComparison.Ordinal);
+            Assert.Null(ex.InnerException);
+        }
+
+        // Weak SslProtocols (< TLS 1.2) -> MessagingConfigurationException.
+#pragma warning disable CS0618, SYSLIB0039, CA5397
+        var weakProtocols = new[] { SslProtocols.Tls, SslProtocols.Tls11, SslProtocols.Tls12 | SslProtocols.Tls11 };
+#pragma warning restore CS0618, SYSLIB0039, CA5397
+        foreach (var protocol in weakProtocols)
+        {
+            await using var weak = new RabbitMqTransport()
+                .ConnectionString($"amqps://user:{secretPass}@127.0.0.1:5671/")
+                .ConfigureTls(o => o.SslProtocols = protocol);
+
+            var ex = await Assert.ThrowsAsync<MessagingConfigurationException>(() => weak.Start("rmq", startTimeoutCts.Token));
+            Assert.DoesNotContain(secretPass, ex.ToString(), StringComparison.Ordinal);
+            Assert.Null(ex.InnerException);
+        }
+    }
+
+    [Fact]
+    public void Config_PublisherChannelCount_OutOfRange_Throws()
+    {
+        var transport = new RabbitMqTransport();
+        Assert.Throws<ArgumentOutOfRangeException>(() => transport.PublisherChannelCount = 0);
+        Assert.Throws<ArgumentOutOfRangeException>(() => transport.PublisherChannelCount = 17);
+        transport.PublisherChannelCount = 16;
+        Assert.Equal(16, transport.PublisherChannelCount);
+    }
+
+    [Fact]
+    public async Task Provision_ConcurrentSameNameDifferentContracts_Throws()
+    {
+        var (uri, _) = await _fixture.CreateIsolatedVhostAsync();
+        await using var transport = new RabbitMqTransport().ConnectionString(uri);
+        await transport.Start("rmq");
+
+        for (var i = 0; i < 5; i++)
+        {
+            var epName = UniqueName($"conc-prov-{i}");
+            var ep1 = new EndpointDefinition(epName, "rmq", [new MessageContractId(UniqueName("c.a"), 1)], null, 1, true);
+            var ep2 = new EndpointDefinition(epName, "rmq", [new MessageContractId(UniqueName("c.b"), 1)], null, 1, true);
+
+            var t1 = transport.Provisioner.Provision(ep1);
+            var t2 = transport.Provisioner.Provision(ep2);
+
+            var outcomes = await Task.WhenAll(
+                t1.ContinueWith(t => t.Exception?.InnerException, TaskScheduler.Default),
+                t2.ContinueWith(t => t.Exception?.InnerException, TaskScheduler.Default));
+
+            Assert.Single(outcomes, ex => ex is null);
+            var failure = Assert.Single(outcomes, ex => ex is not null);
+            Assert.IsType<InvalidOperationException>(failure);
+        }
+
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task Publish_ExistingExchangeDifferentType_ThrowsConfigurationException()
+    {
+        var (uri, _) = await _fixture.CreateIsolatedVhostAsync();
+        var contract = new MessageContractId(UniqueName("evt.ex406"), 1);
+        var exchangeName = $"aster.{contract.Name}.v{contract.Version}";
+
+        // Pre-declare exchange as direct (incompatible with fanout) -> 406 PRECONDITION_FAILED on publish path.
+        var factory = new ConnectionFactory { Uri = new Uri(uri) };
+        await using (var conn = await factory.CreateConnectionAsync())
+        await using (var ch = await conn.CreateChannelAsync())
+        {
+            await ch.ExchangeDeclareAsync(exchangeName, ExchangeType.Direct, durable: true, autoDelete: false);
+        }
+
+        await using var transport = new RabbitMqTransport().ConnectionString(uri);
+        await transport.Start("rmq");
+
+        var ex = await Assert.ThrowsAsync<MessagingConfigurationException>(() =>
+            transport.Publisher.Publish(CreateEnvelope(contract.Name, contract.Version)));
+        Assert.Contains("406", ex.Message, StringComparison.Ordinal);
+
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task Send_Concurrent100RoutableAnd100Unroutable_SingleChannel_CorrelatesReturns()
+    {
+        const int countPerGroup = 100;
+        var (uri, _) = await _fixture.CreateIsolatedVhostAsync();
+        await using var transport = new RabbitMqTransport().ConnectionString(uri);
+        transport.PublisherChannelCount = 1;
+        await transport.Start("rmq");
+
+        var contract = new MessageContractId(UniqueName("cmd.corr"), 1);
+        var existingEpName = UniqueName("existing-ep");
+        var missingEpName = UniqueName("missing-ep");
+        var ep = new EndpointDefinition(existingEpName, "rmq", [contract], null, 4, true);
+        await transport.Provisioner.Provision(ep);
+
+        var receivedIds = new ConcurrentBag<string>();
+        var allReceived = NewTcs();
+        await using var consumer = transport.CreateConsumer(ep, (m, _) =>
+        {
+            receivedIds.Add(m.Envelope.MessageId);
+            if (receivedIds.Count == countPerGroup)
+            {
+                allReceived.TrySetResult();
+            }
+
+            return Task.CompletedTask;
+        });
+        await consumer.Start();
+
+        var routableTasks = Enumerable.Range(0, countPerGroup)
+            .Select(i => transport.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: $"ok-{i}"), existingEpName))
+            .ToArray();
+        var unroutableTasks = Enumerable.Range(0, countPerGroup)
+            .Select(i => transport.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: $"bad-{i}"), missingEpName))
+            .ToArray();
+
+        await Task.WhenAll(routableTasks.Concat(unroutableTasks)).WaitAsync(TimeSpan.FromSeconds(60));
+
+        Assert.All(routableTasks, t =>
+        {
+            Assert.True(t.Result.Confirmed);
+            Assert.True(t.Result.Routed);
+        });
+        Assert.All(unroutableTasks, t =>
+        {
+            Assert.True(t.Result.Confirmed);
+            Assert.False(t.Result.Routed);
+        });
+
+        await allReceived.Task.WaitAsync(SafetyTimeout);
+        Assert.Equal(countPerGroup, receivedIds.Count);
 
         await transport.Stop();
     }

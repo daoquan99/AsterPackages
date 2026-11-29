@@ -41,6 +41,8 @@ public sealed class RabbitMqContainerFixture : IAsyncLifetime, IDisposable
             .WithUsername(DefaultUsername)
             .WithPassword(DefaultPassword)
             .WithPortBinding(15672, assignRandomHostPort: true)
+            // Shorten quorum at-least-once dead-letter worker confirm/retry timeout (default 180s) for integration tests.
+            .WithEnvironment("RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS", "-rabbit dead_letter_worker_publisher_confirm_timeout 1000")
             .Build();
 
         await _container.StartAsync(cts.Token);
@@ -50,13 +52,7 @@ public sealed class RabbitMqContainerFixture : IAsyncLifetime, IDisposable
         ManagementPort = _container.GetMappedPublicPort(15672);
         ConnectionString = _container.GetConnectionString();
 
-        _managementClient = new HttpClient
-        {
-            BaseAddress = new Uri($"http://{Hostname}:{ManagementPort}/api/"),
-            Timeout = TimeSpan.FromSeconds(30),
-        };
-        var credentials = Convert.ToBase64String(Encoding.ASCII.GetBytes($"{DefaultUsername}:{DefaultPassword}"));
-        _managementClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic", credentials);
+        _managementClient = CreateManagementClient(Hostname, ManagementPort);
 
         await ProbeBrokerReadyAsync(ConnectionString, _managementClient, cts.Token);
     }
@@ -77,6 +73,18 @@ public sealed class RabbitMqContainerFixture : IAsyncLifetime, IDisposable
         _managementClient = null;
     }
 
+    public static HttpClient CreateManagementClient(string hostname, int managementPort)
+    {
+        var client = new HttpClient
+        {
+            BaseAddress = new Uri($"http://{hostname}:{managementPort}/api/"),
+            Timeout = TimeSpan.FromSeconds(30),
+        };
+        var credentials = Convert.ToBase64String(Encoding.ASCII.GetBytes($"{DefaultUsername}:{DefaultPassword}"));
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic", credentials);
+        return client;
+    }
+
     public string CreateIsolatedVhostUri(out string vhostName)
     {
         vhostName = $"t-{Guid.NewGuid():N}";
@@ -91,16 +99,46 @@ public sealed class RabbitMqContainerFixture : IAsyncLifetime, IDisposable
         return (BuildVhostUri(vhostName), vhostName);
     }
 
+    public async Task<(string Uri, string VhostName)> CreateIsolatedVhostWithPermissionsAsync(
+        string configure,
+        string write,
+        string read,
+        CancellationToken ct = default)
+    {
+        var vhostName = $"t-{Guid.NewGuid():N}";
+        await CreateVhostAsync(vhostName, configure, write, read, ct);
+        return (BuildVhostUri(vhostName), vhostName);
+    }
+
     public string BuildVhostUri(string vhostName) =>
         $"amqp://{DefaultUsername}:{DefaultPassword}@{Hostname}:{AmqpPort}/{Uri.EscapeDataString(vhostName)}";
 
-    public async Task CreateVhostAsync(string vhostName, CancellationToken ct = default)
+    public Task CreateVhostAsync(string vhostName, CancellationToken ct = default) =>
+        CreateVhostAsync(vhostName, ".*", ".*", ".*", ct);
+
+    public async Task CreateVhostAsync(
+        string vhostName,
+        string configure,
+        string write,
+        string read,
+        CancellationToken ct = default)
     {
         var escaped = Uri.EscapeDataString(vhostName);
         using var createResp = await ManagementClient.PutAsync($"vhosts/{escaped}", new StringContent("{}", Encoding.UTF8, "application/json"), ct);
         createResp.EnsureSuccessStatusCode();
 
-        var permBody = """{"configure":".*","write":".*","read":".*"}""";
+        await SetVhostPermissionsAsync(vhostName, configure, write, read, ct);
+    }
+
+    public async Task SetVhostPermissionsAsync(
+        string vhostName,
+        string configure,
+        string write,
+        string read,
+        CancellationToken ct = default)
+    {
+        var escaped = Uri.EscapeDataString(vhostName);
+        var permBody = JsonSerializer.Serialize(new { configure, write, read });
         using var permResp = await ManagementClient.PutAsync(
             $"permissions/{escaped}/{Uri.EscapeDataString(DefaultUsername)}",
             new StringContent(permBody, Encoding.UTF8, "application/json"),
@@ -108,13 +146,56 @@ public sealed class RabbitMqContainerFixture : IAsyncLifetime, IDisposable
         permResp.EnsureSuccessStatusCode();
     }
 
-    public async Task<JsonDocument> GetQueueInfoAsync(string vhostName, string queueName, CancellationToken ct = default)
+    public async Task<JsonDocument> GetQueueInfoAsync(string vhostName, string queueName, CancellationToken ct = default) =>
+        await GetQueueInfoAsync(ManagementClient, vhostName, queueName, ct);
+
+    public static async Task<JsonDocument> GetQueueInfoAsync(HttpClient managementClient, string vhostName, string queueName, CancellationToken ct = default)
     {
         var url = $"queues/{Uri.EscapeDataString(vhostName)}/{Uri.EscapeDataString(queueName)}";
-        using var resp = await ManagementClient.GetAsync(url, ct);
+        using var resp = await managementClient.GetAsync(url, ct);
         resp.EnsureSuccessStatusCode();
         var json = await resp.Content.ReadAsStringAsync(ct);
         return JsonDocument.Parse(json);
+    }
+
+    public Task<JsonDocument> WaitForQueueInfoAsync(
+        string vhostName,
+        string queueName,
+        Func<JsonElement, bool> predicate,
+        TimeSpan timeout,
+        CancellationToken ct = default) =>
+        WaitForQueueInfoAsync(ManagementClient, vhostName, queueName, predicate, timeout, ct);
+
+    public static async Task<JsonDocument> WaitForQueueInfoAsync(
+        HttpClient managementClient,
+        string vhostName,
+        string queueName,
+        Func<JsonElement, bool> predicate,
+        TimeSpan timeout,
+        CancellationToken ct = default)
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(timeout);
+
+        while (true)
+        {
+            cts.Token.ThrowIfCancellationRequested();
+            try
+            {
+                var doc = await GetQueueInfoAsync(managementClient, vhostName, queueName, cts.Token);
+                if (predicate(doc.RootElement))
+                {
+                    return doc;
+                }
+
+                doc.Dispose();
+            }
+            catch (HttpRequestException) when (!cts.Token.IsCancellationRequested)
+            {
+            }
+
+            await Task.Delay(150, cts.Token);
+        }
     }
 
     public async Task<JsonDocument> GetQueueBindingsAsync(string vhostName, string queueName, CancellationToken ct = default)
@@ -153,11 +234,17 @@ public sealed class RabbitMqContainerFixture : IAsyncLifetime, IDisposable
         }
     }
 
+    public static TcpListener HoldFreePort(out int port)
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        return listener;
+    }
+
     public static int ReserveFreePort()
     {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var listener = HoldFreePort(out var port);
         listener.Stop();
         return port;
     }
@@ -179,9 +266,31 @@ internal sealed class CapturingLogger<T> : ILogger<T>
 {
     public sealed record LogEntry(LogLevel Level, EventId EventId, string Message, Exception? Exception);
 
+    private readonly object _waiterGate = new();
     private readonly ConcurrentQueue<LogEntry> _entries = new();
+    private readonly List<(Func<LogEntry, bool> Predicate, TaskCompletionSource<LogEntry> Tcs)> _waiters = [];
 
     public IReadOnlyList<LogEntry> Entries => _entries.ToArray();
+
+    public Task<LogEntry> WaitForEntryAsync(Func<LogEntry, bool> predicate, TimeSpan timeout)
+    {
+        TaskCompletionSource<LogEntry> tcs;
+        lock (_waiterGate)
+        {
+            foreach (var existing in _entries)
+            {
+                if (predicate(existing))
+                {
+                    return Task.FromResult(existing);
+                }
+            }
+
+            tcs = new TaskCompletionSource<LogEntry>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _waiters.Add((predicate, tcs));
+        }
+
+        return tcs.Task.WaitAsync(timeout);
+    }
 
     public IDisposable BeginScope<TState>(TState state)
         where TState : notnull => NullScope.Instance;
@@ -191,7 +300,20 @@ internal sealed class CapturingLogger<T> : ILogger<T>
     public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
     {
         var message = formatter(state, exception);
-        _entries.Enqueue(new LogEntry(logLevel, eventId, message, exception));
+        var entry = new LogEntry(logLevel, eventId, message, exception);
+        _entries.Enqueue(entry);
+
+        lock (_waiterGate)
+        {
+            for (var i = _waiters.Count - 1; i >= 0; i--)
+            {
+                if (_waiters[i].Predicate(entry))
+                {
+                    _waiters[i].Tcs.TrySetResult(entry);
+                    _waiters.RemoveAt(i);
+                }
+            }
+        }
     }
 
     private sealed class NullScope : IDisposable

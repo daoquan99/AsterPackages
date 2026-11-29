@@ -1,3 +1,4 @@
+using System.Net.Sockets;
 using System.Text;
 using Microsoft.Extensions.Logging;
 using Testcontainers.RabbitMq;
@@ -29,7 +30,10 @@ public sealed class RabbitMqDisruptiveRecoveryTests
             Headers: new Dictionary<string, string>(StringComparer.Ordinal),
             Body: Encoding.UTF8.GetBytes("{\"ok\":true}"));
 
-    private static async Task<RabbitMqContainer> StartDedicatedContainerAsync(int? fixedAmqpPort = null)
+    private static async Task<RabbitMqContainer> StartDedicatedContainerAsync(
+        int? fixedAmqpPort = null,
+        TcpListener? heldPortListener = null,
+        bool exposeManagement = false)
     {
         using var cts = new CancellationTokenSource(StartupTimeout);
         var builder = new RabbitMqBuilder(RabbitMqContainerFixture.RabbitMqImage)
@@ -41,10 +45,46 @@ public sealed class RabbitMqDisruptiveRecoveryTests
             builder = builder.WithPortBinding(fixedAmqpPort.Value, 5672);
         }
 
+        if (exposeManagement)
+        {
+            builder = builder.WithPortBinding(15672, assignRandomHostPort: true);
+        }
+
         var container = builder.Build();
+        // Release the held port right before Docker binds it to minimize port-race window.
+        heldPortListener?.Stop();
+        heldPortListener?.Dispose();
+
         await container.StartAsync(cts.Token);
-        await RabbitMqContainerFixture.ProbeBrokerReadyAsync(container.GetConnectionString(), managementClient: null, cts.Token);
+
+        using var mgmt = exposeManagement
+            ? RabbitMqContainerFixture.CreateManagementClient(container.Hostname, container.GetMappedPublicPort(15672))
+            : null;
+        await RabbitMqContainerFixture.ProbeBrokerReadyAsync(container.GetConnectionString(), mgmt, cts.Token);
         return container;
+    }
+
+    private static async Task<RabbitMqContainer> StartDedicatedContainerOnFixedPortWithRetryAsync(
+        int fixedAmqpPort,
+        TcpListener? heldPortListener)
+    {
+        Exception? lastError = null;
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                return await StartDedicatedContainerAsync(
+                    fixedAmqpPort: fixedAmqpPort,
+                    heldPortListener: attempt == 0 ? heldPortListener : null);
+            }
+            catch (Exception ex) when (attempt < 2)
+            {
+                lastError = ex;
+                await Task.Delay(500);
+            }
+        }
+
+        throw lastError ?? new InvalidOperationException("Failed to start RabbitMQ container on fixed port.");
     }
 
     [Fact]
@@ -102,6 +142,76 @@ public sealed class RabbitMqDisruptiveRecoveryTests
         }
 
         await afterReceived.Task.WaitAsync(RecoveryTimeout);
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task Recovery_CloseAllConnections_ThreeTimes_SingleConsumerRemains()
+    {
+        await using var container = await StartDedicatedContainerAsync(exposeManagement: true);
+        using var mgmt = RabbitMqContainerFixture.CreateManagementClient(container.Hostname, container.GetMappedPublicPort(15672));
+
+        await using var transport = new RabbitMqTransport().ConnectionString(container.GetConnectionString());
+        await transport.Start("rmq");
+
+        var contract = new MessageContractId(UniqueName("evt.close3"), 1);
+        var epName = UniqueName("close3-ep");
+        var ep = new EndpointDefinition(epName, "rmq", [contract], null, 1, true);
+        await transport.Provisioner.Provision(ep);
+
+        var roundTcs = new[] { NewTcs(), NewTcs(), NewTcs(), NewTcs() };
+        await using var consumer = transport.CreateConsumer(ep, (m, _) =>
+        {
+            for (var r = 0; r < roundTcs.Length; r++)
+            {
+                if (m.Envelope.MessageId == $"round-{r}")
+                {
+                    roundTcs[r].TrySetResult();
+                }
+            }
+
+            return Task.CompletedTask;
+        });
+        await consumer.Start();
+
+        await transport.Publisher.Publish(CreateEnvelope(contract.Name, contract.Version, "round-0"));
+        await roundTcs[0].Task.WaitAsync(RecoveryTimeout);
+
+        for (var round = 1; round <= 3; round++)
+        {
+            var execResult = await container.ExecAsync(["rabbitmqctl", "close_all_connections", $"close-round-{round}"]);
+            Assert.Equal(0, execResult.ExitCode);
+
+            using var deadline = new CancellationTokenSource(RecoveryTimeout);
+            while (true)
+            {
+                deadline.Token.ThrowIfCancellationRequested();
+                try
+                {
+                    var res = await transport.Publisher.Publish(CreateEnvelope(contract.Name, contract.Version, $"round-{round}"), deadline.Token);
+                    if (res.Confirmed)
+                    {
+                        break;
+                    }
+                }
+                catch (Exception) when (!deadline.Token.IsCancellationRequested)
+                {
+                    await Task.Delay(150, deadline.Token);
+                }
+            }
+
+            await roundTcs[round].Task.WaitAsync(RecoveryTimeout);
+        }
+
+        // Verify via RabbitMQ Management API that exactly 1 consumer is registered on the queue (no duplicate consumers).
+        using var queueInfo = await RabbitMqContainerFixture.WaitForQueueInfoAsync(
+            mgmt,
+            "/",
+            epName,
+            root => root.TryGetProperty("consumers", out var c) && c.GetInt32() > 0,
+            RecoveryTimeout);
+        Assert.Equal(1, queueInfo.RootElement.GetProperty("consumers").GetInt32());
+
         await transport.Stop();
     }
 
@@ -169,7 +279,7 @@ public sealed class RabbitMqDisruptiveRecoveryTests
     [Fact]
     public async Task Start_BrokerDownInitially_RetriesThenSucceeds()
     {
-        var fixedPort = RabbitMqContainerFixture.ReserveFreePort();
+        using var heldListener = RabbitMqContainerFixture.HoldFreePort(out var fixedPort);
         var uri = $"amqp://{RabbitMqContainerFixture.DefaultUsername}:{RabbitMqContainerFixture.DefaultPassword}@127.0.0.1:{fixedPort}/";
 
         var retriedAtLeastTwice = NewTcs();
@@ -186,6 +296,10 @@ public sealed class RabbitMqDisruptiveRecoveryTests
             },
         };
 
+        // Release port right before transport attempts connect? No — holding a TcpListener that does NOT Accept would queue SYN;
+        // stop listener briefly? Actually stopping listener makes connect immediately ECONNREFUSED; keep another reservation helper.
+        heldListener.Stop();
+
         using var startCts = new CancellationTokenSource(StartupTimeout);
         var startTask = transport.Start("rmq", startCts.Token);
 
@@ -193,7 +307,7 @@ public sealed class RabbitMqDisruptiveRecoveryTests
         await retriedAtLeastTwice.Task.WaitAsync(TimeSpan.FromSeconds(15));
         Assert.False(startTask.IsCompleted);
 
-        await using var container = await StartDedicatedContainerAsync(fixedAmqpPort: fixedPort);
+        await using var container = await StartDedicatedContainerOnFixedPortWithRetryAsync(fixedPort, heldPortListener: null);
 
         await startTask.WaitAsync(RecoveryTimeout);
 
@@ -257,7 +371,7 @@ public sealed class RabbitMqDisruptiveRecoveryTests
             transport.Publisher.Publish(CreateEnvelope(contract.Name, contract.Version, "while-down")));
 
         // Bring up broker on fixedPort; background loop connects, provisions, attaches consumer.
-        await using var container = await StartDedicatedContainerAsync(fixedAmqpPort: fixedPort);
+        await using var container = await StartDedicatedContainerOnFixedPortWithRetryAsync(fixedPort, heldPortListener: null);
 
         using var deadline = new CancellationTokenSource(RecoveryTimeout);
         while (!received.Task.IsCompleted)
@@ -294,13 +408,8 @@ public sealed class RabbitMqDisruptiveRecoveryTests
         var execResult = await container.ExecAsync(["rabbitmqctl", "close_all_connections", "fault-test"]);
         Assert.Equal(0, execResult.ExitCode);
 
-        // Wait until the connection shutdown transitions the transport to Faulted (Critical log emitted).
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        while (!logger.Entries.Any(e => e.Level == LogLevel.Critical))
-        {
-            deadline.Token.ThrowIfCancellationRequested();
-            await Task.Delay(50, deadline.Token);
-        }
+        // Wait event-driven via TCS on CapturingLogger (no 50ms sleep poll) for Critical fault log.
+        await logger.WaitForEntryAsync(e => e.Level == LogLevel.Critical, TimeSpan.FromSeconds(15));
 
         await Assert.ThrowsAsync<MessagingException>(() =>
             transport.Publisher.Publish(CreateEnvelope(UniqueName("evt.fault"), 1, "f1")));
