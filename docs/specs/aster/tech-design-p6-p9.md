@@ -949,3 +949,28 @@ Mọi NIT khác: **nhận** (xem bảng R1.18).
 | Q5 | Tuần tự, memory limit, pin patch, Disruptive job, teardown | R1.16 |
 | Q6 | Worktree/lane, W0 khai báo type/seam/IVT, checksum Pha 3–5, owner OTel E2E, generator từ W1 | tasks-p6-p9.md (viết lại) |
 | QA-P2 | Deferred perf §12, DocPresence, Kafka span tag test, sample SQL path | R1.12, R1.15, test-plan R1 |
+
+---
+
+## §R2. [ruling] Coordinator sau vòng 2 (đã chạm trần tranh luận). Ghi đè §2.5, §R1.1, §R1.5
+
+Security vòng 2 xác nhận B1–B9 đã đóng và nêu 2 P1 mới. Cả hai được nhận nguyên văn; security đã xác nhận sẽ `[approved]` nếu áp đúng các hướng sau.
+
+- **N1 (DLQ requeue lỗi trên quorum DLQ).** Không bao giờ `BasicNack(requeue:true)` trên `<endpoint>.dead-letter`.
+  - Khi requeue tới queue chính thất bại (bị return, nack hoặc timeout): republish **bản sao** về cuối `<endpoint>.dead-letter` qua default exchange, `mandatory=true` và có confirm, rồi mới ack bản gốc (cùng cơ chế xoay vòng với Inspect).
+  - Nếu bước đó cũng lỗi: đóng channel, để broker requeue và tính +1 delivery, rồi ném `MessagingException`. Không vòng lặp.
+  - Doc ghi rõ `delivery-limit` mặc định là 20 trên RabbitMQ 4.x.
+  - Args của DLQ giữ nguyên (đã đóng băng từ Pha 4).
+  - Test: `Dlq_Requeue_Fails25Times_MessageStillInDlq` (RabbitMQ 4.1, main queue `reject-publish` đầy).
+- **N2 (phân loại lỗi produce DLQ trên Kafka).** Mặc định là **tạm thời**: backoff và chặn partition, không mất dữ liệu.
+  - Chỉ tạo bản rút gọn (bỏ body) cho allow-list tường minh: `MsgSizeTooLarge`, `Local_MsgSizeTooLarge`, `RecordListTooLarge`, `InvalidRecord`, `CorruptMessage`.
+  - Lỗi quyền hoặc cấu hình (`*AuthorizationFailed`, `UnknownTopicOrPart` khi `CreateTopics=false`): chặn partition, health Unhealthy, log Error cố định.
+  - Stop token đã huỷ hoặc gặp `Local_Purge_Queue`/`Local_Purge_InFlight`/`Local_Destroy`: **abandon**, không store offset, không tạo bản rút gọn.
+  - Test: `ClassifyDeadLetterProduce_UnknownCode_Transient`, `ClassifyDeadLetterProduce_AllowListOnly_Reduced`, `DeadLetterProduce_PurgedOnStop_Abandoned_NoReducedCopy`.
+- **Ghi chú P2 đã nhận từ cả hai reviewer**, builder phải làm:
+  - Test allocation budget phải được chứng minh đỏ trên code baseline W0 trước khi tối ưu. W0.6 ghi lại byte đo được.
+  - Chạy package smoke (SDK 9.0.300 và 11) ngay ở cổng W1, không đợi tới W4.
+  - Test refusal của RabbitMQ dùng `write=^aster-never$`.
+  - Lane Mapping chạy lại toàn bộ suite Pha 2 không đổi oracle làm bằng chứng.
+  - Parity của fingerprint phủ kiểu lồng, generic và nullable.
+- **Kết luận gate Plan:** QA `[approved]` (vòng 2); security `[approved]` có điều kiện, điều kiện được đáp ứng bằng §R2. Plan Pha 6–9 được **đóng băng**.
