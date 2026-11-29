@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageId>Aster.Mediator</PackageId>
+    <RootNamespace>Aster.Mediator</RootNamespace>
+    <Description>In-process request/response, notifications and pipeline behaviors for .NET with native Microsoft.Extensions.DependencyInjection integration.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" />
+    <InternalsVisibleTo Include="Aster.Mediator.Tests" />
+  </ItemGroup>
+</Project>

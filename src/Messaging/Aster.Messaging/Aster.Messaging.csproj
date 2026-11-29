@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageId>Aster.Messaging</PackageId>
+    <RootNamespace>Aster.Messaging</RootNamespace>
+    <Description>ASTER Messaging runtime: named transport registry, endpoint topology, consumer activation and dispatch pipeline.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Aster.Messaging.Abstractions\Aster.Messaging.Abstractions.csproj" />
+    <ProjectReference Include="..\Aster.Messaging.Transport.Abstractions\Aster.Messaging.Transport.Abstractions.csproj" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.Options" />
+    <InternalsVisibleTo Include="Aster.Messaging.Tests" />
+  </ItemGroup>
+</Project>

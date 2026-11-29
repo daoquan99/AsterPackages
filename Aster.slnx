@@ -1,0 +1,40 @@
+<Solution>
+  <Folder Name="/src/Mediator/">
+    <Project Path="src/Mediator/Aster.Mediator/Aster.Mediator.csproj" />
+  </Folder>
+  <Folder Name="/src/Mapping/">
+    <Project Path="src/Mapping/Aster.Mapping/Aster.Mapping.csproj" />
+  </Folder>
+  <Folder Name="/src/Messaging/">
+    <Project Path="src/Messaging/Aster.Messaging.Abstractions/Aster.Messaging.Abstractions.csproj" />
+    <Project Path="src/Messaging/Aster.Messaging.Transport.Abstractions/Aster.Messaging.Transport.Abstractions.csproj" />
+    <Project Path="src/Messaging/Aster.Messaging.Transport.InMemory/Aster.Messaging.Transport.InMemory.csproj" />
+    <Project Path="src/Messaging/Aster.Messaging/Aster.Messaging.csproj" />
+  </Folder>
+  <Folder Name="/tests/Unit/">
+    <Project Path="tests/Unit/Aster.Mapping.Tests/Aster.Mapping.Tests.csproj" />
+    <Project Path="tests/Unit/Aster.Mediator.Tests/Aster.Mediator.Tests.csproj" />
+    <Project Path="tests/Unit/Aster.Messaging.Tests/Aster.Messaging.Tests.csproj" />
+  </Folder>
+  <Folder Name="/tests/Contract/">
+    <Project Path="tests/Contract/Aster.Messaging.Transport.ContractTests/Aster.Messaging.Transport.ContractTests.csproj" />
+  </Folder>
+  <Folder Name="/tests/Architecture/">
+    <Project Path="tests/Architecture/Aster.Architecture.Tests/Aster.Architecture.Tests.csproj" />
+  </Folder>
+  <Folder Name="/tests/Benchmarks/">
+    <Project Path="tests/Benchmarks/Aster.Benchmarks/Aster.Benchmarks.csproj" />
+  </Folder>
+  <Folder Name="/samples/">
+    <Project Path="samples/Mapping.Sample/Mapping.Sample.csproj" />
+    <Project Path="samples/Mediator.Sample/Mediator.Sample.csproj" />
+  </Folder>
+  <Folder Name="/Solution Items/">
+    <File Path="Directory.Build.props" />
+    <File Path="Directory.Build.targets" />
+    <File Path="Directory.Packages.props" />
+    <File Path="global.json" />
+    <File Path="NuGet.config" />
+    <File Path=".editorconfig" />
+  </Folder>
+</Solution>

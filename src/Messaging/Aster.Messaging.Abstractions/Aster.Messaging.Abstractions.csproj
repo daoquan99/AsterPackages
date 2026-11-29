@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageId>Aster.Messaging.Abstractions</PackageId>
+    <RootNamespace>Aster.Messaging</RootNamespace>
+    <Description>Transport-neutral message contracts, envelope, consumer and publish/send abstractions for ASTER Messaging.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+
+  </ItemGroup>
+</Project>

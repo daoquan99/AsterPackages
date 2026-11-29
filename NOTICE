@@ -1,0 +1,8 @@
+ASTER
+Copyright (c) ASTER contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+ASTER is an original, clean-room implementation. It does not contain source code from MediatR, AutoMapper,
+MassTransit, Wolverine or other frameworks. Third-party dependencies (Microsoft.Extensions.*, and test-only
+packages such as xUnit and BenchmarkDotNet) are distributed under their own licenses.

@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageId>Aster.Messaging.Transport.InMemory</PackageId>
+    <RootNamespace>Aster.Messaging.Transport.InMemory</RootNamespace>
+    <Description>Deterministic, non-durable in-memory transport for ASTER Messaging tests and local development. Not a production broker replacement.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Aster.Messaging.Abstractions\Aster.Messaging.Abstractions.csproj" />
+    <ProjectReference Include="..\Aster.Messaging.Transport.Abstractions\Aster.Messaging.Transport.Abstractions.csproj" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
+    <InternalsVisibleTo Include="Aster.Messaging.Transport.ContractTests" />
+    <InternalsVisibleTo Include="Aster.Messaging.Tests" />
+  </ItemGroup>
+</Project>

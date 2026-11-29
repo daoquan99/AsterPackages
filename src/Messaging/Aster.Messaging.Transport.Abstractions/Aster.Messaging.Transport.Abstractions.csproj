@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageId>Aster.Messaging.Transport.Abstractions</PackageId>
+    <RootNamespace>Aster.Messaging.Transport</RootNamespace>
+    <Description>Transport provider contracts and capability model for ASTER Messaging.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Aster.Messaging.Abstractions\Aster.Messaging.Abstractions.csproj" />
+  </ItemGroup>
+</Project>
