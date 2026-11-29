@@ -1,1 +1,141 @@
 #nullable enable
+~override Aster.Messaging.MessageContractId.Equals(object obj) -> bool
+abstract Aster.Messaging.ConsumeContext.CancellationToken.get -> System.Threading.CancellationToken
+abstract Aster.Messaging.ConsumeContext.Envelope.get -> Aster.Messaging.MessageEnvelope!
+abstract Aster.Messaging.ConsumeContext.PublishEndpoint.get -> Aster.Messaging.IPublishEndpoint!
+abstract Aster.Messaging.ConsumeContext.SendEndpointProvider.get -> Aster.Messaging.ISendEndpointProvider!
+abstract Aster.Messaging.ConsumeContext<TMessage>.Message.get -> TMessage
+Aster.Messaging.AsterMessageAttribute
+Aster.Messaging.AsterMessageAttribute.AsterMessageAttribute(string! name, int version = 1) -> void
+Aster.Messaging.AsterMessageAttribute.Name.get -> string!
+Aster.Messaging.AsterMessageAttribute.Version.get -> int
+Aster.Messaging.ConsumeContext
+Aster.Messaging.ConsumeContext.ConsumeContext() -> void
+Aster.Messaging.ConsumeContext<TMessage>
+Aster.Messaging.ConsumeContext<TMessage>.ConsumeContext() -> void
+Aster.Messaging.EndpointAddress
+Aster.Messaging.EndpointAddress.<Clone>$() -> Aster.Messaging.EndpointAddress!
+Aster.Messaging.EndpointAddress.EndpointAddress(string! name) -> void
+Aster.Messaging.EndpointAddress.Equals(Aster.Messaging.EndpointAddress? other) -> bool
+Aster.Messaging.EndpointAddress.Name.get -> string!
+Aster.Messaging.IConsumer<TMessage>
+Aster.Messaging.IConsumer<TMessage>.Consume(Aster.Messaging.ConsumeContext<TMessage>! context) -> System.Threading.Tasks.Task!
+Aster.Messaging.IMessageBusProvider
+Aster.Messaging.IMessageBusProvider.GetPublishEndpoint(string! transportName) -> Aster.Messaging.IPublishEndpoint!
+Aster.Messaging.IMessageBusProvider.GetSendEndpointProvider(string! transportName) -> Aster.Messaging.ISendEndpointProvider!
+Aster.Messaging.IMessageContractRegistry
+Aster.Messaging.IMessageContractRegistry.Contracts.get -> System.Collections.Generic.IReadOnlyCollection<Aster.Messaging.MessageContract!>!
+Aster.Messaging.IMessageContractRegistry.TryGetByName(string! name, int version, out Aster.Messaging.MessageContract? contract) -> bool
+Aster.Messaging.IMessageContractRegistry.TryGetByType(System.Type! clrType, out Aster.Messaging.MessageContract? contract) -> bool
+Aster.Messaging.IMessageSerializer
+Aster.Messaging.IMessageSerializer.ContentType.get -> string!
+Aster.Messaging.IMessageSerializer.Deserialize(System.ReadOnlyMemory<byte> body, System.Type! messageType) -> object!
+Aster.Messaging.IMessageSerializer.Serialize(object! message, System.Type! messageType) -> System.ReadOnlyMemory<byte>
+Aster.Messaging.IPublishEndpoint
+Aster.Messaging.IPublishEndpoint.Publish<TMessage>(TMessage message, Aster.Messaging.PublishOptions? options = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+Aster.Messaging.ISendEndpoint
+Aster.Messaging.ISendEndpoint.Send<TMessage>(TMessage message, Aster.Messaging.SendOptions? options = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+Aster.Messaging.ISendEndpointProvider
+Aster.Messaging.ISendEndpointProvider.GetSendEndpoint(Aster.Messaging.EndpointAddress! address, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<Aster.Messaging.ISendEndpoint!>
+Aster.Messaging.MessageContract
+Aster.Messaging.MessageContract.<Clone>$() -> Aster.Messaging.MessageContract!
+Aster.Messaging.MessageContract.ClrType.get -> System.Type!
+Aster.Messaging.MessageContract.ClrType.init -> void
+Aster.Messaging.MessageContract.Deconstruct(out Aster.Messaging.MessageContractId Id, out System.Type! ClrType) -> void
+Aster.Messaging.MessageContract.Equals(Aster.Messaging.MessageContract? other) -> bool
+Aster.Messaging.MessageContract.Id.get -> Aster.Messaging.MessageContractId
+Aster.Messaging.MessageContract.Id.init -> void
+Aster.Messaging.MessageContract.MessageContract(Aster.Messaging.MessageContractId Id, System.Type! ClrType) -> void
+Aster.Messaging.MessageContractId
+Aster.Messaging.MessageContractId.Deconstruct(out string! Name, out int Version) -> void
+Aster.Messaging.MessageContractId.Equals(Aster.Messaging.MessageContractId other) -> bool
+Aster.Messaging.MessageContractId.MessageContractId() -> void
+Aster.Messaging.MessageContractId.MessageContractId(string! Name, int Version) -> void
+Aster.Messaging.MessageContractId.Name.get -> string!
+Aster.Messaging.MessageContractId.Name.init -> void
+Aster.Messaging.MessageContractId.Version.get -> int
+Aster.Messaging.MessageContractId.Version.init -> void
+Aster.Messaging.MessageEnvelope
+Aster.Messaging.MessageEnvelope.<Clone>$() -> Aster.Messaging.MessageEnvelope!
+Aster.Messaging.MessageEnvelope.Body.get -> System.ReadOnlyMemory<byte>
+Aster.Messaging.MessageEnvelope.Body.init -> void
+Aster.Messaging.MessageEnvelope.CausationId.get -> string?
+Aster.Messaging.MessageEnvelope.CausationId.init -> void
+Aster.Messaging.MessageEnvelope.ContentType.get -> string!
+Aster.Messaging.MessageEnvelope.ContentType.init -> void
+Aster.Messaging.MessageEnvelope.CorrelationId.get -> string?
+Aster.Messaging.MessageEnvelope.CorrelationId.init -> void
+Aster.Messaging.MessageEnvelope.CreatedAtUtc.get -> System.DateTimeOffset
+Aster.Messaging.MessageEnvelope.CreatedAtUtc.init -> void
+Aster.Messaging.MessageEnvelope.Deconstruct(out string! MessageId, out string! MessageType, out int SchemaVersion, out string! ContentType, out System.DateTimeOffset CreatedAtUtc, out string? CorrelationId, out string? CausationId, out string? TraceParent, out string? TenantId, out string? PartitionKey, out System.Collections.Generic.IReadOnlyDictionary<string!, string!>! Headers, out System.ReadOnlyMemory<byte> Body) -> void
+Aster.Messaging.MessageEnvelope.Equals(Aster.Messaging.MessageEnvelope? other) -> bool
+Aster.Messaging.MessageEnvelope.Headers.get -> System.Collections.Generic.IReadOnlyDictionary<string!, string!>!
+Aster.Messaging.MessageEnvelope.Headers.init -> void
+Aster.Messaging.MessageEnvelope.MessageEnvelope(string! MessageId, string! MessageType, int SchemaVersion, string! ContentType, System.DateTimeOffset CreatedAtUtc, string? CorrelationId, string? CausationId, string? TraceParent, string? TenantId, string? PartitionKey, System.Collections.Generic.IReadOnlyDictionary<string!, string!>! Headers, System.ReadOnlyMemory<byte> Body) -> void
+Aster.Messaging.MessageEnvelope.MessageId.get -> string!
+Aster.Messaging.MessageEnvelope.MessageId.init -> void
+Aster.Messaging.MessageEnvelope.MessageType.get -> string!
+Aster.Messaging.MessageEnvelope.MessageType.init -> void
+Aster.Messaging.MessageEnvelope.PartitionKey.get -> string?
+Aster.Messaging.MessageEnvelope.PartitionKey.init -> void
+Aster.Messaging.MessageEnvelope.SchemaVersion.get -> int
+Aster.Messaging.MessageEnvelope.SchemaVersion.init -> void
+Aster.Messaging.MessageEnvelope.TenantId.get -> string?
+Aster.Messaging.MessageEnvelope.TenantId.init -> void
+Aster.Messaging.MessageEnvelope.TraceParent.get -> string?
+Aster.Messaging.MessageEnvelope.TraceParent.init -> void
+Aster.Messaging.MessageOptions
+Aster.Messaging.MessageOptions.CausationId.get -> string?
+Aster.Messaging.MessageOptions.CausationId.set -> void
+Aster.Messaging.MessageOptions.CorrelationId.get -> string?
+Aster.Messaging.MessageOptions.CorrelationId.set -> void
+Aster.Messaging.MessageOptions.Headers.get -> System.Collections.Generic.IDictionary<string!, string!>!
+Aster.Messaging.MessageOptions.MessageId.get -> string?
+Aster.Messaging.MessageOptions.MessageId.set -> void
+Aster.Messaging.MessageOptions.MessageOptions() -> void
+Aster.Messaging.MessageOptions.PartitionKey.get -> string?
+Aster.Messaging.MessageOptions.PartitionKey.set -> void
+Aster.Messaging.MessageOptions.TenantId.get -> string?
+Aster.Messaging.MessageOptions.TenantId.set -> void
+Aster.Messaging.MessageRejectedException
+Aster.Messaging.MessageRejectedException.MessageRejectedException() -> void
+Aster.Messaging.MessageRejectedException.MessageRejectedException(string? message) -> void
+Aster.Messaging.MessageRejectedException.MessageRejectedException(string? message, System.Exception? innerException) -> void
+Aster.Messaging.MessagingConfigurationException
+Aster.Messaging.MessagingConfigurationException.Errors.get -> System.Collections.Generic.IReadOnlyList<string!>!
+Aster.Messaging.MessagingConfigurationException.MessagingConfigurationException(System.Collections.Generic.IReadOnlyList<string!>! errors) -> void
+Aster.Messaging.MessagingException
+Aster.Messaging.MessagingException.MessagingException() -> void
+Aster.Messaging.MessagingException.MessagingException(string? message) -> void
+Aster.Messaging.MessagingException.MessagingException(string? message, System.Exception? innerException) -> void
+Aster.Messaging.PublishOptions
+Aster.Messaging.PublishOptions.PublishOptions() -> void
+Aster.Messaging.SendOptions
+Aster.Messaging.SendOptions.SendOptions() -> void
+Aster.Messaging.UnroutableMessageException
+Aster.Messaging.UnroutableMessageException.UnroutableMessageException() -> void
+Aster.Messaging.UnroutableMessageException.UnroutableMessageException(string? message) -> void
+Aster.Messaging.UnroutableMessageException.UnroutableMessageException(string? message, System.Exception? innerException) -> void
+Aster.Messaging.UnsupportedTransportCapabilityException
+Aster.Messaging.UnsupportedTransportCapabilityException.UnsupportedTransportCapabilityException() -> void
+Aster.Messaging.UnsupportedTransportCapabilityException.UnsupportedTransportCapabilityException(string? message) -> void
+Aster.Messaging.UnsupportedTransportCapabilityException.UnsupportedTransportCapabilityException(string? message, System.Exception? innerException) -> void
+override Aster.Messaging.EndpointAddress.Equals(object? obj) -> bool
+override Aster.Messaging.EndpointAddress.GetHashCode() -> int
+override Aster.Messaging.EndpointAddress.ToString() -> string!
+override Aster.Messaging.MessageContract.Equals(object? obj) -> bool
+override Aster.Messaging.MessageContract.GetHashCode() -> int
+override Aster.Messaging.MessageContract.ToString() -> string!
+override Aster.Messaging.MessageContractId.GetHashCode() -> int
+override Aster.Messaging.MessageContractId.ToString() -> string!
+override Aster.Messaging.MessageEnvelope.Equals(object? obj) -> bool
+override Aster.Messaging.MessageEnvelope.GetHashCode() -> int
+override Aster.Messaging.MessageEnvelope.ToString() -> string!
+static Aster.Messaging.EndpointAddress.operator !=(Aster.Messaging.EndpointAddress? left, Aster.Messaging.EndpointAddress? right) -> bool
+static Aster.Messaging.EndpointAddress.operator ==(Aster.Messaging.EndpointAddress? left, Aster.Messaging.EndpointAddress? right) -> bool
+static Aster.Messaging.MessageContract.operator !=(Aster.Messaging.MessageContract? left, Aster.Messaging.MessageContract? right) -> bool
+static Aster.Messaging.MessageContract.operator ==(Aster.Messaging.MessageContract? left, Aster.Messaging.MessageContract? right) -> bool
+static Aster.Messaging.MessageContractId.operator !=(Aster.Messaging.MessageContractId left, Aster.Messaging.MessageContractId right) -> bool
+static Aster.Messaging.MessageContractId.operator ==(Aster.Messaging.MessageContractId left, Aster.Messaging.MessageContractId right) -> bool
+static Aster.Messaging.MessageEnvelope.operator !=(Aster.Messaging.MessageEnvelope? left, Aster.Messaging.MessageEnvelope? right) -> bool
+static Aster.Messaging.MessageEnvelope.operator ==(Aster.Messaging.MessageEnvelope? left, Aster.Messaging.MessageEnvelope? right) -> bool
