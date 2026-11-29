@@ -1,6 +1,7 @@
 using System.Collections.Frozen;
 using Aster.Messaging;
 using Aster.Messaging.Transport;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 
 namespace Microsoft.Extensions.DependencyInjection;
@@ -47,9 +48,14 @@ public static class AsterMessagingServiceCollectionExtensions
             services.AddScoped(binding.ConsumerType);
         }
 
-        foreach (var middlewareType in config.ConsumeMiddlewareTypes)
+        foreach (var middlewareType in config.OuterMiddlewareTypes)
         {
-            services.AddScoped(middlewareType);
+            services.TryAddScoped(middlewareType);
+        }
+
+        foreach (var middlewareType in config.InnermostMiddlewareTypes)
+        {
+            services.TryAddScoped(middlewareType);
         }
 
         services.AddSingleton<MessagingRuntime>();
@@ -63,6 +69,46 @@ public static class AsterMessagingServiceCollectionExtensions
             sp.GetRequiredService<IMessageBusProvider>().GetSendEndpointProvider(config.Topology.DefaultTransport));
         services.AddSingleton<IHostedService, AsterMessagingHostedService>();
 
+        return services;
+    }
+
+    /// <summary>
+    /// Registers a scoped <see cref="IConsumeMiddleware"/> in the ASTER Messaging consume pipeline.
+    /// Can be called before or after <see cref="AddAsterMessaging"/>.
+    /// At startup, the runtime merges builder and DI registrations in order:
+    /// builder <see cref="ConsumeMiddlewarePosition.Outer"/>, DI <see cref="ConsumeMiddlewarePosition.Outer"/>,
+    /// builder <see cref="ConsumeMiddlewarePosition.Innermost"/>, DI <see cref="ConsumeMiddlewarePosition.Innermost"/>
+    /// (so <see cref="ConsumeMiddlewarePosition.Innermost"/> middleware always runs closest to the consumer).
+    /// Duplicate registrations of the same middleware type are ignored, preserving the first registration.
+    /// </summary>
+    /// <typeparam name="TMiddleware">The concrete middleware class implementing <see cref="IConsumeMiddleware"/>.</typeparam>
+    /// <param name="services">The target service collection.</param>
+    /// <param name="position">The relative pipeline position for this middleware. Defaults to <see cref="ConsumeMiddlewarePosition.Outer"/>.</param>
+    /// <returns>The service collection for chaining.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="services"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="position"/> is not a defined <see cref="ConsumeMiddlewarePosition"/> value.</exception>
+    /// <exception cref="ArgumentException"><typeparamref name="TMiddleware"/> is abstract or an open generic type.</exception>
+    public static IServiceCollection AddAsterConsumeMiddleware<TMiddleware>(
+        this IServiceCollection services,
+        ConsumeMiddlewarePosition position = ConsumeMiddlewarePosition.Outer)
+        where TMiddleware : class, IConsumeMiddleware
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        if (!Enum.IsDefined(position))
+        {
+            throw new ArgumentOutOfRangeException(nameof(position), position, "Invalid ConsumeMiddlewarePosition value.");
+        }
+
+        var middlewareType = typeof(TMiddleware);
+        if (middlewareType.IsAbstract || middlewareType.IsGenericTypeDefinition || middlewareType.ContainsGenericParameters)
+        {
+            throw new ArgumentException(
+                $"Consume middleware '{middlewareType.FullName}' must be a concrete closed class implementing {nameof(IConsumeMiddleware)}.",
+                nameof(TMiddleware));
+        }
+
+        services.AddSingleton(new ConsumeMiddlewareRegistration(middlewareType, position));
+        services.TryAddScoped(middlewareType);
         return services;
     }
 
@@ -366,10 +412,6 @@ public static class AsterMessagingServiceCollectionExtensions
             throw new MessagingConfigurationException(errors);
         }
 
-        var orderedMiddlewares = new Type[outerMiddlewares.Count + innermostMiddlewares.Count];
-        outerMiddlewares.CopyTo(orderedMiddlewares, 0);
-        innermostMiddlewares.CopyTo(orderedMiddlewares, outerMiddlewares.Count);
-
         var topology = new MessagingTopology(
             defaultTransport,
             validTransports.Select(t => t.Name).ToArray(),
@@ -386,7 +428,8 @@ public static class AsterMessagingServiceCollectionExtensions
             serializer,
             builder.MaxMessageBodyBytes,
             endpointBindings.ToArray(),
-            orderedMiddlewares);
+            outerMiddlewares.ToArray(),
+            innermostMiddlewares.ToArray());
     }
 
     private static bool IsValidEndpointName(string? name)

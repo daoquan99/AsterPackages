@@ -4,6 +4,7 @@ using Aster.Messaging.Transport;
 using Aster.Messaging.Transport.InMemory;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 
 namespace Aster.Messaging.Tests;
 
@@ -129,63 +130,146 @@ public sealed class LifecycleTests
             state.Entered.TrySetResult();
             await state.CanForward.Task;
 
-            // Contextual publish and send during RuntimeState.Stopping must succeed until transport stops.
-            await context.PublishEndpoint.Publish(new AuditLogged("forwarded-during-stop"));
+            // Contextual publish and send during RuntimeState.Stopping must succeed without throwing or dead-lettering.
+            await context.PublishEndpoint.Publish(new AuditLogged("forwarded-during-stop-secret-payload"));
             var ep = await context.SendEndpointProvider.GetSendEndpoint(new EndpointAddress("audit-sink"));
-            await ep.Send(new AuditLogged("sent-during-stop"));
+            await ep.Send(new AuditLogged("sent-during-stop-secret-payload"));
             state.ForwardSucceeded.TrySetResult();
         }
     }
 
-    private sealed class ForwardObservingTransport : IMessageTransport
+    private sealed class AuditSinkConsumer : IConsumer<AuditLogged>
     {
-        private readonly InMemoryTransport _inner = new();
-        public ConcurrentQueue<MessageEnvelope> ForwardedEnvelopes { get; } = new();
-        public ITransportCapabilities Capabilities => _inner.Capabilities;
-        public ITransportPublisher Publisher { get; }
-        public IEndpointProvisioner Provisioner => _inner.Provisioner;
+        public Task Consume(ConsumeContext<AuditLogged> context) => Task.CompletedTask;
+    }
 
-        public ForwardObservingTransport()
+    private sealed class DependentCleanupState
+    {
+        public TaskCompletionSource AEntered { get; } = TestAsync.NewTcs();
+        public TaskCompletionSource BEntered { get; } = TestAsync.NewTcs();
+        public TaskCompletionSource BCleanupReached { get; } = TestAsync.NewTcs();
+        public TaskCompletionSource ACleanupDone { get; } = TestAsync.NewTcs();
+    }
+
+    private sealed class DependentCleanupAConsumer(DependentCleanupState state) : IConsumer<OrderCreated>
+    {
+        public async Task Consume(ConsumeContext<OrderCreated> context)
         {
-            Publisher = new ObservingPublisher(this, _inner.Publisher);
+            state.AEntered.TrySetResult();
+            try
+            {
+                await TestAsync.NewTcs().Task.WaitAsync(context.CancellationToken);
+            }
+            finally
+            {
+                // A cannot finish cleanup until B's cancellation has triggered B's finally block.
+                await state.BCleanupReached.Task;
+                state.ACleanupDone.TrySetResult();
+            }
+        }
+    }
+
+    private sealed class DependentCleanupBConsumer(DependentCleanupState state) : IConsumer<OrderCancelled>
+    {
+        public async Task Consume(ConsumeContext<OrderCancelled> context)
+        {
+            state.BEntered.TrySetResult();
+            try
+            {
+                await TestAsync.NewTcs().Task.WaitAsync(context.CancellationToken);
+            }
+            finally
+            {
+                state.BCleanupReached.TrySetResult();
+                await state.ACleanupDone.Task;
+            }
+        }
+    }
+
+    private sealed class ResourceOpeningStartTransport : IMessageTransport
+    {
+        public TaskCompletionSource StartEntered { get; } = TestAsync.NewTcs();
+        public TaskCompletionSource AllowStartFinish { get; } = TestAsync.NewTcs();
+        public bool RespectCancellationToken { get; set; }
+        public int StopCalls => Volatile.Read(ref _stopCalls);
+        public bool ResourceOpen => Volatile.Read(ref _resourceOpen) == 1;
+        public bool WorkerAlive => Volatile.Read(ref _workerAlive) == 1;
+
+        private int _stopCalls;
+        private int _resourceOpen;
+        private int _workerAlive;
+        private CancellationTokenSource? _workerCts;
+        private Task? _workerTask;
+
+        public ITransportCapabilities Capabilities { get; } = new TransportCapabilities { PublisherConfirms = true };
+        public ITransportPublisher Publisher { get; } = new NoOpPub();
+        public IEndpointProvisioner Provisioner { get; } = new NoOpProv();
+
+        public async Task Start(string transportName, CancellationToken cancellationToken = default)
+        {
+            StartEntered.TrySetResult();
+            if (RespectCancellationToken)
+            {
+                await AllowStartFinish.Task.WaitAsync(cancellationToken);
+            }
+            else
+            {
+                await AllowStartFinish.Task;
+            }
+
+            // Simulate opening a resource and background worker AFTER the await in Start.
+            Volatile.Write(ref _resourceOpen, 1);
+            Volatile.Write(ref _workerAlive, 1);
+            _workerCts = new CancellationTokenSource();
+            var ct = _workerCts.Token;
+            _workerTask = Task.Run(async () =>
+            {
+                try
+                {
+                    await TestAsync.NewTcs().Task.WaitAsync(ct);
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                finally
+                {
+                    Volatile.Write(ref _workerAlive, 0);
+                }
+            }, CancellationToken.None);
         }
 
-        public IReadOnlyList<DeadLetteredMessage> GetDeadLetters(string endpointName) => _inner.GetDeadLetters(endpointName);
+        public async Task Stop(CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref _stopCalls);
+            _workerCts?.Cancel();
+            if (_workerTask is not null)
+            {
+                await _workerTask.ConfigureAwait(false);
+            }
 
-        public Task Start(string transportName, CancellationToken cancellationToken = default) =>
-            _inner.Start(transportName, cancellationToken);
-
-        public Task Stop(CancellationToken cancellationToken = default) =>
-            _inner.Stop(cancellationToken);
+            Volatile.Write(ref _resourceOpen, 0);
+        }
 
         public ITransportConsumer CreateConsumer(EndpointDefinition endpoint, TransportMessageHandler handler) =>
-            _inner.CreateConsumer(endpoint, handler);
+            throw new NotSupportedException();
 
-        public ValueTask DisposeAsync() => _inner.DisposeAsync();
-
-        private sealed class ObservingPublisher(ForwardObservingTransport owner, ITransportPublisher inner) : ITransportPublisher
+        public async ValueTask DisposeAsync()
         {
-            public Task<TransportPublishResult> Publish(MessageEnvelope envelope, CancellationToken cancellationToken = default)
-            {
-                if (envelope.MessageType == "audit.logged")
-                {
-                    owner.ForwardedEnvelopes.Enqueue(envelope);
-                    return Task.FromResult(new TransportPublishResult(Confirmed: true, Routed: true));
-                }
+            await Stop().ConfigureAwait(false);
+            _workerCts?.Dispose();
+        }
 
-                return inner.Publish(envelope, cancellationToken);
-            }
+        private sealed class NoOpPub : ITransportPublisher
+        {
+            public Task<TransportPublishResult> Publish(MessageEnvelope envelope, CancellationToken cancellationToken = default) =>
+                Task.FromResult(new TransportPublishResult(true, true));
+            public Task<TransportPublishResult> Send(MessageEnvelope envelope, string destination, CancellationToken cancellationToken = default) =>
+                Task.FromResult(new TransportPublishResult(true, true));
+        }
 
-            public Task<TransportPublishResult> Send(MessageEnvelope envelope, string destination, CancellationToken cancellationToken = default)
-            {
-                if (destination == "audit-sink")
-                {
-                    owner.ForwardedEnvelopes.Enqueue(envelope);
-                    return Task.FromResult(new TransportPublishResult(Confirmed: true, Routed: true));
-                }
-
-                return inner.Send(envelope, destination, cancellationToken);
-            }
+        private sealed class NoOpProv : IEndpointProvisioner
+        {
+            public Task Provision(EndpointDefinition endpoint, CancellationToken cancellationToken = default) => Task.CompletedTask;
         }
     }
 
@@ -409,11 +493,16 @@ public sealed class LifecycleTests
     public async Task Stop_WhileConsumerRepublishesIntoFullQueue_Completes()
     {
         var state = new RepublishDeadlockState();
+        InMemoryTransport? transport = null;
 
         using var host = HostFactory.CreateHost(
             b =>
             {
-                b.AddTransport<InMemoryTransport>("default", t => t.QueueCapacity = 1);
+                b.AddTransport<InMemoryTransport>("default", t =>
+                {
+                    t.QueueCapacity = 1;
+                    transport = t;
+                });
                 b.AddConsumer<RepublishingConsumer>();
                 b.ConfigureEndpoint<RepublishingConsumer>(e => e.ConcurrentMessageLimit = 1);
             },
@@ -434,23 +523,29 @@ public sealed class LifecycleTests
         state.CanRepublish.TrySetResult();
         await state.RepublishBlocked.Task.WaitAsync(TestAsync.SafetyTimeout);
 
-        // 4. Stop must complete without deadlock, unblock the republish with IOE, and discard queued "second" (R1).
+        // 4. Stop must complete without deadlock, accept-and-discard the blocked republish without error/DLQ, and discard queued "second" (B1/R1/R2).
         await host.StopAsync().WaitAsync(TestAsync.SafetyTimeout);
 
         var err = await state.RepublishError.Task.WaitAsync(TestAsync.SafetyTimeout);
-        Assert.IsType<InvalidOperationException>(err);
+        Assert.Null(err);
         Assert.Equal(["first"], state.ProcessedIds.ToArray());
+        Assert.Empty(transport!.GetDeadLetters("republishing"));
     }
 
     [Fact]
     public async Task Stop_TwoEndpoints_CrossWriterBlockedOnFullQueue_CompletesWithoutDeadlock()
     {
         var state = new CrossEndpointDeadlockState();
+        InMemoryTransport? transport = null;
 
         using var host = HostFactory.CreateHost(
             b =>
             {
-                b.AddTransport<InMemoryTransport>("default", t => t.QueueCapacity = 1);
+                b.AddTransport<InMemoryTransport>("default", t =>
+                {
+                    t.QueueCapacity = 1;
+                    transport = t;
+                });
                 // Register A BEFORE B so sequential consumer.Stop would wait on A while A waits on B's full queue.
                 b.AddConsumer<EndpointAConsumer>();
                 b.ConfigureEndpoint<EndpointAConsumer>(e =>
@@ -482,30 +577,45 @@ public sealed class LifecycleTests
         state.ACanWriteToB.TrySetResult();
         await state.ABlockedWritingToB.Task.WaitAsync(TestAsync.SafetyTimeout);
 
-        // 3. Initiate Stop: phase 1 must complete writers for BOTH A and B immediately so A unblocks even while B is still held.
+        // 3. Initiate Stop: phase 1 must complete writers for BOTH A and B immediately so A unblocks (accept-and-discard, no error, no DLQ).
         var stopTask = host.StopAsync();
 
         var err = await state.AWriteError.Task.WaitAsync(TestAsync.SafetyTimeout);
-        Assert.IsType<InvalidOperationException>(err);
+        Assert.Null(err);
 
         // Release B so Stop completes cleanly.
         state.ReleaseB.TrySetResult();
         await stopTask.WaitAsync(TestAsync.SafetyTimeout);
+
+        Assert.Empty(transport!.GetDeadLetters("endpoint-a"));
+        Assert.Empty(transport.GetDeadLetters("endpoint-b"));
     }
 
     [Fact]
     public async Task Stop_InFlightHandlerContextualPublishAndSend_SucceedWhileRootPublishRejected()
     {
         var state = new StopForwardState();
-        ForwardObservingTransport? transport = null;
+        InMemoryTransport? transport = null;
+        using var loggerProvider = new CapturingLoggerProvider();
 
         using var host = HostFactory.CreateHost(
             b =>
             {
-                b.AddTransport<ForwardObservingTransport>("default", t => transport = t);
+                b.AddTransport<InMemoryTransport>("default", t => transport = t);
                 b.AddConsumer<StopForwardingConsumer>();
+                b.AddConsumer<AuditSinkConsumer>();
+                b.ConfigureEndpoint<AuditSinkConsumer>(e => e.Name = "audit-sink");
             },
-            s => s.AddSingleton(state));
+            s =>
+            {
+                s.AddSingleton(state);
+                s.AddLogging(l =>
+                {
+                    l.ClearProviders();
+                    l.SetMinimumLevel(Microsoft.Extensions.Logging.LogLevel.Information);
+                    l.AddProvider(loggerProvider);
+                });
+            });
 
         await host.StartAsync();
 
@@ -524,14 +634,18 @@ public sealed class LifecycleTests
         await Assert.ThrowsAsync<InvalidOperationException>(() => rootPublish.Publish(new AuditLogged("root-blocked")));
         await Assert.ThrowsAsync<InvalidOperationException>(() => rootSend.Send(new AuditLogged("root-send-blocked")));
 
-        // Release in-flight handler to forward via ConsumeContext during Stopping -> must succeed without DLQ.
+        // Release in-flight handler to forward via ConsumeContext on real InMemoryTransport during Stopping -> accepted-and-discarded without throwing or DLQ.
         state.CanForward.TrySetResult();
         await state.ForwardSucceeded.Task.WaitAsync(TestAsync.SafetyTimeout);
         await stopTask.WaitAsync(TestAsync.SafetyTimeout);
 
         Assert.NotNull(transport);
-        Assert.Equal(2, transport.ForwardedEnvelopes.Count);
         Assert.Empty(transport.GetDeadLetters("stop-forwarding"));
+        Assert.Empty(transport.GetDeadLetters("audit-sink"));
+        Assert.Contains(loggerProvider.Entries, e =>
+            e.Contains("audit-sink", StringComparison.Ordinal)
+            && e.Contains('2', StringComparison.Ordinal));
+        Assert.All(loggerProvider.Entries, e => Assert.DoesNotContain("secret-payload", e, StringComparison.Ordinal));
     }
 
     [Fact]
@@ -661,5 +775,89 @@ public sealed class LifecycleTests
 
         await sp.DisposeAsync();
         await sp.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task DisposeAsync_TwoConsumersWithMutuallyDependentCleanup_CompletesWithoutDeadlock()
+    {
+        var state = new DependentCleanupState();
+        var services = new ServiceCollection();
+        services.AddSingleton(state);
+        services.AddAsterMessaging(b =>
+        {
+            b.AddTransport<InMemoryTransport>("default");
+            b.AddConsumer<DependentCleanupAConsumer>();
+            b.AddConsumer<DependentCleanupBConsumer>();
+        });
+
+        var sp = services.BuildServiceProvider();
+        var hostedService = sp.GetRequiredService<IHostedService>();
+        await hostedService.StartAsync(CancellationToken.None);
+
+        var publisher = sp.GetRequiredService<IPublishEndpoint>();
+        await publisher.Publish(new OrderCreated("dep-a", 1m));
+        await publisher.Publish(new OrderCancelled("dep-b"));
+
+        await state.AEntered.Task.WaitAsync(TestAsync.SafetyTimeout);
+        await state.BEntered.Task.WaitAsync(TestAsync.SafetyTimeout);
+
+        // Two-phase DisposeAsync cancels BOTH consumers before awaiting either, avoiding deadlock.
+        await sp.DisposeAsync().AsTask().WaitAsync(TestAsync.SafetyTimeout);
+        Assert.True(state.ACleanupDone.Task.IsCompletedSuccessfully);
+        Assert.True(state.BCleanupReached.Task.IsCompletedSuccessfully);
+    }
+
+    [Fact]
+    public async Task Stop_WhileTransportStartPending_WaitsForStartThenStopsAndClosesResource()
+    {
+        ResourceOpeningStartTransport? transport = null;
+
+        using var host = HostFactory.CreateHost(b =>
+            b.AddTransport<ResourceOpeningStartTransport>("default", t => transport = t));
+
+        var hostedService = Assert.Single(host.Services.GetServices<IHostedService>());
+        var startTask = hostedService.StartAsync(CancellationToken.None);
+        await transport!.StartEntered.Task.WaitAsync(TestAsync.SafetyTimeout);
+
+        // Call Stop while Start is still pending -> Stop must NOT mark stopped before Start finishes.
+        var stopTask = hostedService.StopAsync(CancellationToken.None);
+        Assert.False(stopTask.IsCompleted);
+        Assert.Equal(0, transport.StopCalls);
+
+        // Allow Start to finish (it opens a resource + worker AFTER its await).
+        transport.AllowStartFinish.TrySetResult();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => startTask.WaitAsync(TestAsync.SafetyTimeout));
+        await stopTask.WaitAsync(TestAsync.SafetyTimeout);
+
+        // Resource and worker opened during Start must be closed by Stop, called exactly once.
+        Assert.Equal(1, transport.StopCalls);
+        Assert.False(transport.ResourceOpen);
+        Assert.False(transport.WorkerAlive);
+    }
+
+    [Fact]
+    public async Task Stop_WhileCooperativeTransportStartPending_CancelsStartTokenImmediately()
+    {
+        ResourceOpeningStartTransport? transport = null;
+
+        using var host = HostFactory.CreateHost(b =>
+            b.AddTransport<ResourceOpeningStartTransport>("default", t =>
+            {
+                t.RespectCancellationToken = true;
+                transport = t;
+            }));
+
+        var hostedService = Assert.Single(host.Services.GetServices<IHostedService>());
+        var startTask = hostedService.StartAsync(CancellationToken.None);
+        await transport!.StartEntered.Task.WaitAsync(TestAsync.SafetyTimeout);
+
+        // Stop cancels the linked Start token so cooperative transport.Start unblocks immediately.
+        var stopTask = hostedService.StopAsync(CancellationToken.None);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => startTask.WaitAsync(TestAsync.SafetyTimeout));
+        await stopTask.WaitAsync(TestAsync.SafetyTimeout);
+
+        Assert.False(transport.ResourceOpen);
+        Assert.False(transport.WorkerAlive);
     }
 }

@@ -325,4 +325,167 @@ public sealed class CapabilityAndStartupTests
 
         await host.StopAsync();
     }
+
+    private sealed class ConsumerATracker
+    {
+        public int InvokedCount;
+    }
+
+    private sealed class ConsumerA(ConsumerATracker tracker) : IConsumer<OrderCreated>
+    {
+        public Task Consume(ConsumeContext<OrderCreated> context)
+        {
+            Interlocked.Increment(ref tracker.InvokedCount);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class ConsumerB : IConsumer<OrderCancelled>
+    {
+        public Task Consume(ConsumeContext<OrderCancelled> context) => Task.CompletedTask;
+    }
+
+    private sealed class SimulatedDurableStartupRollbackTransport : IMessageTransport
+    {
+        private readonly FakeTransport _inner = new();
+        private int _completedCount;
+        private int _abandonedCount;
+        private int _faultedCount;
+
+        public int CompletedCount => Volatile.Read(ref _completedCount);
+        public int AbandonedCount => Volatile.Read(ref _abandonedCount);
+        public int FaultedCount => Volatile.Read(ref _faultedCount);
+        public TaskCompletionSource FirstDeliveryFinished { get; } = TestAsync.NewTcs();
+        public TaskCompletionSource FirstDeliveryEnteredHandler { get; } = TestAsync.NewTcs();
+
+        public ITransportCapabilities Capabilities => _inner.Capabilities;
+        public ITransportPublisher Publisher => _inner.Publisher;
+        public IEndpointProvisioner Provisioner => _inner.Provisioner;
+
+        public Task Start(string transportName, CancellationToken cancellationToken = default) =>
+            _inner.Start(transportName, cancellationToken);
+
+        public Task Stop(CancellationToken cancellationToken = default) =>
+            _inner.Stop(cancellationToken);
+
+        public ITransportConsumer CreateConsumer(EndpointDefinition endpoint, TransportMessageHandler handler) =>
+            new SimulatedDurableConsumer(this, endpoint, handler);
+
+        public ValueTask DisposeAsync() => _inner.DisposeAsync();
+
+        private sealed class SimulatedDurableConsumer(
+            SimulatedDurableStartupRollbackTransport owner,
+            EndpointDefinition endpoint,
+            TransportMessageHandler handler) : ITransportConsumer
+        {
+            private readonly CancellationTokenSource _inFlightCts = new();
+            private Task? _deliveryTask;
+
+            public EndpointDefinition Endpoint => endpoint;
+
+            public Task Start(CancellationToken cancellationToken = default)
+            {
+                if (endpoint.Name == "consumer-b")
+                {
+                    throw new InvalidOperationException("consumer-b-start-failed");
+                }
+
+                // Consumer A immediately receives a message from the durable broker before startup completes.
+                var env = new MessageEnvelope(
+                    MessageId: "durable-msg-1",
+                    MessageType: "orders.created",
+                    SchemaVersion: 1,
+                    ContentType: "application/json",
+                    CreatedAtUtc: DateTimeOffset.UtcNow,
+                    CorrelationId: null,
+                    CausationId: null,
+                    TraceParent: null,
+                    TenantId: null,
+                    PartitionKey: null,
+                    Headers: new Dictionary<string, string>(StringComparer.Ordinal),
+                    Body: Encoding.UTF8.GetBytes("{\"orderId\":\"durable-1\",\"amount\":1}"));
+                var msg = new TransportMessage(env, endpoint.TransportName, endpoint.Name, 1);
+
+                _deliveryTask = Task.Run(async () =>
+                {
+                    owner.FirstDeliveryEnteredHandler.TrySetResult();
+                    try
+                    {
+                        await handler(msg, _inFlightCts.Token).ConfigureAwait(false);
+                        Interlocked.Increment(ref owner._completedCount);
+                    }
+                    catch (OperationCanceledException) when (_inFlightCts.IsCancellationRequested)
+                    {
+                        Interlocked.Increment(ref owner._abandonedCount);
+                    }
+                    catch (Exception)
+                    {
+                        Interlocked.Increment(ref owner._faultedCount);
+                    }
+                    finally
+                    {
+                        owner.FirstDeliveryFinished.TrySetResult();
+                    }
+                }, CancellationToken.None);
+
+                return owner.FirstDeliveryEnteredHandler.Task;
+            }
+
+            public async Task Stop(CancellationToken cancellationToken = default)
+            {
+                using var reg = cancellationToken.Register(static state => ((CancellationTokenSource)state!).Cancel(), _inFlightCts);
+                if (_deliveryTask is not null)
+                {
+                    try
+                    {
+                        await _deliveryTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        _inFlightCts.Cancel();
+                    }
+                }
+            }
+
+            public async ValueTask DisposeAsync()
+            {
+                _inFlightCts.Cancel();
+                if (_deliveryTask is not null)
+                {
+                    await _deliveryTask.ConfigureAwait(false);
+                }
+
+                _inFlightCts.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Start_ConsumerBThrowsWhileConsumerAWaitingOnGate_ConsumerAAbandonedNotAckedNotDeadLettered()
+    {
+        SimulatedDurableStartupRollbackTransport? transport = null;
+        var tracker = new ConsumerATracker();
+
+        using var host = HostFactory.CreateHost(
+            b =>
+            {
+                b.AddTransport<SimulatedDurableStartupRollbackTransport>("default", t => transport = t);
+                b.AddConsumer<ConsumerA>();
+                b.ConfigureEndpoint<ConsumerA>(e => e.Name = "consumer-a");
+                b.AddConsumer<ConsumerB>();
+                b.ConfigureEndpoint<ConsumerB>(e => e.Name = "consumer-b");
+            },
+            s => s.AddSingleton(tracker));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => host.StartAsync());
+
+        Assert.NotNull(transport);
+        await transport.FirstDeliveryFinished.Task.WaitAsync(TestAsync.SafetyTimeout);
+
+        // Consumer A never ran, message was NOT ACKed (CompletedCount==0), NOT dead-lettered (FaultedCount==0), and WAS abandoned (AbandonedCount==1).
+        Assert.Equal(0, Volatile.Read(ref tracker.InvokedCount));
+        Assert.Equal(0, transport.CompletedCount);
+        Assert.Equal(0, transport.FaultedCount);
+        Assert.Equal(1, transport.AbandonedCount);
+    }
 }

@@ -52,4 +52,5 @@ Aster.Messaging.SystemTextJsonMessageSerializer.Deserialize(System.ReadOnlyMemor
 Aster.Messaging.SystemTextJsonMessageSerializer.Serialize(object! message, System.Type! messageType) -> System.ReadOnlyMemory<byte>
 Aster.Messaging.SystemTextJsonMessageSerializer.SystemTextJsonMessageSerializer(System.Text.Json.JsonSerializerOptions? options = null) -> void
 Microsoft.Extensions.DependencyInjection.AsterMessagingServiceCollectionExtensions
+static Microsoft.Extensions.DependencyInjection.AsterMessagingServiceCollectionExtensions.AddAsterConsumeMiddleware<TMiddleware>(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services, Aster.Messaging.ConsumeMiddlewarePosition position = Aster.Messaging.ConsumeMiddlewarePosition.Outer) -> Microsoft.Extensions.DependencyInjection.IServiceCollection!
 static Microsoft.Extensions.DependencyInjection.AsterMessagingServiceCollectionExtensions.AddAsterMessaging(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services, System.Action<Aster.Messaging.AsterMessagingBuilder!>! configure) -> Microsoft.Extensions.DependencyInjection.IServiceCollection!

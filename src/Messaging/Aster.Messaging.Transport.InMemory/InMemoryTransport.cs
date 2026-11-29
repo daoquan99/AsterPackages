@@ -23,6 +23,7 @@ public sealed class InMemoryTransport : IMessageTransport
 {
     private const int MaxConcurrentMessageLimit = 1_024;
     private const int MaxLogTokenLength = 128;
+    internal const int DefaultWorkerDisposeTimeoutSeconds = 30;
 
     private enum TransportState
     {
@@ -58,6 +59,13 @@ public sealed class InMemoryTransport : IMessageTransport
     private string _transportName = string.Empty;
     private int _queueCapacity = 10_000;
     private int _deadLetterCapacity = 1_000;
+    private TimeSpan _workerDisposeTimeout = TimeSpan.FromSeconds(DefaultWorkerDisposeTimeoutSeconds);
+
+    internal TimeSpan WorkerDisposeTimeout
+    {
+        get => _workerDisposeTimeout;
+        set => _workerDisposeTimeout = value;
+    }
 
     /// <summary>
     /// Initializes a new instance of the <see cref="InMemoryTransport"/> class.
@@ -277,7 +285,7 @@ public sealed class InMemoryTransport : IMessageTransport
                 throw new InvalidOperationException($"Endpoint '{endpoint.Name}' has not been provisioned on transport '{_transportName}'.");
             }
 
-            var consumer = new InMemoryTransportConsumer(endpoint, _transportName, queue, handler, _logger);
+            var consumer = new InMemoryTransportConsumer(endpoint, _transportName, queue, handler, _logger, _workerDisposeTimeout);
             _consumers.Add(consumer);
             return consumer;
         }
@@ -331,6 +339,14 @@ public sealed class InMemoryTransport : IMessageTransport
         if (_state != TransportState.Started)
         {
             throw new InvalidOperationException($"InMemoryTransport is in state '{_state}' and is not accepting operations.");
+        }
+    }
+
+    private bool IsDisposed()
+    {
+        lock (_gate)
+        {
+            return _state == TransportState.Disposed;
         }
     }
 
@@ -413,7 +429,13 @@ public sealed class InMemoryTransport : IMessageTransport
             }
             catch (ChannelClosedException)
             {
-                throw new InvalidOperationException("InMemoryTransport is stopping or stopped.");
+                if (IsDisposed())
+                {
+                    throw new InvalidOperationException("InMemoryTransport has been disposed.");
+                }
+
+                // Endpoint or transport writer closed during Stop: accept and discard without throwing or dead-lettering.
+                target.RecordDiscardedWhileStopping();
             }
         }
 
@@ -451,7 +473,13 @@ public sealed class InMemoryTransport : IMessageTransport
         }
         catch (ChannelClosedException)
         {
-            throw new InvalidOperationException("InMemoryTransport is stopping or stopped.");
+            if (IsDisposed())
+            {
+                throw new InvalidOperationException("InMemoryTransport has been disposed.");
+            }
+
+            // Endpoint or transport writer closed during Stop: accept and discard without throwing or dead-lettering.
+            target.RecordDiscardedWhileStopping();
         }
 
         return new TransportPublishResult(Confirmed: true, Routed: true);
@@ -560,6 +588,7 @@ public sealed class InMemoryTransport : IMessageTransport
         private readonly Queue<DeadLetteredMessage> _deadLetters;
         private readonly ConcurrentQueue<TransportMessage> _overflowRedeliveries = new();
         private readonly int _deadLetterCapacity;
+        private int _discardedWhileStopping;
 
         public EndpointQueue(string name, HashSet<MessageContractId> messageTypes, int queueCapacity, int deadLetterCapacity)
         {
@@ -590,9 +619,11 @@ public sealed class InMemoryTransport : IMessageTransport
         public bool TryDequeueOverflowRedelivery(out TransportMessage message) =>
             _overflowRedeliveries.TryDequeue(out message!);
 
+        public void RecordDiscardedWhileStopping() => Interlocked.Increment(ref _discardedWhileStopping);
+
         public int DiscardRemainingMessages()
         {
-            var count = 0;
+            var count = Interlocked.Exchange(ref _discardedWhileStopping, 0);
             while (_overflowRedeliveries.TryDequeue(out _))
             {
                 count++;
@@ -646,6 +677,7 @@ public sealed class InMemoryTransport : IMessageTransport
         private readonly EndpointQueue _queue;
         private readonly TransportMessageHandler _handler;
         private readonly ILogger<InMemoryTransport> _logger;
+        private readonly TimeSpan _workerDisposeTimeout;
         private readonly object _gate = new();
         private readonly CancellationTokenSource _readLoopCts = new();
         private readonly CancellationTokenSource _inFlightCts = new();
@@ -661,13 +693,15 @@ public sealed class InMemoryTransport : IMessageTransport
             string transportName,
             EndpointQueue queue,
             TransportMessageHandler handler,
-            ILogger<InMemoryTransport> logger)
+            ILogger<InMemoryTransport> logger,
+            TimeSpan workerDisposeTimeout)
         {
             Endpoint = endpoint;
             _transportName = transportName;
             _queue = queue;
             _handler = handler;
             _logger = logger;
+            _workerDisposeTimeout = workerDisposeTimeout;
             _readLoopToken = _readLoopCts.Token;
             _inFlightToken = _inFlightCts.Token;
         }
@@ -810,13 +844,33 @@ public sealed class InMemoryTransport : IMessageTransport
                 CancelInFlight();
             }
 
+            var timedOut = false;
             if (workers is not null && workers.Length > 0)
             {
-                await Task.WhenAll(workers).ConfigureAwait(false);
+                var allWorkers = Task.WhenAll(workers);
+                if (!allWorkers.IsCompleted)
+                {
+                    try
+                    {
+                        await allWorkers.WaitAsync(_workerDisposeTimeout).ConfigureAwait(false);
+                    }
+                    catch (TimeoutException)
+                    {
+                        timedOut = true;
+                        SafeLog(() => InMemoryTransportLog.ConsumerDisposeTimedOut(
+                            _logger,
+                            _transportName,
+                            Endpoint.Name,
+                            (int)_workerDisposeTimeout.TotalSeconds));
+                    }
+                }
             }
 
-            _readLoopCts.Dispose();
-            _inFlightCts.Dispose();
+            if (!timedOut)
+            {
+                _readLoopCts.Dispose();
+                _inFlightCts.Dispose();
+            }
         }
 
         private void CancelReadLoop()
@@ -852,6 +906,12 @@ public sealed class InMemoryTransport : IMessageTransport
                 {
                     while (!_stopReading && _queue.TryDequeueOverflowRedelivery(out var redelivered))
                     {
+                        if (_stopReading)
+                        {
+                            _queue.RecordDiscardedWhileStopping();
+                            break;
+                        }
+
                         await ProcessMessageAsync(redelivered).ConfigureAwait(false);
                     }
 
@@ -864,12 +924,24 @@ public sealed class InMemoryTransport : IMessageTransport
                     {
                         if (_queue.TryDequeueOverflowRedelivery(out var redelivered))
                         {
+                            if (_stopReading)
+                            {
+                                _queue.RecordDiscardedWhileStopping();
+                                break;
+                            }
+
                             await ProcessMessageAsync(redelivered).ConfigureAwait(false);
                             continue;
                         }
 
                         if (!reader.TryRead(out var message))
                         {
+                            break;
+                        }
+
+                        if (_stopReading)
+                        {
+                            _queue.RecordDiscardedWhileStopping();
                             break;
                         }
 
@@ -989,4 +1061,14 @@ internal static partial class InMemoryTransportLog
         string transportName,
         string endpointName,
         int discardedCount);
+
+    [LoggerMessage(
+        EventId = 1005,
+        Level = LogLevel.Warning,
+        Message = "Timed out after {TimeoutSeconds}s waiting for consumer workers to exit during DisposeAsync on transport '{TransportName}' endpoint '{EndpointName}'; abandoning remaining workers.")]
+    public static partial void ConsumerDisposeTimedOut(
+        ILogger logger,
+        string transportName,
+        string endpointName,
+        int timeoutSeconds);
 }
