@@ -23,7 +23,7 @@ public sealed class PackageBoundaryTests
     public static TheoryData<string> AsterAssemblies()
     {
         var data = new TheoryData<string>();
-        foreach (var name in AllowedAsterReferences.Keys)
+        foreach (var name in ProjectDependencyTests.Allowed.Keys)
         {
             data.Add(name);
         }
@@ -90,39 +90,77 @@ public sealed class PackageBoundaryTests
         }
     }
 
+    [Fact]
+    public void AssemblyAllowList_MatchesProjectAllowList()
+    {
+        Assert.Equal(
+            ProjectDependencyTests.Allowed.Keys.OrderBy(k => k, StringComparer.Ordinal),
+            AllowedAsterReferences.Keys.OrderBy(k => k, StringComparer.Ordinal));
+    }
+
+    /// <summary>
+    /// Every type reachable from the externally visible surface (public + protected members, fields, events,
+    /// generic arguments/constraints, array/by-ref element types), recursively.
+    /// </summary>
     private static IEnumerable<Type> PublicSignatureTypes(Type type)
     {
-        const BindingFlags flags = BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
+        var roots = new List<Type>();
         if (type.BaseType is not null)
         {
-            yield return type.BaseType;
+            roots.Add(type.BaseType);
         }
 
-        foreach (var i in type.GetInterfaces())
+        roots.AddRange(type.GetInterfaces());
+        if (type.IsGenericTypeDefinition)
         {
-            yield return i;
+            roots.AddRange(type.GetGenericArguments().SelectMany(a => a.GetGenericParameterConstraints()));
         }
 
-        foreach (var m in type.GetMethods(flags))
+        const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
+        foreach (var m in type.GetMethods(flags).Where(m => IsVisible(m)))
         {
-            yield return m.ReturnType;
-            foreach (var p in m.GetParameters())
+            roots.Add(m.ReturnType);
+            roots.AddRange(m.GetParameters().Select(p => p.ParameterType));
+            if (m.IsGenericMethodDefinition)
             {
-                yield return p.ParameterType;
+                roots.AddRange(m.GetGenericArguments().SelectMany(a => a.GetGenericParameterConstraints()));
             }
         }
 
-        foreach (var p in type.GetProperties(flags))
+        foreach (var c in type.GetConstructors(flags).Where(c => IsVisible(c)))
         {
-            yield return p.PropertyType;
+            roots.AddRange(c.GetParameters().Select(p => p.ParameterType));
         }
 
-        foreach (var c in type.GetConstructors(flags))
+        roots.AddRange(type.GetProperties(flags).Where(p => p.GetAccessors(true).Any(IsVisible)).Select(p => p.PropertyType));
+        roots.AddRange(type.GetFields(flags).Where(f => f.IsPublic || f.IsFamily || f.IsFamilyOrAssembly).Select(f => f.FieldType));
+        roots.AddRange(type.GetEvents(flags).Where(e => e.AddMethod is not null && IsVisible(e.AddMethod)).Select(e => e.EventHandlerType!));
+
+        var seen = new HashSet<Type>();
+        var stack = new Stack<Type>(roots);
+        while (stack.Count > 0)
         {
-            foreach (var p in c.GetParameters())
+            var t = stack.Pop();
+            if (!seen.Add(t))
             {
-                yield return p.ParameterType;
+                continue;
+            }
+
+            yield return t;
+            if (t.HasElementType)
+            {
+                stack.Push(t.GetElementType()!);
+            }
+
+            if (t.IsGenericType)
+            {
+                foreach (var a in t.GetGenericArguments())
+                {
+                    stack.Push(a);
+                }
             }
         }
     }
+
+    private static bool IsVisible(MethodBase m) => m.IsPublic || m.IsFamily || m.IsFamilyOrAssembly;
 }

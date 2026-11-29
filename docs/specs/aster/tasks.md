@@ -33,3 +33,14 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
   - Stop = drain in-flight, sau đó huỷ khi token của Stop bị huỷ.
   - Test allocation "zero reflection" bị hạ cấp thành test counter cache-hit, còn allocation do benchmark đo.
 - **Phạm vi lượt này:** Pha 0–3. Pha 4–5 cần Docker (RabbitMQ/SQL Server) mà máy không có, nên hoãn và chuyển sang mục "Cần bạn quyết định".
+- **[ruling] Chạy song song.** Lane `w2-messaging` chạy cùng lúc với Wave 1, tổng 3 lane bằng đúng `parallel=3`. Lý do: tập file hoàn toàn rời nhau và không có phụ thuộc code. Review và gate vẫn tách riêng theo từng wave.
+- **Builder:** dùng agy (`gemini-4-neon-high`), fallback sang codex. Timeout 100 phút cho Wave 1 và 150 phút cho Wave 2.
+- **Wave 0 QA.** `security-code-reviewer` báo B1 (P1): test kiến trúc pass giả, vì `GetReferencedAssemblies` bỏ qua các reference không dùng tới trong khi nuspec vẫn ghi dependency. `qa-verifier` chỉ ra lỗ hổng generic argument và allow-list hard-code. Cả hai đều đã được xác minh bằng `file:line` và được chấp nhận.
+- **[revise]** Bổ sung `ProjectDependencyTests`:
+  - allow-list dương cho cả `ProjectReference` và `PackageReference`;
+  - kiểm tra graph bắc cầu qua `project.assets.json`;
+  - tự phát hiện project trong `src`;
+  - quét public surface đệ quy.
+- Đã bỏ `SuppressTfmSupportBuildWarnings`, thêm ngày review NETSDK1138 vào ADR-002, và thêm `timeout-minutes`/`concurrency` cho CI.
+- Kết quả: 33/33 test pass ở cả 3 TFM. Bằng chứng phủ định: chèn tạm một ProjectReference cấm thì test fail đúng chỗ, sau đó đã hoàn nguyên.
+- **Rủi ro chấp nhận (P2):** chưa pin action theo SHA, chưa dùng lock file. Hai việc này ghi lại cho Pha 9 (hardening).
