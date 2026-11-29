@@ -143,4 +143,50 @@ internal static partial class RabbitMqTransportLog
         ILogger logger,
         string transportName,
         string endpointName);
+
+    [LoggerMessage(
+        EventId = 4015,
+        Level = LogLevel.Warning,
+        Message = "Message '{MessageId}' on transport '{TransportName}' endpoint '{EndpointName}' exceeds the maximum size ({SizeBytes} > {MaxSizeBytes} bytes); rejected without requeue so the broker dead-letters the original message intact (see x-death).")]
+    public static partial void OversizedMessageRejected(
+        ILogger logger,
+        string transportName,
+        string endpointName,
+        string messageId,
+        int sizeBytes,
+        int maxSizeBytes);
+
+    private const int MaxLoggedValueLength = 128;
+
+    /// <summary>
+    /// Sanitizes a broker-supplied (untrusted) value for logging: truncates it and replaces control characters to prevent log forging.
+    /// </summary>
+    public static string SanitizeForLog(string? value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return string.Empty;
+        }
+
+        var length = Math.Min(value.Length, MaxLoggedValueLength);
+        var needsCopy = length < value.Length;
+        for (var i = 0; i < length && !needsCopy; i++)
+        {
+            needsCopy = char.IsControl(value[i]);
+        }
+
+        if (!needsCopy)
+        {
+            return value;
+        }
+
+        return string.Create(length, value, static (span, source) =>
+        {
+            for (var i = 0; i < span.Length; i++)
+            {
+                var ch = source[i];
+                span[i] = char.IsControl(ch) ? '?' : ch;
+            }
+        });
+    }
 }

@@ -17,12 +17,14 @@ internal static class RabbitMqEnvelopeMapper
     public const string HeaderDeadLetterReason = "aster-dead-letter-reason";
     public const string HeaderExceptionType = "aster-exception-type";
     public const string HeaderOriginalEndpoint = "aster-original-endpoint";
-    public const string HeaderOriginalSize = "aster-original-size";
 
     // Escapes user-supplied headers starting with "x-" so they round-trip intact without colliding with
     // RabbitMQ broker "x-*" headers (which are always ignored on consume per tech-design-p4-p5 §6.3).
     private const string EscapedUserXPrefix = "aster-u-";
     private const string BrokerDeliveryCountHeader = "x-delivery-count";
+
+    private static readonly long MinUnixTimeSeconds = DateTimeOffset.MinValue.ToUnixTimeSeconds();
+    private static readonly long MaxUnixTimeSeconds = DateTimeOffset.MaxValue.ToUnixTimeSeconds();
 
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
@@ -76,7 +78,33 @@ internal static class RabbitMqEnvelopeMapper
         };
     }
 
+    /// <summary>
+    /// Maps an AMQP delivery to a <see cref="TransportMessage"/>. Any mapping failure (missing/invalid metadata, malformed
+    /// headers, out-of-range timestamp or any unexpected exception) surfaces as <see cref="MessageRejectedException"/>
+    /// with a fixed message, no inner exception and no payload, so the caller always dead-letters as <c>rejected</c>.
+    /// </summary>
     public static TransportMessage FromDelivery(
+        BasicDeliverEventArgs ea,
+        byte[] bodyCopy,
+        string transportName,
+        string endpointName,
+        TimeProvider timeProvider)
+    {
+        try
+        {
+            return FromDeliveryCore(ea, bodyCopy, transportName, endpointName, timeProvider);
+        }
+        catch (MessageRejectedException)
+        {
+            throw;
+        }
+        catch (Exception)
+        {
+            throw new MessageRejectedException("Incoming AMQP message could not be mapped to a message envelope.");
+        }
+    }
+
+    private static TransportMessage FromDeliveryCore(
         BasicDeliverEventArgs ea,
         byte[] bodyCopy,
         string transportName,
@@ -190,7 +218,7 @@ internal static class RabbitMqEnvelopeMapper
 
         var effectiveCreatedAt = createdAtUtc
             ?? (props.IsTimestampPresent()
-                ? DateTimeOffset.FromUnixTimeSeconds(props.Timestamp.UnixTime)
+                ? FromAmqpTimestamp(props.Timestamp.UnixTime)
                 : timeProvider.GetUtcNow());
 
         var envelope = new MessageEnvelope(
@@ -214,8 +242,7 @@ internal static class RabbitMqEnvelopeMapper
         IReadOnlyBasicProperties original,
         string endpointName,
         string reason,
-        string? exceptionType,
-        int? originalSizeBytes = null)
+        string? exceptionType)
     {
         var headers = new Dictionary<string, object?>(StringComparer.Ordinal);
         if (original.Headers is not null)
@@ -235,11 +262,6 @@ internal static class RabbitMqEnvelopeMapper
         headers[HeaderExceptionType] = exceptionType ?? string.Empty;
         headers[HeaderOriginalEndpoint] = endpointName;
 
-        if (originalSizeBytes.HasValue)
-        {
-            headers[HeaderOriginalSize] = originalSizeBytes.Value.ToString(CultureInfo.InvariantCulture);
-        }
-
         var props = new BasicProperties
         {
             MessageId = original.MessageId,
@@ -256,6 +278,16 @@ internal static class RabbitMqEnvelopeMapper
         }
 
         return props;
+    }
+
+    private static DateTimeOffset FromAmqpTimestamp(long unixSeconds)
+    {
+        if (unixSeconds < MinUnixTimeSeconds || unixSeconds > MaxUnixTimeSeconds)
+        {
+            throw new MessageRejectedException("Incoming AMQP timestamp property is out of the supported range.");
+        }
+
+        return DateTimeOffset.FromUnixTimeSeconds(unixSeconds);
     }
 
     private static int ReadDeliveryCount(IDictionary<string, object?>? headers, bool redelivered)

@@ -20,6 +20,11 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
     private static readonly TimeSpan MaxRecoveryDelay = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan AbandonAckGracePeriod = TimeSpan.FromMilliseconds(250);
 
+    // basic.cancel / channel.close run with their own short timeout, independent of the caller's (possibly already cancelled) token:
+    // skipping them would keep the broker subscription alive and let requeued deliveries come straight back (hot redelivery loop).
+    private static readonly TimeSpan BrokerCancelTimeout = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan ChannelCloseTimeout = TimeSpan.FromSeconds(2);
+
     private readonly RabbitMqTransport _transport;
     private readonly TransportMessageHandler _handler;
     private readonly ILogger<RabbitMqTransport> _logger;
@@ -93,6 +98,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                 }
             }
 
+            CancelInFlight();
             throw;
         }
         catch (Exception) when (_transport.StartupConnectMode == StartupConnectMode.Background && !cancellationToken.IsCancellationRequested)
@@ -110,6 +116,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                 }
             }
 
+            CancelInFlight();
             throw;
         }
     }
@@ -185,14 +192,13 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
 
     public async Task Stop(CancellationToken cancellationToken = default)
     {
-        IChannel? channel;
-        string? consumerTag;
         Task? recoveryTask;
         Task? drainTask = null;
+        var alreadyStoppedWithInFlight = false;
 
         lock (_gate)
         {
-            if (_state is ConsumerState.Stopped or ConsumerState.Disposed)
+            if (_state == ConsumerState.Disposed)
             {
                 return;
             }
@@ -203,24 +209,40 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                 return;
             }
 
-            _state = ConsumerState.Stopping;
-            channel = _channel;
-            consumerTag = _consumerTag;
-            recoveryTask = _recoveryTask;
-
-            if (_inFlightCount > 0)
+            if (_state == ConsumerState.Stopped)
             {
+                if (_inFlightCount == 0)
+                {
+                    return;
+                }
+
+                alreadyStoppedWithInFlight = true;
+                recoveryTask = _recoveryTask;
                 _drainedTcs ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 drainTask = _drainedTcs.Task;
+            }
+            else
+            {
+                _state = ConsumerState.Stopping;
+                recoveryTask = _recoveryTask;
+
+                if (_inFlightCount > 0)
+                {
+                    _drainedTcs ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    drainTask = _drainedTcs.Task;
+                }
             }
         }
 
         CancelRecovery();
 
-        // Cancel server subscription first so RabbitMQ stops dispatching new deliveries.
-        if (channel is not null && !string.IsNullOrEmpty(consumerTag))
+        // Cancel server subscription first (always, with its own timeout) so RabbitMQ stops dispatching new deliveries
+        // before any in-flight handler is abandoned and requeued.
+        await CancelBrokerSubscriptionAsync().ConfigureAwait(false);
+
+        if (alreadyStoppedWithInFlight)
         {
-            await CancelBrokerConsumerSafeAsync(channel, consumerTag, cancellationToken).ConfigureAwait(false);
+            CancelInFlight();
         }
 
         if (drainTask is not null && !drainTask.IsCompleted)
@@ -282,7 +304,8 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                 return;
             }
 
-            shouldTearDown = _state is ConsumerState.Started or ConsumerState.Stopping;
+            shouldTearDown = _state is ConsumerState.Started or ConsumerState.Stopping
+                || (_state == ConsumerState.Stopped && _inFlightCount > 0);
             _state = ConsumerState.Disposed;
             recoveryTask = _recoveryTask;
 
@@ -297,6 +320,8 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
 
         if (shouldTearDown)
         {
+            // Stop broker dispatch before abandoning in-flight handlers so their requeued deliveries are not redelivered here.
+            await CancelBrokerSubscriptionAsync().ConfigureAwait(false);
             CancelInFlight();
         }
 
@@ -323,6 +348,33 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         _inFlightCts.Dispose();
         _channelOpGate.Dispose();
         _lifecycleGate.Dispose();
+    }
+
+    /// <summary>
+    /// Sends <c>basic.cancel</c> for the current broker subscription (if any) with its own short timeout, independent of any
+    /// caller token. Idempotent: the consumer tag is cleared so later calls are no-ops.
+    /// </summary>
+    internal async Task CancelBrokerSubscriptionAsync()
+    {
+        IChannel? channel;
+        string? consumerTag;
+        lock (_gate)
+        {
+            channel = _channel;
+            consumerTag = _consumerTag;
+            if (_state is ConsumerState.Started)
+            {
+                // Only reachable when invoked directly; Stop/Dispose transition state first.
+                return;
+            }
+
+            _consumerTag = null;
+        }
+
+        if (channel is not null && !string.IsNullOrEmpty(consumerTag))
+        {
+            await CancelBrokerConsumerSafeAsync(channel, consumerTag).ConfigureAwait(false);
+        }
     }
 
     private async Task AttachConsumerAsync(CancellationToken cancellationToken)
@@ -356,6 +408,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
 
             var channel = await connection.CreateChannelAsync(options, cancellationToken).ConfigureAwait(false);
             AsyncEventingBasicConsumer? basicConsumer = null;
+            string? consumerTag = null;
             try
             {
                 await channel.BasicQosAsync(prefetchSize: 0, prefetchCount: prefetch, global: false, cancellationToken).ConfigureAwait(false);
@@ -381,7 +434,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                     _consumerTag = null;
                 }
 
-                var consumerTag = await channel.BasicConsumeAsync(
+                consumerTag = await channel.BasicConsumeAsync(
                     queue: Endpoint.Name,
                     autoAck: false,
                     consumer: basicConsumer,
@@ -408,14 +461,18 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                     basicConsumer.ReceivedAsync -= OnMessageReceivedAsync;
                     basicConsumer.UnregisteredAsync -= OnConsumerUnregisteredAsync;
                     channel.ChannelShutdownAsync -= OnChannelShutdownAsync;
-                    await CancelBrokerConsumerSafeAsync(channel, consumerTag, CancellationToken.None).ConfigureAwait(false);
-                    await CloseChannelSafeAsync(channel, CancellationToken.None).ConfigureAwait(false);
+                    await CancelBrokerConsumerSafeAsync(channel, consumerTag).ConfigureAwait(false);
+                    await CloseChannelSafeAsync(channel).ConfigureAwait(false);
+                }
+                else if (_transport.TestHooks?.AfterBasicConsume is { } afterBasicConsume)
+                {
+                    await afterBasicConsume(Endpoint.Name).ConfigureAwait(false);
                 }
 
                 return;
 
             CloseEarly:
-                await CloseChannelSafeAsync(channel, CancellationToken.None).ConfigureAwait(false);
+                await CloseChannelSafeAsync(channel).ConfigureAwait(false);
             }
             catch
             {
@@ -435,8 +492,13 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                     basicConsumer.UnregisteredAsync -= OnConsumerUnregisteredAsync;
                 }
 
+                if (!string.IsNullOrEmpty(consumerTag))
+                {
+                    await CancelBrokerConsumerSafeAsync(channel, consumerTag).ConfigureAwait(false);
+                }
+
                 channel.ChannelShutdownAsync -= OnChannelShutdownAsync;
-                await CloseChannelSafeAsync(channel, CancellationToken.None).ConfigureAwait(false);
+                await CloseChannelSafeAsync(channel).ConfigureAwait(false);
                 throw;
             }
         }
@@ -468,14 +530,16 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
 
         if (!accepted)
         {
-            RabbitMqTransportLog.MessageAbandoned(
-                _logger,
-                _transport.TransportName,
-                Endpoint.Name,
-                ea.BasicProperties.MessageId ?? string.Empty,
-                ea.BasicProperties.Type ?? string.Empty);
+            // Do NOT nack: while the broker subscription may still be alive a nack(requeue) would be redelivered straight back
+            // (hot loop, burning quorum delivery-limit). Leave the delivery unacked; the broker grants no credit beyond prefetch,
+            // and closing the channel at the end of Stop/Dispose requeues it exactly once (+1 delivery count).
+            if (_logger.IsEnabled(LogLevel.Information))
+            {
+                var abandonedId = RabbitMqTransportLog.SanitizeForLog(ea.BasicProperties.MessageId);
+                var abandonedType = RabbitMqTransportLog.SanitizeForLog(ea.BasicProperties.Type);
+                RabbitMqTransportLog.MessageAbandoned(_logger, _transport.TransportName, Endpoint.Name, abandonedId, abandonedType);
+            }
 
-            await BasicNackSafeAsync(channel, ea.DeliveryTag, requeue: true).ConfigureAwait(false);
             return;
         }
 
@@ -484,24 +548,20 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             // Check payload size BEFORE copying body bytes into memory (tech-design-p4-p5 §6.3 S4-N5/N6).
             if (ea.Body.Length > _transport.MaxMessageSizeBytes)
             {
-                var exType = typeof(MessageRejectedException).FullName;
-                RabbitMqTransportLog.MessageDeadLettered(
-                    _logger,
-                    _transport.TransportName,
-                    Endpoint.Name,
-                    ea.BasicProperties.MessageId ?? string.Empty,
-                    ea.BasicProperties.Type ?? string.Empty,
-                    "rejected",
-                    exType);
+                // Never copy the oversized payload. basic.reject(requeue: false) lets the broker DLX move the ORIGINAL message
+                // intact to the dead-letter queue (reason available via x-death), so the payload is never lost.
+                if (_logger.IsEnabled(LogLevel.Warning))
+                {
+                    RabbitMqTransportLog.OversizedMessageRejected(
+                        _logger,
+                        _transport.TransportName,
+                        Endpoint.Name,
+                        RabbitMqTransportLog.SanitizeForLog(ea.BasicProperties.MessageId),
+                        ea.Body.Length,
+                        _transport.MaxMessageSizeBytes);
+                }
 
-                // Republish to DLQ with empty body + reason & original-size headers (without copying oversized payload).
-                await DeadLetterAndAckAsync(
-                    channel,
-                    ea,
-                    ReadOnlyMemory<byte>.Empty,
-                    "rejected",
-                    exType,
-                    originalSizeBytes: ea.Body.Length).ConfigureAwait(false);
+                await BasicRejectSafeAsync(channel, ea.DeliveryTag, requeue: false).ConfigureAwait(false);
                 return;
             }
 
@@ -525,8 +585,8 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                     _logger,
                     _transport.TransportName,
                     Endpoint.Name,
-                    ea.BasicProperties.MessageId ?? string.Empty,
-                    ea.BasicProperties.Type ?? string.Empty,
+                    RabbitMqTransportLog.SanitizeForLog(ea.BasicProperties.MessageId),
+                    RabbitMqTransportLog.SanitizeForLog(ea.BasicProperties.Type),
                     "rejected",
                     exType);
 
@@ -534,10 +594,22 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                 return;
             }
 
+            if (_inFlightToken.IsCancellationRequested)
+            {
+                RabbitMqTransportLog.MessageAbandoned(
+                    _logger,
+                    _transport.TransportName,
+                    Endpoint.Name,
+                    transportMessage.Envelope.MessageId,
+                    transportMessage.Envelope.MessageType);
+                return;
+            }
+
             // Phase 1: Execute handler (faults dead-letter; SimulatedCrash / stop cancellation requeue).
             var handlerSucceeded = false;
             try
             {
+                _transport.TestHooks?.BeforeHandlerInvoke?.Invoke(transportMessage);
                 await _handler(transportMessage, _inFlightToken).ConfigureAwait(false);
                 handlerSucceeded = true;
             }
@@ -631,15 +703,13 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         BasicDeliverEventArgs ea,
         ReadOnlyMemory<byte> body,
         string reason,
-        string? exceptionType,
-        int? originalSizeBytes = null)
+        string? exceptionType)
     {
         var dlqProps = RabbitMqEnvelopeMapper.CreateDeadLetterProperties(
             ea.BasicProperties,
             Endpoint.Name,
             reason,
-            exceptionType,
-            originalSizeBytes);
+            exceptionType);
 
         try
         {
@@ -973,12 +1043,15 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         }
     }
 
-    private async Task CancelBrokerConsumerSafeAsync(IChannel channel, string consumerTag, CancellationToken cancellationToken)
+    private async Task CancelBrokerConsumerSafeAsync(IChannel channel, string consumerTag)
     {
         if (!channel.IsOpen)
         {
             return;
         }
+
+        using var timeoutCts = new CancellationTokenSource(BrokerCancelTimeout);
+        var cancellationToken = timeoutCts.Token;
 
         try
         {
@@ -997,8 +1070,37 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         {
             if (channel.IsOpen)
             {
-                await channel.BasicCancelAsync(consumerTag, noWait: false, cancellationToken).ConfigureAwait(false);
+                // RabbitMQ.Client 7.x sends basic.cancel immediately, then may wait for the consumer work queue to drain
+                // before completing BasicCancelAsync (ignoring the token if all dispatch slots are blocked). Run off the
+                // caller stack and bound the wait with WaitAsync so Stop(cancelled) cannot hang on a non-cooperative handler.
+                var cancelTask = Task.Run(() => BasicCancelCoreAsync(channel, consumerTag), CancellationToken.None);
+                try
+                {
+                    await cancelTask.WaitAsync(BrokerCancelTimeout, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                }
             }
+        }
+        finally
+        {
+            try
+            {
+                _channelOpGate.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+    }
+
+    private static async Task BasicCancelCoreAsync(IChannel channel, string consumerTag)
+    {
+        try
+        {
+            using var timeoutCts = new CancellationTokenSource(BrokerCancelTimeout);
+            await channel.BasicCancelAsync(consumerTag, noWait: false, timeoutCts.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -1011,16 +1113,6 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         }
         catch (ObjectDisposedException)
         {
-        }
-        finally
-        {
-            try
-            {
-                _channelOpGate.Release();
-            }
-            catch (ObjectDisposedException)
-            {
-            }
         }
     }
 
@@ -1062,7 +1154,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             if (channel is not null)
             {
                 channel.ChannelShutdownAsync -= OnChannelShutdownAsync;
-                await CloseChannelSafeAsync(channel, cancellationToken).ConfigureAwait(false);
+                await CloseChannelSafeAsync(channel).ConfigureAwait(false);
             }
         }
         finally
@@ -1080,13 +1172,30 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         }
     }
 
-    private static async Task CloseChannelSafeAsync(IChannel channel, CancellationToken cancellationToken)
+    private static async Task CloseChannelSafeAsync(IChannel channel)
+    {
+        // channel.close must reach the broker so unacked (abandoned) deliveries are requeued. RabbitMQ.Client waits for the
+        // consumer dispatcher (i.e. still-running handlers that ignore cancellation) while closing/disposing, so run off the
+        // caller stack and bound the wait with its own timeout instead of the caller's (possibly already cancelled) token.
+        // On timeout the self-contained cleanup keeps running in the background and completes once the handler returns.
+        var closeTask = Task.Run(() => CloseAndDisposeChannelCoreAsync(channel), CancellationToken.None);
+        try
+        {
+            await closeTask.WaitAsync(ChannelCloseTimeout, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+        }
+    }
+
+    private static async Task CloseAndDisposeChannelCoreAsync(IChannel channel)
     {
         try
         {
             if (channel.IsOpen)
             {
-                await channel.CloseAsync(cancellationToken).ConfigureAwait(false);
+                using var timeoutCts = new CancellationTokenSource(ChannelCloseTimeout);
+                await channel.CloseAsync(timeoutCts.Token).ConfigureAwait(false);
             }
         }
         catch
@@ -1103,7 +1212,6 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             // Best-effort cleanup.
         }
     }
-
     private void CancelRecovery()
     {
         try
