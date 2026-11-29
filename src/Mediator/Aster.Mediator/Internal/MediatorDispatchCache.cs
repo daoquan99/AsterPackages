@@ -4,11 +4,11 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace Aster.Mediator.Internal;
 
-internal abstract class RequestHandlerWrapperBase
+internal abstract class RequestDispatcherBase
 {
 }
 
-internal abstract class RequestHandlerWrapperBase<TResponse> : RequestHandlerWrapperBase
+internal abstract class RequestDispatcherBase<TResponse> : RequestDispatcherBase
 {
     public abstract Task<TResponse> Handle(
         IRequest<TResponse> request,
@@ -16,9 +16,9 @@ internal abstract class RequestHandlerWrapperBase<TResponse> : RequestHandlerWra
         CancellationToken ct);
 }
 
-internal sealed class RequestHandlerWrapper<TRequest, TResponse>(
+internal sealed class RequestDispatcher<TRequest, TResponse>(
     Type handlerType,
-    Type[] behaviorTypes) : RequestHandlerWrapperBase<TResponse>
+    Type[] behaviorTypes) : RequestDispatcherBase<TResponse>
     where TRequest : IRequest<TResponse>
 {
     public override Task<TResponse> Handle(
@@ -76,9 +76,9 @@ internal sealed class NotificationInvoker<TNotification>(Type handlerType) : Not
     }
 }
 
-internal sealed class NotificationHandlerWrapper(NotificationInvokerBase[] invokers)
+internal sealed class NotificationDispatcher(NotificationInvokerBase[] invokers)
 {
-    public static readonly NotificationHandlerWrapper Empty = new([]);
+    public static readonly NotificationDispatcher Empty = new([]);
 
     public Task Publish(
         INotification notification,
@@ -172,18 +172,18 @@ internal sealed class NotificationHandlerWrapper(NotificationInvokerBase[] invok
 
 internal sealed class MediatorDispatchCache(MediatorRegistry registry)
 {
-    private readonly ConcurrentDictionary<(Type RequestType, Type ResponseType), Lazy<RequestHandlerWrapperBase>> _requestWrappers = new();
-    private readonly ConcurrentDictionary<Type, Lazy<NotificationHandlerWrapper>> _notificationWrappers = new();
+    private readonly ConcurrentDictionary<(Type RequestType, Type ResponseType), Lazy<RequestDispatcherBase>> _requestDispatchers = new();
+    private readonly ConcurrentDictionary<Type, Lazy<NotificationDispatcher>> _notificationDispatchers = new();
     private int _wrapperBuildCount;
 
     internal int WrapperBuildCount => Volatile.Read(ref _wrapperBuildCount);
 
-    public RequestHandlerWrapperBase<TResponse> GetRequestWrapper<TResponse>(Type requestType)
+    public RequestDispatcherBase<TResponse> GetRequestDispatcher<TResponse>(Type requestType)
     {
         var key = (requestType, typeof(TResponse));
-        if (_requestWrappers.TryGetValue(key, out var existing))
+        if (_requestDispatchers.TryGetValue(key, out var existing))
         {
-            return (RequestHandlerWrapperBase<TResponse>)existing.Value;
+            return (RequestDispatcherBase<TResponse>)existing.Value;
         }
 
         if (!registry.TryGetRequestHandler(key, out var handlerType))
@@ -191,56 +191,116 @@ internal sealed class MediatorDispatchCache(MediatorRegistry registry)
             ThrowMissingOrMismatchedHandler(requestType, typeof(TResponse));
         }
 
-        var lazy = _requestWrappers.GetOrAdd(
+        var lazy = _requestDispatchers.GetOrAdd(
             key,
-            k => new Lazy<RequestHandlerWrapperBase>(
-                () => BuildRequestWrapper(k.RequestType, k.ResponseType, handlerType!),
+            k => new Lazy<RequestDispatcherBase>(
+                () => BuildRequestDispatcher(k.RequestType, k.ResponseType, handlerType!),
                 LazyThreadSafetyMode.ExecutionAndPublication));
 
-        return (RequestHandlerWrapperBase<TResponse>)lazy.Value;
+        return (RequestDispatcherBase<TResponse>)lazy.Value;
     }
 
-    public NotificationHandlerWrapper GetNotificationWrapper(Type notificationType)
+    public NotificationDispatcher GetNotificationDispatcher(Type notificationType)
     {
-        if (_notificationWrappers.TryGetValue(notificationType, out var existing))
+        if (_notificationDispatchers.TryGetValue(notificationType, out var existing))
         {
             return existing.Value;
         }
 
-        var lazy = _notificationWrappers.GetOrAdd(
+        var lazy = _notificationDispatchers.GetOrAdd(
             notificationType,
-            t => new Lazy<NotificationHandlerWrapper>(
-                () => BuildNotificationWrapper(t),
+            t => new Lazy<NotificationDispatcher>(
+                () => BuildNotificationDispatcher(t),
                 LazyThreadSafetyMode.ExecutionAndPublication));
 
         return lazy.Value;
     }
 
-    private RequestHandlerWrapperBase BuildRequestWrapper(Type requestType, Type responseType, Type handlerType)
+    private RequestDispatcherBase BuildRequestDispatcher(Type requestType, Type responseType, Type handlerType)
     {
         Interlocked.Increment(ref _wrapperBuildCount);
         var behaviorTypes = registry.ResolveBehaviorTypes(requestType, responseType);
-        var wrapperType = typeof(RequestHandlerWrapper<,>).MakeGenericType(requestType, responseType);
-        return (RequestHandlerWrapperBase)Activator.CreateInstance(wrapperType, handlerType, behaviorTypes)!;
+        var dispatcherType = typeof(RequestDispatcher<,>).MakeGenericType(requestType, responseType);
+        return (RequestDispatcherBase)Activator.CreateInstance(dispatcherType, handlerType, behaviorTypes)!;
     }
 
-    private NotificationHandlerWrapper BuildNotificationWrapper(Type notificationType)
+    private NotificationDispatcher BuildNotificationDispatcher(Type notificationType)
     {
-        var entries = registry.NotificationHandlers;
+        var registrations = registry.NotificationHandlers;
         List<NotificationInvokerBase>? invokers = null;
+        List<Type>? matches = null;
 
-        for (var i = 0; i < entries.Length; i++)
+        for (var i = 0; i < registrations.Length; i++)
         {
-            var entry = entries[i];
-            if (entry.DeclaredNotificationType.IsAssignableFrom(notificationType))
+            var registration = registrations[i];
+            matches?.Clear();
+
+            var declaredTypes = registration.DeclaredNotificationTypes;
+            for (var j = 0; j < declaredTypes.Length; j++)
             {
-                invokers ??= [];
-                var invokerType = typeof(NotificationInvoker<>).MakeGenericType(entry.DeclaredNotificationType);
-                invokers.Add((NotificationInvokerBase)Activator.CreateInstance(invokerType, entry.HandlerType)!);
+                var declaredType = declaredTypes[j];
+                if (declaredType.IsAssignableFrom(notificationType))
+                {
+                    matches ??= [];
+                    matches.Add(declaredType);
+                }
+            }
+
+            if (matches is null || matches.Count == 0)
+            {
+                continue;
+            }
+
+            var selectedNotificationType = matches.Count == 1
+                ? matches[0]
+                : SelectMostSpecificNotificationType(notificationType, matches);
+
+            invokers ??= [];
+            var invokerType = typeof(NotificationInvoker<>).MakeGenericType(selectedNotificationType);
+            invokers.Add((NotificationInvokerBase)Activator.CreateInstance(invokerType, registration.HandlerType)!);
+        }
+
+        return invokers is null ? NotificationDispatcher.Empty : new NotificationDispatcher([.. invokers]);
+    }
+
+    private static Type SelectMostSpecificNotificationType(Type notificationType, List<Type> matches)
+    {
+        var best = matches[0];
+        for (var i = 1; i < matches.Count; i++)
+        {
+            var candidate = matches[i];
+            if (candidate == notificationType)
+            {
+                return candidate;
+            }
+
+            if (best == notificationType)
+            {
+                continue;
+            }
+
+            var bestAssignableFromCandidate = best.IsAssignableFrom(candidate);
+            var candidateAssignableFromBest = candidate.IsAssignableFrom(best);
+
+            if (bestAssignableFromCandidate && !candidateAssignableFromBest)
+            {
+                best = candidate;
+            }
+            else if (!bestAssignableFromCandidate && !candidateAssignableFromBest)
+            {
+                if (!candidate.IsInterface && best.IsInterface)
+                {
+                    best = candidate;
+                }
+                else if (candidate.IsInterface == best.IsInterface &&
+                         StringComparer.Ordinal.Compare(candidate.FullName, best.FullName) < 0)
+                {
+                    best = candidate;
+                }
             }
         }
 
-        return invokers is null ? NotificationHandlerWrapper.Empty : new NotificationHandlerWrapper([.. invokers]);
+        return best;
     }
 
     [DoesNotReturn]

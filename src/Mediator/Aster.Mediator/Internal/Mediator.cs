@@ -5,41 +5,21 @@ internal sealed class Mediator(
     MediatorDispatchCache cache,
     MediatorRegistry registry) : IMediator
 {
-    public Task<TResponse> Send<TResponse>(IRequest<TResponse> request, CancellationToken ct = default)
+    public async Task<TResponse> Send<TResponse>(IRequest<TResponse> request, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(request);
+        ct.ThrowIfCancellationRequested();
 
-        if (ct.IsCancellationRequested)
-        {
-            return ThrowCanceledAsync<TResponse>(ct);
-        }
-
-        var wrapper = cache.GetRequestWrapper<TResponse>(request.GetType());
-        return wrapper.Handle(request, serviceProvider, ct);
+        var dispatcher = cache.GetRequestDispatcher<TResponse>(request.GetType());
+        return await dispatcher.Handle(request, serviceProvider, ct).ConfigureAwait(false);
     }
 
-    public Task Publish(INotification notification, CancellationToken ct = default)
+    public async Task Publish(INotification notification, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(notification);
-
-        if (ct.IsCancellationRequested)
-        {
-            return ThrowCanceledAsync(ct);
-        }
-
-        var wrapper = cache.GetNotificationWrapper(notification.GetType());
-        return wrapper.Publish(notification, serviceProvider, registry.NotificationPublishStrategy, ct);
-    }
-
-    private static async Task<TResponse> ThrowCanceledAsync<TResponse>(CancellationToken ct)
-    {
         ct.ThrowIfCancellationRequested();
-        return await Task.FromCanceled<TResponse>(ct).ConfigureAwait(false);
-    }
 
-    private static async Task ThrowCanceledAsync(CancellationToken ct)
-    {
-        ct.ThrowIfCancellationRequested();
-        await Task.FromCanceled(ct).ConfigureAwait(false);
+        var dispatcher = cache.GetNotificationDispatcher(notification.GetType());
+        await dispatcher.Publish(notification, serviceProvider, registry.NotificationPublishStrategy, ct).ConfigureAwait(false);
     }
 }

@@ -51,7 +51,7 @@ internal sealed class BehaviorDescriptor
 
         foreach (var ifaceArgs in _openInterfaceArgs!)
         {
-            if (!TryMapTypeArguments(arity, ifaceArgs[0], ifaceArgs[1], requestType, responseType, out var typeArgs))
+            if (!TryMapTypeArguments(BehaviorType, arity, ifaceArgs[0], ifaceArgs[1], requestType, responseType, out var typeArgs))
             {
                 continue;
             }
@@ -68,6 +68,7 @@ internal sealed class BehaviorDescriptor
     }
 
     private static bool TryMapTypeArguments(
+        Type openBehaviorType,
         int arity,
         Type requestArg,
         Type responseArg,
@@ -77,7 +78,8 @@ internal sealed class BehaviorDescriptor
     {
         var mapped = new Type?[arity];
 
-        if (!BindSingle(requestArg, requestType, mapped) || !BindSingle(responseArg, responseType, mapped))
+        if (!TryUnify(openBehaviorType, requestArg, requestType, mapped) ||
+            !TryUnify(openBehaviorType, responseArg, responseType, mapped))
         {
             typeArgs = null;
             return false;
@@ -99,10 +101,15 @@ internal sealed class BehaviorDescriptor
         return true;
     }
 
-    private static bool BindSingle(Type pattern, Type concrete, Type?[] mapped)
+    private static bool TryUnify(Type openBehaviorType, Type pattern, Type concrete, Type?[] mapped)
     {
         if (pattern.IsGenericParameter)
         {
+            if (pattern.DeclaringType != openBehaviorType)
+            {
+                return false;
+            }
+
             var pos = pattern.GenericParameterPosition;
             if (mapped[pos] is null)
             {
@@ -113,7 +120,44 @@ internal sealed class BehaviorDescriptor
             return mapped[pos] == concrete;
         }
 
-        return pattern == concrete;
+        if (!pattern.ContainsGenericParameters)
+        {
+            return pattern == concrete;
+        }
+
+        if (pattern.IsArray)
+        {
+            return concrete.IsArray
+                && pattern.GetArrayRank() == concrete.GetArrayRank()
+                && TryUnify(openBehaviorType, pattern.GetElementType()!, concrete.GetElementType()!, mapped);
+        }
+
+        if (pattern.IsGenericType)
+        {
+            if (!concrete.IsGenericType || pattern.GetGenericTypeDefinition() != concrete.GetGenericTypeDefinition())
+            {
+                return false;
+            }
+
+            var patternArgs = pattern.GetGenericArguments();
+            var concreteArgs = concrete.GetGenericArguments();
+            if (patternArgs.Length != concreteArgs.Length)
+            {
+                return false;
+            }
+
+            for (var i = 0; i < patternArgs.Length; i++)
+            {
+                if (!TryUnify(openBehaviorType, patternArgs[i], concreteArgs[i], mapped))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        return false;
     }
 
     private static bool TryMakeGenericType(Type openGenericType, Type[] typeArgs, [NotNullWhen(true)] out Type? closedType)
@@ -131,18 +175,18 @@ internal sealed class BehaviorDescriptor
     }
 }
 
-internal readonly record struct NotificationHandlerEntry(Type DeclaredNotificationType, Type HandlerType);
+internal readonly record struct NotificationHandlerRegistration(Type HandlerType, Type[] DeclaredNotificationTypes);
 
 internal sealed class MediatorRegistry
 {
     private readonly Dictionary<(Type RequestType, Type ResponseType), Type> _requestHandlers;
     private readonly Dictionary<Type, List<Type>> _responseTypesByRequest;
-    private readonly NotificationHandlerEntry[] _notificationHandlers;
+    private readonly NotificationHandlerRegistration[] _notificationHandlers;
     private readonly BehaviorDescriptor[] _behaviors;
 
     public MediatorRegistry(
         Dictionary<(Type RequestType, Type ResponseType), Type> requestHandlers,
-        NotificationHandlerEntry[] notificationHandlers,
+        NotificationHandlerRegistration[] notificationHandlers,
         BehaviorDescriptor[] behaviors,
         NotificationPublishStrategy notificationPublishStrategy)
     {
@@ -166,7 +210,7 @@ internal sealed class MediatorRegistry
 
     public NotificationPublishStrategy NotificationPublishStrategy { get; }
 
-    public ReadOnlySpan<NotificationHandlerEntry> NotificationHandlers => _notificationHandlers;
+    public ReadOnlySpan<NotificationHandlerRegistration> NotificationHandlers => _notificationHandlers;
 
     public bool TryGetRequestHandler((Type RequestType, Type ResponseType) key, [NotNullWhen(true)] out Type? handlerType) =>
         _requestHandlers.TryGetValue(key, out handlerType);

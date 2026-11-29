@@ -116,7 +116,9 @@ public sealed class SendTests
         using var scope = provider.CreateScope();
         var sender = scope.ServiceProvider.GetRequiredService<ISender>();
 
-        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => sender.Send(new MissingReq()));
+        var task = sender.Send(new MissingReq());
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => task);
+        Assert.Contains("No handler", ex.Message, StringComparison.Ordinal);
         Assert.Contains(typeof(MissingReq).FullName!, ex.Message, StringComparison.Ordinal);
     }
 
@@ -133,8 +135,8 @@ public sealed class SendTests
         var sender = scope.ServiceProvider.GetRequiredService<ISender>();
 
         var expected = new InvalidDataException("exact-boom");
-        var actual = await Assert.ThrowsAsync<InvalidDataException>(() =>
-            sender.Send(new ThrowingReq(expected, throwSynchronously)));
+        var task = sender.Send(new ThrowingReq(expected, throwSynchronously));
+        var actual = await Assert.ThrowsAsync<InvalidDataException>(() => task);
 
         Assert.Same(expected, actual);
     }
@@ -150,7 +152,9 @@ public sealed class SendTests
         var sender = scope.ServiceProvider.GetRequiredService<ISender>();
 
         IRequest<object> widened = new PingReq("hi");
-        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => sender.Send(widened));
+        var task = sender.Send(widened);
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => task);
+        Assert.Contains("Response type mismatch", ex.Message, StringComparison.Ordinal);
         Assert.Contains(typeof(PingReq).FullName!, ex.Message, StringComparison.Ordinal);
     }
 

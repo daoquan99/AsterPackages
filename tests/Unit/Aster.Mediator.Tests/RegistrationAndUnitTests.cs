@@ -83,8 +83,26 @@ public sealed class RegistrationTests
     {
         var services = new ServiceCollection();
 
-        Assert.Throws<ArgumentException>(() =>
+        var ex = Assert.Throws<ArgumentException>(() =>
             services.AddAsterMediator(o => o.MediatorLifetime = ServiceLifetime.Singleton));
+
+        Assert.Equal("configure", ex.ParamName);
+    }
+
+    [Fact]
+    public void AddAsterMediator_InvalidLifetimesOrStrategy_ThrowWithConfigureParamName()
+    {
+        var ex1 = Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new ServiceCollection().AddAsterMediator(o => o.MediatorLifetime = (ServiceLifetime)99));
+        Assert.Equal("configure", ex1.ParamName);
+
+        var ex2 = Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new ServiceCollection().AddAsterMediator(o => o.HandlerLifetime = (ServiceLifetime)99));
+        Assert.Equal("configure", ex2.ParamName);
+
+        var ex3 = Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new ServiceCollection().AddAsterMediator(o => o.NotificationPublishStrategy = (NotificationPublishStrategy)99));
+        Assert.Equal("configure", ex3.ParamName);
     }
 
     [Fact]
@@ -132,6 +150,13 @@ public sealed class RegistrationTests
         var services = new ServiceCollection();
         services.AddAsterMediator(o => o.RegisterServicesFromAssemblyContaining<ConcreteSampleHandler>());
 
+        Assert.DoesNotContain(services, static d =>
+            d.ServiceType == typeof(OpenGenericSkippedHandler<,>) ||
+            d.ImplementationType == typeof(OpenGenericSkippedHandler<,>));
+        Assert.DoesNotContain(services, static d =>
+            d.ServiceType == typeof(AbstractSampleHandler) ||
+            d.ImplementationType == typeof(AbstractSampleHandler));
+
         await using var provider = services.BuildServiceProvider();
         using var scope = provider.CreateScope();
         var sender = scope.ServiceProvider.GetRequiredService<ISender>();
@@ -141,6 +166,7 @@ public sealed class RegistrationTests
 
         var missingEx = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             sender.Send(new UnhandledReq()));
+        Assert.Contains("No handler", missingEx.Message, StringComparison.Ordinal);
         Assert.Contains(typeof(UnhandledReq).FullName!, missingEx.Message, StringComparison.Ordinal);
     }
 
@@ -217,5 +243,56 @@ public sealed class RegistrationTests
         var sender = scope.ServiceProvider.GetRequiredService<ISender>();
         var response = await sender.Send(new SampleScannedReq("strict"));
         Assert.Equal("handled:strict", response);
+    }
+
+    [Fact]
+    public async Task MediatorLifetime_Transient_ResolvesDifferentInstancesPerResolve()
+    {
+        var services = new ServiceCollection();
+        services.AddAsterMediator(o =>
+        {
+            o.MediatorLifetime = ServiceLifetime.Transient;
+            o.RegisterServicesFromAssemblyContaining<ConcreteSampleHandler>();
+        });
+
+        await using var provider = services.BuildServiceProvider(
+            new ServiceProviderOptions { ValidateScopes = true });
+        using var scope = provider.CreateScope();
+
+        var sender1 = scope.ServiceProvider.GetRequiredService<ISender>();
+        var sender2 = scope.ServiceProvider.GetRequiredService<ISender>();
+
+        Assert.NotSame(sender1, sender2);
+        Assert.Equal("handled:transient", await sender1.Send(new SampleScannedReq("transient")));
+    }
+
+    [Fact]
+    public async Task HandlerLifetime_Singleton_WithValidateScopes_Works()
+    {
+        var asm = DynamicTestAssemblyFactory.CreateAssemblyWithHandlers(
+            "Aster.Mediator.Dynamic.SingletonHandler",
+            [("DynamicTests.SingletonHandler", typeof(IRequestHandler<DuplicateReq, string>))]);
+
+        var services = new ServiceCollection();
+        services.AddAsterMediator(o =>
+        {
+            o.HandlerLifetime = ServiceLifetime.Singleton;
+            o.RegisterServicesFromAssembly(asm);
+        });
+
+        await using var provider = services.BuildServiceProvider(
+            new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
+
+        using (var scope1 = provider.CreateScope())
+        {
+            var sender1 = scope1.ServiceProvider.GetRequiredService<ISender>();
+            _ = await sender1.Send(new DuplicateReq());
+        }
+
+        using (var scope2 = provider.CreateScope())
+        {
+            var sender2 = scope2.ServiceProvider.GetRequiredService<ISender>();
+            _ = await sender2.Send(new DuplicateReq());
+        }
     }
 }
