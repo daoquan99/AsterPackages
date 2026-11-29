@@ -78,7 +78,10 @@ public sealed class ContractAndAttributeTests
                 b.AddMessageContract<DuplicateOrderCreated>();
             }));
 
-        Assert.NotEmpty(ex.Errors);
+        Assert.Contains(ex.Errors, e =>
+            e.Contains("orders.created/v1", StringComparison.Ordinal)
+            && e.Contains(nameof(OrderCreated), StringComparison.Ordinal)
+            && e.Contains(nameof(DuplicateOrderCreated), StringComparison.Ordinal));
     }
 
     [Fact]

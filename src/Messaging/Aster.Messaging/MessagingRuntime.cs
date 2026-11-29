@@ -105,7 +105,7 @@ internal sealed class MessagingRuntimeConfiguration
     public IReadOnlyList<EndpointBinding> EndpointBindings { get; }
 }
 
-internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable
+internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable, IDisposable
 {
     private enum RuntimeState
     {
@@ -124,11 +124,14 @@ internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable
     private readonly ILogger<MessagingRuntime> _logger;
     private readonly FrozenDictionary<string, string> _canonicalTransportNames;
     private readonly ConcurrentDictionary<Type, MessageContractId?> _attributeCache = new();
+    private readonly TaskCompletionSource _startedGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly object _gate = new();
 
     private readonly Dictionary<string, IMessageTransport> _transports = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<ITransportConsumer> _consumers = [];
+    private readonly HashSet<ITransportConsumer> _stoppedConsumers = [];
     private readonly HashSet<IMessageTransport> _stoppedTransports = [];
+    private readonly HashSet<IMessageTransport> _transportStoppingOrStopped = [];
 
     private RuntimeState _state = RuntimeState.Created;
 
@@ -176,37 +179,43 @@ internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable
 
         try
         {
-            // 1. Instantiate and configure transports.
+            // 1. Instantiate transports and take ownership immediately before invoking Configure callbacks.
             foreach (var reg in _config.TransportRegistrations)
             {
+                ThrowIfStopRequestedDuringStart();
                 var transport = (IMessageTransport)ActivatorUtilities.CreateInstance(_serviceProvider, reg.TransportType);
-                reg.Configure?.Invoke(transport);
                 lock (_gate)
                 {
                     _transports[reg.Name] = transport;
                 }
+
+                reg.Configure?.Invoke(transport);
             }
 
             // 2. Start transports and validate capabilities before provisioning or starting any consumer.
             foreach (var reg in _config.TransportRegistrations)
             {
+                ThrowIfStopRequestedDuringStart();
                 var transport = _transports[reg.Name];
                 await transport.Start(reg.Name, cancellationToken).ConfigureAwait(false);
                 startedTransports.Add(transport);
 
+                ThrowIfStopRequestedDuringStart();
                 ValidateCapabilities(reg.Name, transport);
             }
 
             // 3. Provision all endpoints.
             foreach (var binding in _config.EndpointBindings)
             {
+                ThrowIfStopRequestedDuringStart();
                 var transport = _transports[binding.Endpoint.TransportName];
                 await transport.Provisioner.Provision(binding.Endpoint, cancellationToken).ConfigureAwait(false);
             }
 
-            // 4. Create and start all consumers.
+            // 4. Create and start all consumers (dispatch waits on _startedGate until runtime reaches Started).
             foreach (var binding in _config.EndpointBindings)
             {
+                ThrowIfStopRequestedDuringStart();
                 var transport = _transports[binding.Endpoint.TransportName];
                 var consumer = transport.CreateConsumer(
                     binding.Endpoint,
@@ -223,19 +232,50 @@ internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable
 
             lock (_gate)
             {
-                if (_state == RuntimeState.Starting)
+                if (_state != RuntimeState.Starting)
                 {
-                    _state = RuntimeState.Started;
+                    throw new OperationCanceledException("ASTER Messaging startup was interrupted by Stop or Dispose.");
                 }
+
+                _state = RuntimeState.Started;
             }
+
+            _startedGate.TrySetResult();
         }
         catch
         {
+            _startedGate.TrySetCanceled(CancellationToken.None);
+
+            // Best-effort rollback: stop started consumers (all started in parallel phase) then started transports, each at most once.
+            var consumerStopTasks = new List<Task>(startedConsumers.Count);
             foreach (var consumer in startedConsumers)
+            {
+                bool shouldStop;
+                lock (_gate)
+                {
+                    shouldStop = _stoppedConsumers.Add(consumer);
+                }
+
+                if (!shouldStop)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    consumerStopTasks.Add(consumer.Stop(CancellationToken.None));
+                }
+                catch
+                {
+                    // Best-effort rollback cleanup.
+                }
+            }
+
+            foreach (var task in consumerStopTasks)
             {
                 try
                 {
-                    await consumer.Stop(CancellationToken.None).ConfigureAwait(false);
+                    await task.ConfigureAwait(false);
                 }
                 catch
                 {
@@ -245,13 +285,20 @@ internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable
 
             foreach (var transport in startedTransports)
             {
+                bool shouldStop;
+                lock (_gate)
+                {
+                    shouldStop = _stoppedTransports.Add(transport);
+                }
+
+                if (!shouldStop)
+                {
+                    continue;
+                }
+
                 try
                 {
                     await transport.Stop(CancellationToken.None).ConfigureAwait(false);
-                    lock (_gate)
-                    {
-                        _stoppedTransports.Add(transport);
-                    }
                 }
                 catch
                 {
@@ -261,7 +308,10 @@ internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable
 
             lock (_gate)
             {
-                _state = RuntimeState.Stopped;
+                if (_state != RuntimeState.Disposed)
+                {
+                    _state = RuntimeState.Stopped;
+                }
             }
 
             throw;
@@ -270,8 +320,8 @@ internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable
 
     public async Task StopAsync(CancellationToken cancellationToken)
     {
-        ITransportConsumer[] consumers;
-        IMessageTransport[] transports;
+        ITransportConsumer[] consumersToStop;
+        IMessageTransport[] transportsToStop;
 
         lock (_gate)
         {
@@ -283,25 +333,61 @@ internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable
             if (_state == RuntimeState.Created)
             {
                 _state = RuntimeState.Stopped;
+                _startedGate.TrySetCanceled(CancellationToken.None);
                 return;
             }
 
             _state = RuntimeState.Stopping;
-            consumers = _consumers.ToArray();
-            transports = _transports.Values.Where(t => !_stoppedTransports.Contains(t)).ToArray();
+            consumersToStop = _consumers.Where(c => _stoppedConsumers.Add(c)).ToArray();
+            transportsToStop = _transports.Values.Where(t => _stoppedTransports.Add(t)).ToArray();
         }
 
-        foreach (var consumer in consumers)
+        _startedGate.TrySetCanceled(CancellationToken.None);
+
+        var stopErrors = new List<Exception>();
+
+        // Phase 1: Initiate Stop across ALL consumers before awaiting any in-flight handler so cross-endpoint writers unblock immediately.
+        var consumerStopTasks = new List<Task>(consumersToStop.Length);
+        foreach (var consumer in consumersToStop)
         {
-            await consumer.Stop(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                consumerStopTasks.Add(consumer.Stop(cancellationToken));
+            }
+            catch (Exception ex)
+            {
+                stopErrors.Add(ex);
+            }
         }
 
-        foreach (var transport in transports)
+        // Phase 2: Await all consumer stop tasks without letting one failure skip remaining consumers or transports.
+        foreach (var task in consumerStopTasks)
         {
-            await transport.Stop(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await task.ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                stopErrors.Add(ex);
+            }
+        }
+
+        // Phase 3: Stop all transports, collecting errors so every transport gets a chance to stop.
+        foreach (var transport in transportsToStop)
+        {
             lock (_gate)
             {
-                _stoppedTransports.Add(transport);
+                _transportStoppingOrStopped.Add(transport);
+            }
+
+            try
+            {
+                await transport.Stop(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                stopErrors.Add(ex);
             }
         }
 
@@ -311,6 +397,20 @@ internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable
             {
                 _state = RuntimeState.Stopped;
             }
+        }
+
+        if (stopErrors.Count > 0)
+        {
+            throw new AggregateException("One or more errors occurred while stopping ASTER Messaging.", stopErrors);
+        }
+    }
+
+    public void Dispose()
+    {
+        var task = DisposeAsync();
+        if (!task.IsCompletedSuccessfully)
+        {
+            task.AsTask().GetAwaiter().GetResult();
         }
     }
 
@@ -331,6 +431,8 @@ internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable
             transports = _transports.Values.ToArray();
         }
 
+        _startedGate.TrySetCanceled();
+
         foreach (var consumer in consumers)
         {
             await consumer.DisposeAsync().ConfigureAwait(false);
@@ -346,12 +448,13 @@ internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable
         string transportName,
         TMessage message,
         PublishOptions? options,
+        bool allowWhileStopping,
         CancellationToken cancellationToken)
         where TMessage : notnull
     {
         ArgumentNullException.ThrowIfNull(message);
 
-        var transport = GetStartedTransport(transportName);
+        var transport = GetTransportForPublish(transportName, allowWhileStopping);
         var envelope = BuildOutgoingEnvelope(message, options, transport.Capabilities);
 
         var result = await transport.Publisher.Publish(envelope, cancellationToken).ConfigureAwait(false);
@@ -366,12 +469,13 @@ internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable
         string destination,
         TMessage message,
         SendOptions? options,
+        bool allowWhileStopping,
         CancellationToken cancellationToken)
         where TMessage : notnull
     {
         ArgumentNullException.ThrowIfNull(message);
 
-        var transport = GetStartedTransport(transportName);
+        var transport = GetTransportForPublish(transportName, allowWhileStopping);
         var envelope = BuildOutgoingEnvelope(message, options, transport.Capabilities);
 
         var result = await transport.Publisher.Send(envelope, destination, cancellationToken).ConfigureAwait(false);
@@ -386,16 +490,38 @@ internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable
         }
     }
 
-    private IMessageTransport GetStartedTransport(string transportName)
+    private void ThrowIfStopRequestedDuringStart()
     {
         lock (_gate)
         {
-            if (_state != RuntimeState.Started)
+            if (_state != RuntimeState.Starting)
+            {
+                throw new OperationCanceledException("ASTER Messaging startup was interrupted by Stop or Dispose.");
+            }
+        }
+    }
+
+    private IMessageTransport GetTransportForPublish(string transportName, bool allowWhileStopping)
+    {
+        lock (_gate)
+        {
+            if (!_transports.TryGetValue(transportName, out var transport))
             {
                 throw new InvalidOperationException($"Messaging bus is in state '{_state}' and is not accepting publish or send operations.");
             }
 
-            return _transports[transportName];
+            if (_state == RuntimeState.Started)
+            {
+                return transport;
+            }
+
+            if (allowWhileStopping && _state == RuntimeState.Stopping && !_transportStoppingOrStopped.Contains(transport))
+            {
+                // Contextual publish/send from an in-flight handler is permitted during Stopping until the transport itself stops.
+                return transport;
+            }
+
+            throw new InvalidOperationException($"Messaging bus is in state '{_state}' and is not accepting publish or send operations.");
         }
     }
 
@@ -540,17 +666,30 @@ internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable
 
     private async Task HandleIncomingAsync(EndpointBinding binding, TransportMessage transportMessage, CancellationToken cancellationToken)
     {
+        if (!_startedGate.Task.IsCompletedSuccessfully)
+        {
+            try
+            {
+                await _startedGate.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                // Startup rolled back or aborted before reaching Started.
+                return;
+            }
+        }
+
         var envelope = transportMessage.Envelope;
 
         if (!EnvelopeValidation.IsValidIncoming(envelope, _config.MaxMessageBodyBytes))
         {
-            MessagingRuntimeLog.MessageRejected(_logger, transportMessage.TransportName, transportMessage.EndpointName, "envelope-invalid");
+            SafeLog(() => MessagingRuntimeLog.MessageRejected(_logger, transportMessage.TransportName, transportMessage.EndpointName, "envelope-invalid"));
             throw new MessageRejectedException("Message envelope failed validation.");
         }
 
         if (!EnvelopeValidation.IsContentTypeMatch(envelope.ContentType, _config.Serializer.ContentType))
         {
-            MessagingRuntimeLog.MessageRejected(_logger, transportMessage.TransportName, transportMessage.EndpointName, "content-type-mismatch");
+            SafeLog(() => MessagingRuntimeLog.MessageRejected(_logger, transportMessage.TransportName, transportMessage.EndpointName, "content-type-mismatch"));
             throw new MessageRejectedException("Message content type is not supported.");
         }
 
@@ -559,7 +698,7 @@ internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable
             || !binding.AllowedContracts.Contains(contractId)
             || !binding.Invokers.TryGetValue(contractId, out var invoker))
         {
-            MessagingRuntimeLog.MessageRejected(_logger, transportMessage.TransportName, transportMessage.EndpointName, "contract-not-allowed");
+            SafeLog(() => MessagingRuntimeLog.MessageRejected(_logger, transportMessage.TransportName, transportMessage.EndpointName, "contract-not-allowed"));
             throw new MessageRejectedException("Message contract is not registered for this endpoint.");
         }
 
@@ -568,20 +707,15 @@ internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable
         {
             deserialized = _config.Serializer.Deserialize(envelope.Body, contract.ClrType);
         }
-        catch (MessageRejectedException ex) when (ex.InnerException is null)
-        {
-            MessagingRuntimeLog.MessageRejected(_logger, transportMessage.TransportName, transportMessage.EndpointName, "deserialization-failed");
-            throw;
-        }
         catch
         {
-            MessagingRuntimeLog.MessageRejected(_logger, transportMessage.TransportName, transportMessage.EndpointName, "deserialization-failed");
+            SafeLog(() => MessagingRuntimeLog.MessageRejected(_logger, transportMessage.TransportName, transportMessage.EndpointName, "deserialization-failed"));
             throw new MessageRejectedException("Message payload could not be deserialized.");
         }
 
         if (deserialized is null)
         {
-            MessagingRuntimeLog.MessageRejected(_logger, transportMessage.TransportName, transportMessage.EndpointName, "deserialization-null");
+            SafeLog(() => MessagingRuntimeLog.MessageRejected(_logger, transportMessage.TransportName, transportMessage.EndpointName, "deserialization-null"));
             throw new MessageRejectedException("Message payload could not be deserialized.");
         }
 
@@ -609,15 +743,27 @@ internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable
             }
             catch (Exception ex)
             {
-                MessagingRuntimeLog.ConsumerFaulted(
+                SafeLog(() => MessagingRuntimeLog.ConsumerFaulted(
                     _logger,
                     transportMessage.TransportName,
                     transportMessage.EndpointName,
                     envelope.MessageId,
                     envelope.MessageType,
-                    ex.GetType().FullName);
+                    ex.GetType().FullName));
                 throw;
             }
+        }
+    }
+
+    private static void SafeLog(Action logAction)
+    {
+        try
+        {
+            logAction();
+        }
+        catch
+        {
+            // Logging failures must not interfere with message handling.
         }
     }
 
@@ -625,7 +771,7 @@ internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable
     {
         public Task Publish<TMessage>(TMessage message, PublishOptions? options = null, CancellationToken cancellationToken = default)
             where TMessage : notnull =>
-            runtime.PublishAsync(transportName, message, options, cancellationToken);
+            runtime.PublishAsync(transportName, message, options, allowWhileStopping: false, cancellationToken);
     }
 
     private sealed class RuntimeSendEndpointProvider(MessagingRuntime runtime, string transportName) : ISendEndpointProvider
@@ -642,7 +788,7 @@ internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable
     {
         public Task Send<TMessage>(TMessage message, SendOptions? options = null, CancellationToken cancellationToken = default)
             where TMessage : notnull =>
-            runtime.SendAsync(transportName, destination, message, options, cancellationToken);
+            runtime.SendAsync(transportName, destination, message, options, allowWhileStopping: false, cancellationToken);
     }
 
     private sealed class ContextualPublishEndpoint(
@@ -656,7 +802,7 @@ internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable
         {
             var effectiveToken = cancellationToken == default ? consumeToken : cancellationToken;
             var merged = MergeOptions(new PublishOptions(), options, parentEnvelope);
-            return runtime.PublishAsync(transportName, message, merged, effectiveToken);
+            return runtime.PublishAsync(transportName, message, merged, allowWhileStopping: true, effectiveToken);
         }
     }
 
@@ -672,7 +818,7 @@ internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable
             var effectiveToken = cancellationToken == default ? consumeToken : cancellationToken;
             effectiveToken.ThrowIfCancellationRequested();
             return ValueTask.FromResult<ISendEndpoint>(
-                new ContextualSendEndpoint(runtime, transportName, address.Name, parentEnvelope, consumeToken));
+                new ContextualSendEndpoint(runtime, transportName, address.Name, parentEnvelope, effectiveToken));
         }
     }
 
@@ -681,14 +827,14 @@ internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable
         string transportName,
         string destination,
         MessageEnvelope parentEnvelope,
-        CancellationToken consumeToken) : ISendEndpoint
+        CancellationToken defaultToken) : ISendEndpoint
     {
         public Task Send<TMessage>(TMessage message, SendOptions? options = null, CancellationToken cancellationToken = default)
             where TMessage : notnull
         {
-            var effectiveToken = cancellationToken == default ? consumeToken : cancellationToken;
+            var effectiveToken = cancellationToken == default ? defaultToken : cancellationToken;
             var merged = MergeOptions(new SendOptions(), options, parentEnvelope);
-            return runtime.SendAsync(transportName, destination, message, merged, effectiveToken);
+            return runtime.SendAsync(transportName, destination, message, merged, allowWhileStopping: true, effectiveToken);
         }
     }
 

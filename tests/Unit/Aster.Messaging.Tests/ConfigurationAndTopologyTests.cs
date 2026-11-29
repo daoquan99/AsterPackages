@@ -28,6 +28,14 @@ public sealed class ConfigurationAndTopologyTests
         public Task Consume(ConsumeContext<UnattributedMessage> context) => Task.CompletedTask;
     }
 
+    [AsterMessage("INVALID_UPPERCASE", 1)]
+    private sealed record InvalidAttributeMessage(string Id);
+
+    private sealed class InvalidAttributeConsumer : IConsumer<InvalidAttributeMessage>
+    {
+        public Task Consume(ConsumeContext<InvalidAttributeMessage> context) => Task.CompletedTask;
+    }
+
     private sealed class MultiContractConsumer : IConsumer<OrderCreated>, IConsumer<OrderCancelled>
     {
         public Task Consume(ConsumeContext<OrderCreated> context) => Task.CompletedTask;
@@ -45,7 +53,7 @@ public sealed class ConfigurationAndTopologyTests
         var services = new ServiceCollection();
         var ex = Assert.Throws<MessagingConfigurationException>(() =>
             services.AddAsterMessaging(_ => { }));
-        Assert.NotEmpty(ex.Errors);
+        Assert.Contains(ex.Errors, e => e.Contains("At least one transport", StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]
@@ -54,7 +62,7 @@ public sealed class ConfigurationAndTopologyTests
         var services = new ServiceCollection();
         var ex = Assert.Throws<MessagingConfigurationException>(() =>
             services.AddAsterMessaging(b => b.AddTransport<InMemoryTransport>("   ")));
-        Assert.NotEmpty(ex.Errors);
+        Assert.Contains(ex.Errors, e => e.Contains("Transport name", StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]
@@ -68,7 +76,9 @@ public sealed class ConfigurationAndTopologyTests
                 b.AddTransport<InMemoryTransport>("primary");
                 b.UseDefaultTransport("Primary");
             }));
-        Assert.NotEmpty(ex.Errors);
+        Assert.Contains(ex.Errors, e =>
+            e.Contains("Duplicate transport name", StringComparison.OrdinalIgnoreCase)
+            && e.Contains("primary", StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]
@@ -99,7 +109,7 @@ public sealed class ConfigurationAndTopologyTests
                 b.AddTransport<InMemoryTransport>("t1");
                 b.AddTransport<InMemoryTransport>("t2");
             }));
-        Assert.NotEmpty(ex.Errors);
+        Assert.Contains(ex.Errors, e => e.Contains("UseDefaultTransport", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -114,100 +124,123 @@ public sealed class ConfigurationAndTopologyTests
                 b.UseDefaultTransport("t1");
                 b.AddConsumer<OrderCreatedConsumer>();
             }));
-        Assert.NotEmpty(ex.Errors);
+        Assert.Contains(ex.Errors, e =>
+            e.Contains("order-created", StringComparison.Ordinal)
+            && e.Contains("Transport", StringComparison.Ordinal));
     }
 
     [Fact]
     public void Validation_DefaultTransportUnknown_Throws()
     {
         var services = new ServiceCollection();
-        Assert.Throws<MessagingConfigurationException>(() =>
+        var ex = Assert.Throws<MessagingConfigurationException>(() =>
             services.AddAsterMessaging(b =>
             {
                 b.AddTransport<InMemoryTransport>("t1");
                 b.UseDefaultTransport("missing");
             }));
+        Assert.Contains(ex.Errors, e =>
+            e.Contains("Default transport", StringComparison.Ordinal)
+            && e.Contains("missing", StringComparison.Ordinal));
     }
 
     [Fact]
     public void Validation_EndpointTransportUnknown_Throws()
     {
         var services = new ServiceCollection();
-        Assert.Throws<MessagingConfigurationException>(() =>
+        var ex = Assert.Throws<MessagingConfigurationException>(() =>
             services.AddAsterMessaging(b =>
             {
                 b.AddTransport<InMemoryTransport>("t1");
                 b.AddConsumer<OrderCreatedConsumer>();
                 b.ConfigureEndpoint<OrderCreatedConsumer>(e => e.Transport = "missing");
             }));
+        Assert.Contains(ex.Errors, e =>
+            e.Contains("unknown transport", StringComparison.OrdinalIgnoreCase)
+            && e.Contains("missing", StringComparison.Ordinal));
     }
 
     [Fact]
     public void Validation_DuplicateConsumer_Throws()
     {
         var services = new ServiceCollection();
-        Assert.Throws<MessagingConfigurationException>(() =>
+        var ex = Assert.Throws<MessagingConfigurationException>(() =>
             services.AddAsterMessaging(b =>
             {
                 b.AddTransport<InMemoryTransport>("t1");
                 b.AddConsumer<OrderCreatedConsumer>();
                 b.AddConsumer<OrderCreatedConsumer>();
             }));
+        Assert.Contains(ex.Errors, e =>
+            e.Contains(nameof(OrderCreatedConsumer), StringComparison.Ordinal)
+            && e.Contains("more than once", StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]
     public void Validation_ConfigureUnregisteredConsumer_Throws()
     {
         var services = new ServiceCollection();
-        Assert.Throws<MessagingConfigurationException>(() =>
+        var ex = Assert.Throws<MessagingConfigurationException>(() =>
             services.AddAsterMessaging(b =>
             {
                 b.AddTransport<InMemoryTransport>("t1");
                 b.ConfigureEndpoint<OrderCreatedConsumer>(e => e.Name = "custom");
             }));
+        Assert.Contains(ex.Errors, e =>
+            e.Contains(nameof(OrderCreatedConsumer), StringComparison.Ordinal)
+            && e.Contains("AddConsumer", StringComparison.Ordinal));
     }
 
     [Fact]
     public void Validation_ConsumerNotImplementingIConsumer_Throws()
     {
         var services = new ServiceCollection();
-        Assert.Throws<MessagingConfigurationException>(() =>
+        var ex = Assert.Throws<MessagingConfigurationException>(() =>
             services.AddAsterMessaging(b =>
             {
                 b.AddTransport<InMemoryTransport>("t1");
                 b.AddConsumer<NotAConsumer>();
             }));
+        Assert.Contains(ex.Errors, e =>
+            e.Contains(nameof(NotAConsumer), StringComparison.Ordinal)
+            && e.Contains("IConsumer", StringComparison.Ordinal));
     }
 
     [Fact]
     public void Validation_ConsumerMessageMissingAttribute_Throws()
     {
         var services = new ServiceCollection();
-        Assert.Throws<MessagingConfigurationException>(() =>
+        var ex = Assert.Throws<MessagingConfigurationException>(() =>
             services.AddAsterMessaging(b =>
             {
                 b.AddTransport<InMemoryTransport>("t1");
                 b.AddConsumer<UnattributedMessageConsumer>();
             }));
+        Assert.Contains(ex.Errors, e =>
+            e.Contains(nameof(UnattributedMessage), StringComparison.Ordinal)
+            && e.Contains(nameof(AsterMessageAttribute), StringComparison.Ordinal));
     }
 
     [Fact]
     public void Validation_AddMessageContractMissingAttribute_Throws()
     {
         var services = new ServiceCollection();
-        Assert.Throws<MessagingConfigurationException>(() =>
+        var ex = Assert.Throws<MessagingConfigurationException>(() =>
             services.AddAsterMessaging(b =>
             {
                 b.AddTransport<InMemoryTransport>("t1");
                 b.AddMessageContract<UnattributedMessage>();
             }));
+        Assert.Contains(ex.Errors, e =>
+            e.Contains(nameof(UnattributedMessage), StringComparison.Ordinal)
+            && e.Contains(nameof(AsterMessageAttribute), StringComparison.Ordinal));
     }
 
     [Fact]
     public void Validation_DuplicateEndpointNameOnSameTransport_Throws()
     {
         var services = new ServiceCollection();
-        Assert.Throws<MessagingConfigurationException>(() =>
+        var ex = Assert.Throws<MessagingConfigurationException>(() =>
             services.AddAsterMessaging(b =>
             {
                 b.AddTransport<InMemoryTransport>("t1");
@@ -216,10 +249,13 @@ public sealed class ConfigurationAndTopologyTests
                 b.ConfigureEndpoint<OrderCreatedConsumer>(e => e.Name = "shared");
                 b.ConfigureEndpoint<SecondOrderConsumer>(e => e.Name = "shared");
             }));
+        Assert.Contains(ex.Errors, e =>
+            e.Contains("Duplicate endpoint name", StringComparison.OrdinalIgnoreCase)
+            && e.Contains("shared", StringComparison.Ordinal));
     }
 
     [Fact]
-    public void Validation_NonPositiveLimits_Throw()
+    public void Validation_NonPositiveMaxMessageBodyBytes_Throws()
     {
         var services = new ServiceCollection();
         var ex = Assert.Throws<MessagingConfigurationException>(() =>
@@ -227,15 +263,109 @@ public sealed class ConfigurationAndTopologyTests
             {
                 b.AddTransport<InMemoryTransport>("t1");
                 b.MaxMessageBodyBytes = 0;
-                b.AddConsumer<OrderCreatedConsumer>();
-                b.ConfigureEndpoint<OrderCreatedConsumer>(e =>
-                {
-                    e.PrefetchCount = 0;
-                    e.ConcurrentMessageLimit = -1;
-                });
             }));
 
-        Assert.True(ex.Errors.Count >= 3);
+        Assert.Contains(ex.Errors, e => e.Contains("MaxMessageBodyBytes", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Validation_NonPositivePrefetchCount_Throws()
+    {
+        var services = new ServiceCollection();
+        var ex = Assert.Throws<MessagingConfigurationException>(() =>
+            services.AddAsterMessaging(b =>
+            {
+                b.AddTransport<InMemoryTransport>("t1");
+                b.AddConsumer<OrderCreatedConsumer>();
+                b.ConfigureEndpoint<OrderCreatedConsumer>(e => e.PrefetchCount = 0);
+            }));
+
+        Assert.Contains(ex.Errors, e =>
+            e.Contains("PrefetchCount", StringComparison.Ordinal)
+            && e.Contains("65535", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Validation_PrefetchCountAboveMax_Throws()
+    {
+        var services = new ServiceCollection();
+        var ex = Assert.Throws<MessagingConfigurationException>(() =>
+            services.AddAsterMessaging(b =>
+            {
+                b.AddTransport<InMemoryTransport>("t1");
+                b.AddConsumer<OrderCreatedConsumer>();
+                b.ConfigureEndpoint<OrderCreatedConsumer>(e => e.PrefetchCount = 65_536);
+            }));
+
+        Assert.Contains(ex.Errors, e =>
+            e.Contains("PrefetchCount", StringComparison.Ordinal)
+            && e.Contains("65535", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Validation_NonPositiveConcurrentMessageLimit_Throws()
+    {
+        var services = new ServiceCollection();
+        var ex = Assert.Throws<MessagingConfigurationException>(() =>
+            services.AddAsterMessaging(b =>
+            {
+                b.AddTransport<InMemoryTransport>("t1");
+                b.AddConsumer<OrderCreatedConsumer>();
+                b.ConfigureEndpoint<OrderCreatedConsumer>(e => e.ConcurrentMessageLimit = -1);
+            }));
+
+        Assert.Contains(ex.Errors, e =>
+            e.Contains("ConcurrentMessageLimit", StringComparison.Ordinal)
+            && e.Contains("1024", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Validation_ConcurrentMessageLimitAboveMax_Throws()
+    {
+        var services = new ServiceCollection();
+        var ex = Assert.Throws<MessagingConfigurationException>(() =>
+            services.AddAsterMessaging(b =>
+            {
+                b.AddTransport<InMemoryTransport>("t1");
+                b.AddConsumer<OrderCreatedConsumer>();
+                b.ConfigureEndpoint<OrderCreatedConsumer>(e => e.ConcurrentMessageLimit = 1025);
+            }));
+
+        Assert.Contains(ex.Errors, e =>
+            e.Contains("ConcurrentMessageLimit", StringComparison.Ordinal)
+            && e.Contains("1024", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Validation_InvalidAsterMessageAttributeCtor_CollectedIntoConfigException()
+    {
+        var services = new ServiceCollection();
+        var ex = Assert.Throws<MessagingConfigurationException>(() =>
+            services.AddAsterMessaging(b =>
+            {
+                b.AddTransport<InMemoryTransport>("t1");
+                b.AddConsumer<InvalidAttributeConsumer>();
+            }));
+
+        Assert.Contains(ex.Errors, e =>
+            e.Contains(nameof(InvalidAttributeMessage), StringComparison.Ordinal)
+            && e.Contains(nameof(InvalidAttributeConsumer), StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Validation_ConfigureEndpointCallbackThrows_CollectedIntoConfigException()
+    {
+        var services = new ServiceCollection();
+        var ex = Assert.Throws<MessagingConfigurationException>(() =>
+            services.AddAsterMessaging(b =>
+            {
+                b.AddTransport<InMemoryTransport>("t1");
+                b.AddConsumer<OrderCreatedConsumer>();
+                b.ConfigureEndpoint<OrderCreatedConsumer>(_ => throw new InvalidOperationException("raw-callback-secret-detail"));
+            }));
+
+        Assert.Contains(ex.Errors, e => e.Contains(nameof(OrderCreatedConsumer), StringComparison.Ordinal));
+        Assert.All(ex.Errors, e => Assert.DoesNotContain("raw-callback-secret-detail", e, StringComparison.Ordinal));
     }
 
     [Fact]
@@ -250,8 +380,21 @@ public sealed class ConfigurationAndTopologyTests
                 b.ConfigureEndpoint<OrderCreatedConsumer>(e => e.Name = "x");
             }));
 
-        // No transport + MaxMessageBodyBytes <= 0 + NotAConsumer + ConfigureEndpoint for unregistered consumer
-        Assert.True(ex.Errors.Count >= 4, $"Expected at least 4 errors, got {ex.Errors.Count}: {string.Join("; ", ex.Errors)}");
+        Assert.Contains(ex.Errors, e => e.Contains("At least one transport", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(ex.Errors, e => e.Contains("MaxMessageBodyBytes", StringComparison.Ordinal));
+        Assert.Contains(ex.Errors, e => e.Contains(nameof(NotAConsumer), StringComparison.Ordinal));
+        Assert.Contains(ex.Errors, e => e.Contains(nameof(OrderCreatedConsumer), StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void SyncServiceProviderDispose_AfterResolvingPublishEndpoint_DoesNotThrow()
+    {
+        var services = new ServiceCollection();
+        services.AddAsterMessaging(b => b.AddTransport<InMemoryTransport>("t1"));
+
+        using var sp = services.BuildServiceProvider();
+        var publisher = sp.GetRequiredService<IPublishEndpoint>();
+        Assert.NotNull(publisher);
     }
 
     [Fact]
