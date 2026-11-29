@@ -14,7 +14,6 @@
     <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" />
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
     <PackageReference Include="Microsoft.Extensions.Options" />
-    <InternalsVisibleTo Include="Aster.Messaging.Persistence.SqlServer" />
     <InternalsVisibleTo Include="Aster.Messaging.Persistence.SqlServer.IntegrationTests" />
   </ItemGroup>
 </Project>

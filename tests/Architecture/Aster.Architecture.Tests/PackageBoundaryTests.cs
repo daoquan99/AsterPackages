@@ -7,11 +7,11 @@ namespace Aster.Architecture.Tests;
 /// </summary>
 public sealed class PackageBoundaryTests
 {
-    private static readonly string[] ForbiddenEverywhere = ["RabbitMQ", "Microsoft.EntityFrameworkCore", "Autofac"];
+    private static readonly string[] ForbiddenEverywhere = ["RabbitMQ", "Microsoft.EntityFrameworkCore", "Microsoft.Data.SqlClient", "Autofac"];
 
     /// <summary>Allowed Aster.* references per assembly: derived from the single source of truth in <see cref="ProjectDependencyTests.Allowed"/>.</summary>
     private static readonly Dictionary<string, string[]> AllowedAsterReferences =
-        ProjectDependencyTests.Allowed.Keys.ToDictionary(k => k, k => ProjectDependencyTests.AllowedProjectClosure(k).ToArray(), StringComparer.Ordinal);
+        ProjectDependencyTests.Allowed.ToDictionary(kv => kv.Key, kv => kv.Value.Projects, StringComparer.Ordinal);
 
     /// <summary>Technologies an adapter may reference (and, for EF Core packages, expose) because it wraps them.</summary>
     private static readonly Dictionary<string, (string[] Reference, string[] Expose)> AdapterAllowances = new(StringComparer.Ordinal)
@@ -19,7 +19,7 @@ public sealed class PackageBoundaryTests
         // The RabbitMQ adapter may reference RabbitMQ.Client but must not expose it (blueprint §5.2).
         ["Aster.Messaging.Transport.RabbitMQ"] = (["RabbitMQ"], []),
         ["Aster.Messaging.Persistence.EFCore"] = (["Microsoft.EntityFrameworkCore"], ["Microsoft.EntityFrameworkCore"]),
-        ["Aster.Messaging.Persistence.SqlServer"] = (["Microsoft.EntityFrameworkCore"], ["Microsoft.EntityFrameworkCore"]),
+        ["Aster.Messaging.Persistence.SqlServer"] = (["Microsoft.EntityFrameworkCore", "Microsoft.Data.SqlClient"], ["Microsoft.EntityFrameworkCore"]),
     };
 
     private static string[] ForbiddenReferencesFor(string assembly) =>

@@ -52,14 +52,21 @@ public sealed class ProjectDependencyTests
     /// Adapter-only transitive prefixes: only the adapter that wraps a broker/ORM may pull it (and its own dependency tree).
     /// Everything not listed here stays forbidden for that project (tech-design-p4-p5 §0).
     /// </summary>
+    /// <summary>Exact EF Core runtime package ids (no Design/InMemory/Proxies/etc. may sneak in transitively).</summary>
+    private static readonly string[] EfCoreRuntimeIds =
+    [
+        "Microsoft.EntityFrameworkCore/", "Microsoft.EntityFrameworkCore.Abstractions/", "Microsoft.EntityFrameworkCore.Analyzers/",
+        "Microsoft.EntityFrameworkCore.Relational/",
+    ];
+
     internal static readonly Dictionary<string, string[]> AdapterTransitivePrefixes = new(StringComparer.Ordinal)
     {
         ["Aster.Messaging.Transport.RabbitMQ"] = ["RabbitMQ.Client"],
-        ["Aster.Messaging.Persistence.EFCore"] = ["Microsoft.EntityFrameworkCore"],
+        ["Aster.Messaging.Persistence.EFCore"] = EfCoreRuntimeIds,
         ["Aster.Messaging.Persistence.SqlServer"] =
         [
-            "Microsoft.EntityFrameworkCore", "Microsoft.Data.SqlClient", "Microsoft.SqlServer.Server", "Azure.Core", "Azure.Identity",
-            "Microsoft.Identity.Client", "Microsoft.IdentityModel.", "Microsoft.Win32.", "Microsoft.CSharp", "Microsoft.Data.SqlClient.SNI",
+            .. EfCoreRuntimeIds, "Microsoft.EntityFrameworkCore.SqlServer", "Microsoft.Data.SqlClient", "Microsoft.SqlServer.Server",
+            "Azure.Core", "Azure.Identity", "Microsoft.Identity.Client", "Microsoft.IdentityModel.", "Microsoft.Win32.SystemEvents",
         ],
     };
 
@@ -187,7 +194,7 @@ public sealed class ProjectDependencyTests
                     bad.Add($"project {id}");
                 }
             }
-            else if (adapterPrefixes.Any(a => id.StartsWith(a, StringComparison.OrdinalIgnoreCase)))
+            else if (adapterPrefixes.Any(a => (id + "/").StartsWith(a, StringComparison.OrdinalIgnoreCase)))
             {
                 continue;
             }
