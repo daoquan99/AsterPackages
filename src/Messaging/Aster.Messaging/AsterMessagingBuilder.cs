@@ -1,0 +1,184 @@
+using Aster.Messaging.Transport;
+
+namespace Aster.Messaging;
+
+/// <summary>
+/// Configures transports, consumers, endpoints, message contracts, and serialization for ASTER Messaging.
+/// </summary>
+public sealed class AsterMessagingBuilder
+{
+    private const int DefaultMaxMessageBodyBytes = 4 * 1024 * 1024;
+
+    internal List<TransportRegistration> Transports { get; } = [];
+    internal List<Type> Consumers { get; } = [];
+    internal List<(Type ConsumerType, Action<EndpointConfigurator> Configure)> EndpointConfigurators { get; } = [];
+    internal List<Type> ExplicitContracts { get; } = [];
+    internal List<(Type MiddlewareType, ConsumeMiddlewarePosition Position)> ConsumeMiddlewares { get; } = [];
+    internal string? DefaultTransportName { get; private set; }
+    internal bool DefaultTransportExplicitlySet { get; private set; }
+    internal IMessageSerializer? Serializer { get; private set; }
+
+    internal AsterMessagingBuilder()
+    {
+    }
+
+    /// <summary>
+    /// Gets or sets the maximum permitted serialized message body size in bytes. Defaults to 4 MiB (4,194,304 bytes).
+    /// Must be greater than zero.
+    /// </summary>
+    public int MaxMessageBodyBytes { get; set; } = DefaultMaxMessageBodyBytes;
+
+    /// <summary>
+    /// Registers a named transport implementation.
+    /// </summary>
+    /// <typeparam name="TTransport">The concrete <see cref="IMessageTransport"/> type.</typeparam>
+    /// <param name="name">The unique logical transport name (case-insensitive ordinal).</param>
+    /// <param name="configure">Optional callback invoked after instantiating the transport before startup.</param>
+    /// <returns>This builder instance for chaining.</returns>
+    public AsterMessagingBuilder AddTransport<TTransport>(string name, Action<TTransport>? configure = null)
+        where TTransport : class, IMessageTransport
+    {
+        Action<IMessageTransport>? untypedConfigure = configure is null
+            ? null
+            : transport => configure((TTransport)transport);
+
+        Transports.Add(new TransportRegistration(name, typeof(TTransport), untypedConfigure));
+        return this;
+    }
+
+    /// <summary>
+    /// Explicitly selects the default transport used by <see cref="IPublishEndpoint"/> and <see cref="ISendEndpointProvider"/>.
+    /// Required when more than one transport is registered.
+    /// </summary>
+    /// <param name="name">The registered name of the default transport.</param>
+    /// <returns>This builder instance for chaining.</returns>
+    public AsterMessagingBuilder UseDefaultTransport(string name)
+    {
+        DefaultTransportName = name;
+        DefaultTransportExplicitlySet = true;
+        return this;
+    }
+
+    /// <summary>
+    /// Registers a consumer type implementing one or more <see cref="IConsumer{TMessage}"/> interfaces.
+    /// Consumers are registered with scoped lifetime and executed in an isolated scope per message.
+    /// </summary>
+    /// <typeparam name="TConsumer">The concrete consumer class.</typeparam>
+    /// <returns>This builder instance for chaining.</returns>
+    public AsterMessagingBuilder AddConsumer<TConsumer>()
+        where TConsumer : class
+    {
+        Consumers.Add(typeof(TConsumer));
+        return this;
+    }
+
+    /// <summary>
+    /// Overrides endpoint settings for a registered consumer.
+    /// </summary>
+    /// <typeparam name="TConsumer">The consumer class previously added via <see cref="AddConsumer{TConsumer}"/>.</typeparam>
+    /// <param name="configure">Callback to configure endpoint options.</param>
+    /// <returns>This builder instance for chaining.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="configure"/> is <see langword="null"/>.</exception>
+    public AsterMessagingBuilder ConfigureEndpoint<TConsumer>(Action<EndpointConfigurator> configure)
+        where TConsumer : class
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        EndpointConfigurators.Add((typeof(TConsumer), configure));
+        return this;
+    }
+
+    /// <summary>
+    /// Explicitly adds a message contract type to the deserialization allow-list registry.
+    /// </summary>
+    /// <typeparam name="TMessage">The message CLR type decorated with <see cref="AsterMessageAttribute"/>.</typeparam>
+    /// <returns>This builder instance for chaining.</returns>
+    public AsterMessagingBuilder AddMessageContract<TMessage>()
+    {
+        ExplicitContracts.Add(typeof(TMessage));
+        return this;
+    }
+
+    /// <summary>
+    /// Overrides the message serializer used for outgoing and incoming envelopes.
+    /// </summary>
+    /// <param name="serializer">The serializer implementation.</param>
+    /// <returns>This builder instance for chaining.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="serializer"/> is <see langword="null"/>.</exception>
+    public AsterMessagingBuilder UseSerializer(IMessageSerializer serializer)
+    {
+        ArgumentNullException.ThrowIfNull(serializer);
+        Serializer = serializer;
+        return this;
+    }
+
+    /// <summary>
+    /// Registers a scoped <see cref="IConsumeMiddleware"/> in the outer consume pipeline (registration order = outermost first).
+    /// Middleware runs after envelope validation and deserialization and before consumer invocation within the per-message scope.
+    /// </summary>
+    /// <typeparam name="TMiddleware">The concrete middleware class implementing <see cref="IConsumeMiddleware"/>.</typeparam>
+    /// <returns>This builder instance for chaining.</returns>
+    public AsterMessagingBuilder UseConsumeMiddleware<TMiddleware>()
+        where TMiddleware : class, IConsumeMiddleware =>
+        UseConsumeMiddleware<TMiddleware>(ConsumeMiddlewarePosition.Outer);
+
+    /// <summary>
+    /// Registers a scoped <see cref="IConsumeMiddleware"/> at the specified pipeline <paramref name="position"/>.
+    /// <see cref="ConsumeMiddlewarePosition.Outer"/> middleware runs in registration order outside all
+    /// <see cref="ConsumeMiddlewarePosition.Innermost"/> middleware, which runs closest to the consumer.
+    /// </summary>
+    /// <typeparam name="TMiddleware">The concrete middleware class implementing <see cref="IConsumeMiddleware"/>.</typeparam>
+    /// <param name="position">The relative pipeline position for this middleware.</param>
+    /// <returns>This builder instance for chaining.</returns>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="position"/> is not a defined <see cref="ConsumeMiddlewarePosition"/> value.</exception>
+    public AsterMessagingBuilder UseConsumeMiddleware<TMiddleware>(ConsumeMiddlewarePosition position)
+        where TMiddleware : class, IConsumeMiddleware
+    {
+        if (!Enum.IsDefined(position))
+        {
+            throw new ArgumentOutOfRangeException(nameof(position), position, "Invalid ConsumeMiddlewarePosition value.");
+        }
+
+        ConsumeMiddlewares.Add((typeof(TMiddleware), position));
+        return this;
+    }
+}
+
+/// <summary>
+/// Configures endpoint naming, transport binding, and transport capability options for a consumer.
+/// </summary>
+public sealed class EndpointConfigurator
+{
+    internal EndpointConfigurator()
+    {
+    }
+
+    /// <summary>
+    /// Gets or sets an explicit endpoint name overriding the convention-based default.
+    /// </summary>
+    public string? Name { get; set; }
+
+    /// <summary>
+    /// Gets or sets the registered transport name hosting this endpoint. Required when multiple transports are registered.
+    /// </summary>
+    public string? Transport { get; set; }
+
+    /// <summary>
+    /// Gets or sets the optional prefetch count. Requires <see cref="ITransportCapabilities.Prefetch"/>.
+    /// </summary>
+    public int? PrefetchCount { get; set; }
+
+    /// <summary>
+    /// Gets or sets the optional maximum concurrent message executions. Values greater than 1 require <see cref="ITransportCapabilities.ConcurrentConsumers"/>.
+    /// </summary>
+    public int? ConcurrentMessageLimit { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether the endpoint requires durable storage. Setting <see langword="true"/> requires <see cref="ITransportCapabilities.Durable"/>.
+    /// </summary>
+    public bool? Durable { get; set; }
+}
+
+internal sealed record TransportRegistration(
+    string Name,
+    Type TransportType,
+    Action<IMessageTransport>? Configure);

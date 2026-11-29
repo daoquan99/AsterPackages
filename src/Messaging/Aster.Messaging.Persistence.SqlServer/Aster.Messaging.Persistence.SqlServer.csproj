@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageId>Aster.Messaging.Persistence.SqlServer</PackageId>
+    <RootNamespace>Aster.Messaging.Persistence.SqlServer</RootNamespace>
+    <Description>SQL Server store for the ASTER outbox/inbox: messaging schema migrations, atomic lease-based claim and cleanup.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Aster.Messaging.Abstractions\Aster.Messaging.Abstractions.csproj" />
+    <ProjectReference Include="..\Aster.Messaging.Persistence.Abstractions\Aster.Messaging.Persistence.Abstractions.csproj" />
+    <ProjectReference Include="..\Aster.Messaging.Persistence.EFCore\Aster.Messaging.Persistence.EFCore.csproj" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" />
+    <InternalsVisibleTo Include="Aster.Messaging.Persistence.SqlServer.IntegrationTests" />
+  </ItemGroup>
+</Project>

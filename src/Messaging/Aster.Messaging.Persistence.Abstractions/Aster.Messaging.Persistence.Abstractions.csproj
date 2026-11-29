@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageId>Aster.Messaging.Persistence.Abstractions</PackageId>
+    <RootNamespace>Aster.Messaging.Persistence</RootNamespace>
+    <Description>Outbox/inbox store contracts and persistence models for ASTER Messaging.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Aster.Messaging.Abstractions\Aster.Messaging.Abstractions.csproj" />
+  </ItemGroup>
+</Project>

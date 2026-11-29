@@ -29,7 +29,66 @@ public sealed class ProjectDependencyTests
         ["Aster.Messaging.Transport.InMemory"] = (
             ["Aster.Messaging.Abstractions", "Aster.Messaging.Transport.Abstractions"],
             ["Microsoft.Extensions.Logging.Abstractions", "Microsoft.CodeAnalysis.PublicApiAnalyzers"]),
+        ["Aster.Messaging.Transport.RabbitMQ"] = (
+            ["Aster.Messaging.Abstractions", "Aster.Messaging.Transport.Abstractions"],
+            ["RabbitMQ.Client", "Microsoft.Extensions.Logging.Abstractions", "Microsoft.CodeAnalysis.PublicApiAnalyzers"]),
+        ["Aster.Messaging.Persistence.Abstractions"] = (["Aster.Messaging.Abstractions"], ["Microsoft.CodeAnalysis.PublicApiAnalyzers"]),
+        ["Aster.Messaging.Persistence.EFCore"] = (
+            ["Aster.Messaging.Abstractions", "Aster.Messaging.Transport.Abstractions", "Aster.Messaging", "Aster.Messaging.Persistence.Abstractions"],
+            [
+                "Microsoft.EntityFrameworkCore.Relational",
+                "Microsoft.Extensions.DependencyInjection.Abstractions",
+                "Microsoft.Extensions.Hosting.Abstractions",
+                "Microsoft.Extensions.Logging.Abstractions",
+                "Microsoft.Extensions.Options",
+                "Microsoft.CodeAnalysis.PublicApiAnalyzers",
+            ]),
+        ["Aster.Messaging.Persistence.SqlServer"] = (
+            ["Aster.Messaging.Abstractions", "Aster.Messaging.Persistence.Abstractions", "Aster.Messaging.Persistence.EFCore"],
+            ["Microsoft.EntityFrameworkCore.SqlServer", "Microsoft.CodeAnalysis.PublicApiAnalyzers"]),
     };
+
+    /// <summary>
+    /// Adapter-only transitive prefixes: only the adapter that wraps a broker/ORM may pull it (and its own dependency tree).
+    /// Everything not listed here stays forbidden for that project (tech-design-p4-p5 §0).
+    /// </summary>
+    /// <summary>Exact EF Core runtime package ids (no Design/InMemory/Proxies/etc. may sneak in transitively).</summary>
+    private static readonly string[] EfCoreRuntimeIds =
+    [
+        "Microsoft.EntityFrameworkCore/", "Microsoft.EntityFrameworkCore.Abstractions/", "Microsoft.EntityFrameworkCore.Analyzers/",
+        "Microsoft.EntityFrameworkCore.Relational/",
+    ];
+
+    internal static readonly Dictionary<string, string[]> AdapterTransitivePrefixes = new(StringComparer.Ordinal)
+    {
+        ["Aster.Messaging.Transport.RabbitMQ"] = ["RabbitMQ.Client"],
+        ["Aster.Messaging.Persistence.EFCore"] = EfCoreRuntimeIds,
+        ["Aster.Messaging.Persistence.SqlServer"] =
+        [
+            .. EfCoreRuntimeIds, "Microsoft.EntityFrameworkCore.SqlServer", "Microsoft.Data.SqlClient", "Microsoft.SqlServer.Server",
+            "Azure.Core", "Azure.Identity", "Microsoft.Identity.Client", "Microsoft.IdentityModel.", "Microsoft.Win32.SystemEvents",
+        ],
+    };
+
+    /// <summary>Transitive closure of allowed project references, computed from <see cref="Allowed"/>.</summary>
+    internal static HashSet<string> AllowedProjectClosure(string project)
+    {
+        var result = new HashSet<string>(StringComparer.Ordinal);
+        var stack = new Stack<string>(Allowed[project].Projects);
+        while (stack.Count > 0)
+        {
+            var p = stack.Pop();
+            if (result.Add(p) && Allowed.TryGetValue(p, out var next))
+            {
+                foreach (var n in next.Projects)
+                {
+                    stack.Push(n);
+                }
+            }
+        }
+
+        return result;
+    }
 
     /// <summary>Packages that must never appear anywhere in a library's restored graph (direct or transitive).</summary>
     private static readonly string[] ForbiddenTransitive =
@@ -121,7 +180,8 @@ public sealed class ProjectDependencyTests
     public void RestoredGraph_TransitiveClosure_OnlyAllowedPackagesAndProjects(string project)
     {
         using var json = LoadAssets(project);
-        var (allowedProjects, _) = Allowed[project];
+        var allowedProjects = AllowedProjectClosure(project);
+        var adapterPrefixes = AdapterTransitivePrefixes.GetValueOrDefault(project, []);
         var bad = new List<string>();
         foreach (var lib in json.RootElement.GetProperty("libraries").EnumerateObject())
         {
@@ -133,6 +193,10 @@ public sealed class ProjectDependencyTests
                 {
                     bad.Add($"project {id}");
                 }
+            }
+            else if (adapterPrefixes.Any(a => (id + "/").StartsWith(a, StringComparison.OrdinalIgnoreCase)))
+            {
+                continue;
             }
             else if (ForbiddenTransitive.Any(f => id.StartsWith(f, StringComparison.OrdinalIgnoreCase))
                      || !AllowedTransitivePrefixes.Any(a => id.StartsWith(a, StringComparison.OrdinalIgnoreCase)))

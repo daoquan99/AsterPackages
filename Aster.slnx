@@ -10,6 +10,10 @@
     <Project Path="src/Messaging/Aster.Messaging.Transport.Abstractions/Aster.Messaging.Transport.Abstractions.csproj" />
     <Project Path="src/Messaging/Aster.Messaging.Transport.InMemory/Aster.Messaging.Transport.InMemory.csproj" />
     <Project Path="src/Messaging/Aster.Messaging/Aster.Messaging.csproj" />
+    <Project Path="src/Messaging/Aster.Messaging.Transport.RabbitMQ/Aster.Messaging.Transport.RabbitMQ.csproj" />
+    <Project Path="src/Messaging/Aster.Messaging.Persistence.Abstractions/Aster.Messaging.Persistence.Abstractions.csproj" />
+    <Project Path="src/Messaging/Aster.Messaging.Persistence.EFCore/Aster.Messaging.Persistence.EFCore.csproj" />
+    <Project Path="src/Messaging/Aster.Messaging.Persistence.SqlServer/Aster.Messaging.Persistence.SqlServer.csproj" />
   </Folder>
   <Folder Name="/tests/Unit/">
     <Project Path="tests/Unit/Aster.Mapping.Tests/Aster.Mapping.Tests.csproj" />
@@ -18,6 +22,10 @@
   </Folder>
   <Folder Name="/tests/Contract/">
     <Project Path="tests/Contract/Aster.Messaging.Transport.ContractTests/Aster.Messaging.Transport.ContractTests.csproj" />
+  </Folder>
+  <Folder Name="/tests/Integration/">
+    <Project Path="tests/Integration/RabbitMQ/Aster.Messaging.Transport.RabbitMQ.IntegrationTests/Aster.Messaging.Transport.RabbitMQ.IntegrationTests.csproj" />
+    <Project Path="tests/Integration/SqlServer/Aster.Messaging.Persistence.SqlServer.IntegrationTests/Aster.Messaging.Persistence.SqlServer.IntegrationTests.csproj" />
   </Folder>
   <Folder Name="/tests/Architecture/">
     <Project Path="tests/Architecture/Aster.Architecture.Tests/Aster.Architecture.Tests.csproj" />
@@ -28,6 +36,10 @@
   <Folder Name="/samples/">
     <Project Path="samples/Mapping.Sample/Mapping.Sample.csproj" />
     <Project Path="samples/Mediator.Sample/Mediator.Sample.csproj" />
+    <Project Path="samples/ModularMonolith.Sample/ModularMonolith.Sample.csproj" />
+  </Folder>
+  <Folder Name="/eng/">
+    <Project Path="eng/Aster.Messaging.Migrations.Design/Aster.Messaging.Migrations.Design.csproj" />
   </Folder>
   <Folder Name="/Solution Items/">
     <File Path="Directory.Build.props" />

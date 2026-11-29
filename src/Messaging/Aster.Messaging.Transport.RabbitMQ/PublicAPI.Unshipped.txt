@@ -1,0 +1,41 @@
+#nullable enable
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTlsOptions
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTlsOptions.ClientCertificatePasswordProvider.get -> System.Func<string?>?
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTlsOptions.ClientCertificatePasswordProvider.set -> void
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTlsOptions.ClientCertificatePath.get -> string?
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTlsOptions.ClientCertificatePath.set -> void
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTlsOptions.RabbitMqTlsOptions() -> void
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTlsOptions.ServerName.get -> string?
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTlsOptions.ServerName.set -> void
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTlsOptions.SslProtocols.get -> System.Security.Authentication.SslProtocols
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTlsOptions.SslProtocols.set -> void
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.AutomaticRecovery.get -> bool
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.AutomaticRecovery.set -> void
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.Capabilities.get -> Aster.Messaging.Transport.ITransportCapabilities!
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ClientProvidedName.get -> string?
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ClientProvidedName.set -> void
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ConfigureTls(System.Action<Aster.Messaging.Transport.RabbitMQ.RabbitMqTlsOptions!>! configure) -> Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport!
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ConnectionString(string! uri) -> Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport!
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.CreateConsumer(Aster.Messaging.Transport.EndpointDefinition! endpoint, Aster.Messaging.Transport.TransportMessageHandler! handler) -> Aster.Messaging.Transport.ITransportConsumer!
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.DisposeAsync() -> System.Threading.Tasks.ValueTask
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.InitialConnectRetryDelay.get -> System.TimeSpan
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.InitialConnectRetryDelay.set -> void
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.MaxMessageSizeBytes.get -> int
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.MaxMessageSizeBytes.set -> void
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.Provisioner.get -> Aster.Messaging.Transport.IEndpointProvisioner!
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.Publisher.get -> Aster.Messaging.Transport.ITransportPublisher!
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.PublisherChannelCount.get -> int
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.PublisherChannelCount.set -> void
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.PublisherConfirms.get -> bool
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.PublisherConfirms.set -> void
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.PublishTimeout.get -> System.TimeSpan
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.PublishTimeout.set -> void
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.RabbitMqTransport(Microsoft.Extensions.Logging.ILogger<Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport!>? logger = null) -> void
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.Start(string! transportName, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.StartupConnectMode.get -> Aster.Messaging.Transport.RabbitMQ.StartupConnectMode
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.StartupConnectMode.set -> void
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.Stop(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+Aster.Messaging.Transport.RabbitMQ.StartupConnectMode
+Aster.Messaging.Transport.RabbitMQ.StartupConnectMode.Background = 1 -> Aster.Messaging.Transport.RabbitMQ.StartupConnectMode
+Aster.Messaging.Transport.RabbitMQ.StartupConnectMode.Block = 0 -> Aster.Messaging.Transport.RabbitMQ.StartupConnectMode

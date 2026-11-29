@@ -1,3 +1,8 @@
 <Project>
-  <!-- Reserved for repo-wide targets. -->
+  <!-- Per-TFM package versions in Directory.Packages.props match exact TFM strings (ADR-016).
+       Fail fast if a project targets a framework the version table does not cover. -->
+  <Target Name="AsterGuardSupportedTargetFramework" BeforeTargets="CollectPackageReferences;Restore;Build"
+          Condition="'$(TargetFramework)' != '' and '$(TargetFramework)' != 'net8.0' and '$(TargetFramework)' != 'net10.0' and '$(TargetFramework)' != 'net11.0'">
+    <Error Text="ASTER: TargetFramework '$(TargetFramework)' is not covered by the per-TFM version table in Directory.Packages.props. Add it there first (ADR-016)." />
+  </Target>
 </Project>
