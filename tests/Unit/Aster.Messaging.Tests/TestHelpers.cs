@@ -42,14 +42,19 @@ internal static class TestAsync
 internal sealed class CapturingLoggerProvider : ILoggerProvider
 {
     private readonly ConcurrentQueue<string> _entries = new();
+    private readonly ConcurrentQueue<(LogLevel Level, EventId EventId, string Message)> _records = new();
 
     public IReadOnlyCollection<string> Entries => _entries.ToArray();
 
-    public ILogger CreateLogger(string categoryName) => new CapturingLogger(_entries);
+    public IReadOnlyCollection<(LogLevel Level, EventId EventId, string Message)> Records => _records.ToArray();
+
+    public ILogger CreateLogger(string categoryName) => new CapturingLogger(_entries, _records);
 
     public void Dispose() { }
 
-    private sealed class CapturingLogger(ConcurrentQueue<string> entries) : ILogger
+    private sealed class CapturingLogger(
+        ConcurrentQueue<string> entries,
+        ConcurrentQueue<(LogLevel Level, EventId EventId, string Message)> records) : ILogger
     {
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
 
@@ -62,7 +67,9 @@ internal sealed class CapturingLoggerProvider : ILoggerProvider
             Exception? exception,
             Func<TState, Exception?, string> formatter)
         {
-            entries.Enqueue(formatter(state, exception));
+            var message = formatter(state, exception);
+            entries.Enqueue(message);
+            records.Enqueue((logLevel, eventId, message));
             if (exception is not null)
             {
                 entries.Enqueue(exception.ToString());

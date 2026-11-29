@@ -285,6 +285,12 @@ public sealed class RollbackAndDisposeErrorTests
         var entries = loggerProvider.Entries;
         Assert.Contains(entries, e => e.Contains(typeof(InvalidOperationException).FullName!, StringComparison.Ordinal));
         Assert.All(entries, e => Assert.DoesNotContain(DisposeFaultTransport.SecretMessage, e, StringComparison.Ordinal));
+        Assert.Contains(
+            loggerProvider.Records,
+            r => r.Level == LogLevel.Warning
+                && r.EventId.Id == 2003
+                && r.Message.Contains("consumer", StringComparison.Ordinal)
+                && r.Message.Contains(typeof(InvalidOperationException).FullName!, StringComparison.Ordinal));
     }
 
     [Fact]
@@ -327,5 +333,11 @@ public sealed class RollbackAndDisposeErrorTests
         var entries = loggerProvider.Entries;
         Assert.Contains(entries, e => e.Contains(typeof(InvalidOperationException).FullName!, StringComparison.Ordinal));
         Assert.All(entries, e => Assert.DoesNotContain(DisposeFaultTransport.SecretMessage, e, StringComparison.Ordinal));
+        Assert.Contains(
+            loggerProvider.Records,
+            r => r.Level == LogLevel.Warning
+                && r.EventId.Id == 2003
+                && r.Message.Contains("consumer", StringComparison.Ordinal)
+                && r.Message.Contains(typeof(InvalidOperationException).FullName!, StringComparison.Ordinal));
     }
 }
