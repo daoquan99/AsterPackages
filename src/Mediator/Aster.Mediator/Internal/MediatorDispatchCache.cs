@@ -253,7 +253,7 @@ internal sealed class MediatorDispatchCache(MediatorRegistry registry)
 
             var selectedNotificationType = matches.Count == 1
                 ? matches[0]
-                : SelectMostSpecificNotificationType(notificationType, matches);
+                : SelectMostSpecificNotificationType(notificationType, registration.HandlerType, matches);
 
             invokers ??= [];
             var invokerType = typeof(NotificationInvoker<>).MakeGenericType(selectedNotificationType);
@@ -263,44 +263,60 @@ internal sealed class MediatorDispatchCache(MediatorRegistry registry)
         return invokers is null ? NotificationDispatcher.Empty : new NotificationDispatcher([.. invokers]);
     }
 
-    private static Type SelectMostSpecificNotificationType(Type notificationType, List<Type> matches)
+    private static Type SelectMostSpecificNotificationType(
+        Type notificationType,
+        Type handlerType,
+        List<Type> matches)
     {
-        var best = matches[0];
-        for (var i = 1; i < matches.Count; i++)
+        for (var i = 0; i < matches.Count; i++)
         {
             var candidate = matches[i];
-            if (candidate == notificationType)
+            var dominatesAll = true;
+            for (var j = 0; j < matches.Count; j++)
+            {
+                if (i != j && !matches[j].IsAssignableFrom(candidate))
+                {
+                    dominatesAll = false;
+                    break;
+                }
+            }
+
+            if (dominatesAll)
             {
                 return candidate;
             }
+        }
 
-            if (best == notificationType)
+        var ambiguousCandidates = new List<Type>();
+        for (var i = 0; i < matches.Count; i++)
+        {
+            var candidate = matches[i];
+            var hasMoreSpecific = false;
+            for (var j = 0; j < matches.Count; j++)
             {
-                continue;
+                if (i != j && candidate.IsAssignableFrom(matches[j]) && !matches[j].IsAssignableFrom(candidate))
+                {
+                    hasMoreSpecific = true;
+                    break;
+                }
             }
 
-            var bestAssignableFromCandidate = best.IsAssignableFrom(candidate);
-            var candidateAssignableFromBest = candidate.IsAssignableFrom(best);
-
-            if (bestAssignableFromCandidate && !candidateAssignableFromBest)
+            if (!hasMoreSpecific)
             {
-                best = candidate;
-            }
-            else if (!bestAssignableFromCandidate && !candidateAssignableFromBest)
-            {
-                if (!candidate.IsInterface && best.IsInterface)
-                {
-                    best = candidate;
-                }
-                else if (candidate.IsInterface == best.IsInterface &&
-                         StringComparer.Ordinal.Compare(candidate.FullName, best.FullName) < 0)
-                {
-                    best = candidate;
-                }
+                ambiguousCandidates.Add(candidate);
             }
         }
 
-        return best;
+        ambiguousCandidates.Sort(static (left, right) =>
+            StringComparer.Ordinal.Compare(left.FullName, right.FullName));
+
+        var candidateNames = string.Join(
+            ", ",
+            ambiguousCandidates.Select(static t => $"INotificationHandler<{t.FullName ?? t.Name}>"));
+
+        throw new InvalidOperationException(
+            $"Ambiguous notification handler dispatch for notification '{notificationType.FullName ?? notificationType.Name}': " +
+            $"handler '{handlerType.FullName ?? handlerType.Name}' implements multiple equally specific interfaces ({candidateNames}).");
     }
 
     [DoesNotReturn]

@@ -80,6 +80,62 @@ internal static class DynamicTestAssemblyFactory
         return asmBuilder;
     }
 
+    public static Assembly CreateAssemblyWithInstanceIdRequestHandler(
+        string assemblyName,
+        string typeName,
+        Type requestType)
+    {
+        var asmBuilder = AssemblyBuilder.DefineDynamicAssembly(
+            new AssemblyName(assemblyName),
+            AssemblyBuilderAccess.Run);
+        var moduleBuilder = asmBuilder.DefineDynamicModule("Main");
+
+        var handlerInterface = typeof(IRequestHandler<,>).MakeGenericType(requestType, typeof(Guid));
+        var handleMethod = handlerInterface.GetMethod(nameof(IRequestHandler<IRequest<Guid>, Guid>.Handle))!;
+        var counterType = typeof(InstanceCreationCounter);
+        var incrementMethod = counterType.GetMethod(nameof(InstanceCreationCounter.Increment))!;
+        var newGuidMethod = typeof(Guid).GetMethod(nameof(Guid.NewGuid))!;
+        var fromResultMethod = typeof(Task).GetMethod(nameof(Task.FromResult))!.MakeGenericMethod(typeof(Guid));
+
+        var tb = moduleBuilder.DefineType(
+            typeName,
+            TypeAttributes.Public | TypeAttributes.Sealed | TypeAttributes.Class,
+            typeof(object),
+            [handlerInterface]);
+
+        var idField = tb.DefineField("_instanceId", typeof(Guid), FieldAttributes.Private | FieldAttributes.InitOnly);
+
+        var ctor = tb.DefineConstructor(
+            MethodAttributes.Public,
+            CallingConventions.Standard,
+            [counterType]);
+        var ctorIl = ctor.GetILGenerator();
+        ctorIl.Emit(OpCodes.Ldarg_0);
+        ctorIl.Emit(OpCodes.Call, typeof(object).GetConstructor(Type.EmptyTypes)!);
+        ctorIl.Emit(OpCodes.Ldarg_1);
+        ctorIl.Emit(OpCodes.Callvirt, incrementMethod);
+        ctorIl.Emit(OpCodes.Ldarg_0);
+        ctorIl.Emit(OpCodes.Call, newGuidMethod);
+        ctorIl.Emit(OpCodes.Stfld, idField);
+        ctorIl.Emit(OpCodes.Ret);
+
+        var method = tb.DefineMethod(
+            handleMethod.Name,
+            MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.Final | MethodAttributes.HideBySig | MethodAttributes.NewSlot,
+            typeof(Task<Guid>),
+            [requestType, typeof(CancellationToken)]);
+        var il = method.GetILGenerator();
+        il.Emit(OpCodes.Ldarg_0);
+        il.Emit(OpCodes.Ldfld, idField);
+        il.Emit(OpCodes.Call, fromResultMethod);
+        il.Emit(OpCodes.Ret);
+
+        tb.DefineMethodOverride(method, handleMethod);
+        tb.CreateType();
+
+        return asmBuilder;
+    }
+
     private static void DefineStubHandler(ModuleBuilder moduleBuilder, string typeName, Type interfaceType)
     {
         var tb = moduleBuilder.DefineType(
@@ -148,4 +204,13 @@ public sealed class ExecutionLog
             return [.. _entries];
         }
     }
+}
+
+public sealed class InstanceCreationCounter
+{
+    private int _count;
+
+    public int Count => Volatile.Read(ref _count);
+
+    public void Increment() => Interlocked.Increment(ref _count);
 }
