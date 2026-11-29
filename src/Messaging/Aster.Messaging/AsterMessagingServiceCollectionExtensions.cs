@@ -47,8 +47,16 @@ public static class AsterMessagingServiceCollectionExtensions
             services.AddScoped(binding.ConsumerType);
         }
 
+        foreach (var middlewareType in config.ConsumeMiddlewareTypes)
+        {
+            services.AddScoped(middlewareType);
+        }
+
         services.AddSingleton<MessagingRuntime>();
         services.AddSingleton<IMessageBusProvider>(sp => sp.GetRequiredService<MessagingRuntime>());
+        services.AddSingleton<ITransportEnvelopePublisher>(sp => sp.GetRequiredService<MessagingRuntime>());
+        services.AddSingleton<IMessageEnvelopeFactory>(sp => sp.GetRequiredService<MessagingRuntime>());
+        services.AddSingleton<IMessageBusState>(sp => sp.GetRequiredService<MessagingRuntime>());
         services.AddSingleton<IPublishEndpoint>(sp =>
             sp.GetRequiredService<IMessageBusProvider>().GetPublishEndpoint(config.Topology.DefaultTransport));
         services.AddSingleton<ISendEndpointProvider>(sp =>
@@ -324,10 +332,43 @@ public static class AsterMessagingServiceCollectionExtensions
                 invokers.ToFrozenDictionary()));
         }
 
+        // 6. Validate and order consume middlewares (Outer in registration order, then Innermost in registration order).
+        var registeredMiddlewares = new HashSet<Type>();
+        var outerMiddlewares = new List<Type>();
+        var innermostMiddlewares = new List<Type>();
+
+        foreach (var (middlewareType, position) in builder.ConsumeMiddlewares)
+        {
+            if (!registeredMiddlewares.Add(middlewareType))
+            {
+                errors.Add($"Consume middleware '{middlewareType.FullName}' is registered more than once.");
+                continue;
+            }
+
+            if (middlewareType.IsAbstract || middlewareType.IsGenericTypeDefinition || middlewareType.ContainsGenericParameters)
+            {
+                errors.Add($"Consume middleware '{middlewareType.FullName}' must be a concrete closed class implementing {nameof(IConsumeMiddleware)}.");
+                continue;
+            }
+
+            if (position == ConsumeMiddlewarePosition.Innermost)
+            {
+                innermostMiddlewares.Add(middlewareType);
+            }
+            else
+            {
+                outerMiddlewares.Add(middlewareType);
+            }
+        }
+
         if (errors.Count > 0)
         {
             throw new MessagingConfigurationException(errors);
         }
+
+        var orderedMiddlewares = new Type[outerMiddlewares.Count + innermostMiddlewares.Count];
+        outerMiddlewares.CopyTo(orderedMiddlewares, 0);
+        innermostMiddlewares.CopyTo(orderedMiddlewares, outerMiddlewares.Count);
 
         var topology = new MessagingTopology(
             defaultTransport,
@@ -344,7 +385,8 @@ public static class AsterMessagingServiceCollectionExtensions
             registry,
             serializer,
             builder.MaxMessageBodyBytes,
-            endpointBindings.ToArray());
+            endpointBindings.ToArray(),
+            orderedMiddlewares);
     }
 
     private static bool IsValidEndpointName(string? name)

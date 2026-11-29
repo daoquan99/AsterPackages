@@ -264,6 +264,134 @@ public sealed class InMemoryTransportContractTests : TransportContractTests
         Assert.All(logger.Entries, e => Assert.DoesNotContain(secretBody, e.Message, StringComparison.Ordinal));
     }
 
+    [Fact]
+    public async Task SimulatedCrash_RequeuesWithIncrementedDeliveryCount_NotDeadLettered()
+    {
+        await using var transport = new InMemoryTransport();
+        await transport.Start("default");
+
+        var contract = new MessageContractId("crash.requeue", 1);
+        var ep = new EndpointDefinition("crash-requeue-ep", "default", [contract], null, 1, null);
+        await transport.Provisioner.Provision(ep);
+
+        var observedDeliveryCounts = new ConcurrentQueue<int>();
+        var thirdAttemptDone = NewTcs();
+
+        await using var consumer = transport.CreateConsumer(ep, (m, _) =>
+        {
+            observedDeliveryCounts.Enqueue(m.DeliveryCount);
+            if (m.DeliveryCount < 3)
+            {
+                throw new SimulatedCrashException();
+            }
+
+            thirdAttemptDone.TrySetResult();
+            return Task.CompletedTask;
+        });
+        await consumer.Start();
+
+        await transport.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: "crash-msg"), "crash-requeue-ep");
+        await thirdAttemptDone.Task.WaitAsync(SafetyTimeout);
+
+        Assert.Equal([1, 2, 3], observedDeliveryCounts.ToArray());
+        Assert.Empty(transport.GetDeadLetters("crash-requeue-ep"));
+
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task SimulatedCrash_WrappedInInnerException_IsDeadLettered_NotRequeued()
+    {
+        await using var transport = new InMemoryTransport();
+        await transport.Start("default");
+
+        var contract = new MessageContractId("crash.wrapped", 1);
+        var ep = new EndpointDefinition("crash-wrapped-ep", "default", [contract], null, 1, null);
+        await transport.Provisioner.Provision(ep);
+
+        var attempts = 0;
+        var sentinelDone = NewTcs();
+
+        await using var consumer = transport.CreateConsumer(ep, (m, _) =>
+        {
+            if (m.Envelope.MessageId == "sentinel")
+            {
+                sentinelDone.TrySetResult();
+                return Task.CompletedTask;
+            }
+
+            Interlocked.Increment(ref attempts);
+            throw new InvalidOperationException("wrapped", new SimulatedCrashException());
+        });
+        await consumer.Start();
+
+        await transport.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: "wrapped-msg"), "crash-wrapped-ep");
+        await transport.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: "sentinel"), "crash-wrapped-ep");
+        await sentinelDone.Task.WaitAsync(SafetyTimeout);
+
+        Assert.Equal(1, Volatile.Read(ref attempts));
+        var dl = Assert.Single(transport.GetDeadLetters("crash-wrapped-ep"));
+        Assert.Equal("consumer-faulted", dl.Reason);
+        Assert.Equal(typeof(InvalidOperationException).FullName, dl.ExceptionType);
+
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task SimulatedCrash_FullBoundedQueueSingleWorker_DoesNotDeadlock()
+    {
+        await using var transport = new InMemoryTransport { QueueCapacity = 1 };
+        await transport.Start("default");
+
+        var contract = new MessageContractId("crash.full", 1);
+        var ep = new EndpointDefinition("crash-full-ep", "default", [contract], null, 1, null);
+        await transport.Provisioner.Provision(ep);
+
+        var m1Entered = NewTcs();
+        var releaseM1 = NewTcs();
+        var m1SecondDone = NewTcs();
+        var m2Done = NewTcs();
+        var m1Attempts = 0;
+        var m1SecondDeliveryCount = 0;
+
+        await using var consumer = transport.CreateConsumer(ep, async (m, _) =>
+        {
+            if (m.Envelope.MessageId == "m1")
+            {
+                var attempt = Interlocked.Increment(ref m1Attempts);
+                if (attempt == 1)
+                {
+                    m1Entered.TrySetResult();
+                    await releaseM1.Task;
+                    throw new SimulatedCrashException();
+                }
+
+                Volatile.Write(ref m1SecondDeliveryCount, m.DeliveryCount);
+                m1SecondDone.TrySetResult();
+            }
+            else if (m.Envelope.MessageId == "m2")
+            {
+                m2Done.TrySetResult();
+            }
+        });
+        await consumer.Start();
+
+        // Hold m1 in-flight on the single worker, then fill bounded queue (capacity=1) with m2.
+        await transport.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: "m1"), "crash-full-ep");
+        await m1Entered.Task.WaitAsync(SafetyTimeout);
+        await transport.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: "m2"), "crash-full-ep");
+
+        // Now let m1 throw SimulatedCrashException while channel is completely full -> must not deadlock.
+        releaseM1.TrySetResult();
+
+        await m1SecondDone.Task.WaitAsync(SafetyTimeout);
+        await m2Done.Task.WaitAsync(SafetyTimeout);
+        Assert.Equal(2, Volatile.Read(ref m1SecondDeliveryCount));
+        Assert.Empty(transport.GetDeadLetters("crash-full-ep"));
+
+        await transport.Stop();
+    }
+
     private sealed class CapturingTransportLogger : ILogger<InMemoryTransport>
     {
         public ConcurrentQueue<(LogLevel Level, string Message)> Entries { get; } = new();

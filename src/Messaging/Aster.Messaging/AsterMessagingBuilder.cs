@@ -13,6 +13,7 @@ public sealed class AsterMessagingBuilder
     internal List<Type> Consumers { get; } = [];
     internal List<(Type ConsumerType, Action<EndpointConfigurator> Configure)> EndpointConfigurators { get; } = [];
     internal List<Type> ExplicitContracts { get; } = [];
+    internal List<(Type MiddlewareType, ConsumeMiddlewarePosition Position)> ConsumeMiddlewares { get; } = [];
     internal string? DefaultTransportName { get; private set; }
     internal bool DefaultTransportExplicitlySet { get; private set; }
     internal IMessageSerializer? Serializer { get; private set; }
@@ -107,6 +108,37 @@ public sealed class AsterMessagingBuilder
     {
         ArgumentNullException.ThrowIfNull(serializer);
         Serializer = serializer;
+        return this;
+    }
+
+    /// <summary>
+    /// Registers a scoped <see cref="IConsumeMiddleware"/> in the outer consume pipeline (registration order = outermost first).
+    /// Middleware runs after envelope validation and deserialization and before consumer invocation within the per-message scope.
+    /// </summary>
+    /// <typeparam name="TMiddleware">The concrete middleware class implementing <see cref="IConsumeMiddleware"/>.</typeparam>
+    /// <returns>This builder instance for chaining.</returns>
+    public AsterMessagingBuilder UseConsumeMiddleware<TMiddleware>()
+        where TMiddleware : class, IConsumeMiddleware =>
+        UseConsumeMiddleware<TMiddleware>(ConsumeMiddlewarePosition.Outer);
+
+    /// <summary>
+    /// Registers a scoped <see cref="IConsumeMiddleware"/> at the specified pipeline <paramref name="position"/>.
+    /// <see cref="ConsumeMiddlewarePosition.Outer"/> middleware runs in registration order outside all
+    /// <see cref="ConsumeMiddlewarePosition.Innermost"/> middleware, which runs closest to the consumer.
+    /// </summary>
+    /// <typeparam name="TMiddleware">The concrete middleware class implementing <see cref="IConsumeMiddleware"/>.</typeparam>
+    /// <param name="position">The relative pipeline position for this middleware.</param>
+    /// <returns>This builder instance for chaining.</returns>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="position"/> is not a defined <see cref="ConsumeMiddlewarePosition"/> value.</exception>
+    public AsterMessagingBuilder UseConsumeMiddleware<TMiddleware>(ConsumeMiddlewarePosition position)
+        where TMiddleware : class, IConsumeMiddleware
+    {
+        if (!Enum.IsDefined(position))
+        {
+            throw new ArgumentOutOfRangeException(nameof(position), position, "Invalid ConsumeMiddlewarePosition value.");
+        }
+
+        ConsumeMiddlewares.Add((typeof(TMiddleware), position));
         return this;
     }
 }

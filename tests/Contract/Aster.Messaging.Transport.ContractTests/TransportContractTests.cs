@@ -960,6 +960,35 @@ public abstract class TransportContractTests
         }
     }
 
+    [Theory]
+    [InlineData("aster-custom")]
+    [InlineData("ASTER-UPPER")]
+    [InlineData("Aster-Schema-Version")]
+    [InlineData("traceparent")]
+    [InlineData("TraceParent")]
+    public async Task Publish_ReservedHeaderPrefix_Throws(string reservedKey)
+    {
+        await using var transport = CreateTransport();
+        await transport.Start("default");
+
+        var contract = new MessageContractId("hdr.reserved", 1);
+        var ep = new EndpointDefinition("hdr-reserved-ep", "default", [contract], null, 1, null);
+        await transport.Provisioner.Provision(ep);
+
+        var env = CreateEnvelope(
+            contract.Name,
+            contract.Version,
+            headers: new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                [reservedKey] = "forbidden",
+            });
+
+        await Assert.ThrowsAsync<ArgumentException>(() => transport.Publisher.Publish(env));
+        await Assert.ThrowsAsync<ArgumentException>(() => transport.Publisher.Send(env, "hdr-reserved-ep"));
+
+        await transport.Stop();
+    }
+
     private static void UpdateMax(ref int location, int value)
     {
         int current;
