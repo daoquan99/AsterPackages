@@ -6,5 +6,13 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Aster.Messaging.Abstractions\Aster.Messaging.Abstractions.csproj" />
+    <InternalsVisibleTo Include="Aster.Messaging" />
+    <InternalsVisibleTo Include="Aster.Messaging.Transport.InMemory" />
+    <InternalsVisibleTo Include="Aster.Messaging.Transport.RabbitMQ" />
+    <InternalsVisibleTo Include="Aster.Messaging.Persistence.EFCore" />
+    <InternalsVisibleTo Include="Aster.Messaging.Tests" />
+    <InternalsVisibleTo Include="Aster.Messaging.Transport.ContractTests" />
+    <InternalsVisibleTo Include="Aster.Messaging.Transport.RabbitMQ.IntegrationTests" />
+    <InternalsVisibleTo Include="Aster.Messaging.Persistence.SqlServer.IntegrationTests" />
   </ItemGroup>
 </Project>

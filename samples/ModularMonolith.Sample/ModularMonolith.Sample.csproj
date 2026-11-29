@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <UserSecretsId>aster-modular-monolith-sample</UserSecretsId>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Messaging\Aster.Messaging\Aster.Messaging.csproj" />
+    <ProjectReference Include="..\..\src\Messaging\Aster.Messaging.Transport.InMemory\Aster.Messaging.Transport.InMemory.csproj" />
+    <ProjectReference Include="..\..\src\Messaging\Aster.Messaging.Transport.RabbitMQ\Aster.Messaging.Transport.RabbitMQ.csproj" />
+    <ProjectReference Include="..\..\src\Messaging\Aster.Messaging.Persistence.SqlServer\Aster.Messaging.Persistence.SqlServer.csproj" />
+    <ProjectReference Include="..\..\src\Mediator\Aster.Mediator\Aster.Mediator.csproj" />
+    <PackageReference Include="Microsoft.Extensions.Hosting" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" />
+  </ItemGroup>
+</Project>

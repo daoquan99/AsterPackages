@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageId>Aster.Messaging.Transport.RabbitMQ</PackageId>
+    <RootNamespace>Aster.Messaging.Transport.RabbitMQ</RootNamespace>
+    <Description>RabbitMQ transport for ASTER Messaging (RabbitMQ.Client 7): publisher confirms, mandatory routing, quorum queues, explicit dead-lettering, connection and channel recovery.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Aster.Messaging.Abstractions\Aster.Messaging.Abstractions.csproj" />
+    <ProjectReference Include="..\Aster.Messaging.Transport.Abstractions\Aster.Messaging.Transport.Abstractions.csproj" />
+    <PackageReference Include="RabbitMQ.Client" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
+    <InternalsVisibleTo Include="Aster.Messaging.Transport.RabbitMQ.IntegrationTests" />
+  </ItemGroup>
+</Project>

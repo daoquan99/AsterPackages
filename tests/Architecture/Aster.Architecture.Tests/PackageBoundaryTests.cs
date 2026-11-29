@@ -11,7 +11,22 @@ public sealed class PackageBoundaryTests
 
     /// <summary>Allowed Aster.* references per assembly: derived from the single source of truth in <see cref="ProjectDependencyTests.Allowed"/>.</summary>
     private static readonly Dictionary<string, string[]> AllowedAsterReferences =
-        ProjectDependencyTests.Allowed.ToDictionary(kv => kv.Key, kv => kv.Value.Projects, StringComparer.Ordinal);
+        ProjectDependencyTests.Allowed.Keys.ToDictionary(k => k, k => ProjectDependencyTests.AllowedProjectClosure(k).ToArray(), StringComparer.Ordinal);
+
+    /// <summary>Technologies an adapter may reference (and, for EF Core packages, expose) because it wraps them.</summary>
+    private static readonly Dictionary<string, (string[] Reference, string[] Expose)> AdapterAllowances = new(StringComparer.Ordinal)
+    {
+        // The RabbitMQ adapter may reference RabbitMQ.Client but must not expose it (blueprint §5.2).
+        ["Aster.Messaging.Transport.RabbitMQ"] = (["RabbitMQ"], []),
+        ["Aster.Messaging.Persistence.EFCore"] = (["Microsoft.EntityFrameworkCore"], ["Microsoft.EntityFrameworkCore"]),
+        ["Aster.Messaging.Persistence.SqlServer"] = (["Microsoft.EntityFrameworkCore"], ["Microsoft.EntityFrameworkCore"]),
+    };
+
+    private static string[] ForbiddenReferencesFor(string assembly) =>
+        ForbiddenEverywhere.Except(AdapterAllowances.TryGetValue(assembly, out var a) ? a.Reference : [], StringComparer.Ordinal).ToArray();
+
+    private static string[] ForbiddenExposureFor(string assembly) =>
+        ForbiddenEverywhere.Except(AdapterAllowances.TryGetValue(assembly, out var a) ? a.Expose : [], StringComparer.Ordinal).ToArray();
 
     public static TheoryData<string> AsterAssemblies()
     {
@@ -45,7 +60,7 @@ public sealed class PackageBoundaryTests
         var assembly = Assembly.Load(assemblyName);
         var bad = assembly.GetReferencedAssemblies()
             .Select(r => r.Name!)
-            .Where(n => ForbiddenEverywhere.Any(f => n.StartsWith(f, StringComparison.Ordinal)))
+            .Where(n => ForbiddenReferencesFor(assemblyName).Any(f => n.StartsWith(f, StringComparison.Ordinal)))
             .ToArray();
 
         Assert.True(bad.Length == 0, $"{assemblyName} references: {string.Join(", ", bad)}");
@@ -62,7 +77,7 @@ public sealed class PackageBoundaryTests
             foreach (var used in PublicSignatureTypes(type))
             {
                 var ns = used.Namespace ?? string.Empty;
-                if (ForbiddenEverywhere.Any(f => ns.StartsWith(f, StringComparison.Ordinal)))
+                if (ForbiddenExposureFor(assemblyName).Any(f => ns.StartsWith(f, StringComparison.Ordinal)))
                 {
                     leaks.Add($"{type.FullName} -> {used.FullName}");
                 }

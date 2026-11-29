@@ -12,5 +12,7 @@
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
     <PackageReference Include="Microsoft.Extensions.Options" />
     <InternalsVisibleTo Include="Aster.Messaging.Tests" />
+    <InternalsVisibleTo Include="Aster.Messaging.Persistence.SqlServer.IntegrationTests" />
+    <InternalsVisibleTo Include="Aster.Messaging.Transport.RabbitMQ.IntegrationTests" />
   </ItemGroup>
 </Project>
