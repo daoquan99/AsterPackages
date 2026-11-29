@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\src\Mediator\Aster.Mediator\Aster.Mediator.csproj" />
+    <ProjectReference Include="..\..\..\src\Mapping\Aster.Mapping\Aster.Mapping.csproj" />
+    <ProjectReference Include="..\..\..\src\Mediator\Aster.Mediator.SourceGenerator\Aster.Mediator.SourceGenerator.csproj"
+                      OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\..\..\src\Mapping\Aster.Mapping.SourceGenerator\Aster.Mapping.SourceGenerator.csproj"
+                      OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
+  </ItemGroup>
+</Project>

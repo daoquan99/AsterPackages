@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.HealthChecks\Aster.Messaging.HealthChecks.csproj" />
+    <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging\Aster.Messaging.csproj" />
+    <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.Transport.InMemory\Aster.Messaging.Transport.InMemory.csproj" />
+    <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.Persistence.Abstractions\Aster.Messaging.Persistence.Abstractions.csproj" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
+    <PackageReference Include="Microsoft.Extensions.Hosting" />
+    <PackageReference Include="Microsoft.Extensions.Logging" />
+    <PackageReference Include="Microsoft.Extensions.TimeProvider.Testing" />
+  </ItemGroup>
+</Project>

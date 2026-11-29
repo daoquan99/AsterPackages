@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks></TargetFrameworks>
+    <TargetFramework>net10.0</TargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\src\Mediator\Aster.Mediator.SourceGenerator\Aster.Mediator.SourceGenerator.csproj" />
+    <ProjectReference Include="..\..\..\src\Mediator\Aster.Mediator\Aster.Mediator.csproj" />
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" />
+  </ItemGroup>
+</Project>

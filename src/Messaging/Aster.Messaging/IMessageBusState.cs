@@ -29,4 +29,13 @@ public interface IMessageBusState
     /// <exception cref="ArgumentException"><paramref name="transportName"/> is null, empty, whitespace, or not registered.</exception>
     /// <exception cref="InvalidOperationException">The messaging bus is not currently in the started state.</exception>
     ITransportCapabilities GetTransportCapabilities(string transportName);
+
+    /// <summary>
+    /// Returns the non-blocking health snapshot of the specified registered transport.
+    /// </summary>
+    /// <param name="transportName">The registered logical transport name (case-insensitive ordinal).</param>
+    /// <returns>The current <see cref="TransportHealth"/> snapshot for the named transport.</returns>
+    /// <exception cref="ArgumentException"><paramref name="transportName"/> is null, empty, whitespace, or not registered.</exception>
+    TransportHealth GetTransportHealth(string transportName) =>
+        throw new NotImplementedException("Planned: w1-runtime");
 }

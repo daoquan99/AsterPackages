@@ -7,6 +7,9 @@
     <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging\Aster.Messaging.csproj" />
     <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.Transport.InMemory\Aster.Messaging.Transport.InMemory.csproj" />
     <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.Transport.RabbitMQ\Aster.Messaging.Transport.RabbitMQ.csproj" />
+    <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.Transport.Kafka\Aster.Messaging.Transport.Kafka.csproj" />
+    <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.OpenTelemetry\Aster.Messaging.OpenTelemetry.csproj" />
+    <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.HealthChecks\Aster.Messaging.HealthChecks.csproj" />
     <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.Persistence.Abstractions\Aster.Messaging.Persistence.Abstractions.csproj" />
     <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.Persistence.EFCore\Aster.Messaging.Persistence.EFCore.csproj" />
     <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.Persistence.SqlServer\Aster.Messaging.Persistence.SqlServer.csproj" />

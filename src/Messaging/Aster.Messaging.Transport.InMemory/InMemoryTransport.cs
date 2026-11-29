@@ -60,11 +60,36 @@ public sealed class InMemoryTransport : IMessageTransport
     private int _queueCapacity = 10_000;
     private int _deadLetterCapacity = 1_000;
     private TimeSpan _workerDisposeTimeout = TimeSpan.FromSeconds(DefaultWorkerDisposeTimeoutSeconds);
+    private TimeProvider _timeProvider = TimeProvider.System;
 
     internal TimeSpan WorkerDisposeTimeout
     {
         get => _workerDisposeTimeout;
         set => _workerDisposeTimeout = value;
+    }
+
+    internal InMemoryTestHooks? TestHooks { get; set; }
+
+    /// <summary>
+    /// Gets or sets the <see cref="System.TimeProvider"/> used for scheduling delayed redelivery timers.
+    /// Defaults to <see cref="System.TimeProvider.System"/>. Cannot be changed after <see cref="Start"/>.
+    /// </summary>
+    public TimeProvider TimeProvider
+    {
+        get => _timeProvider;
+        set
+        {
+            ArgumentNullException.ThrowIfNull(value);
+            lock (_gate)
+            {
+                if (_state != TransportState.Created)
+                {
+                    throw new InvalidOperationException("TimeProvider cannot be modified after the transport has started.");
+                }
+
+                _timeProvider = value;
+            }
+        }
     }
 
     /// <summary>

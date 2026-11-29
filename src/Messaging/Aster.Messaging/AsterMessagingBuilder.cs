@@ -1,3 +1,4 @@
+using Aster.Messaging.Sagas;
 using Aster.Messaging.Transport;
 
 namespace Aster.Messaging;
@@ -27,6 +28,32 @@ public sealed class AsterMessagingBuilder
     /// Must be greater than zero.
     /// </summary>
     public int MaxMessageBodyBytes { get; set; } = DefaultMaxMessageBodyBytes;
+
+    /// <summary>
+    /// Gets the default immediate in-process retry options applied to endpoints that do not override retry settings.
+    /// </summary>
+    public RetryPolicyOptions DefaultRetry { get; } = new();
+
+    /// <summary>
+    /// Gets the default delayed redelivery options applied to endpoints that do not override redelivery settings.
+    /// </summary>
+    public RedeliveryPolicyOptions DefaultRedelivery { get; } = new();
+
+    /// <summary>
+    /// Gets the dead-letter metadata options applied by the runtime.
+    /// </summary>
+    public DeadLetterOptions DeadLetter { get; } = new();
+
+    /// <summary>
+    /// Gets the OpenTelemetry instrumentation options for the runtime.
+    /// </summary>
+    public MessagingTelemetryOptions Telemetry { get; } = new();
+
+    /// <summary>
+    /// Gets or sets the maximum total wall-clock time budget permitted for immediate in-process retries per delivery.
+    /// Range: 1 minute to 25 minutes. Defaults to 15 minutes.
+    /// </summary>
+    public TimeSpan MaxRetryBudget { get; set; } = TimeSpan.FromMinutes(15);
 
     /// <summary>
     /// Registers a named transport implementation.
@@ -141,6 +168,63 @@ public sealed class AsterMessagingBuilder
         ConsumeMiddlewares.Add((typeof(TMiddleware), position));
         return this;
     }
+
+    /// <summary>
+    /// Replaces the default error classifier used to distinguish transient from permanent consumption failures.
+    /// </summary>
+    /// <param name="classifier">The custom error classifier.</param>
+    /// <returns>This builder instance for chaining.</returns>
+    public AsterMessagingBuilder UseErrorClassifier(IErrorClassifier classifier) =>
+        throw new NotImplementedException("Planned: w1-runtime");
+
+    /// <summary>
+    /// Replaces the default immediate retry policy derived from <see cref="DefaultRetry"/>.
+    /// </summary>
+    /// <param name="policy">The custom immediate retry policy.</param>
+    /// <returns>This builder instance for chaining.</returns>
+    public AsterMessagingBuilder UseRetryPolicy(IRetryPolicy policy) =>
+        throw new NotImplementedException("Planned: w1-runtime");
+
+    /// <summary>
+    /// Replaces the default delayed redelivery policy derived from <see cref="DefaultRedelivery"/>.
+    /// </summary>
+    /// <param name="policy">The custom delayed redelivery policy.</param>
+    /// <returns>This builder instance for chaining.</returns>
+    public AsterMessagingBuilder UseRedeliveryPolicy(IRedeliveryPolicy policy) =>
+        throw new NotImplementedException("Planned: w1-runtime");
+
+    /// <summary>
+    /// Registers a singleton <see cref="IDeadLetterObserver"/> invoked before messages are dead-lettered.
+    /// </summary>
+    /// <typeparam name="TObserver">The concrete observer type.</typeparam>
+    /// <returns>This builder instance for chaining.</returns>
+    public AsterMessagingBuilder AddDeadLetterObserver<TObserver>()
+        where TObserver : class, IDeadLetterObserver =>
+        throw new NotImplementedException("Planned: w1-runtime");
+
+    /// <summary>
+    /// Registers a typed singleton <see cref="IRequestClient{TRequest, TResponse}"/> targeting a configured endpoint.
+    /// </summary>
+    /// <typeparam name="TRequest">The request message contract CLR type.</typeparam>
+    /// <typeparam name="TResponse">The response message contract CLR type.</typeparam>
+    /// <param name="configure">Callback to configure destination, transport, and default timeout.</param>
+    /// <returns>This builder instance for chaining.</returns>
+    public AsterMessagingBuilder AddRequestClient<TRequest, TResponse>(Action<RequestClientOptions> configure)
+        where TRequest : notnull
+        where TResponse : notnull =>
+        throw new NotImplementedException("Planned: w3-runtime-adv");
+
+    /// <summary>
+    /// Registers a stateful saga endpoint backed by an <see cref="ISagaStore"/>.
+    /// </summary>
+    /// <typeparam name="TSaga">The concrete saga handler class.</typeparam>
+    /// <typeparam name="TData">The serializable saga state payload type.</typeparam>
+    /// <param name="configure">Callback to configure saga name, events, correlation, and allowed states.</param>
+    /// <returns>This builder instance for chaining.</returns>
+    public AsterMessagingBuilder AddSaga<TSaga, TData>(Action<SagaConfigurator<TData>> configure)
+        where TSaga : class
+        where TData : class, new() =>
+        throw new NotImplementedException("Planned: w3-runtime-adv");
 }
 
 /// <summary>
@@ -176,6 +260,30 @@ public sealed class EndpointConfigurator
     /// Gets or sets whether the endpoint requires durable storage. Setting <see langword="true"/> requires <see cref="ITransportCapabilities.Durable"/>.
     /// </summary>
     public bool? Durable { get; set; }
+
+    /// <summary>
+    /// Gets or sets endpoint-specific immediate retry options overriding <see cref="AsterMessagingBuilder.DefaultRetry"/>.
+    /// Cannot be combined with <see cref="RetryPolicy"/>.
+    /// </summary>
+    public RetryPolicyOptions? Retry { get; set; }
+
+    /// <summary>
+    /// Gets or sets an endpoint-specific immediate retry policy overriding <see cref="AsterMessagingBuilder.DefaultRetry"/>.
+    /// Cannot be combined with <see cref="Retry"/>.
+    /// </summary>
+    public IRetryPolicy? RetryPolicy { get; set; }
+
+    /// <summary>
+    /// Gets or sets endpoint-specific delayed redelivery options overriding <see cref="AsterMessagingBuilder.DefaultRedelivery"/>.
+    /// Cannot be combined with <see cref="RedeliveryPolicy"/>.
+    /// </summary>
+    public RedeliveryPolicyOptions? Redelivery { get; set; }
+
+    /// <summary>
+    /// Gets or sets an endpoint-specific delayed redelivery policy overriding <see cref="AsterMessagingBuilder.DefaultRedelivery"/>.
+    /// Cannot be combined with <see cref="Redelivery"/>.
+    /// </summary>
+    public IRedeliveryPolicy? RedeliveryPolicy { get; set; }
 }
 
 internal sealed record TransportRegistration(
