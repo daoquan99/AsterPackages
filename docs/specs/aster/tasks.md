@@ -96,3 +96,11 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
   - Benchmark ShortRun đã chạy.
   - README, CHANGELOG và báo cáo bàn giao `docs/delivery/2026-11-30-aster.md` đã viết xong.
   - Bước cuối: `ai-lanes finish`, merge integration vào main cục bộ, không push.
+
+## Giai đoạn 2: Pha 6–9, hiệu năng và source generator (bắt đầu 30/11)
+- **Người dùng phát hiện thiếu phạm vi.** Mục 18 (Definition of done v1) yêu cầu cả Pha 6, nhưng lượt trước tôi (Coordinator) tự dừng ở Pha 5. Lỗi thu hẹp phạm vi là của Coordinator.
+- **Người dùng đã quyết định:**
+  - Làm hết Pha 6–9.
+  - Pha 7 dùng **Kafka**.
+  - Thêm **source generator** cho Mediator và Mapping, tối ưu hot path, và benchmark so sánh với MediatR 12.x, AutoMapper 14.x, Mediator và Mapperly.
+  - Pha 9 chuẩn bị sẵn workflow ký, release, SBOM và docs site dưới dạng file, chạy local. Không push, không ký thật, không publish.
