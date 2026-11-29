@@ -11,12 +11,13 @@ internal static partial class RabbitMqTransportLog
     [LoggerMessage(
         EventId = 4001,
         Level = LogLevel.Warning,
-        Message = "RabbitMQ transport '{TransportName}' connection attempt {Attempt} failed ({ExceptionType}); retrying in {DelayMs} ms.")]
+        Message = "RabbitMQ transport '{TransportName}' connection attempt {Attempt} failed ({ExceptionType}, inner='{InnerExceptionType}'); retrying in {DelayMs} ms.")]
     public static partial void ConnectAttemptFailed(
         ILogger logger,
         string transportName,
         int attempt,
         string exceptionType,
+        string innerExceptionType,
         double delayMs);
 
     [LoggerMessage(
@@ -110,4 +111,36 @@ internal static partial class RabbitMqTransportLog
         ILogger logger,
         string transportName,
         ushort replyCode);
+
+    [LoggerMessage(
+        EventId = 4012,
+        Level = LogLevel.Warning,
+        Message = "Message '{MessageId}' on transport '{TransportName}' endpoint '{EndpointName}' was handled successfully, but broker ACK failed ({ExceptionType}); message was not dead-lettered and may be redelivered by broker.")]
+    public static partial void MessageAckFailed(
+        ILogger logger,
+        string transportName,
+        string endpointName,
+        string messageId,
+        string exceptionType);
+
+    [LoggerMessage(
+        EventId = 4013,
+        Level = LogLevel.Warning,
+        Message = "Background topology provision attempt {Attempt} failed on transport '{TransportName}' endpoint '{EndpointName}' ({ExceptionType}); retrying in {DelayMs} ms.")]
+    public static partial void EndpointProvisionAttemptFailed(
+        ILogger logger,
+        string transportName,
+        string endpointName,
+        int attempt,
+        string exceptionType,
+        double delayMs);
+
+    [LoggerMessage(
+        EventId = 4014,
+        Level = LogLevel.Error,
+        Message = "Topology configuration error on transport '{TransportName}' endpoint '{EndpointName}': existing broker queue or exchange has incompatible arguments (406 PRECONDITION_FAILED); stopping background retries for this endpoint.")]
+    public static partial void EndpointConfigurationError(
+        ILogger logger,
+        string transportName,
+        string endpointName);
 }

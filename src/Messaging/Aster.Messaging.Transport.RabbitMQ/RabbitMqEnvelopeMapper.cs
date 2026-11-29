@@ -17,6 +17,7 @@ internal static class RabbitMqEnvelopeMapper
     public const string HeaderDeadLetterReason = "aster-dead-letter-reason";
     public const string HeaderExceptionType = "aster-exception-type";
     public const string HeaderOriginalEndpoint = "aster-original-endpoint";
+    public const string HeaderOriginalSize = "aster-original-size";
 
     // Escapes user-supplied headers starting with "x-" so they round-trip intact without colliding with
     // RabbitMQ broker "x-*" headers (which are always ignored on consume per tech-design-p4-p5 §6.3).
@@ -24,6 +25,11 @@ internal static class RabbitMqEnvelopeMapper
     private const string BrokerDeliveryCountHeader = "x-delivery-count";
 
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
+    public static string FormatOutgoingHeaderKey(string key) =>
+        key.StartsWith("x-", StringComparison.OrdinalIgnoreCase)
+            ? string.Concat(EscapedUserXPrefix, key)
+            : key;
 
     public static BasicProperties ToBasicProperties(MessageEnvelope envelope)
     {
@@ -55,10 +61,7 @@ internal static class RabbitMqEnvelopeMapper
 
         foreach (var kvp in envelope.Headers)
         {
-            var wireKey = kvp.Key.StartsWith("x-", StringComparison.OrdinalIgnoreCase)
-                ? string.Concat(EscapedUserXPrefix, kvp.Key)
-                : kvp.Key;
-            headers[wireKey] = kvp.Value;
+            headers[FormatOutgoingHeaderKey(kvp.Key)] = kvp.Value;
         }
 
         return new BasicProperties
@@ -75,16 +78,11 @@ internal static class RabbitMqEnvelopeMapper
 
     public static TransportMessage FromDelivery(
         BasicDeliverEventArgs ea,
+        byte[] bodyCopy,
         string transportName,
         string endpointName,
-        int maxMessageSizeBytes)
+        TimeProvider timeProvider)
     {
-        // Check size BEFORE copying the delivery body buffer (tech-design-p4-p5 §6.3 S4-N5/N6).
-        if (ea.Body.Length > maxMessageSizeBytes)
-        {
-            throw new MessageRejectedException("Incoming message body exceeds configured MaxMessageSizeBytes.");
-        }
-
         var props = ea.BasicProperties;
         var messageId = props.MessageId;
         var messageType = props.Type;
@@ -193,10 +191,7 @@ internal static class RabbitMqEnvelopeMapper
         var effectiveCreatedAt = createdAtUtc
             ?? (props.IsTimestampPresent()
                 ? DateTimeOffset.FromUnixTimeSeconds(props.Timestamp.UnixTime)
-                : DateTimeOffset.UtcNow);
-
-        // Copy body into an owned byte[] before any async processing (RabbitMQ.Client reuses delivery buffers).
-        var bodyCopy = ea.Body.ToArray();
+                : timeProvider.GetUtcNow());
 
         var envelope = new MessageEnvelope(
             MessageId: messageId,
@@ -219,7 +214,8 @@ internal static class RabbitMqEnvelopeMapper
         IReadOnlyBasicProperties original,
         string endpointName,
         string reason,
-        string? exceptionType)
+        string? exceptionType,
+        int? originalSizeBytes = null)
     {
         var headers = new Dictionary<string, object?>(StringComparer.Ordinal);
         if (original.Headers is not null)
@@ -238,6 +234,11 @@ internal static class RabbitMqEnvelopeMapper
         headers[HeaderDeadLetterReason] = reason;
         headers[HeaderExceptionType] = exceptionType ?? string.Empty;
         headers[HeaderOriginalEndpoint] = endpointName;
+
+        if (originalSizeBytes.HasValue)
+        {
+            headers[HeaderOriginalSize] = originalSizeBytes.Value.ToString(CultureInfo.InvariantCulture);
+        }
 
         var props = new BasicProperties
         {

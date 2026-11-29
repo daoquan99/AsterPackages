@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Security.Authentication;
 using System.Text;
 using RabbitMQ.Client;
 
@@ -46,6 +47,27 @@ internal static class RabbitMqValidation
         }
 
         return uri;
+    }
+
+    public static void ValidateTlsConfiguration(Uri validatedUri, RabbitMqTlsOptions? tlsOptions)
+    {
+        if (tlsOptions is null)
+        {
+            return;
+        }
+
+        if (!string.Equals(validatedUri.Scheme, "amqps", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new MessagingConfigurationException(
+                ["ConfigureTls requires an 'amqps://' connection URI and cannot be used with plain 'amqp://'."]);
+        }
+
+        var protocols = tlsOptions.SslProtocols;
+        if (protocols != SslProtocols.None && (protocols & ~(SslProtocols.Tls12 | SslProtocols.Tls13)) != 0)
+        {
+            throw new MessagingConfigurationException(
+                ["Configured SslProtocols must not include protocol versions below TLS 1.2."]);
+        }
     }
 
     public static string FormatContractExchangeName(string messageType, int schemaVersion) =>
@@ -201,6 +223,15 @@ internal static class RabbitMqValidation
                 || string.Equals(kvp.Key, TraceParentHeader, StringComparison.OrdinalIgnoreCase))
             {
                 throw new ArgumentException($"Header key '{kvp.Key}' uses a reserved prefix or name.", nameof(envelope));
+            }
+
+            var wireKey = RabbitMqEnvelopeMapper.FormatOutgoingHeaderKey(kvp.Key);
+            var wireKeyBytes = Encoding.UTF8.GetByteCount(wireKey);
+            if (wireKeyBytes > MaxAmqpShortStringBytes)
+            {
+                throw new ArgumentException(
+                    $"Header key exceeds the AMQP 255-byte UTF-8 shortstr limit ({wireKeyBytes} bytes on wire).",
+                    nameof(envelope));
             }
         }
     }

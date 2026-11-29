@@ -7,13 +7,17 @@ internal sealed class ChannelGuard
 {
     private int _currentInUse;
     private int _maxObservedInUse;
+    private long _totalUses;
 
     public int CurrentInUse => Volatile.Read(ref _currentInUse);
 
     public int MaxObservedInUse => Volatile.Read(ref _maxObservedInUse);
 
+    public long TotalUses => Volatile.Read(ref _totalUses);
+
     public Scope Enter()
     {
+        Interlocked.Increment(ref _totalUses);
         var current = Interlocked.Increment(ref _currentInUse);
         UpdateMax(ref _maxObservedInUse, current);
         if (current > 1)

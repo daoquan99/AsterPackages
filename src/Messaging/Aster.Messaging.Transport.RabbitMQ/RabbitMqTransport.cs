@@ -14,11 +14,15 @@ namespace Aster.Messaging.Transport.RabbitMQ;
 /// quorum queues with explicit dead-lettering, and automatic connection/channel/consumer recovery.
 /// <para>
 /// <b>Delivery semantics:</b> At-least-once (not exactly-once); consumers must be idempotent.
+/// If a dead-letter republish times out after the broker has already accepted the message, the fallback
+/// <c>basic.reject(requeue: false)</c> may route a second copy via broker DLX (at-least-once).
 /// </para>
 /// <para>
-/// <b>Topology:</b> Provisioning an endpoint declares a durable quorum queue and binds it to durable fanout exchanges
+/// <b>Topology &amp; quorum delivery limits:</b> Provisioning an endpoint declares a durable quorum queue and binds it to durable fanout exchanges
 /// named <c>aster.&lt;name&gt;.v&lt;version&gt;</c>. Re-provisioning the same endpoint name with the same contract set is idempotent;
-/// existing bindings on the broker are never deleted automatically.
+/// existing bindings on the broker are never deleted automatically. Messages abandoned during graceful or cancelled <see cref="Stop"/> are
+/// requeued to the broker and increment RabbitMQ's quorum <c>x-delivery-count</c>; if an operator configures a broker <c>delivery-limit</c>
+/// policy on quorum queues, size it to account for expected shutdown abandons.
 /// </para>
 /// </summary>
 public sealed class RabbitMqTransport : IMessageTransport
@@ -34,15 +38,22 @@ public sealed class RabbitMqTransport : IMessageTransport
         Disposed = 6,
     }
 
+    private const int MinPublisherChannelCount = 1;
+    private const int MaxPublisherChannelCount = 16;
+    private const int DeadLetterChannelCount = 2;
+
     private static readonly TimeSpan MaxConnectRetryDelay = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan InitialProvisionRetryDelay = TimeSpan.FromSeconds(1);
 
     private readonly ILogger<RabbitMqTransport> _logger;
     private readonly object _gate = new();
     private readonly CancellationTokenSource _shutdownCts = new();
     private readonly Dictionary<string, ProvisionedEndpointRecord> _endpoints = new(StringComparer.Ordinal);
     private readonly List<RabbitMqTransportConsumer> _consumers = [];
+    private readonly List<Task> _backgroundTasks = [];
     private readonly ConcurrentDictionary<string, byte> _declaredExchanges = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _declaredEndpoints = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte> _retryingEndpoints = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _topologyGate = new(1, 1);
 
     private TransportState _state = TransportState.Created;
@@ -54,16 +65,16 @@ public sealed class RabbitMqTransport : IMessageTransport
     private string? _clientProvidedName;
     private TimeSpan _initialConnectRetryDelay = TimeSpan.FromSeconds(1);
     private TimeSpan _publishTimeout = TimeSpan.FromSeconds(30);
-    private int _publisherChannelCount = Math.Clamp(Environment.ProcessorCount, 1, 16);
+    private int _publisherChannelCount = Math.Clamp(Environment.ProcessorCount, MinPublisherChannelCount, MaxPublisherChannelCount);
     private StartupConnectMode _startupConnectMode = StartupConnectMode.Block;
     private int _maxMessageSizeBytes = 16 * 1024 * 1024;
     private TransportCapabilities? _frozenCapabilities;
 
     private IConnection? _connection;
     private PublisherChannelSlot[] _publisherSlots = [];
-    private PublisherChannelSlot? _deadLetterSlot;
+    private PublisherChannelSlot[] _deadLetterSlots = [];
     private int _nextPublisherSlot = -1;
-    private Task? _backgroundConnectTask;
+    private int _nextDeadLetterSlot = -1;
     private int _inFlightPublishes;
     private TaskCompletionSource? _inFlightPublishesDrainedTcs;
 
@@ -209,10 +220,10 @@ public sealed class RabbitMqTransport : IMessageTransport
     }
 
     /// <summary>
-    /// Gets or sets the number of pooled publisher channels. Defaults to <c>Math.Clamp(Environment.ProcessorCount, 1, 16)</c>.
+    /// Gets or sets the number of pooled publisher channels (1 to 16). Defaults to <c>Math.Clamp(Environment.ProcessorCount, 1, 16)</c>.
     /// Each publisher channel is guarded so only one publish executes on a given channel at a time.
     /// </summary>
-    /// <exception cref="ArgumentOutOfRangeException">Assigned value is less than 1.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">Assigned value is outside the range 1 to 16.</exception>
     /// <exception cref="InvalidOperationException">Assigned after the transport has started.</exception>
     public int PublisherChannelCount
     {
@@ -225,9 +236,11 @@ public sealed class RabbitMqTransport : IMessageTransport
         }
         set
         {
-            if (value < 1)
+            if (value is < MinPublisherChannelCount or > MaxPublisherChannelCount)
             {
-                throw new ArgumentOutOfRangeException(nameof(value), "PublisherChannelCount must be at least 1.");
+                throw new ArgumentOutOfRangeException(
+                    nameof(value),
+                    $"PublisherChannelCount must be between {MinPublisherChannelCount} and {MaxPublisherChannelCount}.");
             }
 
             lock (_gate)
@@ -298,6 +311,19 @@ public sealed class RabbitMqTransport : IMessageTransport
 
     internal RabbitMqTestHooks? TestHooks { get; set; }
 
+    internal TimeProvider TimeProvider { get; set; } = TimeProvider.System;
+
+    internal bool IsFaulted
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _state == TransportState.Faulted;
+            }
+        }
+    }
+
     internal string TransportName
     {
         get
@@ -309,16 +335,39 @@ public sealed class RabbitMqTransport : IMessageTransport
         }
     }
 
+    internal int UsedPublisherChannelCount
+    {
+        get
+        {
+            PublisherChannelSlot[] slots;
+            lock (_gate)
+            {
+                slots = _publisherSlots;
+            }
+
+            var count = 0;
+            foreach (var slot in slots)
+            {
+                if (slot.Guard.TotalUses > 0)
+                {
+                    count++;
+                }
+            }
+
+            return count;
+        }
+    }
+
     internal int MaxObservedConcurrentChannelUsage
     {
         get
         {
             PublisherChannelSlot[] slots;
-            PublisherChannelSlot? dlqSlot;
+            PublisherChannelSlot[] dlqSlots;
             lock (_gate)
             {
                 slots = _publisherSlots;
-                dlqSlot = _deadLetterSlot;
+                dlqSlots = _deadLetterSlots;
             }
 
             var max = 0;
@@ -331,9 +380,13 @@ public sealed class RabbitMqTransport : IMessageTransport
                 }
             }
 
-            if (dlqSlot is not null && dlqSlot.Guard.MaxObservedInUse > max)
+            foreach (var slot in dlqSlots)
             {
-                max = dlqSlot.Guard.MaxObservedInUse;
+                var observed = slot.Guard.MaxObservedInUse;
+                if (observed > max)
+                {
+                    max = observed;
+                }
             }
 
             return max;
@@ -380,8 +433,8 @@ public sealed class RabbitMqTransport : IMessageTransport
     }
 
     /// <summary>
-    /// Configures TLS options for <c>amqps://</c> or explicit TLS connections.
-    /// Certificate validation cannot be disabled.
+    /// Configures TLS options for <c>amqps://</c> connections.
+    /// Certificate validation cannot be disabled, and TLS versions below TLS 1.2 are rejected.
     /// </summary>
     /// <param name="configure">Callback that configures <see cref="RabbitMqTlsOptions"/>.</param>
     /// <returns>This <see cref="RabbitMqTransport"/> instance for chaining.</returns>
@@ -391,11 +444,28 @@ public sealed class RabbitMqTransport : IMessageTransport
     {
         ArgumentNullException.ThrowIfNull(configure);
 
+        RabbitMqTlsOptions workingCopy;
         lock (_gate)
         {
             EnsureMutableLocked(nameof(ConfigureTls));
-            _tlsOptions ??= new RabbitMqTlsOptions();
-            configure(_tlsOptions);
+            workingCopy = _tlsOptions is null
+                ? new RabbitMqTlsOptions()
+                : new RabbitMqTlsOptions
+                {
+                    ServerName = _tlsOptions.ServerName,
+                    SslProtocols = _tlsOptions.SslProtocols,
+                    ClientCertificatePath = _tlsOptions.ClientCertificatePath,
+                    ClientCertificatePasswordProvider = _tlsOptions.ClientCertificatePasswordProvider,
+                };
+        }
+
+        // Invoke user callback outside lock to avoid re-entrancy/lock-order issues.
+        configure(workingCopy);
+
+        lock (_gate)
+        {
+            EnsureMutableLocked(nameof(ConfigureTls));
+            _tlsOptions = workingCopy;
         }
 
         return this;
@@ -428,6 +498,7 @@ public sealed class RabbitMqTransport : IMessageTransport
         try
         {
             var validatedUri = RabbitMqValidation.ValidateAndParseUri(uriString);
+            RabbitMqValidation.ValidateTlsConfiguration(validatedUri, _tlsOptions);
             factory = BuildConnectionFactory(validatedUri, transportName);
 
             InitializePublisherPool();
@@ -439,7 +510,7 @@ public sealed class RabbitMqTransport : IMessageTransport
                     if (_state == TransportState.Starting)
                     {
                         _state = TransportState.Started;
-                        _backgroundConnectTask = Task.Run(() => BackgroundConnectLoopAsync(factory), CancellationToken.None);
+                        _backgroundTasks.Add(Task.Run(() => BackgroundConnectLoopAsync(factory), CancellationToken.None));
                     }
                 }
 
@@ -468,7 +539,7 @@ public sealed class RabbitMqTransport : IMessageTransport
                 }
             }
 
-            await DisposeConnectionAndPoolsAsync().ConfigureAwait(false);
+            await DisposeConnectionAndPoolsAsync(CancellationToken.None).ConfigureAwait(false);
             throw;
         }
     }
@@ -477,7 +548,7 @@ public sealed class RabbitMqTransport : IMessageTransport
     public async Task Stop(CancellationToken cancellationToken = default)
     {
         RabbitMqTransportConsumer[] consumers;
-        Task? backgroundConnectTask;
+        Task[] backgroundTasks;
         Task? inFlightPublishesTask = null;
 
         lock (_gate)
@@ -495,12 +566,18 @@ public sealed class RabbitMqTransport : IMessageTransport
 
             _state = TransportState.Stopping;
             consumers = _consumers.ToArray();
-            backgroundConnectTask = _backgroundConnectTask;
+            backgroundTasks = _backgroundTasks.ToArray();
             if (_inFlightPublishes > 0)
             {
                 _inFlightPublishesDrainedTcs ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 inFlightPublishesTask = _inFlightPublishesDrainedTcs.Task;
             }
+        }
+
+        // Immediately transition all consumers into Stopping so prefetched deliveries are abandoned instead of starting new handlers.
+        foreach (var consumer in consumers)
+        {
+            consumer.BeginStopping();
         }
 
         CancelShutdownToken();
@@ -522,19 +599,19 @@ public sealed class RabbitMqTransport : IMessageTransport
             await consumer.Stop(cancellationToken).ConfigureAwait(false);
         }
 
-        if (backgroundConnectTask is not null)
+        if (backgroundTasks.Length > 0)
         {
             try
             {
-                await backgroundConnectTask.ConfigureAwait(false);
+                await Task.WhenAll(backgroundTasks).ConfigureAwait(false);
             }
             catch
             {
-                // Ignore background connect cancellation during shutdown.
+                // Ignore background task cancellation during shutdown.
             }
         }
 
-        await DisposeConnectionAndPoolsAsync().ConfigureAwait(false);
+        await DisposeConnectionAndPoolsAsync(cancellationToken).ConfigureAwait(false);
 
         lock (_gate)
         {
@@ -571,7 +648,7 @@ public sealed class RabbitMqTransport : IMessageTransport
     public async ValueTask DisposeAsync()
     {
         RabbitMqTransportConsumer[] consumers;
-        Task? backgroundConnectTask;
+        Task[] backgroundTasks;
 
         lock (_gate)
         {
@@ -582,7 +659,7 @@ public sealed class RabbitMqTransport : IMessageTransport
 
             _state = TransportState.Disposed;
             consumers = _consumers.ToArray();
-            backgroundConnectTask = _backgroundConnectTask;
+            backgroundTasks = _backgroundTasks.ToArray();
         }
 
         CancelShutdownToken();
@@ -592,13 +669,13 @@ public sealed class RabbitMqTransport : IMessageTransport
             await consumer.DisposeAsync().ConfigureAwait(false);
         }
 
-        await DisposeConnectionAndPoolsAsync().ConfigureAwait(false);
+        await DisposeConnectionAndPoolsAsync(CancellationToken.None).ConfigureAwait(false);
 
-        if (backgroundConnectTask is not null)
+        if (backgroundTasks.Length > 0)
         {
             try
             {
-                await backgroundConnectTask.ConfigureAwait(false);
+                await Task.WhenAll(backgroundTasks).ConfigureAwait(false);
             }
             catch
             {
@@ -737,7 +814,7 @@ public sealed class RabbitMqTransport : IMessageTransport
         ReadOnlyMemory<byte> body,
         CancellationToken cancellationToken)
     {
-        var slot = _deadLetterSlot ?? throw new MessagingException("RabbitMQ dead-letter channel pool is not initialized.");
+        var slot = SelectIdleFirstSlot(_deadLetterSlots, ref _nextDeadLetterSlot, "dead-letter");
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(_publishTimeout);
@@ -759,7 +836,7 @@ public sealed class RabbitMqTransport : IMessageTransport
         }
         catch (OperationInterruptedException)
         {
-            await slot.ResetChannelAsync().ConfigureAwait(false);
+            await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
             throw;
         }
         finally
@@ -818,8 +895,7 @@ public sealed class RabbitMqTransport : IMessageTransport
                 : _clientProvidedName,
         };
 
-        var useTls = string.Equals(validatedUri.Scheme, "amqps", StringComparison.OrdinalIgnoreCase)
-            || _tlsOptions is not null;
+        var useTls = string.Equals(validatedUri.Scheme, "amqps", StringComparison.OrdinalIgnoreCase);
 
         if (useTls)
         {
@@ -853,12 +929,16 @@ public sealed class RabbitMqTransport : IMessageTransport
             slots[i] = new PublisherChannelSlot(confirmsEnabled: _publisherConfirms);
         }
 
-        var dlqSlot = new PublisherChannelSlot(confirmsEnabled: true);
+        var dlqSlots = new PublisherChannelSlot[DeadLetterChannelCount];
+        for (var i = 0; i < dlqSlots.Length; i++)
+        {
+            dlqSlots[i] = new PublisherChannelSlot(confirmsEnabled: true);
+        }
 
         lock (_gate)
         {
             _publisherSlots = slots;
-            _deadLetterSlot = dlqSlot;
+            _deadLetterSlots = dlqSlots;
         }
     }
 
@@ -891,6 +971,7 @@ public sealed class RabbitMqTransport : IMessageTransport
                     _transportName,
                     attempt,
                     ex.GetType().FullName ?? ex.GetType().Name,
+                    ex.InnerException?.GetType().FullName ?? "none",
                     delay.TotalMilliseconds);
 
                 await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
@@ -919,11 +1000,28 @@ public sealed class RabbitMqTransport : IMessageTransport
                 consumers = _consumers.ToArray();
             }
 
+            // Provision each endpoint independently with per-endpoint retry (1s -> 30s backoff; 406 logs Error and stops).
             foreach (var ep in endpoints)
             {
-                await EnsureEndpointProvisionedOnBrokerAsync(ep.Definition, _shutdownCts.Token).ConfigureAwait(false);
+                try
+                {
+                    await EnsureEndpointProvisionedOnBrokerAsync(ep.Definition, _shutdownCts.Token).ConfigureAwait(false);
+                }
+                catch (MessagingConfigurationException)
+                {
+                    RabbitMqTransportLog.EndpointConfigurationError(_logger, _transportName, ep.Definition.Name);
+                }
+                catch (OperationCanceledException) when (_shutdownCts.IsCancellationRequested)
+                {
+                    return;
+                }
+                catch
+                {
+                    ScheduleBackgroundEndpointProvisionRetry(ep.Definition);
+                }
             }
 
+            // Attach each consumer independently; failures reuse consumer recovery loop (1s -> 30s backoff).
             foreach (var consumer in consumers)
             {
                 await consumer.OnConnectionReadyAsync(_shutdownCts.Token).ConfigureAwait(false);
@@ -933,14 +1031,94 @@ public sealed class RabbitMqTransport : IMessageTransport
         {
             // Normal shutdown while connecting in background.
         }
-        catch (Exception ex)
+    }
+
+    private void ScheduleBackgroundEndpointProvisionRetry(EndpointDefinition endpoint)
+    {
+        if (!_retryingEndpoints.TryAdd(endpoint.Name, 0))
         {
-            RabbitMqTransportLog.ConnectAttemptFailed(
-                _logger,
-                _transportName,
-                0,
-                ex.GetType().FullName ?? ex.GetType().Name,
-                0);
+            return;
+        }
+
+        lock (_gate)
+        {
+            if (_state != TransportState.Started)
+            {
+                _retryingEndpoints.TryRemove(endpoint.Name, out _);
+                return;
+            }
+
+            _backgroundTasks.Add(Task.Run(() => RetryEndpointProvisionLoopAsync(endpoint), CancellationToken.None));
+        }
+    }
+
+    private async Task RetryEndpointProvisionLoopAsync(EndpointDefinition endpoint)
+    {
+        var attempt = 0;
+        var delay = InitialProvisionRetryDelay;
+        try
+        {
+            while (!_shutdownCts.Token.IsCancellationRequested)
+            {
+                lock (_gate)
+                {
+                    if (_state != TransportState.Started)
+                    {
+                        return;
+                    }
+                }
+
+                if (_declaredEndpoints.ContainsKey(endpoint.Name))
+                {
+                    return;
+                }
+
+                attempt++;
+                try
+                {
+                    if (TryGetOpenConnection() is null)
+                    {
+                        throw new MessagingException("Broker connection is not currently open.");
+                    }
+
+                    await EnsureEndpointProvisionedOnBrokerAsync(endpoint, _shutdownCts.Token).ConfigureAwait(false);
+                    return;
+                }
+                catch (MessagingConfigurationException)
+                {
+                    RabbitMqTransportLog.EndpointConfigurationError(_logger, _transportName, endpoint.Name);
+                    return;
+                }
+                catch (OperationCanceledException) when (_shutdownCts.IsCancellationRequested)
+                {
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    RabbitMqTransportLog.EndpointProvisionAttemptFailed(
+                        _logger,
+                        _transportName,
+                        endpoint.Name,
+                        attempt,
+                        ex.GetType().FullName ?? ex.GetType().Name,
+                        delay.TotalMilliseconds);
+
+                    try
+                    {
+                        await Task.Delay(delay, _shutdownCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return;
+                    }
+
+                    delay = TimeSpan.FromTicks(Math.Min(delay.Ticks * 2, MaxConnectRetryDelay.Ticks));
+                }
+            }
+        }
+        finally
+        {
+            _retryingEndpoints.TryRemove(endpoint.Name, out _);
         }
     }
 
@@ -963,7 +1141,7 @@ public sealed class RabbitMqTransport : IMessageTransport
         {
             connection.ConnectionShutdownAsync -= OnConnectionShutdownAsync;
             connection.RecoverySucceededAsync -= OnConnectionRecoverySucceededAsync;
-            await CloseConnectionSafeAsync(connection).ConfigureAwait(false);
+            await CloseConnectionSafeAsync(connection, CancellationToken.None).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
         }
     }
@@ -975,6 +1153,8 @@ public sealed class RabbitMqTransport : IMessageTransport
             return Task.CompletedTask;
         }
 
+        RabbitMqTransportConsumer[]? consumersToStopRecovery = null;
+
         lock (_gate)
         {
             if (_state != TransportState.Started)
@@ -985,7 +1165,16 @@ public sealed class RabbitMqTransport : IMessageTransport
             if (!_automaticRecovery)
             {
                 _state = TransportState.Faulted;
+                consumersToStopRecovery = _consumers.ToArray();
                 RabbitMqTransportLog.ConnectionFaulted(_logger, _transportName, e.ReplyCode);
+            }
+        }
+
+        if (consumersToStopRecovery is not null)
+        {
+            foreach (var consumer in consumersToStopRecovery)
+            {
+                consumer.OnTransportFaulted();
             }
         }
 
@@ -1019,7 +1208,9 @@ public sealed class RabbitMqTransport : IMessageTransport
 
         var newContractSet = new HashSet<MessageContractId>(endpoint.MessageTypes);
         var shouldDeclareNow = false;
+        var reservedNew = false;
 
+        // Reserve endpoint slot under lock BEFORE async broker declaration so concurrent conflicting Provisions fail deterministically.
         lock (_gate)
         {
             EnsureOperationalLocked();
@@ -1038,21 +1229,49 @@ public sealed class RabbitMqTransport : IMessageTransport
             }
             else
             {
+                _endpoints.Add(endpoint.Name, new ProvisionedEndpointRecord(endpoint, newContractSet));
+                reservedNew = true;
                 shouldDeclareNow = _connection is { IsOpen: true };
             }
         }
 
-        if (shouldDeclareNow)
+        if (!shouldDeclareNow)
+        {
+            return;
+        }
+
+        try
         {
             await EnsureEndpointProvisionedOnBrokerAsync(endpoint, cancellationToken).ConfigureAwait(false);
         }
-
-        lock (_gate)
+        catch (MessagingConfigurationException)
         {
-            if (!_endpoints.ContainsKey(endpoint.Name))
+            if (reservedNew)
             {
-                _endpoints.Add(endpoint.Name, new ProvisionedEndpointRecord(endpoint, newContractSet));
+                lock (_gate)
+                {
+                    _endpoints.Remove(endpoint.Name);
+                }
             }
+
+            throw;
+        }
+        catch (Exception) when (_startupConnectMode == StartupConnectMode.Background && !cancellationToken.IsCancellationRequested)
+        {
+            // In Background mode, keep the endpoint registered and retry provisioning with backoff (1s -> 30s).
+            ScheduleBackgroundEndpointProvisionRetry(endpoint);
+        }
+        catch
+        {
+            if (reservedNew)
+            {
+                lock (_gate)
+                {
+                    _endpoints.Remove(endpoint.Name);
+                }
+            }
+
+            throw;
         }
     }
 
@@ -1061,20 +1280,29 @@ public sealed class RabbitMqTransport : IMessageTransport
         RabbitMqValidation.ValidateOutgoingEnvelope(envelope, _maxMessageSizeBytes, validateExchangeName: true);
         cancellationToken.ThrowIfCancellationRequested();
 
+        var contractId = new MessageContractId(envelope.MessageType, envelope.SchemaVersion);
         var exchangeName = RabbitMqValidation.FormatContractExchangeName(envelope.MessageType, envelope.SchemaVersion);
         var props = RabbitMqEnvelopeMapper.ToBasicProperties(envelope);
 
         EnterInFlightPublish();
         try
         {
-            var slot = SelectPublisherSlot();
+            var slot = SelectIdleFirstSlot(_publisherSlots, ref _nextPublisherSlot, "publisher");
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeoutCts.CancelAfter(_publishTimeout);
             var ct = timeoutCts.Token;
 
             for (var attempt = 0; attempt < 2; attempt++)
             {
-                await slot.Gate.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    await slot.Gate.WaitAsync(ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
+                {
+                    throw CreatePublishTimeoutException();
+                }
+
                 try
                 {
                     using var guard = slot.Guard.Enter();
@@ -1082,14 +1310,12 @@ public sealed class RabbitMqTransport : IMessageTransport
 
                     if (!_declaredExchanges.ContainsKey(exchangeName))
                     {
-                        await channel.ExchangeDeclareAsync(
-                            exchange: exchangeName,
-                            type: ExchangeType.Fanout,
-                            durable: true,
-                            autoDelete: false,
-                            arguments: null,
-                            cancellationToken: ct).ConfigureAwait(false);
-                        _declaredExchanges.TryAdd(exchangeName, 0);
+                        await DeclareExchangeAndRebindEndpointsAsync(channel, exchangeName, contractId, ct).ConfigureAwait(false);
+                    }
+
+                    if (TestHooks?.BeforeBasicPublish is { } beforePub)
+                    {
+                        await beforePub(ct).ConfigureAwait(false);
                     }
 
                     await channel.BasicPublishAsync(
@@ -1104,20 +1330,31 @@ public sealed class RabbitMqTransport : IMessageTransport
                         ? new TransportPublishResult(Confirmed: true, Routed: true)
                         : new TransportPublishResult(Confirmed: false, Routed: true, Reason: "Publisher confirms are disabled.");
                 }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
+                {
+                    throw CreatePublishTimeoutException();
+                }
                 catch (PublishException)
                 {
                     return new TransportPublishResult(Confirmed: false, Routed: true, Reason: "Broker negatively acknowledged the publish.");
                 }
+                catch (OperationInterruptedException ex) when (ex.ShutdownReason?.ReplyCode == Constants.PreconditionFailed)
+                {
+                    _declaredExchanges.TryRemove(exchangeName, out _);
+                    await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
+                    throw new MessagingConfigurationException(
+                        [$"RabbitMQ exchange declaration failed with PRECONDITION_FAILED (406) for exchange '{exchangeName}'. An existing exchange has incompatible type or arguments."]);
+                }
                 catch (OperationInterruptedException ex) when (ex.ShutdownReason?.ReplyCode == Constants.NotFound && attempt == 0)
                 {
-                    // Exchange was deleted out-of-band: clear cache, recreate channel, re-declare exchange once.
+                    // Exchange was deleted out-of-band: clear cache, recreate channel, re-declare exchange & re-bind endpoints once.
                     _declaredExchanges.TryRemove(exchangeName, out _);
-                    await slot.ResetChannelAsync().ConfigureAwait(false);
+                    await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
                 }
                 catch (AlreadyClosedException) when (attempt == 0 && !IsStoppingOrStopped())
                 {
                     _declaredExchanges.TryRemove(exchangeName, out _);
-                    await slot.ResetChannelAsync().ConfigureAwait(false);
+                    await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (IsStoppingOrStopped() && ex is not OperationCanceledException)
                 {
@@ -1126,13 +1363,13 @@ public sealed class RabbitMqTransport : IMessageTransport
                 catch (AlreadyClosedException)
                 {
                     _declaredExchanges.Clear();
-                    await slot.ResetChannelAsync().ConfigureAwait(false);
+                    await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
                     throw new MessagingException("RabbitMQ transport channel or connection is closed.");
                 }
                 catch (OperationInterruptedException ex)
                 {
                     _declaredExchanges.TryRemove(exchangeName, out _);
-                    await slot.ResetChannelAsync().ConfigureAwait(false);
+                    await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
                     throw new MessagingException($"RabbitMQ publish failed (replyCode={ex.ShutdownReason?.ReplyCode ?? 0}).");
                 }
                 finally
@@ -1149,6 +1386,43 @@ public sealed class RabbitMqTransport : IMessageTransport
         }
     }
 
+    private async Task DeclareExchangeAndRebindEndpointsAsync(
+        IChannel channel,
+        string exchangeName,
+        MessageContractId contractId,
+        CancellationToken ct)
+    {
+        await channel.ExchangeDeclareAsync(
+            exchange: exchangeName,
+            type: ExchangeType.Fanout,
+            durable: true,
+            autoDelete: false,
+            arguments: null,
+            cancellationToken: ct).ConfigureAwait(false);
+
+        // Re-bind any provisioned endpoints subscribed to this contract (handles out-of-band exchange deletion).
+        string[] subscribedEndpoints;
+        lock (_gate)
+        {
+            subscribedEndpoints = _endpoints.Values
+                .Where(r => r.MessageTypes.Contains(contractId) && _declaredEndpoints.ContainsKey(r.Definition.Name))
+                .Select(r => r.Definition.Name)
+                .ToArray();
+        }
+
+        foreach (var endpointName in subscribedEndpoints)
+        {
+            await channel.QueueBindAsync(
+                queue: endpointName,
+                exchange: exchangeName,
+                routingKey: string.Empty,
+                arguments: null,
+                cancellationToken: ct).ConfigureAwait(false);
+        }
+
+        _declaredExchanges.TryAdd(exchangeName, 0);
+    }
+
     private async Task<TransportPublishResult> SendCore(MessageEnvelope envelope, string destination, CancellationToken cancellationToken)
     {
         RabbitMqValidation.ValidateOutgoingEnvelope(envelope, _maxMessageSizeBytes, validateExchangeName: false);
@@ -1160,16 +1434,29 @@ public sealed class RabbitMqTransport : IMessageTransport
         EnterInFlightPublish();
         try
         {
-            var slot = SelectPublisherSlot();
+            var slot = SelectIdleFirstSlot(_publisherSlots, ref _nextPublisherSlot, "publisher");
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeoutCts.CancelAfter(_publishTimeout);
             var ct = timeoutCts.Token;
 
-            await slot.Gate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await slot.Gate.WaitAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
+            {
+                throw CreatePublishTimeoutException();
+            }
+
             try
             {
                 using var guard = slot.Guard.Enter();
                 var channel = await slot.GetOrCreateChannelAsync(this, ct).ConfigureAwait(false);
+
+                if (TestHooks?.BeforeBasicPublish is { } beforePub)
+                {
+                    await beforePub(ct).ConfigureAwait(false);
+                }
 
                 await channel.BasicPublishAsync(
                     exchange: string.Empty,
@@ -1183,6 +1470,10 @@ public sealed class RabbitMqTransport : IMessageTransport
                     ? new TransportPublishResult(Confirmed: true, Routed: true)
                     : new TransportPublishResult(Confirmed: false, Routed: true, Reason: "Publisher confirms are disabled.");
             }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
+            {
+                throw CreatePublishTimeoutException();
+            }
             catch (PublishException ex) when (ex.IsReturn)
             {
                 return new TransportPublishResult(
@@ -1192,9 +1483,10 @@ public sealed class RabbitMqTransport : IMessageTransport
             }
             catch (PublishException)
             {
+                // Nack without basic.return (e.g. quorum queue reject-publish overflow): routed=true, confirmed=false (B2/C2).
                 return new TransportPublishResult(
                     Confirmed: false,
-                    Routed: false,
+                    Routed: true,
                     Reason: "Broker negatively acknowledged the send.");
             }
             catch (Exception ex) when (IsStoppingOrStopped() && ex is not OperationCanceledException)
@@ -1203,12 +1495,12 @@ public sealed class RabbitMqTransport : IMessageTransport
             }
             catch (AlreadyClosedException)
             {
-                await slot.ResetChannelAsync().ConfigureAwait(false);
+                await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
                 throw new MessagingException("RabbitMQ transport channel or connection is closed.");
             }
             catch (OperationInterruptedException ex)
             {
-                await slot.ResetChannelAsync().ConfigureAwait(false);
+                await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
                 throw new MessagingException($"RabbitMQ send failed (replyCode={ex.ShutdownReason?.ReplyCode ?? 0}).");
             }
             finally
@@ -1221,6 +1513,9 @@ public sealed class RabbitMqTransport : IMessageTransport
             ExitInFlightPublish();
         }
     }
+
+    private static MessagingException CreatePublishTimeoutException() =>
+        new("RabbitMQ publish confirm timed out.", new TimeoutException("RabbitMQ publish confirm timed out."));
 
     private void EnterInFlightPublish()
     {
@@ -1251,57 +1546,65 @@ public sealed class RabbitMqTransport : IMessageTransport
         }
     }
 
-    private PublisherChannelSlot SelectPublisherSlot()
+    private static PublisherChannelSlot SelectIdleFirstSlot(PublisherChannelSlot[] slots, ref int cursor, string poolName)
     {
-        var slots = _publisherSlots;
         if (slots.Length == 0)
         {
-            throw new InvalidOperationException("RabbitMqTransport publisher pool is not initialized.");
+            throw new InvalidOperationException($"RabbitMqTransport {poolName} channel pool is not initialized.");
         }
 
-        var index = (int)((uint)Interlocked.Increment(ref _nextPublisherSlot) % (uint)slots.Length);
-        return slots[index];
+        var start = (int)((uint)Interlocked.Increment(ref cursor) % (uint)slots.Length);
+        for (var i = 0; i < slots.Length; i++)
+        {
+            var candidate = slots[(start + i) % slots.Length];
+            if (candidate.Gate.CurrentCount > 0)
+            {
+                return candidate;
+            }
+        }
+
+        return slots[start];
     }
 
-    private async Task DisposeConnectionAndPoolsAsync()
+    private async Task DisposeConnectionAndPoolsAsync(CancellationToken cancellationToken)
     {
         PublisherChannelSlot[] slots;
-        PublisherChannelSlot? dlqSlot;
+        PublisherChannelSlot[] dlqSlots;
         IConnection? connection;
 
         lock (_gate)
         {
             slots = _publisherSlots;
-            dlqSlot = _deadLetterSlot;
+            dlqSlots = _deadLetterSlots;
             connection = _connection;
             _connection = null;
         }
 
         foreach (var slot in slots)
         {
-            await slot.DisposeAsync().ConfigureAwait(false);
+            await slot.DisposeAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        if (dlqSlot is not null)
+        foreach (var slot in dlqSlots)
         {
-            await dlqSlot.DisposeAsync().ConfigureAwait(false);
+            await slot.DisposeAsync(cancellationToken).ConfigureAwait(false);
         }
 
         if (connection is not null)
         {
             connection.ConnectionShutdownAsync -= OnConnectionShutdownAsync;
             connection.RecoverySucceededAsync -= OnConnectionRecoverySucceededAsync;
-            await CloseConnectionSafeAsync(connection).ConfigureAwait(false);
+            await CloseConnectionSafeAsync(connection, cancellationToken).ConfigureAwait(false);
         }
     }
 
-    private static async Task CloseConnectionSafeAsync(IConnection connection)
+    private static async Task CloseConnectionSafeAsync(IConnection connection, CancellationToken cancellationToken)
     {
         try
         {
             if (connection.IsOpen)
             {
-                await connection.CloseAsync(CancellationToken.None).ConfigureAwait(false);
+                await connection.CloseAsync(cancellationToken).ConfigureAwait(false);
             }
         }
         catch
@@ -1371,7 +1674,7 @@ public sealed class RabbitMqTransport : IMessageTransport
                 return _channel;
             }
 
-            await ResetChannelAsync().ConfigureAwait(false);
+            await ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
 
             var connection = owner.TryGetOpenConnection()
                 ?? throw new MessagingException("RabbitMQ transport is not currently connected to the broker.");
@@ -1386,7 +1689,7 @@ public sealed class RabbitMqTransport : IMessageTransport
             return channel;
         }
 
-        public async Task ResetChannelAsync()
+        public async Task ResetChannelAsync(CancellationToken cancellationToken)
         {
             var existing = _channel;
             _channel = null;
@@ -1401,7 +1704,7 @@ public sealed class RabbitMqTransport : IMessageTransport
             {
                 if (existing.IsOpen)
                 {
-                    await existing.CloseAsync(CancellationToken.None).ConfigureAwait(false);
+                    await existing.CloseAsync(cancellationToken).ConfigureAwait(false);
                 }
             }
             catch
@@ -1417,9 +1720,11 @@ public sealed class RabbitMqTransport : IMessageTransport
             }
         }
 
-        public async ValueTask DisposeAsync()
+        public ValueTask DisposeAsync() => DisposeAsync(CancellationToken.None);
+
+        public async ValueTask DisposeAsync(CancellationToken cancellationToken)
         {
-            await ResetChannelAsync().ConfigureAwait(false);
+            await ResetChannelAsync(cancellationToken).ConfigureAwait(false);
             Gate.Dispose();
         }
 
