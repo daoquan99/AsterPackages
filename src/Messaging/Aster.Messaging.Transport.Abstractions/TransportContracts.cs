@@ -4,6 +4,14 @@ namespace Aster.Messaging.Transport;
 /// Publishes and sends <see cref="MessageEnvelope"/> instances over an <see cref="IMessageTransport"/>.
 /// Delivery semantics are at-least-once (not exactly-once).
 /// </summary>
+/// <remarks>
+/// Transport implementations must throw <see cref="TransportUnavailableException"/> when the transport is temporarily
+/// not ready or disconnected from its broker (for example, not yet connected, faulted, closed connection/channel,
+/// connection-level interruption, or unreachable broker) so infrastructure such as outbox dispatchers can apply
+/// circuit backoff without penalizing per-message retry attempts. Reserve <see cref="InvalidOperationException"/>
+/// strictly for transport lifecycle state errors (for example, before <see cref="IMessageTransport.Start"/> or
+/// while stopping/stopped/disposed).
+/// </remarks>
 public interface ITransportPublisher
 {
     /// <summary>
@@ -12,6 +20,8 @@ public interface ITransportPublisher
     /// <param name="envelope">The message envelope to publish.</param>
     /// <param name="cancellationToken">A token to observe while publishing.</param>
     /// <returns>A task producing the transport publish result.</returns>
+    /// <exception cref="TransportUnavailableException">The transport is temporarily not ready or disconnected from its broker.</exception>
+    /// <exception cref="InvalidOperationException">The transport is not in a lifecycle state that accepts publish operations.</exception>
     Task<TransportPublishResult> Publish(MessageEnvelope envelope, CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -21,6 +31,8 @@ public interface ITransportPublisher
     /// <param name="destination">The destination endpoint name.</param>
     /// <param name="cancellationToken">A token to observe while sending.</param>
     /// <returns>A task producing the transport send result.</returns>
+    /// <exception cref="TransportUnavailableException">The transport is temporarily not ready or disconnected from its broker.</exception>
+    /// <exception cref="InvalidOperationException">The transport is not in a lifecycle state that accepts send operations.</exception>
     Task<TransportPublishResult> Send(MessageEnvelope envelope, string destination, CancellationToken cancellationToken = default);
 }
 

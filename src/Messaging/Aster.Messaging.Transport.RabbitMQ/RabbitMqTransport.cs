@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
+using System.IO;
 using System.Net.Security;
+using System.Net.Sockets;
 using System.Security.Authentication;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -761,7 +763,7 @@ public sealed class RabbitMqTransport : IMessageTransport
             }
 
             var connection = TryGetOpenConnection()
-                ?? throw new MessagingException("RabbitMQ transport is not currently connected to the broker.");
+                ?? throw new TransportUnavailableException("RabbitMQ transport is not currently connected to the broker.");
 
             var channel = await connection.CreateChannelAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
             await using (channel.ConfigureAwait(false))
@@ -917,7 +919,7 @@ public sealed class RabbitMqTransport : IMessageTransport
     {
         if (_state == TransportState.Faulted)
         {
-            throw new MessagingException($"RabbitMqTransport '{_transportName}' is faulted due to connection loss.");
+            throw new TransportUnavailableException($"RabbitMqTransport '{_transportName}' is faulted due to connection loss.");
         }
 
         if (_state != TransportState.Started)
@@ -1123,7 +1125,7 @@ public sealed class RabbitMqTransport : IMessageTransport
                 {
                     if (TryGetOpenConnection() is null)
                     {
-                        throw new MessagingException("Broker connection is not currently open.");
+                        throw new TransportUnavailableException("Broker connection is not currently open.");
                     }
 
                     await EnsureEndpointProvisionedOnBrokerAsync(endpoint, _shutdownCts.Token).ConfigureAwait(false);
@@ -1405,16 +1407,48 @@ public sealed class RabbitMqTransport : IMessageTransport
                 {
                     throw new InvalidOperationException("RabbitMqTransport is stopping or stopped.");
                 }
-                catch (AlreadyClosedException)
+                catch (AlreadyClosedException ex)
                 {
                     _declaredExchanges.Clear();
                     await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
-                    throw new MessagingException("RabbitMQ transport channel or connection is closed.");
+                    throw new TransportUnavailableException(
+                        $"RabbitMQ transport channel or connection is closed ({ex.GetType().Name}, replyCode={ex.ShutdownReason?.ReplyCode ?? 0}).");
+                }
+                catch (BrokerUnreachableException ex)
+                {
+                    _declaredExchanges.Clear();
+                    await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
+                    throw new TransportUnavailableException($"RabbitMQ broker is unreachable ({ex.GetType().Name}).");
+                }
+                catch (ConnectFailureException ex)
+                {
+                    _declaredExchanges.Clear();
+                    await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
+                    throw new TransportUnavailableException($"RabbitMQ broker connection failed ({ex.GetType().Name}).");
+                }
+                catch (IOException ex)
+                {
+                    _declaredExchanges.Clear();
+                    await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
+                    throw new TransportUnavailableException($"RabbitMQ transport I/O failure ({ex.GetType().Name}).");
+                }
+                catch (SocketException ex)
+                {
+                    _declaredExchanges.Clear();
+                    await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
+                    throw new TransportUnavailableException($"RabbitMQ transport socket failure ({ex.GetType().Name}).");
                 }
                 catch (OperationInterruptedException ex)
                 {
                     _declaredExchanges.TryRemove(exchangeName, out _);
                     await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
+                    if (IsConnectionLevelInterruption(ex))
+                    {
+                        _declaredExchanges.Clear();
+                        throw new TransportUnavailableException(
+                            $"RabbitMQ connection was interrupted during publish ({ex.GetType().Name}, replyCode={ex.ShutdownReason?.ReplyCode ?? 0}).");
+                    }
+
                     throw new MessagingException($"RabbitMQ publish failed (replyCode={ex.ShutdownReason?.ReplyCode ?? 0}).");
                 }
                 finally
@@ -1423,7 +1457,7 @@ public sealed class RabbitMqTransport : IMessageTransport
                 }
             }
 
-            throw new MessagingException("RabbitMQ publish failed after channel recovery retry.");
+            throw new TransportUnavailableException("RabbitMQ publish failed after channel recovery retry.");
         }
         finally
         {
@@ -1538,14 +1572,41 @@ public sealed class RabbitMqTransport : IMessageTransport
             {
                 throw new InvalidOperationException("RabbitMqTransport is stopping or stopped.");
             }
-            catch (AlreadyClosedException)
+            catch (AlreadyClosedException ex)
             {
                 await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
-                throw new MessagingException("RabbitMQ transport channel or connection is closed.");
+                throw new TransportUnavailableException(
+                    $"RabbitMQ transport channel or connection is closed ({ex.GetType().Name}, replyCode={ex.ShutdownReason?.ReplyCode ?? 0}).");
+            }
+            catch (BrokerUnreachableException ex)
+            {
+                await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
+                throw new TransportUnavailableException($"RabbitMQ broker is unreachable ({ex.GetType().Name}).");
+            }
+            catch (ConnectFailureException ex)
+            {
+                await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
+                throw new TransportUnavailableException($"RabbitMQ broker connection failed ({ex.GetType().Name}).");
+            }
+            catch (IOException ex)
+            {
+                await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
+                throw new TransportUnavailableException($"RabbitMQ transport I/O failure ({ex.GetType().Name}).");
+            }
+            catch (SocketException ex)
+            {
+                await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
+                throw new TransportUnavailableException($"RabbitMQ transport socket failure ({ex.GetType().Name}).");
             }
             catch (OperationInterruptedException ex)
             {
                 await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
+                if (IsConnectionLevelInterruption(ex))
+                {
+                    throw new TransportUnavailableException(
+                        $"RabbitMQ connection was interrupted during send ({ex.GetType().Name}, replyCode={ex.ShutdownReason?.ReplyCode ?? 0}).");
+                }
+
                 throw new MessagingException($"RabbitMQ send failed (replyCode={ex.ShutdownReason?.ReplyCode ?? 0}).");
             }
             finally
@@ -1557,6 +1618,28 @@ public sealed class RabbitMqTransport : IMessageTransport
         {
             ExitInFlightPublish();
         }
+    }
+
+    private bool IsConnectionLevelInterruption(OperationInterruptedException ex)
+    {
+        if (TryGetOpenConnection() is null)
+        {
+            return true;
+        }
+
+        var reason = ex.ShutdownReason;
+        if (reason is null)
+        {
+            return true;
+        }
+
+        if (reason.Initiator == ShutdownInitiator.Library || reason.ClassId == 10)
+        {
+            return true;
+        }
+
+        var code = reason.ReplyCode;
+        return code == 0 || code == Constants.ConnectionForced || code >= 500;
     }
 
     private static MessagingException CreatePublishTimeoutException() =>
@@ -1745,7 +1828,7 @@ public sealed class RabbitMqTransport : IMessageTransport
             await ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
 
             var connection = owner.TryGetOpenConnection()
-                ?? throw new MessagingException("RabbitMQ transport is not currently connected to the broker.");
+                ?? throw new TransportUnavailableException("RabbitMQ transport is not currently connected to the broker.");
 
             var options = new CreateChannelOptions(
                 publisherConfirmationsEnabled: _confirmsEnabled,

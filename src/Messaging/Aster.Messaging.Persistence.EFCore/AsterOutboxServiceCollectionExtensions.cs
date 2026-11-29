@@ -88,8 +88,9 @@ public static class AsterOutboxServiceCollectionExtensions
     /// Requires an <see cref="Aster.Messaging.Persistence.IOutboxStore"/> implementation (for example from <c>Aster.Messaging.Persistence.SqlServer</c>).
     /// </summary>
     /// <remarks>
-    /// Fails fast if any target transport advertises <c>PublisherConfirms == false</c>. Transport-unavailability
-    /// circuit backoff (1 s to 30 s) applies globally across the dispatcher instance.
+    /// Validates <c>PublisherConfirms == true</c> across every transport registered in the messaging topology
+    /// (fail-closed), failing startup if any registered transport advertises <c>PublisherConfirms == false</c>.
+    /// Transport-unavailability circuit backoff (1 s to 30 s) applies globally across the dispatcher instance.
     /// </remarks>
     /// <param name="services">The target service collection.</param>
     /// <param name="configure">Optional callback to configure <see cref="OutboxDispatcherOptions"/>.</param>

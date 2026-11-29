@@ -396,7 +396,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             }
 
             var connection = _transport.TryGetOpenConnection()
-                ?? throw new MessagingException("RabbitMQ transport is not currently connected to the broker.");
+                ?? throw new TransportUnavailableException("RabbitMQ transport is not currently connected to the broker.");
 
             ushort concurrency = (ushort)(Endpoint.ConcurrentMessageLimit ?? 1);
             ushort prefetch = (ushort)(Endpoint.PrefetchCount ?? Math.Max(16, (int)concurrency));
@@ -823,7 +823,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                     {
                         if (_transport.TryGetOpenConnection() is null)
                         {
-                            throw new MessagingException("Broker connection is not currently open.");
+                            throw new TransportUnavailableException("Broker connection is not currently open.");
                         }
 
                         await _transport.EnsureEndpointProvisionedOnBrokerAsync(Endpoint, _recoveryToken).ConfigureAwait(false);

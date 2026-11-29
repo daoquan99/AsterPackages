@@ -366,9 +366,14 @@ public sealed class RabbitMqDisruptiveRecoveryTests
         });
         await consumer.Start();
 
-        // Publish while disconnected must fail with MessagingException (unavailable).
-        await Assert.ThrowsAsync<MessagingException>(() =>
+        // Publish and send while disconnected must fail with TransportUnavailableException (no URI/credentials leaked).
+        var pubEx = await Assert.ThrowsAsync<TransportUnavailableException>(() =>
             transport.Publisher.Publish(CreateEnvelope(contract.Name, contract.Version, "while-down")));
+        Assert.DoesNotContain("amqp://", pubEx.ToString(), StringComparison.OrdinalIgnoreCase);
+
+        var sendEx = await Assert.ThrowsAsync<TransportUnavailableException>(() =>
+            transport.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, "while-down-send"), epName));
+        Assert.DoesNotContain("amqp://", sendEx.ToString(), StringComparison.OrdinalIgnoreCase);
 
         // Bring up broker on fixedPort; background loop connects, provisions, attaches consumer.
         await using var container = await StartDedicatedContainerOnFixedPortWithRetryAsync(fixedPort, heldPortListener: null);
@@ -411,8 +416,13 @@ public sealed class RabbitMqDisruptiveRecoveryTests
         // Wait event-driven via TCS on CapturingLogger (no 50ms sleep poll) for Critical fault log.
         await logger.WaitForEntryAsync(e => e.Level == LogLevel.Critical, TimeSpan.FromSeconds(15));
 
-        await Assert.ThrowsAsync<MessagingException>(() =>
+        var faultPubEx = await Assert.ThrowsAsync<TransportUnavailableException>(() =>
             transport.Publisher.Publish(CreateEnvelope(UniqueName("evt.fault"), 1, "f1")));
+        Assert.DoesNotContain("amqp://", faultPubEx.ToString(), StringComparison.OrdinalIgnoreCase);
+
+        var faultSendEx = await Assert.ThrowsAsync<TransportUnavailableException>(() =>
+            transport.Publisher.Send(CreateEnvelope(UniqueName("cmd.fault"), 1, "f2"), UniqueName("fault-ep")));
+        Assert.DoesNotContain("amqp://", faultSendEx.ToString(), StringComparison.OrdinalIgnoreCase);
 
         await transport.Stop();
     }

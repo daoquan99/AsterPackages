@@ -1393,6 +1393,77 @@ public sealed class RuntimeAdditionsTests
 
         await host.StopAsync();
     }
+
+    private sealed class UnavailableThrowingTransport : IMessageTransport
+    {
+        public bool ThrowAsync { get; set; }
+        public TransportUnavailableException ExceptionToThrow { get; set; } = new("broker-down");
+
+        public ITransportCapabilities Capabilities { get; } = new TransportCapabilities
+        {
+            PublisherConfirms = true,
+        };
+
+        public ITransportPublisher Publisher => new ThrowingPublisher(this);
+        public IEndpointProvisioner Provisioner { get; } = new NoOpProv();
+
+        public Task Start(string transportName, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task Stop(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public ITransportConsumer CreateConsumer(EndpointDefinition endpoint, TransportMessageHandler handler) =>
+            throw new NotSupportedException();
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+
+        private sealed class ThrowingPublisher(UnavailableThrowingTransport owner) : ITransportPublisher
+        {
+            public Task<TransportPublishResult> Publish(MessageEnvelope envelope, CancellationToken cancellationToken = default) =>
+                owner.ThrowAsync
+                    ? Task.FromException<TransportPublishResult>(owner.ExceptionToThrow)
+                    : throw owner.ExceptionToThrow;
+
+            public Task<TransportPublishResult> Send(MessageEnvelope envelope, string destination, CancellationToken cancellationToken = default) =>
+                owner.ThrowAsync
+                    ? Task.FromException<TransportPublishResult>(owner.ExceptionToThrow)
+                    : throw owner.ExceptionToThrow;
+        }
+
+        private sealed class NoOpProv : IEndpointProvisioner
+        {
+            public Task Provision(EndpointDefinition endpoint, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        }
+    }
+
+    [Fact]
+    public async Task EnvelopePublisher_PassesThroughTransportUnavailableExceptionUnwrapped()
+    {
+        UnavailableThrowingTransport? transport = null;
+
+        using var host = HostFactory.CreateHost(b =>
+        {
+            b.AddTransport<UnavailableThrowingTransport>("default", t => transport = t);
+            b.AddMessageContract<OrderCreated>();
+        });
+
+        await host.StartAsync();
+
+        var envPublisher = host.Services.GetRequiredService<ITransportEnvelopePublisher>();
+
+        foreach (var throwAsync in new[] { false, true })
+        {
+            var expected = new TransportUnavailableException($"disconnected-{throwAsync}");
+            transport!.ThrowAsync = throwAsync;
+            transport.ExceptionToThrow = expected;
+
+            var pubEx = await Assert.ThrowsAsync<TransportUnavailableException>(() =>
+                envPublisher.Publish("default", RawValidEnvelope()));
+            Assert.Same(expected, pubEx);
+
+            var sendEx = await Assert.ThrowsAsync<TransportUnavailableException>(() =>
+                envPublisher.Send("default", "orders", RawValidEnvelope()));
+            Assert.Same(expected, sendEx);
+        }
+
+        await host.StopAsync();
+    }
 }
 
 [Collection("Activity")]

@@ -1,11 +1,13 @@
 using System.Collections.Concurrent;
 using System.Data;
+using System.Net;
 using System.Net.Sockets;
 using Aster.Messaging;
 using Aster.Messaging.Persistence;
 using Aster.Messaging.Persistence.EntityFrameworkCore;
 using Aster.Messaging.Persistence.SqlServer;
 using Aster.Messaging.Transport;
+using Aster.Messaging.Transport.RabbitMQ;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -214,22 +216,62 @@ public sealed class OutboxDispatcherTests(SqlServerContainerFixture fixture)
     public async Task Dispatcher_TransportUnavailable_ReleasesWithoutAttemptPenalty()
     {
         await using var db = await fixture.CreateDatabaseAsync(migrateMessagingSchema: true);
-        var id1 = await InsertDeliveryAsync(db.ConnectionString, "mem", "msg-unavail-1");
-        var id2 = await InsertDeliveryAsync(db.ConnectionString, "mem", "msg-unavail-2");
+        var id1 = await InsertDeliveryAsync(db.ConnectionString, "rabbit", "msg-unavail-1");
+        var id2 = await InsertDeliveryAsync(db.ConnectionString, "rabbit", "msg-unavail-2");
         var store = new SqlServerOutboxStore(db.ConnectionString, "messaging");
 
-        var pub = new FakeEnvelopePublisher((_, _, _) =>
-            Task.FromException<TransportPublishResult>(new TransportUnavailableException("Transport is temporarily unavailable.")));
+        // Exercise the real RabbitMqTransport adapter in Background connect mode against an unreachable port
+        // so the real exception thrown by RabbitMqTransport flows through ITransportEnvelopePublisher -> OutboxDispatcher.
+        var unusedPort = ReserveUnusedTcpPort();
+        var unreachableUri = $"amqp://guest:guest@127.0.0.1:{unusedPort}/";
 
-        var dispatcher = CreateDispatcher(store, pub, new FakeBusState(isStarted: true), new OutboxDispatcherOptions { MaxAttempts = 2 });
-        var processed = await dispatcher.RunOnceAsync(CancellationToken.None);
-        Assert.Equal(0, processed);
+        using var host = Host.CreateDefaultBuilder()
+            .ConfigureServices(services =>
+            {
+                services.AddAsterMessaging(m =>
+                {
+                    m.AddTransport<RabbitMqTransport>("rabbit", t =>
+                    {
+                        t.ConnectionString(unreachableUri);
+                        t.StartupConnectMode = StartupConnectMode.Background;
+                        t.InitialConnectRetryDelay = TimeSpan.FromSeconds(30);
+                        t.PublisherConfirms = true;
+                    });
+                });
+            })
+            .Build();
 
-        foreach (var id in new[] { id1, id2 })
+        await host.StartAsync();
+        try
         {
-            var (status, attempts, _, _) = await ReadDeliveryStateAsync(db.ConnectionString, id);
-            Assert.Equal(OutboxDeliveryStatus.Pending, status);
-            Assert.Equal(0, attempts);
+            var envPublisher = host.Services.GetRequiredService<ITransportEnvelopePublisher>();
+            var topology = host.Services.GetRequiredService<IMessagingTopology>();
+            var busState = host.Services.GetRequiredService<IMessageBusState>();
+
+            var dispatcher = new OutboxDispatcher(
+                store,
+                envPublisher,
+                topology,
+                busState,
+                Options.Create(new OutboxDispatcherOptions { MaxAttempts = 2 }));
+
+            for (var run = 0; run < 3; run++)
+            {
+                var processed = await dispatcher.RunOnceAsync(CancellationToken.None);
+                Assert.Equal(0, processed);
+                Assert.True(dispatcher.LastRunHitTransportUnavailable);
+            }
+
+            foreach (var id in new[] { id1, id2 })
+            {
+                var (status, attempts, _, _) = await ReadDeliveryStateAsync(db.ConnectionString, id);
+                Assert.Equal(OutboxDeliveryStatus.Pending, status);
+                Assert.Equal(0, attempts);
+            }
+        }
+        finally
+        {
+            await host.StopAsync();
         }
     }
 
@@ -640,8 +682,45 @@ public sealed class OutboxDispatcherTests(SqlServerContainerFixture fixture)
         Assert.True(OutboxDispatcher.IsTransportUnavailable(new MessagingException("wrapped", new SocketException())));
         Assert.True(OutboxDispatcher.IsTransportUnavailable(new MessagingException("wrapped", new TransportUnavailableException())));
 
-        // String-matching is removed: plain MessagingException with "unavailable"/"not currently connected" text is NOT unavailable.
-        Assert.False(OutboxDispatcher.IsTransportUnavailable(new MessagingException("RabbitMQ transport is not currently connected to the broker.")));
+        // Real RabbitMqTransport adapter throws TransportUnavailableException when disconnected (classified as unavailable).
+        var unusedPort = ReserveUnusedTcpPort();
+        await using (var realRabbit = new RabbitMqTransport()
+            .ConnectionString($"amqp://guest:guest@127.0.0.1:{unusedPort}/"))
+        {
+            realRabbit.StartupConnectMode = StartupConnectMode.Background;
+            realRabbit.InitialConnectRetryDelay = TimeSpan.FromSeconds(30);
+            await realRabbit.Start("rabbit");
+            try
+            {
+                var sampleEnvelope = new MessageEnvelope(
+                    MessageId: "msg-real-rabbit-unavail",
+                    MessageType: "orders.order-created",
+                    SchemaVersion: 1,
+                    ContentType: "application/json",
+                    CreatedAtUtc: DateTimeOffset.UtcNow,
+                    CorrelationId: null,
+                    CausationId: null,
+                    TraceParent: null,
+                    TenantId: null,
+                    PartitionKey: null,
+                    Headers: new Dictionary<string, string>(StringComparer.Ordinal),
+                    Body: "{}"u8.ToArray());
+
+                var realPublishEx = await Assert.ThrowsAsync<TransportUnavailableException>(() =>
+                    realRabbit.Publisher.Publish(sampleEnvelope));
+                Assert.True(OutboxDispatcher.IsTransportUnavailable(realPublishEx));
+
+                var realSendEx = await Assert.ThrowsAsync<TransportUnavailableException>(() =>
+                    realRabbit.Publisher.Send(sampleEnvelope, "orders-ep"));
+                Assert.True(OutboxDispatcher.IsTransportUnavailable(realSendEx));
+            }
+            finally
+            {
+                await realRabbit.Stop();
+            }
+        }
+
+        // String-matching is removed: plain MessagingException (message-level failure) is NOT unavailable regardless of text.
         Assert.False(OutboxDispatcher.IsTransportUnavailable(new MessagingException("connection is closed / unavailable / is faulted / stopping")));
         Assert.False(OutboxDispatcher.IsTransportUnavailable(new UnroutableMessageException("unroutable", new IOException())));
         Assert.False(OutboxDispatcher.IsTransportUnavailable(new MessageRejectedException("rejected", new IOException())));
@@ -753,6 +832,15 @@ public sealed class OutboxDispatcherTests(SqlServerContainerFixture fixture)
         Assert.Equal(0, releaseCalls);
         Assert.Equal(OutboxDeliveryStatus.Leased, status);
         Assert.Contains(logCapture.Messages, m => m.Contains("IOException", StringComparison.Ordinal));
+    }
+
+    private static int ReserveUnusedTcpPort()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        listener.Stop();
+        return port;
     }
 
     private static OutboxDispatcher CreateDispatcher(

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Aster.Mediator;
 using Aster.Messaging;
 using Aster.Messaging.Persistence.EntityFrameworkCore;
@@ -40,24 +41,37 @@ public sealed class DecrementStockCommandHandler(InventoryDbContext db) : IReque
     public async Task<Unit> Handle(DecrementStockCommand request, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(request);
-
-        var item = await db.StockItems
-            .SingleOrDefaultAsync(x => x.Sku == request.Sku, ct)
-            .ConfigureAwait(false);
-
-        if (item is null)
+        if (request.Quantity <= 0)
         {
-            throw new InvalidOperationException($"Stock item '{request.Sku}' does not exist.");
+            throw new ArgumentOutOfRangeException(nameof(request), "Quantity must be greater than zero.");
         }
 
-        if (item.AvailableQuantity < request.Quantity)
+        // Atomic conditional UPDATE prevents lost updates under concurrent consumers.
+        var affected = await db.Database.ExecuteSqlInterpolatedAsync(
+            $"""
+            UPDATE [inventory].[StockItems]
+            SET [AvailableQuantity] = [AvailableQuantity] - {request.Quantity}
+            WHERE [Sku] = {request.Sku}
+              AND [AvailableQuantity] >= {request.Quantity};
+            """,
+            ct).ConfigureAwait(false);
+
+        if (affected == 0)
         {
+            var exists = await db.StockItems
+                .AsNoTracking()
+                .AnyAsync(x => x.Sku == request.Sku, ct)
+                .ConfigureAwait(false);
+
+            if (!exists)
+            {
+                throw new InvalidOperationException($"Stock item '{request.Sku}' does not exist.");
+            }
+
             throw new InvalidOperationException(
-                $"Insufficient stock for '{request.Sku}': requested {request.Quantity}, available {item.AvailableQuantity}.");
+                $"Insufficient stock for '{request.Sku}': requested {request.Quantity}.");
         }
 
-        item.AvailableQuantity -= request.Quantity;
-        await db.SaveChangesAsync(ct).ConfigureAwait(false);
         return Unit.Value;
     }
 }
@@ -76,12 +90,19 @@ public sealed class InventoryOrderCreatedConsumer(ISender sender) : IConsumer<Or
 
 internal sealed class SampleCompletionSignal
 {
-    private readonly TaskCompletionSource<Guid> _orderProcessed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly ConcurrentDictionary<Guid, TaskCompletionSource<Guid>> _signals = new();
 
-    public Task<Guid> WhenOrderProcessed(CancellationToken cancellationToken) =>
-        _orderProcessed.Task.WaitAsync(cancellationToken);
+    public Task<Guid> WhenOrderProcessed(Guid orderId, CancellationToken cancellationToken)
+    {
+        var tcs = _signals.GetOrAdd(orderId, _ => new TaskCompletionSource<Guid>(TaskCreationOptions.RunContinuationsAsynchronously));
+        return tcs.Task.WaitAsync(cancellationToken);
+    }
 
-    public void MarkProcessed(Guid orderId) => _orderProcessed.TrySetResult(orderId);
+    public void MarkProcessed(Guid orderId)
+    {
+        var tcs = _signals.GetOrAdd(orderId, _ => new TaskCompletionSource<Guid>(TaskCreationOptions.RunContinuationsAsynchronously));
+        tcs.TrySetResult(orderId);
+    }
 }
 
 internal sealed class SampleCompletionMiddleware(SampleCompletionSignal signal) : IConsumeMiddleware
@@ -104,6 +125,7 @@ internal static class InventorySchemaInitializer
         InventoryDbContext db,
         string sku,
         int initialQuantity,
+        int minimumQuantity,
         CancellationToken cancellationToken)
     {
         await db.Database.ExecuteSqlRawAsync(
@@ -119,11 +141,27 @@ internal static class InventorySchemaInitializer
             """,
             cancellationToken).ConfigureAwait(false);
 
-        var existing = await db.StockItems.FindAsync([sku], cancellationToken).ConfigureAwait(false);
+        var existing = await db.StockItems
+            .AsNoTracking()
+            .SingleOrDefaultAsync(x => x.Sku == sku, cancellationToken)
+            .ConfigureAwait(false);
+
         if (existing is null)
         {
             db.StockItems.Add(new StockItem { Sku = sku, AvailableQuantity = initialQuantity });
             await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        }
+        else if (existing.AvailableQuantity < minimumQuantity)
+        {
+            // Replenish stock so repeated sample runs against the same database succeed cleanly.
+            await db.Database.ExecuteSqlInterpolatedAsync(
+                $"""
+                UPDATE [inventory].[StockItems]
+                SET [AvailableQuantity] = {initialQuantity}
+                WHERE [Sku] = {sku}
+                  AND [AvailableQuantity] < {minimumQuantity};
+                """,
+                cancellationToken).ConfigureAwait(false);
         }
     }
 }

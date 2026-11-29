@@ -39,14 +39,16 @@ public sealed class OrdersDbContext(DbContextOptions<OrdersDbContext> options) :
     }
 }
 
-public sealed record CreateOrderCommand(string Sku, int Quantity, decimal TotalAmount) : IRequest<Guid>;
+public sealed record CreateOrderResult(Guid OrderId, Guid OutboxMessageId);
+
+public sealed record CreateOrderCommand(string Sku, int Quantity, decimal TotalAmount) : IRequest<CreateOrderResult>;
 
 public sealed class CreateOrderCommandHandler(
     OrdersDbContext db,
     IOutboxPublisher<OrdersDbContext> outbox,
-    TimeProvider timeProvider) : IRequestHandler<CreateOrderCommand, Guid>
+    TimeProvider timeProvider) : IRequestHandler<CreateOrderCommand, CreateOrderResult>
 {
-    public async Task<Guid> Handle(CreateOrderCommand request, CancellationToken ct)
+    public async Task<CreateOrderResult> Handle(CreateOrderCommand request, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(request);
 
@@ -64,8 +66,13 @@ public sealed class CreateOrderCommandHandler(
             new OrderCreated(order.Id, order.Sku, order.Quantity, order.TotalAmount),
             cancellationToken: ct).ConfigureAwait(false);
 
+        var outboxMessageId = db.ChangeTracker
+            .Entries<OutboxMessage>()
+            .Single(e => e.State == EntityState.Added)
+            .Entity.Id;
+
         await db.SaveChangesAsync(ct).ConfigureAwait(false);
-        return order.Id;
+        return new CreateOrderResult(order.Id, outboxMessageId);
     }
 }
 

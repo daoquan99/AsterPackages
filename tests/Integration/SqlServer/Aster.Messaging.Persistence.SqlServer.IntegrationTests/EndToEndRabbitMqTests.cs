@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Sockets;
 using Aster.Messaging;
 using Aster.Messaging.Persistence;
 using Aster.Messaging.Persistence.EntityFrameworkCore;
@@ -6,6 +8,8 @@ using Aster.Messaging.Transport.RabbitMQ;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Testcontainers.RabbitMq;
 
 namespace Aster.Messaging.Persistence.SqlServer.IntegrationTests;
@@ -133,6 +137,191 @@ public sealed class EndToEndRabbitMqTests(SqlServerContainerFixture sqlFixture)
         {
             await host.StopAsync();
         }
+    }
+
+    [Fact]
+    public async Task OutboxDispatcher_RealRabbitMqStopped_NoAttemptPenalty_CircuitBackoff_PublishesOnRecovery()
+    {
+        await using var db = await sqlFixture.CreateDatabaseAsync(migrateMessagingSchema: true);
+        await db.EnsureBusinessTablesAsync();
+
+        var fixedPort = ReserveFreePort();
+        var rabbit = await StartRabbitMqOnFixedPortWithRetryAsync(fixedPort);
+        var rabbitUri = $"amqp://guest:guest@127.0.0.1:{fixedPort}/";
+
+        using var logCapture = new CapturingLoggerProvider();
+        using var loggerFactory = LoggerFactory.Create(b =>
+        {
+            b.SetMinimumLevel(LogLevel.Trace);
+            b.AddProvider(logCapture);
+        });
+
+        using var host = Host.CreateDefaultBuilder()
+            .ConfigureServices(services =>
+            {
+                services.AddDbContext<OrdersDbContext>(o => o.UseSqlServer(db.ConnectionString));
+                services.AddAsterMessaging(m =>
+                {
+                    m.AddTransport<RabbitMqTransport>("rabbit", t =>
+                    {
+                        t.ConnectionString(rabbitUri);
+                        t.PublisherConfirms = true;
+                        t.AutomaticRecovery = true;
+                        t.PublishTimeout = TimeSpan.FromSeconds(5);
+                    });
+                    m.AddMessageContract<OrderCreatedEvent>();
+                });
+
+                services.AddAsterOutbox<OrdersDbContext>(o => o.DefaultTransport = "rabbit");
+                services.AddAsterSqlServerOutboxStore(db.ConnectionString);
+            })
+            .Build();
+
+        RabbitMqContainer? restartedRabbit = null;
+        await host.StartAsync();
+        try
+        {
+            // Enqueue N deliveries in SQL Server outbox while the broker is up (no background dispatcher auto-polling yet).
+            const int deliveryCount = 5;
+            await using (var scope = host.Services.CreateAsyncScope())
+            {
+                var ordersDb = scope.ServiceProvider.GetRequiredService<OrdersDbContext>();
+                var outbox = scope.ServiceProvider.GetRequiredService<IOutboxPublisher<OrdersDbContext>>();
+
+                for (var i = 0; i < deliveryCount; i++)
+                {
+                    var orderId = Guid.NewGuid();
+                    ordersDb.Orders.Add(new OrderRecord { Id = orderId, OrderNumber = $"ORD-STOP-{i}", Amount = 10.00m + i });
+                    await outbox.EnqueueAsync(new OrderCreatedEvent(orderId, $"ORD-STOP-{i}", 10.00m + i));
+                }
+
+                await ordersDb.SaveChangesAsync();
+            }
+
+            // Stop the dedicated RabbitMQ container to simulate a real broker outage.
+            await rabbit.StopAsync();
+            await rabbit.DisposeAsync();
+            rabbit = null;
+
+            var store = host.Services.GetRequiredService<IOutboxStore>();
+            var envPublisher = host.Services.GetRequiredService<ITransportEnvelopePublisher>();
+            var topology = host.Services.GetRequiredService<IMessagingTopology>();
+            var busState = host.Services.GetRequiredService<IMessageBusState>();
+
+            var dispatcher = new OutboxDispatcher(
+                store,
+                envPublisher,
+                topology,
+                busState,
+                Options.Create(new OutboxDispatcherOptions
+                {
+                    BatchSize = 10,
+                    MaxAttempts = 2,
+                    LeaseDuration = TimeSpan.FromSeconds(30),
+                    PublishTimeout = TimeSpan.FromSeconds(5),
+                }),
+                loggerFactory.CreateLogger<OutboxDispatcher>());
+
+            // Run RunOnceAsync multiple times (> MaxAttempts) while the broker is stopped.
+            for (var run = 0; run < 4; run++)
+            {
+                var processed = await dispatcher.RunOnceAsync(CancellationToken.None);
+                Assert.Equal(0, processed);
+                Assert.True(dispatcher.LastRunHitTransportUnavailable, $"Expected circuit backoff to trigger on run {run + 1}.");
+            }
+
+            // Verify zero attempt penalty and zero dead-lettering across all N deliveries.
+            Assert.Equal(
+                deliveryCount,
+                await db.QueryScalarAsync<int>(
+                    $"SELECT COUNT(*) FROM [messaging].[OutboxDeliveries] WHERE Status = {(byte)OutboxDeliveryStatus.Pending} AND AttemptCount = 0;"));
+            Assert.Equal(
+                0,
+                await db.QueryScalarAsync<int>(
+                    $"SELECT COUNT(*) FROM [messaging].[OutboxDeliveries] WHERE Status = {(byte)OutboxDeliveryStatus.DeadLettered};"));
+            Assert.Contains(
+                logCapture.Entries,
+                e => e.Level == LogLevel.Warning && e.Message.Contains("unavailable", StringComparison.OrdinalIgnoreCase));
+
+            // Bring RabbitMQ back up on the same fixed port so AutomaticRecovery reconnects.
+            restartedRabbit = await StartRabbitMqOnFixedPortWithRetryAsync(fixedPort);
+
+            using var recoveryCts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+            var publishedCount = 0;
+            while (!recoveryCts.IsCancellationRequested)
+            {
+                await dispatcher.RunOnceAsync(recoveryCts.Token);
+                publishedCount = await db.QueryScalarAsync<int>(
+                    $"SELECT COUNT(*) FROM [messaging].[OutboxDeliveries] WHERE Status = {(byte)OutboxDeliveryStatus.Published};");
+                if (publishedCount == deliveryCount)
+                {
+                    break;
+                }
+
+                await Task.Delay(250, recoveryCts.Token);
+            }
+
+            Assert.Equal(deliveryCount, publishedCount);
+            Assert.False(dispatcher.LastRunHitTransportUnavailable);
+            Assert.Equal(
+                0,
+                await db.QueryScalarAsync<int>(
+                    $"SELECT COUNT(*) FROM [messaging].[OutboxDeliveries] WHERE Status = {(byte)OutboxDeliveryStatus.DeadLettered};"));
+        }
+        finally
+        {
+            await host.StopAsync();
+            if (rabbit is not null)
+            {
+                await rabbit.DisposeAsync();
+            }
+
+            if (restartedRabbit is not null)
+            {
+                await restartedRabbit.DisposeAsync();
+            }
+        }
+    }
+
+    private static int ReserveFreePort()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        listener.Stop();
+        return port;
+    }
+
+    private static async Task<RabbitMqContainer> StartRabbitMqOnFixedPortWithRetryAsync(int fixedPort)
+    {
+        Exception? lastError = null;
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            var container = new RabbitMqBuilder(RabbitMqImage)
+                .WithUsername("guest")
+                .WithPassword("guest")
+                .WithPortBinding(fixedPort, 5672)
+                .Build();
+            try
+            {
+                using var startCts = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+                await container.StartAsync(startCts.Token);
+                return container;
+            }
+            catch (Exception ex) when (attempt < 2)
+            {
+                lastError = ex;
+                await container.DisposeAsync();
+                await Task.Delay(500);
+            }
+            catch
+            {
+                await container.DisposeAsync();
+                throw;
+            }
+        }
+
+        throw lastError ?? new InvalidOperationException("Failed to start RabbitMQ container on fixed port.");
     }
 
     private sealed record E2ESignals(TaskCompletionSource FirstConsumed, Action OnConsume, Action OnOuterComplete);

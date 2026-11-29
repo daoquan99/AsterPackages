@@ -31,6 +31,12 @@ public static class SampleApp
     {
         ArgumentNullException.ThrowIfNull(args);
 
+        if (args.Any(IsHelpFlag))
+        {
+            PrintUsage();
+            return 0;
+        }
+
         var useInMemory = args.Any(a => string.Equals(a, "--in-memory", StringComparison.OrdinalIgnoreCase));
         var hostArgs = args.Where(a => !string.Equals(a, "--in-memory", StringComparison.OrdinalIgnoreCase)).ToArray();
         var transportName = useInMemory ? "in-memory" : "rabbitmq";
@@ -126,6 +132,7 @@ public static class SampleApp
                 inventoryDb,
                 DefaultSku,
                 InitialStockQuantity,
+                OrderQuantity,
                 cancellationToken).ConfigureAwait(false);
         }
 
@@ -134,25 +141,25 @@ public static class SampleApp
         {
             var logger = host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("ModularMonolith.Sample");
 
-            Guid orderId;
+            CreateOrderResult created;
             await using (var scope = host.Services.CreateAsyncScope())
             {
                 var sender = scope.ServiceProvider.GetRequiredService<ISender>();
-                orderId = await sender.Send(
+                created = await sender.Send(
                     new CreateOrderCommand(DefaultSku, OrderQuantity, 149.97m),
                     cancellationToken).ConfigureAwait(false);
             }
 
-            SampleLog.OrderCommitted(logger, orderId, transportName);
+            SampleLog.OrderCommitted(logger, created.OrderId, transportName);
 
             using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             waitCts.CancelAfter(TimeSpan.FromSeconds(30));
 
             var signal = host.Services.GetRequiredService<SampleCompletionSignal>();
-            var processedOrderId = await signal.WhenOrderProcessed(waitCts.Token).ConfigureAwait(false);
+            var processedOrderId = await signal.WhenOrderProcessed(created.OrderId, waitCts.Token).ConfigureAwait(false);
 
-            // Wait briefly for the outbox delivery row to be marked Published before inspecting final state.
-            await WaitForOutboxPublishedAsync(host.Services, waitCts.Token).ConfigureAwait(false);
+            // Wait only for the outbox delivery rows belonging to the order just created.
+            await WaitForOutboxPublishedAsync(host.Services, created.OutboxMessageId, waitCts.Token).ConfigureAwait(false);
 
             int remainingStock;
             await using (var verifyScope = host.Services.CreateAsyncScope())
@@ -175,24 +182,51 @@ public static class SampleApp
         }
     }
 
-    private static async Task WaitForOutboxPublishedAsync(IServiceProvider services, CancellationToken cancellationToken)
+    private static async Task WaitForOutboxPublishedAsync(
+        IServiceProvider services,
+        Guid outboxMessageId,
+        CancellationToken cancellationToken)
     {
         while (true)
         {
             await using var scope = services.CreateAsyncScope();
             var db = scope.ServiceProvider.GetRequiredService<OrdersDbContext>();
-            var anyPending = await db.Set<OutboxDelivery>()
+            var statuses = await db.Set<OutboxDelivery>()
                 .AsNoTracking()
-                .AnyAsync(d => d.Status != OutboxDeliveryStatus.Published, cancellationToken)
+                .Where(d => d.OutboxMessageId == outboxMessageId)
+                .Select(d => d.Status)
+                .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
 
-            if (!anyPending)
+            if (statuses.Count > 0 && statuses.All(status => status == OutboxDeliveryStatus.Published))
             {
                 return;
             }
 
             await Task.Delay(25, cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    private static bool IsHelpFlag(string arg) =>
+        string.Equals(arg, "--help", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(arg, "-h", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(arg, "-?", StringComparison.Ordinal);
+
+    private static void PrintUsage()
+    {
+        Console.WriteLine(
+            """
+            ASTER Modular Monolith Sample
+
+            Usage:
+              dotnet run --project samples/ModularMonolith.Sample -c Release -- [options]
+
+            Options:
+              --in-memory                          Use InMemoryTransport instead of RabbitMQ (SQL Server still required).
+              --ConnectionStrings:Sql=<connstr>    SQL Server connection string (or env var ConnectionStrings__Sql).
+              --RabbitMQ:Uri=<amqp-uri>            RabbitMQ AMQP/AMQPS URI (or env var RabbitMQ__Uri; ignored with --in-memory).
+              -h, --help                           Display this usage information and exit with code 0.
+            """);
     }
 
     private static bool IsPlaceholder(string value) =>
