@@ -104,3 +104,7 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
   - Pha 7 dùng **Kafka**.
   - Thêm **source generator** cho Mediator và Mapping, tối ưu hot path, và benchmark so sánh với MediatR 12.x, AutoMapper 14.x, Mediator và Mapperly.
   - Pha 9 chuẩn bị sẵn workflow ký, release, SBOM và docs site dưới dạng file, chạy local. Không push, không ký thật, không publish.
+- **Việc cuối cùng (sau khi xong Pha 6–9).** Người dùng yêu cầu viết lại lịch sử local để xoá mọi dòng `Co-Authored-By` khỏi commit cũ (11 commit trên main, chưa push).
+  - Cách làm: tạo nhánh backup, chạy `git filter-branch --msg-filter` trên main, rồi xác nhận tree giống hệt nhánh backup.
+  - Từ nay mọi commit mới **không** có `Co-Authored-By`.
+  - Đã dọn sẵn: các worktree/nhánh lane của giai đoạn 1 (đều đã merge vào main). Integration branch của giai đoạn 2 sẽ được `ai-lanes init` tạo lại.
