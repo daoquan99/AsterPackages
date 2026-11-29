@@ -5,8 +5,14 @@ namespace Aster.Mapping;
 /// <summary>
 /// Configures object mappings and custom type converters, then validates and compiles an immutable <see cref="IMapper"/>.
 /// </summary>
+/// <remarks>
+/// When a source enum declares multiple member names with the same underlying numeric value,
+/// enum-to-enum and enum-to-string mappings resolve using the first declared member name.
+/// </remarks>
 public sealed class MappingConfiguration
 {
+    private const int MaxAllowedDepth = 1024;
+
     private readonly List<MapDefinition> _maps = [];
     private readonly HashSet<MapKey> _registeredMapKeys = [];
     private readonly Dictionary<MapKey, ConverterEntry> _converters = [];
@@ -16,9 +22,15 @@ public sealed class MappingConfiguration
 
     /// <summary>
     /// Gets or sets the maximum allowed nesting depth for nested object and collection mappings.
-    /// Defaults to 64. Must be at least 1.
+    /// Defaults to 64. Must be between 1 and 1024 inclusive.
     /// </summary>
-    /// <exception cref="ArgumentOutOfRangeException">Thrown when assigned a value less than 1.</exception>
+    /// <remarks>
+    /// Cycle protection relies on this depth limit and stack-space checks rather than reference tracking;
+    /// cyclic graphs throw <see cref="MappingException"/> instead of overflowing the stack.
+    /// Because shared references are not memoized, mapping a shared-reference DAG can take up to
+    /// O(2^depth) operations in the worst case.
+    /// </remarks>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown when assigned a value less than 1 or greater than 1024.</exception>
     /// <exception cref="InvalidOperationException">Thrown when modified after <see cref="BuildMapper"/> has been called.</exception>
     public int MaxDepth
     {
@@ -26,9 +38,12 @@ public sealed class MappingConfiguration
         set
         {
             ThrowIfBuilt();
-            if (value < 1)
+            if (value is < 1 or > MaxAllowedDepth)
             {
-                throw new ArgumentOutOfRangeException(nameof(value), value, "MaxDepth must be at least 1.");
+                throw new ArgumentOutOfRangeException(
+                    nameof(value),
+                    value,
+                    $"MaxDepth must be between 1 and {MaxAllowedDepth}.");
             }
 
             _maxDepth = value;
@@ -110,7 +125,8 @@ public sealed class MappingConfiguration
             throw new MappingConfigurationException(errors);
         }
 
-        var compiler = new MappingCompiler(_maxDepth);
+        var compileCounter = new CompileCounter();
+        var compiler = new MappingCompiler(_maxDepth, compileCounter);
         return compiler.Compile(plans, _converters);
     }
 

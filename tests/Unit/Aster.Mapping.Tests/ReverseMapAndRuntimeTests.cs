@@ -226,10 +226,29 @@ public sealed class ReverseMapAndRuntimeTests
 
         for (var i = 0; i < 1000; i++)
         {
-            var dst = mapper.Map<SimpleSource, MutableDest>(new SimpleSource { Id = i, Name = "item" });
+            var src = new SimpleSource { Id = i, Name = "item" };
+            var dst = mapper.Map<SimpleSource, MutableDest>(src);
             Assert.Equal(i, dst.Id);
+
+            var objDst = mapper.Map<MutableDest>(src);
+            Assert.Equal(i, objDst.Id);
+
+            var existing = new MutableDest { Preserved = "keep" };
+            _ = mapper.Map(src, existing);
+            Assert.Equal(i, existing.Id);
         }
 
         Assert.Equal(countAfterBuild, compiled.CompileCount);
+
+        // Prove the counter is live and genuinely increments whenever MappingCompiler compiles.
+        var compiler = new Aster.Mapping.Internal.MappingCompiler(64, compiled.CompileCounter);
+        var converters = new Dictionary<Aster.Mapping.Internal.MapKey, Aster.Mapping.Internal.ConverterEntry>
+        {
+            [new Aster.Mapping.Internal.MapKey(typeof(int), typeof(string))] =
+                new Aster.Mapping.Internal.ConverterEntry(typeof(int), typeof(string), (Func<int, string>)(x => x.ToString(System.Globalization.CultureInfo.InvariantCulture))),
+        };
+        _ = compiler.Compile([], converters);
+
+        Assert.True(compiled.CompileCount > countAfterBuild);
     }
 }

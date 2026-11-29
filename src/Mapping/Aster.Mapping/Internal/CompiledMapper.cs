@@ -13,15 +13,17 @@ internal sealed class CompiledMapper : IMapper
         FrozenDictionary<MapKey, Delegate> createMaps,
         FrozenDictionary<MapKey, Delegate> objectCreateMaps,
         FrozenDictionary<MapKey, Delegate> intoExistingMaps,
-        int compileCount)
+        CompileCounter compileCounter)
     {
         _createMaps = createMaps;
         _objectCreateMaps = objectCreateMaps;
         _intoExistingMaps = intoExistingMaps;
-        CompileCount = compileCount;
+        CompileCounter = compileCounter;
     }
 
-    internal int CompileCount { get; }
+    internal CompileCounter CompileCounter { get; }
+
+    internal int CompileCount => CompileCounter.Count;
 
     public TDestination Map<TSource, TDestination>(TSource source)
     {
