@@ -1,0 +1,152 @@
+using Aster.Mapping.Internal;
+
+namespace Aster.Mapping;
+
+/// <summary>
+/// Configures object mappings and custom type converters, then validates and compiles an immutable <see cref="IMapper"/>.
+/// </summary>
+public sealed class MappingConfiguration
+{
+    private readonly List<MapDefinition> _maps = [];
+    private readonly HashSet<MapKey> _registeredMapKeys = [];
+    private readonly Dictionary<MapKey, ConverterEntry> _converters = [];
+    private readonly List<string> _configErrors = [];
+    private int _maxDepth = 64;
+    private bool _built;
+
+    /// <summary>
+    /// Gets or sets the maximum allowed nesting depth for nested object and collection mappings.
+    /// Defaults to 64. Must be at least 1.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown when assigned a value less than 1.</exception>
+    /// <exception cref="InvalidOperationException">Thrown when modified after <see cref="BuildMapper"/> has been called.</exception>
+    public int MaxDepth
+    {
+        get => _maxDepth;
+        set
+        {
+            ThrowIfBuilt();
+            if (value < 1)
+            {
+                throw new ArgumentOutOfRangeException(nameof(value), value, "MaxDepth must be at least 1.");
+            }
+
+            _maxDepth = value;
+        }
+    }
+
+    /// <summary>
+    /// Registers a mapping from <typeparamref name="TSource"/> to <typeparamref name="TDestination"/>.
+    /// </summary>
+    /// <typeparam name="TSource">The source type.</typeparam>
+    /// <typeparam name="TDestination">The destination type.</typeparam>
+    /// <returns>An expression used to configure member rules or reverse mapping.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when called after <see cref="BuildMapper"/>.</exception>
+    public IMappingExpression<TSource, TDestination> CreateMap<TSource, TDestination>()
+    {
+        ThrowIfBuilt();
+        return RegisterMap<TSource, TDestination>(reverseOf: null);
+    }
+
+    /// <summary>
+    /// Registers a custom <see cref="ITypeConverter{TSource, TDestination}"/> for converting
+    /// <typeparamref name="TSource"/> to <typeparamref name="TDestination"/>.
+    /// </summary>
+    /// <typeparam name="TSource">The source type.</typeparam>
+    /// <typeparam name="TDestination">The destination type.</typeparam>
+    /// <param name="converter">The converter instance.</param>
+    /// <returns>This <see cref="MappingConfiguration"/> instance for chaining.</returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="converter"/> is <see langword="null"/>.</exception>
+    /// <exception cref="InvalidOperationException">Thrown when called after <see cref="BuildMapper"/>.</exception>
+    public MappingConfiguration AddConverter<TSource, TDestination>(ITypeConverter<TSource, TDestination> converter)
+    {
+        ThrowIfBuilt();
+        ArgumentNullException.ThrowIfNull(converter);
+
+        Func<TSource, TDestination> func = converter.Convert;
+        RegisterConverter(typeof(TSource), typeof(TDestination), func);
+        return this;
+    }
+
+    /// <summary>
+    /// Registers a custom conversion delegate for converting
+    /// <typeparamref name="TSource"/> to <typeparamref name="TDestination"/>.
+    /// </summary>
+    /// <typeparam name="TSource">The source type.</typeparam>
+    /// <typeparam name="TDestination">The destination type.</typeparam>
+    /// <param name="convert">The conversion delegate.</param>
+    /// <returns>This <see cref="MappingConfiguration"/> instance for chaining.</returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="convert"/> is <see langword="null"/>.</exception>
+    /// <exception cref="InvalidOperationException">Thrown when called after <see cref="BuildMapper"/>.</exception>
+    public MappingConfiguration AddConverter<TSource, TDestination>(Func<TSource, TDestination> convert)
+    {
+        ThrowIfBuilt();
+        ArgumentNullException.ThrowIfNull(convert);
+
+        RegisterConverter(typeof(TSource), typeof(TDestination), convert);
+        return this;
+    }
+
+    /// <summary>
+    /// Validates all configured mappings and compiles immutable mapping delegates into an <see cref="IMapper"/>.
+    /// Can only be called once per <see cref="MappingConfiguration"/> instance.
+    /// </summary>
+    /// <returns>A compiled, immutable, thread-safe <see cref="IMapper"/>.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when <see cref="BuildMapper"/> is called more than once.</exception>
+    /// <exception cref="MappingConfigurationException">Thrown when one or more configuration errors are detected.</exception>
+    public IMapper BuildMapper()
+    {
+        if (_built)
+        {
+            throw new InvalidOperationException("BuildMapper() has already been called on this MappingConfiguration instance.");
+        }
+
+        _built = true;
+
+        var planner = new MappingPlanner(_maps, _converters, _configErrors);
+        var plans = planner.ValidateAndPlan(out var errors);
+        if (errors.Count > 0)
+        {
+            throw new MappingConfigurationException(errors);
+        }
+
+        var compiler = new MappingCompiler(_maxDepth);
+        return compiler.Compile(plans, _converters);
+    }
+
+    internal void ThrowIfBuilt()
+    {
+        if (_built)
+        {
+            throw new InvalidOperationException("MappingConfiguration cannot be modified after BuildMapper() has been called.");
+        }
+    }
+
+    internal IMappingExpression<TDestination, TSource> RegisterReverseMap<TDestination, TSource>(MapDefinition forwardDefinition) =>
+        RegisterMap<TDestination, TSource>(reverseOf: forwardDefinition);
+
+    private MappingExpression<TSource, TDestination> RegisterMap<TSource, TDestination>(MapDefinition? reverseOf)
+    {
+        var key = new MapKey(typeof(TSource), typeof(TDestination));
+        var definition = new MapDefinition(typeof(TSource), typeof(TDestination), reverseOf);
+        if (!_registeredMapKeys.Add(key))
+        {
+            _configErrors.Add(
+                $"Duplicate mapping registered for {TypeNameFormatter.Format(typeof(TSource))} -> {TypeNameFormatter.Format(typeof(TDestination))}.");
+            return new MappingExpression<TSource, TDestination>(this, definition);
+        }
+
+        _maps.Add(definition);
+        return new MappingExpression<TSource, TDestination>(this, definition);
+    }
+
+    private void RegisterConverter(Type sourceType, Type destinationType, Delegate func)
+    {
+        var key = new MapKey(sourceType, destinationType);
+        if (!_converters.TryAdd(key, new ConverterEntry(sourceType, destinationType, func)))
+        {
+            _configErrors.Add(
+                $"Duplicate converter registered for {TypeNameFormatter.Format(sourceType)} -> {TypeNameFormatter.Format(destinationType)}.");
+        }
+    }
+}
