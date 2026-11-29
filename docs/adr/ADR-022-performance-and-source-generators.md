@@ -21,3 +21,8 @@
 - Gộp generator vào package runtime: ép mọi người dùng nhận analyzer.
 
 **Hệ quả:** Có thêm hai package và ba test project. Tính năng của generator hẹp hơn runtime. AOT chỉ đạt được với Mediator khi dùng closed behavior và mọi assembly đều có module sinh sẵn.
+
+**Revision R1 (2026-11-30)**
+- B4: `Mediator.Send/Publish` **giữ `async`** để ExecutionContext/`AsyncLocal`/`Activity.Current` không rò ra caller. Mục tiêu "1+N" chỉ áp bên trong dispatcher. AC-P1 đo bằng byte (≤184 B/op, dung sai 10%) so với baseline chụp ở W0.
+- B9: thống nhất hai đường: enum alias lấy tên khai báo đầu tiên theo metadata order; so tên không phân biệt hoa thường chỉ fold ký tự ASCII (vì case-folding khác nhau giữa .NET Framework và .NET); thêm differential test sinh tự động trên toàn ma trận primitive × primitive × Nullable.
+- Q3/NIT15/NIT16: tên module là SHA-256 cắt ngắn; registrar runtime sắp theo `Type.FullName` thật; mỗi bước có `WithTrackingName`; model không chứa `ISymbol`; map generated mang fingerprint và bị phát hiện khi stale; package smoke trên SDK 9.0.300 và SDK 11.

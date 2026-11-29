@@ -19,3 +19,8 @@
 - Ack từng message ngoài thứ tự: offset Kafka đơn điệu nên không làm được.
 
 **Hệ quả:** Contract suite có whitelist skip riêng, kèm test thay thế bắt buộc. Message đang được immediate retry chặn partition của nó. Kafka không có delivery count, nên `DeliveryCount` thường bằng 1.
+
+**Revision R1 (2026-11-30)**
+- B6: lỗi khi produce bản DLQ được chia làm hai loại. Lỗi tạm thời thì backoff. Lỗi không retry được (kích thước, định dạng, quyền) thì gửi bản rút gọn bỏ body, kèm header `aster-dlq-body-dropped=true` và offset gốc; lựa chọn ở đây ưu tiên liveness. Nếu bản rút gọn cũng lỗi thì chặn partition và health báo Unhealthy; lựa chọn ở đây ưu tiên không mất message.
+- NIT5: group admin dùng `ConsumerGroupPrefix`; Inspect dùng `Assign` cộng watermark. NIT10: mở rộng deny-list. NIT11: đặt cố định `auto.offset.reset=earliest` và thêm epoch assignment để chặn `StoreOffset` sau revoke. NIT12: `DescribeTopicsAsync` có cache âm 1 s; prefix null thì log Warning.
+- Q1.6/Q2.3: thêm port nội bộ cho consumer/producer/admin kèm fake, hàm thuần lọc log và map lỗi, hook rebalance/commit, và test rebalance trên 2 partition.

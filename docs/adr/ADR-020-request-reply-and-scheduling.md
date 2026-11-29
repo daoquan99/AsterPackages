@@ -18,3 +18,9 @@
 - Thêm trạng thái `Cancelled`: phải đổi schema và logic cleanup.
 
 **Hệ quả:** Scheduling yêu cầu dùng outbox (EF Core). Độ chính xác của thời điểm hẹn phụ thuộc chu kỳ poll của dispatcher và độ lệch đồng hồ giữa app và DB. Request/reply không có mặt trên Kafka ở v1.
+
+**Revision R1 (2026-11-30)**
+- B2: `Respond` chỉ ghi đệm. Runtime gửi phần đệm sau khi pipeline (kể cả inbox commit) thành công và trước ACK. Attempt lỗi thì bỏ phần đệm. Gửi lỗi chỉ log và đếm, không làm fail message.
+- B3: reply endpoint tạm được khai báo lại trên mọi đường recovery trước khi gắn lại consumer. Với `AutomaticRecovery=false`, request fail ngay bằng `TransportUnavailableException`. Health báo Degraded khi consumer chưa gắn.
+- NIT8: reply-to và in-reply-to chuyển thành property của `TransportMessage`, bị xoá khỏi `Envelope.Headers` phía nhận. NIT14: timeout trong khoảng 1 s đến 5 phút. `CancelScheduled` giữ tên, tài liệu ghi rõ là huỷ toàn bộ message.
+- Q2.4: `CancelScheduled`, `Replay` và cleanup tự retry khi gặp deadlock 1205 (tối đa 3 lần). Hết lượt retry thì ném `MessagingException`.

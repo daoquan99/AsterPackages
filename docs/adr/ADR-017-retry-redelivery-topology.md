@@ -20,3 +20,8 @@
 - Per-message TTL trong một queue chung: head-of-line blocking.
 
 **Hệ quả:** Có thêm một exchange và N queue cho mỗi endpoint bật redelivery. Retry queue cũ phải dọn thủ công. Retry tức thì chiếm giữ prefetch slot hoặc partition trong lúc chờ.
+
+**Revision R1 (2026-11-30, sau [challenge] vòng 1)**
+- B5: thêm `MaxRetryBudget` (mặc định 15 phút, dưới `consumer_timeout` 30 phút của RabbitMQ). Budget được kiểm tĩnh trên options và cưỡng chế lúc chạy cho cả `IRetryPolicy` tuỳ chỉnh. Inbox dùng EF retrying execution strategy cùng `MaxAttempts > 1` thì log Warning 3005: số lần thử thực tế bằng tích hai lớp retry.
+- NIT1: OCE do stop trong lúc `ScheduleRedelivery` thì abandon, không dead-letter. NIT2: từ attempt thứ 2 deserialize lại message. NIT3: khuyến nghị cấu hình nhiều interval.
+- B1: requeue và inspect DLQ publish qua default exchange với `mandatory=true`. Nếu message bị return thì không ack, nên requeue không còn phụ thuộc vào `aster.redelivery`.

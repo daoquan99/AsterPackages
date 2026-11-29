@@ -273,7 +273,7 @@ Topology (khai báo ở `Provision` **chỉ khi** `RedeliveryIntervals` không r
 | Transport | `Inspect` | `Requeue` |
 |---|---|---|
 | InMemory | snapshot `GetDeadLetters` (không đổi trạng thái) | lấy N bản cũ nhất khỏi danh sách DLQ, enqueue vào endpoint, `RedeliveryCount=0` |
-| RabbitMQ | xoay vòng: `basic.get` (manual ack) ≤ `min(max, message_count lúc bắt đầu)` ⇒ republish nguyên văn tới cuối `<endpoint>.dead-letter` (confirm) ⇒ ack. Đổi thứ tự, crash ⇒ có thể nhân bản (A15) | `basic.get` ⇒ publish tới `aster.redelivery`/`<endpoint>` (cần exchange: khai báo idempotent nếu chưa có) **bỏ** `aster-redelivery-count`, `aster-dead-letter-*` ⇒ confirm ⇒ ack. Có thể trùng nếu crash |
+| RabbitMQ | xoay vòng: `basic.get` (manual ack) ≤ `min(max, message_count lúc bắt đầu)` ⇒ republish nguyên văn qua **default exchange**, routing key `<endpoint>.dead-letter`, `mandatory=true` (confirm) ⇒ ack. Đổi thứ tự, crash ⇒ có thể nhân bản (A15). Return/nack/timeout ⇒ `BasicNack(requeue:true)` bản đã get, dừng, ném `MessagingException` | `basic.get` ⇒ publish qua **default exchange**, routing key `<endpoint>`, `mandatory=true`, confirm (R1/B1 — không phụ thuộc `aster.redelivery`), **bỏ** `aster-redelivery-count`, `aster-dead-letter-*` ⇒ ack. Return/nack/timeout ⇒ **không ack**: `BasicNack(requeue:true)` (quay lại DLQ), dừng vòng, trả số đã requeue thành công; nếu 0 ⇒ ném `MessagingException("Requeue failed (unroutable or not confirmed).")`. Có thể trùng nếu crash |
 | Kafka | đọc topic DLQ từ earliest bằng group tạm `aster.dlq-inspect.<guid>`, không commit | group cố định `aster.dlq-admin.<endpoint>`: đọc từ offset đã commit, produce sang topic `<endpoint>` (acks=all) rồi commit ⇒ mỗi bản DLQ được requeue tối đa một lần cho mỗi lần commit (at-least-once) |
 - Chỉ một thao tác admin trên một endpoint tại một thời điểm trong tiến trình (`SemaphoreSlim` theo endpoint). Kết quả không bao giờ chứa body.
 
@@ -604,7 +604,7 @@ public interface ISagaCleanupStore { Task<int> DeleteCompletedSagasOlderThan(Tim
   - N ≥ 1: **một** `PipelineInvocation<TReq,TResp>` mỗi lần gọi (field readonly: request, `IServiceProvider`, ct, `Type[] behaviorTypes`, handlerType) với các method tầng `Next1()…Next16()` (mỗi method gọi `Invoke(k)`); delegate `RequestHandlerDelegate<TResp>` cho tầng k tạo **lười** khi tầng k−1 đang chạy (`new(inv.NextK)`). N > 16 ⇒ tầng > 16 dùng frame object (`PipelineFrame`, 1 object + 1 delegate) — đúng nhưng ít tối ưu.
   - Tính đúng: mỗi tầng có delegate riêng ⇒ behavior gọi `next()` **nhiều lần** chạy lại phần trong từ đúng tầng; gọi đồng thời an toàn (state bất biến); không gọi `next()` ⇒ short-circuit. **Cấm** pool object (rủi ro dùng sau khi trả, rò dữ liệu giữa request).
   - Cấp phát/lần (ngoài handler/behavior/Task): trước 2 + 2N, sau 1 + N.
-- `Mediator.Send`/`Publish`: bỏ wrapper `async/await`, trả thẳng Task của dispatcher. **Giữ ngữ nghĩa hiện tại**: lỗi validate (`ArgumentNullException`, token đã huỷ, thiếu handler) trả về dưới dạng Task lỗi (`Task.FromException`/`Task.FromCanceled`), không ném đồng bộ; exception đồng bộ do handler/behavior ném ra cũng được bọc vào Task (`try/catch` ⇒ `Task.FromException`).
+- `Mediator.Send`/`Publish` **giữ nguyên `async`** (R1/B4: ExecutionContext/`AsyncLocal`/`Activity.Current` do behavior đồng bộ đặt không được rò ra caller). Chỉ tối ưu bên trong dispatcher.
 - `MediatorDispatchCache`: sau khi build, thay `Lazy<>` bằng giá trị trực tiếp (`ConcurrentDictionary<Key, RequestDispatcherBase>`; build lần đầu vẫn qua `Lazy` tạm để giữ "đúng 1 lần"; `WrapperBuildCount` giữ ngữ nghĩa). Key là `readonly record struct DispatchKey(Type Request, Type Response)`.
 - Notification Sequential: fast-path khi Task trả về đã hoàn tất đồng bộ (không tạo state machine cho tới handler bất đồng bộ đầu tiên).
 - Bằng chứng: benchmark trước/sau (`MemoryDiagnoser`) trong báo cáo; test hành vi bắt buộc (test-plan §5.1).
@@ -649,7 +649,7 @@ public sealed class AsterMediatorOptions { /* … */ public bool UseGeneratedReg
 | ASTER1002 | Info | Handler không truy cập được ⇒ assembly dùng reflection |
 | ASTER1003 | Warning | Open generic handler bị bỏ qua (giống runtime) |
 | ASTER1004 | Warning | Project tham chiếu generator nhưng không tham chiếu `Aster.Mediator` |
-**FullName:** generator tính tên kiểu theo định dạng reflection (`Outer+Inner`, generic `` `1[[…]] `` không cần — handler/notification closed generic sắp theo chuỗi `Type.FullName` tương đương; parity test bắt buộc với kiểu lồng & generic closed).
+**Thứ tự (R1/Q3):** generator phát lệnh `Add…` theo thứ tự bất kỳ (tất định theo vị trí khai báo); **registrar runtime** gom handler của assembly rồi sắp theo `typeof(THandler).FullName` thật (ordinal) — đúng thuật toán scan reflection, generator không tự tính FullName. Parity test bắt buộc với kiểu lồng, generic đóng, global namespace, tên chỉ khác hoa/thường.
 **AOT/trimming:** khi mọi assembly dùng module và chỉ có behavior closed ⇒ không `MakeGenericType`. `AddOpenBehavior` giữ `[RequiresDynamicCode]`/`[RequiresUnreferencedCode]` (thêm annotation, IsAotCompatible không bật cho cả package v1 — `IsTrimmable=true`, `IsAotCompatible=true` chỉ sau khi analyzer sạch; nếu không sạch ⇒ ghi Known limitation).
 
 ### 5.4 `Aster.Mapping.SourceGenerator`
@@ -777,3 +777,175 @@ Không đưa con số vào README; README link tới báo cáo.
 | R15 | Saga lost update | rowversion + retry | `Saga_ConcurrentEvents_NoLostUpdate` |
 
 **Gate 2 (hands-off: tự chốt, ghi Decision Log):** không có quyết định nghiệp vụ nào cần người dùng; mọi mặc định ghi ở PRD §3.
+
+---
+
+## R1. [revise] Phản biện Plan vòng 1 — **ghi đè các mục tương ứng ở trên**
+
+Nguồn: [plan-review-p6-p9-r1.md](plan-review-p6-p9-r1.md). Mọi BLOCKER (B1–B9) và P1 (Q1.1–Q6) **chấp nhận**. Tương thích hợp đồng Pha 3–5: chỉ thêm member/ctor overload; hành vi mặc định không đổi (trừ 2 làm rõ Mapping ở R1.9 — ghi CHANGELOG "Changed").
+
+### R1.1 DLQ requeue/inspect RabbitMQ (B1)
+Đã sửa trực tiếp ở §2.5: mọi publish của admin đi qua **default exchange** với `mandatory=true` + confirm; return/nack/timeout ⇒ `BasicNack(requeue:true)` bản gốc (không ack), dừng. Không còn phụ thuộc `aster.redelivery`.
+
+### R1.2 Request/reply — response có đệm (B2), recovery reply endpoint (B3), cách mang reply-to (NIT8, NIT14)
+- **Đệm response (B2):** `ConsumeContext.Respond(resp, ct)` validate ngay (reply address hợp lệ, `[AsterMessage]`, serialize, giới hạn envelope — lỗi ném cho consumer) rồi **ghi vào bộ đệm của attempt hiện tại**, không gửi. Runtime gửi bộ đệm **sau khi toàn bộ pipeline middleware (gồm inbox commit) hoàn tất thành công và trước khi return (ACK)**. Attempt lỗi ⇒ bộ đệm bị bỏ (retry không gửi trùng). Gửi lỗi / `Routed=false` / `!Confirmed` ⇒ log Warning 2703 (transport, endpoint, request MessageId, mã lỗi) + counter `aster.messaging.request.reply_failures` ⇒ **không** làm fail message (ACK bình thường; bên gọi sẽ timeout). Crash sau khi gửi trước ACK ⇒ redelivery ⇒ response gửi lại ⇒ bên gọi coi là late.
+- **Recovery (B3):** endpoint `Temporary` trên RabbitMQ được **khai báo lại (idempotent) trước khi gắn lại consumer trong mọi đường phục hồi** (connection recovered, channel shutdown, consumer cancelled bởi broker). `AutomaticRecovery=false`: mất kết nối ⇒ transport Faulted (Pha 4) ⇒ `GetResponse` ném ngay `TransportUnavailableException` (không chờ timeout), pending đang chờ bị fault cùng exception. Pending đã gửi trước khi mất queue sẽ timeout (doc). Health: reply consumer chưa gắn ⇒ `Degraded` (`"reply-endpoint-detached"`).
+- **Reply-to tách khỏi headers (NIT8):** `TransportMessage` thêm `public string? ReplyTo { get; init; }` và `public string? InReplyTo { get; init; }`. Transport đọc header wire `aster-reply-to`/`aster-in-reply-to` vào hai property này và **xoá** chúng khỏi `Envelope.Headers` phía nhận. Phía gửi vẫn do runtime đặt qua đường nội bộ (user không đặt được). `ConsumeContext` không lộ giá trị.
+- `RequestOptions.Timeout` validate 1s..5min ⇒ `ArgumentOutOfRangeException` (NIT14).
+- Timeout dùng `new CancellationTokenSource(timeout, timeProvider)` (Q2.1); `TimeProvider` lấy từ DI (mặc định `TimeProvider.System`).
+
+### R1.3 Mediator giữ `async` (B4)
+Đã sửa ở §5.1. Tối ưu chỉ trong `RequestDispatcher`/`NotificationDispatcher`/cache.
+
+### R1.4 Retry lồng nhau và budget (B5, NIT1, NIT2, NIT3)
+- `AsterMessagingBuilder.MaxRetryBudget { get; set; } = TimeSpan.FromMinutes(15)` (1min..25min). Validate tĩnh cho `RetryPolicyOptions`: `MaxAttempts × (AttemptTimeout ?? 0) + Σ_{k=1}^{MaxAttempts−1} min(MaxDelay, Initial·Factor^(k−1))·(1+Jitter) ≤ MaxRetryBudget` ⇒ ngược lại lỗi cấu hình. Runtime cưỡng chế cho cả `IRetryPolicy` tuỳ chỉnh: nếu `elapsed(từ attempt 1) + nextDelay > MaxRetryBudget` ⇒ dừng retry (coi như hết retry ⇒ bước 7).
+- Doc: RabbitMQ `consumer_timeout` (mặc định 30 phút) đóng channel khi message chưa ack quá lâu ⇒ budget mặc định 15 phút nằm dưới ngưỡng.
+- **EF retrying strategy:** `AsterPersistenceValidationHostedService` khi start: với mỗi `AddAsterInbox<TDb>` có consumer mà endpoint `MaxAttempts > 1` và `db.Database.CreateExecutionStrategy().RetriesOnFailure == true` ⇒ log Warning 3005 "effective attempts = MaxAttempts × (1 + provider retries)". Không fail (inbox Pha 5 cần execution strategy). Doc bảng nhân lần thử.
+- NIT1: OCE của **stop token** trong `ScheduleRedelivery` ⇒ abandon (ném lại OCE), không dead-letter.
+- NIT2: attempt ≥ 2 **deserialize lại** từ `Envelope.Body` (consumer có thể đã sửa object). `AttemptTimeout` chỉ dùng linked CTS, không `Task.WhenAny`.
+- NIT3: doc khuyến nghị nhiều interval tăng dần để tránh thundering herd (không jitter phía broker).
+
+### R1.5 Kafka DLQ — phân loại lỗi produce (B6), các điểm Kafka khác (NIT5, NIT10–12, Q1.6, Q2.3)
+**Phân loại lỗi produce bản DLQ** (`KafkaErrorMapper.ClassifyDeadLetterProduce(Error)` internal thuần):
+
+| Lớp | Mã (`ErrorCode`) | Hành vi |
+|---|---|---|
+| Tạm thời | `Local_Transport`, `Local_AllBrokersDown`, `Local_MsgTimedOut`, `Local_QueueFull`, `NotEnoughReplicas`, `NotEnoughReplicasAfterAppend`, `LeaderNotAvailable`, `NotLeaderForPartition`, `RequestTimedOut`, `NetworkException`, `UnknownTopicOrPart` khi `CreateTopics=true` (tạo lại topic rồi thử) | Pause partition, không store offset, backoff 1s→30s, thử lại bản đầy đủ |
+| Không retry được | `MsgSizeTooLarge`, `Local_MsgSizeTooLarge`, `RecordListTooLarge`, `InvalidRecord`, `CorruptMessage`, `TopicAuthorizationFailed`, `ClusterAuthorizationFailed`, `UnknownTopicOrPart` khi `CreateTopics=false`, và mọi mã khác | Gửi **bản rút gọn**: body rỗng, giữ header ASTER + `aster-dlq-body-dropped=true` + `aster-original-topic/partition/offset` ⇒ `Persisted` ⇒ store offset |
+| Bản rút gọn cũng lỗi không retry được | (như trên) | **Không** store offset; partition giữ pause; health `Unhealthy` (`"dead-letter-blocked"`); log Error 2420 (message cố định + mã lỗi); thử lại với backoff trần 5 phút |
+- **Đánh đổi đã chọn:** ưu tiên **liveness** của partition khi lỗi do kích thước/định dạng (body vẫn tra được trong topic gốc theo offset cho tới khi hết retention — doc), và ưu tiên **không mất** (chặn partition) khi lỗi quyền/cấu hình.
+- `AsterHeaders.DeadLetterBodyDropped = "aster-dlq-body-dropped"`.
+- **NIT5:** group admin = `ConsumerGroupPrefix + "aster.dlq-admin." + endpoint`. `Inspect` dùng `Assign` + `QueryWatermarkOffsets` (không group, không commit).
+- **NIT10:** deny-list `ClientProperties` thêm `partition.assignment.strategy`, `group.instance.id`, `ssl.key.pem`, `ssl.certificate.pem`, `ssl_key`, `plugin.library.paths`, `allow.auto.create.topics`, `auto.offset.reset`. Sửa §3.1: password lấy từ provider một lần lúc `Start` và **chỉ** nằm trong đối tượng config librdkafka private trong bộ nhớ (cần để tạo lại client sau lỗi fatal); không serialize/log/ToString.
+- **NIT11:** `auto.offset.reset=earliest` cố định (doc: endpoint mới đọc từ đầu topic contract — dùng retention/topic mới nếu không muốn). Mỗi lần assign có `epoch` (bộ đếm tăng); kết quả handler chỉ `StoreOffset` nếu epoch của partition chưa đổi (sau revoke/lost ⇒ bỏ).
+- **NIT12:** kiểm topic cho `Send` dùng `AdminClient.DescribeTopicsAsync` (bất đồng bộ, timeout 2 s, huỷ theo ct); cache dương 5 phút, **cache âm 1 s**; timeout ⇒ `TransportUnavailableException`. `ConsumerGroupPrefix == null` ⇒ log Warning 2412 lúc start.
+- **Q1.6:** `internal static class KafkaLogFilter { static (LogLevel, string)? Format(LogMessage m); }` và `KafkaErrorMapper.ToException(Error e)` là hàm thuần, unit test bằng `LogMessage`/`Error` tổng hợp.
+- **Q2.3 port nội bộ:** `internal interface IKafkaConsumerPort`, `IKafkaProducerPort`, `IKafkaAdminPort` (bọc tối thiểu Confluent API dùng tới) + adapter thật + fake trong test. `PartitionWorker` (state machine: idle/processing/paused/blocked, epoch) unit test với fake port + `FakeTimeProvider`.
+- **Q2.3 hook broker thật** (bổ sung §3.7): `KafkaTestHooks { Func<TransportMessage,Task>? AfterHandlerBeforeStoreOffset; Func<Task>? BeforeDeadLetterProduce; Action<int>? OnConnectAttempt; Action<KafkaRebalanceEvent>? OnRebalance; Action<IReadOnlyList<(string Topic,int Partition,long Offset)>>? OnOffsetsCommitted; bool SkipFinalCommit; }`, `internal Task CommitNow()`; `internal readonly record struct KafkaRebalanceEvent(string Kind /*assigned|revoked|lost*/, IReadOnlyList<(string Topic,int Partition)> Partitions)`.
+- **Provision chờ leader:** sau `CreateTopics`, poll `DescribeTopicsAsync` tới khi mọi partition có leader (timeout 30 s ⇒ `TransportUnavailableException`).
+
+### R1.6 Cardinality metric (B7)
+- Giá trị tag (không chỉ key) phải thuộc tập hữu hạn:
+  - `aster.endpoint.name`: endpoint trong topology; reply endpoint ⇒ hằng **`aster.reply`**.
+  - `aster.message.type` / `messaging.destination.name` (contract): contract có trong registry ⇒ `name/vN`; ngược lại (message rejected, forged type) ⇒ **`_unknown`**.
+  - `messaging.destination.name` cho send: endpoint thuộc topology hoặc `Destination` của request client ⇒ tên; khác ⇒ **`_other`**.
+  - `error.type`: `FullName` nếu namespace bắt đầu `System.`/`Microsoft.`/`Aster.` hoặc assembly của type là assembly chứa consumer/handler/saga đã đăng ký; khác ⇒ **`_OTHER`**; cắt ≤ 256.
+  - `outcome`, `kind`, `reason`, `messaging.operation.name`: enum hằng.
+- Span vẫn được mang giá trị định danh (AC6.8 "không cardinality cao" chỉ áp cho **metric** — NIT9).
+- NIT9: không đọc/ghi W3C baggage; `tracestate` > 512 ký tự ⇒ không propagate (bỏ).
+
+### R1.7 Saga — tenant (B8), retry mặc định (NIT13, Q2.5)
+- Bảng `messaging.SagaStates` thêm `TenantId nvarchar(128) NULL`. `SagaInstance` ctor thêm tham số cuối `string? tenantId` + property `TenantId`; `SagaContext.TenantId { get; }` (abstract). `SagaStateEntity.TenantId`.
+- Instance mới: `TenantId = envelope.TenantId`. Load có instance: `!string.Equals(inst.TenantId, envelope.TenantId, Ordinal)` (null == null) ⇒ `MessageRejectedException("Saga tenant does not match.")` ⇒ dead-letter `rejected`, log Warning 3403 (không log giá trị tenant). **Đây là kiểm tra nhất quán metadata, không phải authorization** (XML doc + docs).
+- PK giữ `(SagaName, CorrelationId)` (correlation phải duy nhất toàn cục cho mỗi saga; doc).
+- NIT13: endpoint saga không đặt `Retry`/`RetryPolicy` tường minh ⇒ `MaxAttempts = max(DefaultRetry.MaxAttempts, 5)` (thay cho Warning 3402). Saga EF store mà consumer saga không nằm trong `AddAsterInbox` nào ⇒ Warning 3404. `UpdatedAtUtc` luôn đặt mỗi Insert/Update (= `SYSUTCDATETIME()` qua default/`HasDefaultValueSql` khi insert, giá trị `TimeProvider` khi update).
+- Q2.5 seam: `internal SagaTestHooks { Func<int /*attempt*/, Task>? AfterLoad; Action? OnConcurrencyConflict; }` trên saga invoker.
+- Event `StartsSaga` không có `InStates` tới khi instance đã tồn tại ⇒ unexpected ⇒ mặc định `Fault` ⇒ `SagaEventNotAllowedException` ⇒ DLQ (làm rõ).
+
+### R1.8 Parity Mapping SG (B9, NIT15, NIT16, Q3)
+- **Enum alias:** runtime và generator thống nhất "**tên khai báo đầu tiên theo thứ tự metadata thắng**". Runtime: các lookup enum→string, enum→enum duyệt field sắp theo `FieldInfo.MetadataToken` tăng dần (thay vì thứ tự `GetFields` không bảo đảm), `TryAdd` giữ tên đầu. Generator: thứ tự `GetMembers()` của `INamedTypeSymbol` (thứ tự khai báo nguồn = metadata), chỉ phát `case` cho giá trị đầu tiên.
+- **So tên không phân biệt hoa thường = ASCII-only** (cả runtime và generator): hai tên khớp ignore-case chỉ khi chỉ khác nhau ở chữ cái `A–Z/a–z`; mọi ký tự non-ASCII phải trùng chính xác. Lý do: `OrdinalIgnoreCase` khác bảng case-folding giữa .NET Framework (host compiler VS) và .NET (runtime). Áp ở `MappingPlanner` (3 chỗ `OrdinalIgnoreCase`). Thay đổi hành vi Pha 2 cho tên non-ASCII (hiếm) ⇒ CHANGELOG.
+- **NIT15 fingerprint:** `AddGeneratedMap<S,D>(GeneratedMapFunc<S,D> map, GeneratedMapIntoFunc<S,D>? mapInto, string fingerprint)` (chữ ký §5.4 đổi trước khi ship). Fingerprint `v1|<S>|<D>` với mỗi kiểu = danh sách member public đọc/ghi được (tên + FullName kiểu, sắp ordinal) và ctor được chọn. `BuildMapper` tính lại bằng reflection ⇒ khác ⇒ `MappingConfigurationException` "generated map for 'S -> D' is stale; rebuild". `GeneratedMappingSupport.ComputeFingerprint(Type source, Type destination)` public `[EditorBrowsable(Never)]`. MaxDepth: gọi qua `IMapper` ⇒ `MappingConfiguration.MaxDepth`; gọi trực tiếp partial ⇒ `GenerateMappings.MaxDepth` (doc; mặc định cả hai 64).
+- **NIT16:** model của pipeline incremental là `record`/`readonly record struct` chỉ gồm `string`, số, enum, `EquatableArray<T>` (internal, value-equality); không chứa `ISymbol`, `Compilation`, `SyntaxNode`, `Location` (dùng `LocationInfo` tự định nghĩa). Test reflection.
+- **Hash ổn định (Q3):** tên module = `AsterMediatorModule_` + 16 hex đầu của SHA-256(UTF-8 `AssemblyName`). Không dùng `string.GetHashCode`. Version trong `[GeneratedCode]` là version assembly generator; snapshot chuẩn hoá thành `<version>`.
+- Mọi bước pipeline gắn `WithTrackingName("Aster.<Step>")`.
+
+### R1.9 Đóng băng hành vi Pha 2 bị ảnh hưởng (làm rõ)
+Hai thay đổi ở R1.8 (alias theo metadata order — trên thực tế trùng hành vi hiện tại; ignore-case ASCII-only) là **làm rõ** quy tắc Pha 2 chưa được đặc tả; test hiện có không đổi oracle. Ghi CHANGELOG "Changed".
+
+### R1.10 Health outbox, cleanup, retention (NIT6, NIT7)
+- `AddAsterOutbox` health: dùng snapshot của dispatcher (`StatisticsInterval`) nếu dispatcher chạy trong process; không có ⇒ gọi `GetStatistics` (bị giới hạn bởi `QueryTimeout`). `GetStatistics` SQL chỉ dùng **seek**: `Pending/Leased` trên filtered index claim (`Status < 2`), `DeadLettered` trên index `(Status, PublishedAtUtc)`; `TOP`-less `COUNT_BIG` có predicate `Status = 3` (seek). Không scan toàn bảng — test kiểm `SET STATISTICS XML` không có `Table Scan`/`Clustered Index Scan`. Doc: chỉ dùng cho **readiness**, không dùng cho liveness.
+- NIT7: Warning 3201 dùng horizon = `max(2 × tổng interval redelivery lớn nhất, MessagingCleanupOptions.ReplayHorizon)` với `ReplayHorizon { get; set; } = TimeSpan.FromDays(3)` (thời gian vận hành dự kiến để replay/requeue DLQ). Doc: sau khi cleanup xoá saga completed, event muộn có `StartsSaga` sẽ khởi tạo lại saga.
+
+### R1.11 Deadlock 1205 (Q2.4)
+SqlServer store: `CancelScheduled`, `Replay`, mọi `Delete*` của cleanup chạy trong `internal ExecuteWithDeadlockRetry` — lỗi SQL **1205** ⇒ thử lại tối đa 3 lần (backoff 50/100/200 ms ± 50% jitter); hết ⇒ `MessagingException("The operation was chosen as a deadlock victim repeatedly.")` (không message SQL). Cleanup hosted service bắt exception này ⇒ log Warning 3202 ⇒ lần chạy sau. Kết quả `CancelScheduled` luôn đúng nghĩa (true ⇔ đã xoá).
+
+### R1.12 Benchmark & hiệu năng (Q4)
+- **AC-P1 đổi sang byte:** test hồi quy `MediatorAllocationBudgetTests` (net10.0, x64, `HandlerLifetime=Singleton`, behavior/handler singleton hoàn tất đồng bộ, warmup 1000, đo 10_000 lần bằng `GC.GetAllocatedBytesForCurrentThread`): `(bytes(N=2) − bytes(N=0)) / op ≤ 1×Inv + 2×Del` với `Inv = 56 B`, `Del = 64 B` ⇒ **≤ 184 B/op** (dung sai +10% ⇒ 202 B). Collection tuần tự. Trước tối ưu (closure) ước tính ~ 2×(32+64)+… — số thật lấy từ baseline.
+- **Baseline chụp ở W0** (trước mọi lane perf): Coordinator chạy `eng/scripts/bench.ps1 -Project Aster.Benchmarks` ở SHA hiện tại ⇒ `artifacts/bench/baseline-<sha>/` (raw BDN `*-report-full.json`, `*.md`) — commit vào `docs/benchmarks/baseline-<sha>/` (chỉ markdown + json, không log).
+- **Fairness (`[GlobalSetup]` Comparison):** mọi mediator dùng `ServiceCollection` + handler/behavior **Transient** (Mediator 3.0.2 cấu hình `ServiceLifetime = Transient`), một scope mỗi iteration-setup cho tất cả, behavior no-op có counter (assert số lần gọi sau setup), mapper/config build ngoài vùng đo; bảng "khác biệt ngữ nghĩa" (MediatR/Mediator không validate cấu hình như ASTER, Mapperly không MaxDepth…) trong báo cáo. Tránh va chạm: mỗi thư viện một namespace fixture riêng; kiểu của martinothamar Mediator chỉ ở `Comparison.MartinothamarMediator.*`; cấu hình `[assembly: MediatorOptions(Namespace = "Comparison.MartinothamarMediator.Generated")]`, fixture ASTER không implement interface `Mediator.*`.
+- **Spike NuGetAudit** ở W0: `dotnet run -c Release --project tests/Benchmarks/Aster.Benchmarks.Comparison -- --job dry --filter *Smoke*` để xác minh project sinh bởi BDN restore được (audit + CPM). Nếu lỗi audit ⇒ suppress cục bộ (A13) **và** `<NuGetAudit>`-suppress được chuyển vào `Directory.Build.props` cục bộ trong thư mục Comparison (BDN copy) — Coordinator chọn theo bằng chứng.
+- `eng/scripts/bench.ps1`: ghi `Environment` tự động (OS, CPU từ BDN `HostEnvironmentInfo`, SDK từ `dotnet --version`, commit SHA, power plan), pin SDK theo `global.json`, job tường minh (`--job default` cho báo cáo, `--job dry` cho smoke). Quy tắc báo cáo: chỉ viết "nhanh hơn" khi khoảng `Mean ± Error` không chồng nhau; ngược lại "không khác biệt có ý nghĩa".
+- Hoãn (P2): benchmark throughput RabbitMQ/consumer/SQL claim/backlog của blueprint §12 ⇒ Known limitation "chưa có benchmark broker/SQL", không claim hiệu năng broker.
+
+### R1.13 Test seam khai báo trước (Q2.1, Q6)
+Tất cả khai báo ở W0 (Coordinator), `internal`, IVT tới đúng test project:
+
+| Seam | Nơi | Dùng bởi |
+|---|---|---|
+| `MessagingRuntimeTestHooks { Action<TimeSpan>? OnRetryDelayArmed; Func<string,Task>? BeforeCompletePending; Func<Task>? BeforeSendBufferedResponses; }` + `internal MessagingRuntimeTestHooks? TestHooks` | Aster.Messaging | Messaging.Tests, OTel tests, RabbitMQ IT, SqlServer IT |
+| `InMemoryTestHooks { Action<TimeSpan>? OnRedeliveryTimerArmed; }` | InMemory | Messaging.Tests, Contract |
+| `RabbitMqTestHooks` + `Func<Task>? BeforeReplyEndpointRedeclare; Action? OnReplyConsumerAttached` | RabbitMQ | RabbitMQ IT |
+| `KafkaTestHooks` (R1.5), ports `IKafkaConsumerPort/ProducerPort/AdminPort` | Kafka | Kafka IT + `Aster.Messaging.Transport.Kafka.Tests` (unit, project mới) |
+| `SagaTestHooks` (R1.7) | Aster.Messaging | Messaging.Tests, SqlServer IT |
+| `MappingConfiguration.InlineNestedMaps` (internal) | Mapping | Mapping.Tests, Parity |
+| `AsterMediatorOptions` internal counters `ReflectionScanCount`, `GeneratedModuleUseCount`, cache `MakeGenericTypeCount` (instance) | Mediator | Mediator.Tests, Parity |
+| `OutboxDispatcher.RunOnceAsync`, `MessagingCleanupService.RunOnceAsync`, `SqlServerOutboxStore.ExecuteWithDeadlockRetry` | EFCore/SqlServer | SqlServer IT |
+- Thời gian chờ bằng `TimeProvider` luôn qua `Task.Delay(delay, timeProvider, ct)`/`CreateTimer`; hook `On…Armed` được gọi **ngay sau** khi timer được tạo để test `await` rồi mới `Advance` (sửa `Retry_DelayHonoured_ViaFakeTime`).
+- Race timeout vs response: `BeforeCompletePending(requestId)` chạy giữa lookup pending và `TrySetResult`; ngữ nghĩa chốt: `TrySetResult` thua timeout ⇒ response được tính **late** (counter) và không ném.
+
+### R1.14 Release workflow (NIT17, NIT18)
+- `release.yml`: `inputs.version` chỉ dùng qua `env: ASTER_VERSION: ${{ inputs.version }}`, bước đầu validate bằng regex SemVer 2.0 (`^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`) trong shell (`[[ "$ASTER_VERSION" =~ … ]]`), không nội suy `${{ }}` vào `run:`. Cấm `secrets: inherit` (truyền secret theo tên). **Một** job `pack` sinh artifact + `SHA256SUMS`; job `sbom` sinh manifest từ đúng artifact đó; job `publish` tải artifact, kiểm SHA256 khớp `SHA256SUMS` **và** manifest SBOM (`files[].checksums`) trước khi push. Doc `--skip-duplicate`: version đã tồn tại bị bỏ qua im lặng ⇒ job kiểm trước bằng `dotnet package search --exact-match` và fail nếu version đã có (tránh tưởng đã publish).
+- SBOM chỉ bao các `.nupkg` sinh từ `src/**` (artifacts chỉ chứa package `IsPackable=true`; script kiểm không có package test/sample).
+- NIT17: test `PublicApi_UnshippedEmpty` chỉ chạy khi `-p:AsterReleaseBuild=true` (job pack của release), không chạy trong CI thường ⇒ không mâu thuẫn giữa rc.1 và rc.2. API checklist: sau 1.0, thêm member vào interface mở rộng được (`ITransportCapabilities`, `IMessageBusState`, …) phải dùng **default interface member** hoặc interface mới.
+
+### R1.15 Doc-lint & privacy mở rộng (Q1.1, Q1.3)
+- `DocLintTests` (Architecture): quét `README.md`, `docs/site/**/*.md`, `src/**/README.md`, và comment `///` trong `src/**/*.cs`: regex `(?i)exactly[\s-]*once` chỉ hợp lệ khi cùng câu có phủ định `(?i)\b(not|never|no|does not|cannot)\b|không|chưa`. Thêm `DocPresenceTests`: các file docs bắt buộc §6.5/§6.6 tồn tại.
+- Sentinel privacy (test-plan §0.7) bao thêm: `Exception.ToString()`, log **scope** (capture `IExternalScopeProvider`), `Activity.DisplayName`/tags/events, cột `OutboxDeliveries.LastError` đọc qua `IOutboxAdmin.GetDeadLettered`, `DeadLetterMessageInfo` từ Inspect.
+
+### R1.16 Integration hạ tầng (Q5)
+- `eng/scripts/test-integration.ps1`: chạy từng integration project **tuần tự**, từng TFM (`-f net8.0|net10.0|net11.0`), trait `Category!=Disruptive`; job riêng `-Category=Disruptive` (broker restart, close_all_connections, rebalance). CI matrix theo TFM.
+- SQL container `MSSQL_MEMORY_LIMIT_MB=2048`. RabbitMQ pin **patch** tag (`rabbitmq:4.1.<x>-management`, `<x>` xác minh lúc thi công; ghi kèm digest trong fixture comment). Kafka `confluentinc/cp-kafka:7.9.0` + env `KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0`, `KAFKA_AUTO_CREATE_TOPICS_ENABLE=false`. Topic/group test xoá khi teardown (best-effort, `DeleteTopicsAsync`). Safety net Kafka 60 s.
+- Broker-restart Kafka cần host port cố định (advertised listener) ⇒ **spike** đầu lane W3 Kafka; không ổn định ⇒ test ghi **Not run** kèm lý do, không xoá.
+
+### R1.17 NIT từ chối / nhận một phần
+| NIT | Quyết định |
+|---|---|
+| NIT4 (`x-delivery-limit` lớn cho DLQ) | **Từ chối phần args**: args DLQ đã đóng băng từ Pha 4 (đổi ⇒ 406). Xoay vòng là republish message mới nên không tiêu `delivery-count`. Nhận phần doc (Inspect là thao tác phá huỷ thứ tự). |
+| NIT14 (đổi tên `CancelScheduled`) | **Giữ tên** (rõ nghĩa trong ngữ cảnh scheduling); nhận phần doc phạm vi: huỷ **toàn bộ** outbox message (mọi delivery) chỉ khi tất cả còn Pending. |
+| NIT15 (MaxDepth thống nhất) | Nhận một phần: hai đường giữ nguồn MaxDepth riêng (IMapper vs gọi trực tiếp), có doc; không ép cùng giá trị. |
+Mọi NIT khác: **nhận** (xem bảng R1.18).
+
+### R1.18 Revision log
+
+| ID | Thay đổi | Mục |
+|---|---|---|
+| B1 | Requeue/Inspect RabbitMQ qua default exchange + mandatory; return ⇒ nack requeue, không ack | §2.5, R1.1, test `Dlq_Requeue_EndpointWithoutRedelivery_Delivered`, `Dlq_Requeue_Returned_NotAcked_RemainsInDlq` |
+| B2 | `Respond` đệm, gửi sau pipeline/commit, lỗi gửi không fail message | R1.2, ADR-020; `Respond_ThenCommitFails_NoResponseSent`, `Respond_ReplyQueueGone_RequestAcked` |
+| B3 | Redeclare reply endpoint mọi đường recovery; Faulted ⇒ fail nhanh; health Degraded | R1.2; `RequestReply_AfterCloseAllConnections_Works(autoRecovery: true/false)` |
+| B4 | Mediator giữ `async` | §5.1, R1.3, ADR-022; `SyncBehavior_SetsAsyncLocal_NotVisibleToCaller`, `Activity_Current_RestoredAfterSend` |
+| B5 | `MaxRetryBudget` tĩnh + runtime; Warning 3005 EF retrying strategy; doc `consumer_timeout` | R1.4, ADR-017; `RetryBudget_*`, `InboxWithRetryingStrategy_Warns` |
+| B6 | Phân loại lỗi produce DLQ Kafka, bản rút gọn, chặn partition + Unhealthy | R1.5, ADR-019; `DeadLetter_CopyTooLarge_ReducedCopy_OffsetStored`, `DeadLetter_ReducedCopyUnauthorized_PartitionBlocked_Unhealthy` |
+| B7 | Giá trị tag hữu hạn (`aster.reply`, `_unknown`, `_other`, `_OTHER`) + meta-test giá trị | R1.6, ADR-018; `Metrics_TagValues_Bounded_UnderForgedTypes`, `_RequestReply` |
+| B8 | `TenantId` cho saga, mismatch ⇒ rejected | R1.7, ADR-021; `Saga_SameCorrelationDifferentTenant_Rejected` |
+| B9 | Enum alias metadata order; ma trận primitive differential; ignore-case ASCII-only | R1.8, R1.9, ADR-022; `Differential_PrimitiveMatrix_AllowedSetAndValuesEqual`, `EnumAlias_FirstDeclaredWins_BothPaths`, `NameMatch_NonAscii_ExactOnly_BothPaths` |
+| NIT1 | OCE stop trong ScheduleRedelivery ⇒ abandon | R1.4 |
+| NIT2 | Deserialize lại mỗi attempt ≥2; không WhenAny | R1.4 |
+| NIT3 | Doc nhiều interval | R1.4 |
+| NIT4 | Từ chối args; nhận doc | R1.17 |
+| NIT5 | Group admin theo prefix; Inspect Assign+watermark | R1.5 |
+| NIT6 | Health outbox snapshot/seek, readiness only | R1.10 |
+| NIT7 | Horizon gồm `ReplayHorizon`; doc saga tái tạo | R1.10 |
+| NIT8 | `TransportMessage.ReplyTo/InReplyTo`, xoá khỏi headers | R1.2 |
+| NIT9 | Không baggage; tracestate ≤512; AC6.8 chỉ metric | R1.6 |
+| NIT10 | Deny-list mở rộng; config trong bộ nhớ có doc | R1.5 |
+| NIT11 | `auto.offset.reset` cố định + epoch | R1.5 |
+| NIT12 | DescribeTopicsAsync, cache âm 1s, Warning prefix null | R1.5 |
+| NIT13 | Saga MaxAttempts ≥5 mặc định; Warning không inbox; UpdatedAtUtc | R1.7 |
+| NIT14 | Timeout 1s..5min; giữ tên CancelScheduled + doc | R1.2, R1.17 |
+| NIT15 | Fingerprint; MaxDepth doc | R1.8, R1.17 |
+| NIT16 | Model không ISymbol + test | R1.8 |
+| NIT17 | Test Unshipped chỉ ở release build; DIM sau 1.0 | R1.14 |
+| NIT18 | env+SemVer, cấm inherit, 1 pack, SHA256 vs SBOM, skip-duplicate, SBOM src | R1.14, ADR-023 |
+| Q1.1 | DocLint + DocPresence | R1.15 |
+| Q1.3 | Sentinel mở rộng | R1.15 |
+| Q1.6 | Hàm thuần log/error + SaslPlaintext client | R1.5 |
+| Q2.1 | Hook armed, CTS với TimeProvider, race seam | R1.13, R1.2 |
+| Q2.3 | Port Kafka + fake + hook + rebalance 2 partition + env broker | R1.5, R1.16 |
+| Q2.4 | NotBefore 3 tầng; race tường minh + stress; 1205; ma trận cleanup | R1.11, test-plan R1 |
+| Q2.5 | Saga barrier seam, MaxAttempts 5 | R1.7 |
+| Q3 | Hash SHA-256, snapshot chuẩn hoá+compile, tracking name, order runtime, package smoke | R1.8, §5.3, test-plan R1 |
+| Q4 | AC-P1 byte, baseline W0, fairness, spike audit, bench.ps1 | R1.12, PRD AC-P1 |
+| Q5 | Tuần tự, memory limit, pin patch, Disruptive job, teardown | R1.16 |
+| Q6 | Worktree/lane, W0 khai báo type/seam/IVT, checksum Pha 3–5, owner OTel E2E, generator từ W1 | tasks-p6-p9.md (viết lại) |
+| QA-P2 | Deferred perf §12, DocPresence, Kafka span tag test, sample SQL path | R1.12, R1.15, test-plan R1 |

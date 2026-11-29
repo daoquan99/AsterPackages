@@ -17,3 +17,7 @@
 - Dùng MkDocs: cần thêm Python toolchain, trong khi DocFX tận dụng được XML doc.
 
 **Hệ quả:** Muốn phát hành thật cần quyết định của người dùng ở điểm dừng cứng (4): secret, chứng chỉ, việc xác nhận tên NuGet `Aster.*` (blueprint §15) và push.
+
+**Revision R1 (2026-11-30)**
+- NIT18: `inputs.version` chỉ đi qua `env:` và được validate SemVer. Cấm `secrets: inherit`. Chỉ có một job pack, kèm `SHA256SUMS`. Job publish kiểm SHA256 với cả `SHA256SUMS` lẫn manifest SBOM. Publish kiểm trước xem version đã tồn tại chưa, vì `--skip-duplicate` sẽ im lặng bỏ qua. SBOM chỉ gồm các package sinh từ `src/`.
+- NIT17: test "Unshipped rỗng" chỉ chạy trong release build (`AsterReleaseBuild=true`). Sau 1.0, interface mở rộng được phải dùng default interface member.

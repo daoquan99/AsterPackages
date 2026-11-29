@@ -20,3 +20,7 @@
 - Định nghĩa saga bằng lớp cơ sở có `Configure` virtual: dễ capture nhầm instance DI.
 
 **Hệ quả:** Dữ liệu saga lưu dưới dạng JSON, giới hạn 1 MiB. Endpoint saga nên đặt `Retry.MaxAttempts ≥ 3`; nếu không, startup ghi warning. Chưa có timeout tích hợp; muốn hẹn giờ thì dùng `NotBefore`.
+
+**Revision R1 (2026-11-30)**
+- B8: thêm cột `TenantId` (nullable), ghi lúc tạo instance. Khi load, `TenantId` của instance khác của envelope thì ném `MessageRejectedException`. Đây là kiểm tra nhất quán metadata, **không phải authorization**. PK giữ nguyên.
+- NIT13/Q2.5: endpoint saga mặc định `MaxAttempts ≥ 5`. Saga EF không có inbox thì log Warning 3404. `UpdatedAtUtc` luôn được đặt. Thêm seam barrier sau Load để test xung đột một cách tất định.

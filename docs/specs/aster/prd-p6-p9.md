@@ -76,7 +76,7 @@ Hợp đồng đã đóng băng trước đó vẫn có hiệu lực: `tech-desi
 
 | # | Điểm mơ hồ | Mặc định an toàn (Giả định đã tự chốt) |
 |---|---|---|
-| A1 | Lỗi không rõ loại là tạm thời hay vĩnh viễn? | **Tạm thời** (được retry trong giới hạn). Một số kiểu là vĩnh viễn: `MessageRejectedException`, `ArgumentException`, `FormatException`, `InvalidCastException`, `NotSupportedException`, `NotImplementedException`, `JsonException`, `SagaEventNotAllowedException`, `MessagingConfigurationException`, `UnsupportedTransportCapabilityException`. |
+| A1 | Lỗi không rõ loại là tạm thời hay vĩnh viễn? | **Tạm thời** (được retry trong giới hạn `MaxRetryBudget`). Vĩnh viễn: `MessageRejectedException`, `ArgumentException`, `FormatException`, `InvalidCastException`, `NotSupportedException`, `NotImplementedException`, `JsonException`, `SagaEventNotAllowedException`, `SagaDataTooLargeException`, `MessagingConfigurationException`, `UnsupportedTransportCapabilityException`. |
 | A2 | Có bật retry/redelivery mặc định không? | **Không.** `MaxAttempts = 1`, `Intervals = []`. Hành vi Pha 3–5 giữ nguyên trừ khi người dùng cấu hình. |
 | A3 | Jitter cho redelivery RabbitMQ | Không áp (TTL ở mức queue là tất định). Jitter chỉ áp cho retry tức thì. Có ghi trong bảng capability. |
 | A4 | Kafka có delayed redelivery? | Không ở v1. Cấu hình `Redelivery` trên endpoint Kafka gây `UnsupportedTransportCapabilityException` lúc start. |
@@ -91,18 +91,22 @@ Hợp đồng đã đóng băng trước đó vẫn có hiệu lực: `tech-desi
 | A13 | AutoMapper 14.0.0 bị NuGetAudit cảnh báo (nếu có) | Chỉ `NuGetAuditSuppress` theo URL advisory trong project Comparison, kèm lý do "chỉ dùng cho benchmark, input tin cậy, không ship". Không suppress toàn repo. |
 | A14 | Kiểm tra DataSource (#6) khi chuỗi khác nhau | Probe `SERVERPROPERTY('ServerName')` + `DB_NAME()` qua kết nối thật. Probe không kết nối được thì **fail closed**. Error message không chứa tên server/DB. |
 | A15 | Peek DLQ trên RabbitMQ (AMQP không peek được mà không phá huỷ) | "Inspect" làm theo kiểu xoay vòng: get → republish lên cuối DLQ (có confirm) → ack. Có thể làm đổi thứ tự và có thể nhân bản khi crash. Ghi rõ trong tài liệu. |
+| A16 | Tên khớp ignore-case trong Mapping | Chỉ fold chữ cái ASCII (runtime + generator); non-ASCII phải trùng chính xác (R1.8). Enum alias: tên khai báo đầu tiên thắng. |
+| A17 | Lỗi DLQ Kafka không retry được | Gửi bản rút gọn không body (liveness); nếu vẫn lỗi ⇒ chặn partition + Unhealthy (không mất) (R1.5). |
+| A18 | Budget retry tức thì | `MaxRetryBudget = 15 phút` (< `consumer_timeout` 30 phút của RabbitMQ). |
+| A19 | Saga và tenant | Lưu `TenantId` lúc tạo; mismatch ⇒ rejected (kiểm tra nhất quán, không phải authorization). Endpoint saga mặc định `MaxAttempts ≥ 5`. |
 
 ## 4. Tiêu chí chấp nhận (AC)
 
 ### Pha 6
-- AC6.1 Chưa cấu hình retry/redelivery: mọi test contract và integration của Pha 3–5 vẫn xanh, không sửa oracle.
+- AC6.1 Chưa cấu hình retry/redelivery: mọi test contract và integration của Pha 3–5 vẫn xanh, không sửa oracle — cưỡng chế bằng `FrozenPhase35Tests_Unchanged` (SHA-256 các file test Pha 3–5 trong `eng/frozen-tests.sha256`, chỉ được thêm file mới).
 - AC6.2 `Retry.MaxAttempts = 3` với lỗi tạm thời: consumer chạy đúng 3 lần, mỗi lần một DI scope **khác nhau** rồi mới dead-letter. Lỗi vĩnh viễn chỉ chạy 1 lần.
 - AC6.3 Redelivery RabbitMQ `[2s, 5s]`: message trở lại endpoint sau ≥ TTL, `RedeliveryCount` là 1 rồi 2, giữ nguyên `MessageId`. Sau khi hết interval thì vào DLQ. Args của queue chính khớp từng byte với Pha 4. Khai báo lặp lại không gây 406.
 - AC6.4 Không bao giờ requeue tức thì sau lỗi handler, đo bằng đếm sentinel.
 - AC6.5 Redelivery InMemory tất định qua `FakeTimeProvider`.
 - AC6.6 `IDeadLetterAdmin.Requeue` chuyển N message từ DLQ về endpoint, reset redelivery count, giữ `MessageId`. Gọi với endpoint không có trong topology → `ArgumentException`.
 - AC6.7 Cleanup hosted service tắt mặc định. Khi bật, không bao giờ xoá Pending/Leased/DeadLettered (test với SQL thật).
-- AC6.8 Có span `publish`/`send`/`process`/`outbox dispatch` cha-con đúng qua broker thật. Meta-test xác nhận không instrument nào có tag thuộc danh sách cấm (`messaging.message.id`, `messaging.message.conversation_id`, `aster.tenant_id`, …). Không có payload trong span/log.
+- AC6.8 Có span `publish`/`send`/`process`/`outbox dispatch` cha-con đúng qua broker thật. Ràng buộc cardinality chỉ áp cho **metric**: meta-test xác nhận mọi **khoá và giá trị** tag metric thuộc tập hữu hạn (topology/registry/hằng `_unknown`, `_other`, `_OTHER`, `aster.reply`), kể cả khi message bị giả mạo `MessageType`. Span được mang định danh (`messaging.message.id`) nhưng không payload/tenant/header user. Không baggage.
 - AC6.9 Health check báo Unhealthy khi bus chưa start hoặc transport bị Faulted, báo Degraded khi outbox backlog vượt ngưỡng.
 - AC6.10 #1: user có quyền configure nhưng không có quyền write → publish lỗi `MessagingException` (không phải `TransportUnavailableException`). Dispatcher dead-letter delivery sau `MaxAttempts`.
 - AC6.11 #6: `Server=localhost` cho store và `Server=.` cho DbContext trỏ cùng instance → start thành công. Hai DB khác nhau → fail, message không chứa tên.
@@ -115,24 +119,25 @@ Hợp đồng đã đóng băng trước đó vẫn có hiệu lực: `tech-desi
 - AC7.5 Broker dừng rồi chạy lại → publish/consume tiếp tục. Log và exception không chứa SASL password.
 
 ### Pha 8
-- AC8.1 Request/reply RabbitMQ + InMemory: có phản hồi; quá hạn → `RequestTimeoutException`; huỷ → OCE; phản hồi đến muộn bị bỏ và được đếm; reply-to ngoài tiền tố `aster.reply.` → `Respond` ném lỗi.
+- AC8.1 Request/reply RabbitMQ + InMemory: có phản hồi; quá hạn → `RequestTimeoutException`; huỷ → OCE; phản hồi đến muộn bị bỏ và được đếm; reply-to ngoài tiền tố `aster.reply.` → `Respond` ném lỗi; response chỉ được gửi sau khi pipeline/inbox commit thành công (đúng một lần cho attempt thành công); sau `close_all_connections` request/reply vẫn hoạt động (auto-recovery) hoặc fail nhanh (không auto-recovery).
 - AC8.2 `NotBefore` khiến dispatcher không claim trước thời điểm đó. `CancelScheduled` chỉ thành công khi mọi delivery còn Pending.
-- AC8.3 Saga: hai message đồng thời cùng correlation → không mất cập nhật (rowversion, retry). Hai event start song song → đúng 1 instance.
+- AC8.3 Saga: hai message đồng thời cùng correlation → không mất cập nhật (rowversion, retry; đúng một xung đột quan sát được với barrier). Hai event start song song → đúng 1 instance. Cùng correlation khác `TenantId` → rejected.
 - AC8.4 `IOutboxAdmin.Replay` đưa delivery DeadLettered về Pending, `AttemptCount = 0`, không đụng các trạng thái khác.
 
 ### Hiệu năng
-- AC-P1 Benchmark `Send` 2 behavior: số object cấp phát/lần ≤ trước − 2 (bằng chứng `MemoryDiagnoser` trước/sau trong báo cáo).
+- AC-P1 (R1/Q4, theo byte) `MediatorAllocationBudgetTests`: `(bytes(N=2) − bytes(N=0))/op ≤ 184 B` (+10% dung sai) trên net10 x64; benchmark `MemoryDiagnoser` so với **baseline chụp ở W0** (raw + commit SHA) trong báo cáo.
 - AC-P2 Mapping lồng 3 tầng không đệ quy: compile counter không đổi, kết quả giống hệt bản trước, thông lượng tăng theo đo đạc (không cam kết con số).
 - AC-P3 Bộ parity: đường generated ≡ đường runtime trên mọi fixture (kết quả, kiểu exception, message).
 - AC-P4 Diagnostic generator có snapshot test cho từng ID.
 - AC-P5 Báo cáo benchmark so sánh có môi trường đầy đủ (CPU, OS, runtime, SDK, version BDN, job) và không kết luận vượt quá dữ liệu.
 
 ### Pha 9
-- AC9.1 `PublicAPI.Shipped.txt` chứa toàn bộ API, `Unshipped` rỗng (chỉ còn `#nullable enable`). Build xanh.
+- AC9.1 `PublicAPI.Shipped.txt` chứa toàn bộ API, `Unshipped` rỗng (chỉ còn `#nullable enable`) — kiểm khi build với `-p:AsterReleaseBuild=true`. Build xanh.
 - AC9.2 SBOM SPDX 2.2 sinh được ở local cho mọi `.nupkg` (bằng chứng: đường dẫn `manifest.spdx.json`).
 - AC9.3 `docfx build docs/site/docfx.json` thành công ở local, cảnh báo xử lý như lỗi đối với link hỏng.
 - AC9.4 Workflow `release.yml` / `sign.yml` không chứa secret literal. Mọi job publish cần `workflow_dispatch` và environment được bảo vệ. Lint YAML bằng `actionlint` nếu có, không có thì ghi **Not run**.
 - AC9.5 README known limitations cập nhật, không claim exactly-once, `net8.0` ghi rõ compatibility-only.
 
+
 ## 5. Ngoài phạm vi
-- Azure Service Bus. Retry topic có hẹn giờ cho Kafka. Kafka transactions/EOS. Dashboard. Trình thiết kế saga. Saga timeout tích hợp sẵn (dùng `NotBefore` thay thế). Source generator đăng ký consumer. `IQueryable` projection. Ký và publish thật.
+- Azure Service Bus. Retry topic có hẹn giờ cho Kafka. Kafka transactions/EOS. Dashboard. Trình thiết kế saga. Saga timeout tích hợp sẵn (dùng `NotBefore` thay thế). Source generator đăng ký consumer. `IQueryable` projection. Ký và publish thật. **Hoãn (R1/QA-P2):** benchmark throughput RabbitMQ publisher/consumer, SQL claim nhiều worker và backlog recovery của blueprint §12 — ghi Known limitation, không claim hiệu năng broker/SQL.

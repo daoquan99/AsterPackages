@@ -17,3 +17,8 @@
 - Một ActivitySource riêng cho mỗi transport: tên span khó dự đoán.
 
 **Hệ quả:** Có thêm hai package nhỏ. Gauge outbox chỉ phản ánh snapshot, độ trễ mặc định 30 s.
+
+**Revision R1 (2026-11-30)**
+- B7: giá trị tag metric (không chỉ key) phải thuộc một tập hữu hạn. Reply endpoint dùng hằng `aster.reply`, contract lạ dùng `_unknown`, send tới đích ngoài topology dùng `_other`, `error.type` ngoài tập cho phép dùng `_OTHER`. Có meta-test bắn contract giả mạo ngẫu nhiên để kiểm.
+- NIT9: không đọc hay ghi baggage. `tracestate` dài quá 512 ký tự thì bỏ. Ràng buộc cardinality chỉ áp cho metric, không áp cho span.
+- NIT6: health check outbox ưu tiên snapshot của dispatcher. Truy vấn trực tiếp chỉ được seek index, không scan, và check này chỉ dùng cho readiness.
