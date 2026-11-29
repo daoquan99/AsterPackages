@@ -1,0 +1,13 @@
+namespace Aster.Messaging.Transport.RabbitMQ;
+
+/// <summary>
+/// Internal test hooks (tech-design-p4-p5 §6.5) for deterministic failure-injection in integration tests.
+/// </summary>
+internal sealed class RabbitMqTestHooks
+{
+    public Func<TransportMessage, Task>? AfterHandlerBeforeAck { get; set; }
+
+    public Func<Task>? BeforeDeadLetterPublish { get; set; }
+
+    public Action<int>? OnConnectAttempt { get; set; }
+}

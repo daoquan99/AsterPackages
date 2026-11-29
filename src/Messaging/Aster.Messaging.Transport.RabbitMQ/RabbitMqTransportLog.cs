@@ -1,0 +1,113 @@
+using Microsoft.Extensions.Logging;
+
+namespace Aster.Messaging.Transport.RabbitMQ;
+
+/// <summary>
+/// Safe structured logging definitions for <see cref="RabbitMqTransport"/>.
+/// Never logs message payloads, connection URIs, or credentials.
+/// </summary>
+internal static partial class RabbitMqTransportLog
+{
+    [LoggerMessage(
+        EventId = 4001,
+        Level = LogLevel.Warning,
+        Message = "RabbitMQ transport '{TransportName}' connection attempt {Attempt} failed ({ExceptionType}); retrying in {DelayMs} ms.")]
+    public static partial void ConnectAttemptFailed(
+        ILogger logger,
+        string transportName,
+        int attempt,
+        string exceptionType,
+        double delayMs);
+
+    [LoggerMessage(
+        EventId = 4002,
+        Level = LogLevel.Information,
+        Message = "RabbitMQ transport '{TransportName}' connected to broker.")]
+    public static partial void Connected(ILogger logger, string transportName);
+
+    [LoggerMessage(
+        EventId = 4003,
+        Level = LogLevel.Critical,
+        Message = "RabbitMQ transport '{TransportName}' lost broker connection with AutomaticRecovery disabled (replyCode={ReplyCode}); transport transitioned to Faulted.")]
+    public static partial void ConnectionFaulted(ILogger logger, string transportName, ushort replyCode);
+
+    [LoggerMessage(
+        EventId = 4004,
+        Level = LogLevel.Information,
+        Message = "RabbitMQ transport '{TransportName}' recovered broker connection.")]
+    public static partial void ConnectionRecovered(ILogger logger, string transportName);
+
+    [LoggerMessage(
+        EventId = 4005,
+        Level = LogLevel.Warning,
+        Message = "Message '{MessageId}' of type '{MessageType}' on transport '{TransportName}' endpoint '{EndpointName}' was dead-lettered (reason='{Reason}', exceptionType='{ExceptionType}').")]
+    public static partial void MessageDeadLettered(
+        ILogger logger,
+        string transportName,
+        string endpointName,
+        string messageId,
+        string messageType,
+        string reason,
+        string? exceptionType);
+
+    [LoggerMessage(
+        EventId = 4006,
+        Level = LogLevel.Information,
+        Message = "Message '{MessageId}' of type '{MessageType}' on transport '{TransportName}' endpoint '{EndpointName}' was abandoned due to transport shutdown and requeued.")]
+    public static partial void MessageAbandoned(
+        ILogger logger,
+        string transportName,
+        string endpointName,
+        string messageId,
+        string messageType);
+
+    [LoggerMessage(
+        EventId = 4007,
+        Level = LogLevel.Error,
+        Message = "Dead-letter republish failed on transport '{TransportName}' endpoint '{EndpointName}' ({ExceptionType}); rejecting delivery without requeue so broker DLX handles it.")]
+    public static partial void DeadLetterRepublishFailed(
+        ILogger logger,
+        string transportName,
+        string endpointName,
+        string? exceptionType);
+
+    [LoggerMessage(
+        EventId = 4008,
+        Level = LogLevel.Error,
+        Message = "Consumer channel or subscription interrupted on transport '{TransportName}' endpoint '{EndpointName}' (trigger='{Trigger}'); starting consumer recovery.")]
+    public static partial void ConsumerRecoveryStarted(
+        ILogger logger,
+        string transportName,
+        string endpointName,
+        string trigger);
+
+    [LoggerMessage(
+        EventId = 4009,
+        Level = LogLevel.Warning,
+        Message = "Consumer recovery attempt {Attempt} failed on transport '{TransportName}' endpoint '{EndpointName}' ({ExceptionType}); retrying in {DelayMs} ms.")]
+    public static partial void ConsumerRecoveryAttemptFailed(
+        ILogger logger,
+        string transportName,
+        string endpointName,
+        int attempt,
+        string exceptionType,
+        double delayMs);
+
+    [LoggerMessage(
+        EventId = 4010,
+        Level = LogLevel.Information,
+        Message = "Consumer recovered on transport '{TransportName}' endpoint '{EndpointName}'.")]
+    public static partial void ConsumerRecovered(
+        ILogger logger,
+        string transportName,
+        string endpointName);
+
+    [LoggerMessage(
+        EventId = 4011,
+        Level = LogLevel.Warning,
+        Message = "Publisher channel closed unexpectedly on transport '{TransportName}' (replyCode={ReplyCode}); topology cache cleared for channel recreation.")]
+    public static partial void PublisherChannelShutdown(
+        ILogger logger,
+        string transportName,
+        ushort replyCode);
+}
