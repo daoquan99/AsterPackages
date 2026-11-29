@@ -108,3 +108,8 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
   - Cách làm: tạo nhánh backup, chạy `git filter-branch --msg-filter` trên main, rồi xác nhận tree giống hệt nhánh backup.
   - Từ nay mọi commit mới **không** có `Co-Authored-By`.
   - Đã dọn sẵn: các worktree/nhánh lane của giai đoạn 1 (đều đã merge vào main). Integration branch của giai đoạn 2 sẽ được `ai-lanes init` tạo lại.
+- **Gate Plan Pha 6–9.**
+  - Vòng 1: security nêu 9 BLOCKER, QA nêu 12 P1. Architect [revise] bằng §R1.
+  - Vòng 2: QA [approved]. Security xác nhận B1–B9 đã đóng nhưng nêu 2 P1 mới (N1 DLQ requeue nack, N2 Kafka DLQ classify).
+  - **[ruling] §R2** nhận nguyên văn hướng sửa của security cho N1, N2. Plan được đóng băng (`bbf02f4`).
+- **W0** (`w0-p6-scaffold`, agy) trên `integration/aster-p6`: CPM, project mới, stub toàn bộ API, seam/IVT/Kafka port, checksum test Pha 3–5, baseline benchmark trước khi tối ưu.
