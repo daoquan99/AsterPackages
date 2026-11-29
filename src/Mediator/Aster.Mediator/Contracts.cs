@@ -95,8 +95,10 @@ public interface ISender
 /// Only handlers discovered during <c>AddAsterMediator</c> assembly scanning are invoked;
 /// handlers registered manually outside <c>AddAsterMediator</c> are not used.
 /// Dispatch is polymorphic: handlers registered for base classes or interfaces assignable from
-/// the notification's runtime type are invoked, and a handler type implementing multiple matching
-/// <see cref="INotificationHandler{TNotification}"/> interfaces is invoked once via its most specific matching interface.
+/// the notification's runtime type are invoked. If a handler type implements multiple matching
+/// <see cref="INotificationHandler{TNotification}"/> interfaces and one is uniquely most specific,
+/// it is invoked once via that interface; if multiple equally specific interfaces match (ambiguous),
+/// <see cref="Publish"/> faults with <see cref="InvalidOperationException"/>.
 /// </remarks>
 public interface IPublisher
 {
@@ -107,14 +109,17 @@ public interface IPublisher
     /// Dispatch is polymorphic by runtime notification type: any registered handler whose declared
     /// <c>TNotification</c> is assignable from <paramref name="notification"/>'s runtime type is invoked.
     /// If a single handler class implements multiple matching <see cref="INotificationHandler{TNotification}"/>
-    /// interfaces (for example, both a base type and a derived type), it is invoked once per publish via the
-    /// most specific matching interface.
+    /// interfaces (for example, both a base type and a derived type) and one is uniquely most specific, it is
+    /// invoked once per publish via that interface. If multiple equally specific interfaces match with no
+    /// unique most specific interface (for example, sibling interfaces), dispatch is ambiguous and fails with
+    /// <see cref="InvalidOperationException"/>.
     /// </remarks>
     /// <param name="notification">The notification to publish.</param>
     /// <param name="ct">A token to monitor for cancellation requests.</param>
     /// <returns>A task representing the asynchronous publish operation.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="notification"/> is <see langword="null"/>.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="ct"/> is already cancelled before dispatch.</exception>
+    /// <exception cref="InvalidOperationException">A registered handler implements multiple equally specific matching <see cref="INotificationHandler{TNotification}"/> interfaces for the notification's runtime type.</exception>
     Task Publish(INotification notification, CancellationToken ct = default);
 }
 

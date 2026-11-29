@@ -29,6 +29,8 @@ public sealed class RegistrationTests
 {
     public sealed record DuplicateReq : IRequest<string>;
 
+    public sealed record LifetimeCheckReq : IRequest<Guid>;
+
     public sealed record UnhandledReq : IRequest<int>;
 
     public sealed record ManualOnlyReq : IRequest<string>;
@@ -267,13 +269,16 @@ public sealed class RegistrationTests
     }
 
     [Fact]
-    public async Task HandlerLifetime_Singleton_WithValidateScopes_Works()
+    public async Task HandlerLifetime_Singleton_WithValidateScopes_ReusesSameInstanceAcrossDispatchesAndScopes()
     {
-        var asm = DynamicTestAssemblyFactory.CreateAssemblyWithHandlers(
+        var asm = DynamicTestAssemblyFactory.CreateAssemblyWithInstanceIdRequestHandler(
             "Aster.Mediator.Dynamic.SingletonHandler",
-            [("DynamicTests.SingletonHandler", typeof(IRequestHandler<DuplicateReq, string>))]);
+            "DynamicTests.SingletonHandler",
+            typeof(LifetimeCheckReq));
 
+        var counter = new InstanceCreationCounter();
         var services = new ServiceCollection();
+        services.AddSingleton(counter);
         services.AddAsterMediator(o =>
         {
             o.HandlerLifetime = ServiceLifetime.Singleton;
@@ -283,16 +288,107 @@ public sealed class RegistrationTests
         await using var provider = services.BuildServiceProvider(
             new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
 
+        Guid scope1First;
+        Guid scope1Second;
         using (var scope1 = provider.CreateScope())
         {
             var sender1 = scope1.ServiceProvider.GetRequiredService<ISender>();
-            _ = await sender1.Send(new DuplicateReq());
+            scope1First = await sender1.Send(new LifetimeCheckReq());
+            scope1Second = await sender1.Send(new LifetimeCheckReq());
         }
 
+        Guid scope2First;
         using (var scope2 = provider.CreateScope())
         {
             var sender2 = scope2.ServiceProvider.GetRequiredService<ISender>();
-            _ = await sender2.Send(new DuplicateReq());
+            scope2First = await sender2.Send(new LifetimeCheckReq());
         }
+
+        Assert.Equal(scope1First, scope1Second);
+        Assert.Equal(scope1First, scope2First);
+        Assert.Equal(1, counter.Count);
+    }
+
+    [Fact]
+    public async Task HandlerLifetime_Scoped_ReusesWithinScopeAndDiffersAcrossScopes()
+    {
+        var asm = DynamicTestAssemblyFactory.CreateAssemblyWithInstanceIdRequestHandler(
+            "Aster.Mediator.Dynamic.ScopedHandler",
+            "DynamicTests.ScopedHandler",
+            typeof(LifetimeCheckReq));
+
+        var counter = new InstanceCreationCounter();
+        var services = new ServiceCollection();
+        services.AddSingleton(counter);
+        services.AddAsterMediator(o =>
+        {
+            o.HandlerLifetime = ServiceLifetime.Scoped;
+            o.RegisterServicesFromAssembly(asm);
+        });
+
+        await using var provider = services.BuildServiceProvider(
+            new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
+
+        Guid scope1First;
+        Guid scope1Second;
+        using (var scope1 = provider.CreateScope())
+        {
+            var sender1 = scope1.ServiceProvider.GetRequiredService<ISender>();
+            scope1First = await sender1.Send(new LifetimeCheckReq());
+            scope1Second = await sender1.Send(new LifetimeCheckReq());
+        }
+
+        Guid scope2First;
+        using (var scope2 = provider.CreateScope())
+        {
+            var sender2 = scope2.ServiceProvider.GetRequiredService<ISender>();
+            scope2First = await sender2.Send(new LifetimeCheckReq());
+        }
+
+        Assert.Equal(scope1First, scope1Second);
+        Assert.NotEqual(scope1First, scope2First);
+        Assert.Equal(2, counter.Count);
+    }
+
+    [Fact]
+    public async Task HandlerLifetime_Transient_CreatesNewInstancePerDispatch()
+    {
+        var asm = DynamicTestAssemblyFactory.CreateAssemblyWithInstanceIdRequestHandler(
+            "Aster.Mediator.Dynamic.TransientHandler",
+            "DynamicTests.TransientHandler",
+            typeof(LifetimeCheckReq));
+
+        var counter = new InstanceCreationCounter();
+        var services = new ServiceCollection();
+        services.AddSingleton(counter);
+        services.AddAsterMediator(o =>
+        {
+            o.HandlerLifetime = ServiceLifetime.Transient;
+            o.RegisterServicesFromAssembly(asm);
+        });
+
+        await using var provider = services.BuildServiceProvider(
+            new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
+
+        Guid scope1First;
+        Guid scope1Second;
+        using (var scope1 = provider.CreateScope())
+        {
+            var sender1 = scope1.ServiceProvider.GetRequiredService<ISender>();
+            scope1First = await sender1.Send(new LifetimeCheckReq());
+            scope1Second = await sender1.Send(new LifetimeCheckReq());
+        }
+
+        Guid scope2First;
+        using (var scope2 = provider.CreateScope())
+        {
+            var sender2 = scope2.ServiceProvider.GetRequiredService<ISender>();
+            scope2First = await sender2.Send(new LifetimeCheckReq());
+        }
+
+        Assert.NotEqual(scope1First, scope1Second);
+        Assert.NotEqual(scope1First, scope2First);
+        Assert.NotEqual(scope1Second, scope2First);
+        Assert.Equal(3, counter.Count);
     }
 }

@@ -129,6 +129,52 @@ public sealed class PublishTests
         }
     }
 
+    public interface ISiblingNotificationA : INotification;
+
+    public interface ISiblingNotificationB : INotification;
+
+    public sealed record AmbiguousSiblingNotification : ISiblingNotificationA, ISiblingNotificationB;
+
+    public sealed class AmbiguousSiblingHandler
+        : INotificationHandler<ISiblingNotificationA>,
+          INotificationHandler<ISiblingNotificationB>
+    {
+        public Task Handle(ISiblingNotificationA notification, CancellationToken ct) =>
+            Task.CompletedTask;
+
+        public Task Handle(ISiblingNotificationB notification, CancellationToken ct) =>
+            Task.CompletedTask;
+    }
+
+    public interface ISubSiblingNotificationA : ISiblingNotificationA;
+
+    public sealed record HierarchicalInterfaceNotification(ExecutionLog Log) : ISubSiblingNotificationA;
+
+    public sealed class HierarchicalInterfaceHandler
+        : INotificationHandler<ISiblingNotificationA>,
+          INotificationHandler<ISubSiblingNotificationA>
+    {
+        public Task Handle(ISiblingNotificationA notification, CancellationToken ct)
+        {
+            if (notification is HierarchicalInterfaceNotification h)
+            {
+                h.Log.Record("iface:base");
+            }
+
+            return Task.CompletedTask;
+        }
+
+        public Task Handle(ISubSiblingNotificationA notification, CancellationToken ct)
+        {
+            if (notification is HierarchicalInterfaceNotification h)
+            {
+                h.Log.Record("iface:sub");
+            }
+
+            return Task.CompletedTask;
+        }
+    }
+
     [Fact]
     public async Task Publish_NullNotification_ThrowsArgumentNull()
     {
@@ -399,5 +445,41 @@ public sealed class PublishTests
         var baseLog = new ExecutionLog();
         await publisher.Publish(new BasePolymorphicNotification(baseLog));
         Assert.Equal(["base-only", "dual:base"], baseLog.Snapshot());
+    }
+
+    [Fact]
+    public async Task Publish_Polymorphic_HandlerImplementingSiblingInterfaces_ThrowsInvalidOperation()
+    {
+        var services = new ServiceCollection();
+        services.AddAsterMediator(o =>
+            o.RegisterServicesFromAssemblyContaining<AmbiguousSiblingHandler>());
+
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var publisher = scope.ServiceProvider.GetRequiredService<IPublisher>();
+
+        var task = publisher.Publish(new AmbiguousSiblingNotification());
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => task);
+
+        Assert.Contains(typeof(AmbiguousSiblingHandler).FullName!, ex.Message, StringComparison.Ordinal);
+        Assert.Contains(typeof(ISiblingNotificationA).FullName!, ex.Message, StringComparison.Ordinal);
+        Assert.Contains(typeof(ISiblingNotificationB).FullName!, ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Publish_Polymorphic_HandlerImplementingInheritedInterfaces_InvokedOnceViaMostSpecificInterface()
+    {
+        var services = new ServiceCollection();
+        services.AddAsterMediator(o =>
+            o.RegisterServicesFromAssemblyContaining<HierarchicalInterfaceHandler>());
+
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var publisher = scope.ServiceProvider.GetRequiredService<IPublisher>();
+
+        var log = new ExecutionLog();
+        await publisher.Publish(new HierarchicalInterfaceNotification(log));
+
+        Assert.Equal(["iface:sub"], log.Snapshot());
     }
 }
