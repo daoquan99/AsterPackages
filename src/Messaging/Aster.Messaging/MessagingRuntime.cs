@@ -1,0 +1,760 @@
+using System.Collections.Concurrent;
+using System.Collections.Frozen;
+using System.Diagnostics;
+using Aster.Messaging.Transport;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+
+namespace Aster.Messaging;
+
+internal interface IConsumerInvoker
+{
+    Task InvokeAsync(
+        object consumer,
+        object message,
+        MessageEnvelope envelope,
+        IPublishEndpoint publishEndpoint,
+        ISendEndpointProvider sendEndpointProvider,
+        CancellationToken cancellationToken);
+}
+
+internal sealed class ConsumerInvoker<TConsumer, TMessage> : IConsumerInvoker
+    where TConsumer : IConsumer<TMessage>
+{
+    public Task InvokeAsync(
+        object consumer,
+        object message,
+        MessageEnvelope envelope,
+        IPublishEndpoint publishEndpoint,
+        ISendEndpointProvider sendEndpointProvider,
+        CancellationToken cancellationToken)
+    {
+        var context = new DefaultConsumeContext<TMessage>(
+            (TMessage)message,
+            envelope,
+            publishEndpoint,
+            sendEndpointProvider,
+            cancellationToken);
+        return ((TConsumer)consumer).Consume(context);
+    }
+}
+
+internal sealed class DefaultConsumeContext<TMessage> : ConsumeContext<TMessage>
+{
+    public DefaultConsumeContext(
+        TMessage message,
+        MessageEnvelope envelope,
+        IPublishEndpoint publishEndpoint,
+        ISendEndpointProvider sendEndpointProvider,
+        CancellationToken cancellationToken)
+    {
+        Message = message;
+        Envelope = envelope;
+        PublishEndpoint = publishEndpoint;
+        SendEndpointProvider = sendEndpointProvider;
+        CancellationToken = cancellationToken;
+    }
+
+    public override TMessage Message { get; }
+
+    public override MessageEnvelope Envelope { get; }
+
+    public override CancellationToken CancellationToken { get; }
+
+    public override IPublishEndpoint PublishEndpoint { get; }
+
+    public override ISendEndpointProvider SendEndpointProvider { get; }
+}
+
+internal sealed record EndpointBinding(
+    EndpointDefinition Endpoint,
+    Type ConsumerType,
+    FrozenSet<MessageContractId> AllowedContracts,
+    FrozenDictionary<MessageContractId, IConsumerInvoker> Invokers);
+
+internal sealed class MessagingRuntimeConfiguration
+{
+    public MessagingRuntimeConfiguration(
+        IReadOnlyList<TransportRegistration> transportRegistrations,
+        MessagingTopology topology,
+        MessageContractRegistry registry,
+        IMessageSerializer serializer,
+        int maxMessageBodyBytes,
+        IReadOnlyList<EndpointBinding> endpointBindings)
+    {
+        TransportRegistrations = transportRegistrations;
+        Topology = topology;
+        Registry = registry;
+        Serializer = serializer;
+        MaxMessageBodyBytes = maxMessageBodyBytes;
+        EndpointBindings = endpointBindings;
+    }
+
+    public IReadOnlyList<TransportRegistration> TransportRegistrations { get; }
+
+    public MessagingTopology Topology { get; }
+
+    public MessageContractRegistry Registry { get; }
+
+    public IMessageSerializer Serializer { get; }
+
+    public int MaxMessageBodyBytes { get; }
+
+    public IReadOnlyList<EndpointBinding> EndpointBindings { get; }
+}
+
+internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable
+{
+    private enum RuntimeState
+    {
+        Created = 0,
+        Starting = 1,
+        Started = 2,
+        Stopping = 3,
+        Stopped = 4,
+        Disposed = 5,
+    }
+
+    private readonly MessagingRuntimeConfiguration _config;
+    private readonly IServiceProvider _serviceProvider;
+    private readonly IServiceScopeFactory _scopeFactory;
+    private readonly TimeProvider _timeProvider;
+    private readonly ILogger<MessagingRuntime> _logger;
+    private readonly FrozenDictionary<string, string> _canonicalTransportNames;
+    private readonly ConcurrentDictionary<Type, MessageContractId?> _attributeCache = new();
+    private readonly object _gate = new();
+
+    private readonly Dictionary<string, IMessageTransport> _transports = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<ITransportConsumer> _consumers = [];
+    private readonly HashSet<IMessageTransport> _stoppedTransports = [];
+
+    private RuntimeState _state = RuntimeState.Created;
+
+    public MessagingRuntime(
+        MessagingRuntimeConfiguration config,
+        IServiceProvider serviceProvider,
+        IServiceScopeFactory scopeFactory,
+        ILogger<MessagingRuntime>? logger = null,
+        TimeProvider? timeProvider = null)
+    {
+        _config = config;
+        _serviceProvider = serviceProvider;
+        _scopeFactory = scopeFactory;
+        _logger = logger ?? NullLogger<MessagingRuntime>.Instance;
+        _timeProvider = timeProvider ?? TimeProvider.System;
+        _canonicalTransportNames = config.TransportsMap();
+    }
+
+    public IPublishEndpoint GetPublishEndpoint(string transportName)
+    {
+        var canonical = ResolveTransportName(transportName);
+        return new RuntimePublishEndpoint(this, canonical);
+    }
+
+    public ISendEndpointProvider GetSendEndpointProvider(string transportName)
+    {
+        var canonical = ResolveTransportName(transportName);
+        return new RuntimeSendEndpointProvider(this, canonical);
+    }
+
+    public async Task StartAsync(CancellationToken cancellationToken)
+    {
+        lock (_gate)
+        {
+            if (_state != RuntimeState.Created)
+            {
+                throw new InvalidOperationException("ASTER Messaging runtime has already been started, stopped, or disposed and cannot be restarted.");
+            }
+
+            _state = RuntimeState.Starting;
+        }
+
+        var startedTransports = new List<IMessageTransport>(_config.TransportRegistrations.Count);
+        var startedConsumers = new List<ITransportConsumer>(_config.EndpointBindings.Count);
+
+        try
+        {
+            // 1. Instantiate and configure transports.
+            foreach (var reg in _config.TransportRegistrations)
+            {
+                var transport = (IMessageTransport)ActivatorUtilities.CreateInstance(_serviceProvider, reg.TransportType);
+                reg.Configure?.Invoke(transport);
+                lock (_gate)
+                {
+                    _transports[reg.Name] = transport;
+                }
+            }
+
+            // 2. Start transports and validate capabilities before provisioning or starting any consumer.
+            foreach (var reg in _config.TransportRegistrations)
+            {
+                var transport = _transports[reg.Name];
+                await transport.Start(reg.Name, cancellationToken).ConfigureAwait(false);
+                startedTransports.Add(transport);
+
+                ValidateCapabilities(reg.Name, transport);
+            }
+
+            // 3. Provision all endpoints.
+            foreach (var binding in _config.EndpointBindings)
+            {
+                var transport = _transports[binding.Endpoint.TransportName];
+                await transport.Provisioner.Provision(binding.Endpoint, cancellationToken).ConfigureAwait(false);
+            }
+
+            // 4. Create and start all consumers.
+            foreach (var binding in _config.EndpointBindings)
+            {
+                var transport = _transports[binding.Endpoint.TransportName];
+                var consumer = transport.CreateConsumer(
+                    binding.Endpoint,
+                    (msg, ct) => HandleIncomingAsync(binding, msg, ct));
+
+                lock (_gate)
+                {
+                    _consumers.Add(consumer);
+                }
+
+                await consumer.Start(cancellationToken).ConfigureAwait(false);
+                startedConsumers.Add(consumer);
+            }
+
+            lock (_gate)
+            {
+                if (_state == RuntimeState.Starting)
+                {
+                    _state = RuntimeState.Started;
+                }
+            }
+        }
+        catch
+        {
+            foreach (var consumer in startedConsumers)
+            {
+                try
+                {
+                    await consumer.Stop(CancellationToken.None).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Best-effort rollback cleanup.
+                }
+            }
+
+            foreach (var transport in startedTransports)
+            {
+                try
+                {
+                    await transport.Stop(CancellationToken.None).ConfigureAwait(false);
+                    lock (_gate)
+                    {
+                        _stoppedTransports.Add(transport);
+                    }
+                }
+                catch
+                {
+                    // Best-effort rollback cleanup.
+                }
+            }
+
+            lock (_gate)
+            {
+                _state = RuntimeState.Stopped;
+            }
+
+            throw;
+        }
+    }
+
+    public async Task StopAsync(CancellationToken cancellationToken)
+    {
+        ITransportConsumer[] consumers;
+        IMessageTransport[] transports;
+
+        lock (_gate)
+        {
+            if (_state is RuntimeState.Stopped or RuntimeState.Disposed)
+            {
+                return;
+            }
+
+            if (_state == RuntimeState.Created)
+            {
+                _state = RuntimeState.Stopped;
+                return;
+            }
+
+            _state = RuntimeState.Stopping;
+            consumers = _consumers.ToArray();
+            transports = _transports.Values.Where(t => !_stoppedTransports.Contains(t)).ToArray();
+        }
+
+        foreach (var consumer in consumers)
+        {
+            await consumer.Stop(cancellationToken).ConfigureAwait(false);
+        }
+
+        foreach (var transport in transports)
+        {
+            await transport.Stop(cancellationToken).ConfigureAwait(false);
+            lock (_gate)
+            {
+                _stoppedTransports.Add(transport);
+            }
+        }
+
+        lock (_gate)
+        {
+            if (_state == RuntimeState.Stopping)
+            {
+                _state = RuntimeState.Stopped;
+            }
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        ITransportConsumer[] consumers;
+        IMessageTransport[] transports;
+
+        lock (_gate)
+        {
+            if (_state == RuntimeState.Disposed)
+            {
+                return;
+            }
+
+            _state = RuntimeState.Disposed;
+            consumers = _consumers.ToArray();
+            transports = _transports.Values.ToArray();
+        }
+
+        foreach (var consumer in consumers)
+        {
+            await consumer.DisposeAsync().ConfigureAwait(false);
+        }
+
+        foreach (var transport in transports)
+        {
+            await transport.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    internal async Task PublishAsync<TMessage>(
+        string transportName,
+        TMessage message,
+        PublishOptions? options,
+        CancellationToken cancellationToken)
+        where TMessage : notnull
+    {
+        ArgumentNullException.ThrowIfNull(message);
+
+        var transport = GetStartedTransport(transportName);
+        var envelope = BuildOutgoingEnvelope(message, options, transport.Capabilities);
+
+        var result = await transport.Publisher.Publish(envelope, cancellationToken).ConfigureAwait(false);
+        if (!result.Confirmed)
+        {
+            throw new MessagingException(result.Reason ?? "Message publish was not confirmed by the transport.");
+        }
+    }
+
+    internal async Task SendAsync<TMessage>(
+        string transportName,
+        string destination,
+        TMessage message,
+        SendOptions? options,
+        CancellationToken cancellationToken)
+        where TMessage : notnull
+    {
+        ArgumentNullException.ThrowIfNull(message);
+
+        var transport = GetStartedTransport(transportName);
+        var envelope = BuildOutgoingEnvelope(message, options, transport.Capabilities);
+
+        var result = await transport.Publisher.Send(envelope, destination, cancellationToken).ConfigureAwait(false);
+        if (!result.Routed)
+        {
+            throw new UnroutableMessageException(result.Reason ?? $"Message could not be routed to endpoint '{destination}'.");
+        }
+
+        if (!result.Confirmed)
+        {
+            throw new MessagingException(result.Reason ?? "Message send was not confirmed by the transport.");
+        }
+    }
+
+    private IMessageTransport GetStartedTransport(string transportName)
+    {
+        lock (_gate)
+        {
+            if (_state != RuntimeState.Started)
+            {
+                throw new InvalidOperationException($"Messaging bus is in state '{_state}' and is not accepting publish or send operations.");
+            }
+
+            return _transports[transportName];
+        }
+    }
+
+    private string ResolveTransportName(string transportName)
+    {
+        if (string.IsNullOrWhiteSpace(transportName) || !_canonicalTransportNames.TryGetValue(transportName, out var canonical))
+        {
+            throw new ArgumentException($"Transport '{transportName}' is not registered.", nameof(transportName));
+        }
+
+        return canonical;
+    }
+
+    private void ValidateCapabilities(string transportName, IMessageTransport transport)
+    {
+        var caps = transport.Capabilities;
+
+        if (caps.MaxPayloadBytes is int maxPayload && _config.MaxMessageBodyBytes > maxPayload)
+        {
+            throw new UnsupportedTransportCapabilityException(
+                $"Configured MaxMessageBodyBytes ({_config.MaxMessageBodyBytes}) exceeds transport '{transportName}' MaxPayloadBytes ({maxPayload}).");
+        }
+
+        foreach (var binding in _config.EndpointBindings)
+        {
+            if (!string.Equals(binding.Endpoint.TransportName, transportName, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var ep = binding.Endpoint;
+            if (ep.Durable == true && !caps.Durable)
+            {
+                throw new UnsupportedTransportCapabilityException(
+                    $"Endpoint '{ep.Name}' requires Durable=true, which transport '{transportName}' does not support.");
+            }
+
+            if (ep.PrefetchCount.HasValue && !caps.Prefetch)
+            {
+                throw new UnsupportedTransportCapabilityException(
+                    $"Endpoint '{ep.Name}' configures PrefetchCount={ep.PrefetchCount.Value}, which transport '{transportName}' does not support.");
+            }
+
+            if (ep.ConcurrentMessageLimit is > 1 && !caps.ConcurrentConsumers)
+            {
+                throw new UnsupportedTransportCapabilityException(
+                    $"Endpoint '{ep.Name}' configures ConcurrentMessageLimit={ep.ConcurrentMessageLimit.Value}, which transport '{transportName}' does not support.");
+            }
+        }
+    }
+
+    private MessageEnvelope BuildOutgoingEnvelope(object message, MessageOptions? options, ITransportCapabilities capabilities)
+    {
+        var runtimeType = message.GetType();
+        var contractId = GetContractId(runtimeType);
+        if (!contractId.HasValue)
+        {
+            throw new ArgumentException(
+                $"Message type '{runtimeType.FullName}' must be decorated with [{nameof(AsterMessageAttribute)}].",
+                nameof(message));
+        }
+
+        if (_config.Registry.TryGetByName(contractId.Value.Name, contractId.Value.Version, out var registered)
+            && registered.ClrType != runtimeType)
+        {
+            throw new ArgumentException(
+                $"Message contract '{contractId.Value}' is registered for CLR type '{registered.ClrType.FullName}', not '{runtimeType.FullName}'.",
+                nameof(message));
+        }
+
+        var body = _config.Serializer.Serialize(message, runtimeType);
+        var nowUtc = _timeProvider.GetUtcNow();
+        var messageId = options?.MessageId ?? GenerateMessageId(nowUtc);
+
+        var activity = Activity.Current;
+        var traceParent = activity is { IdFormat: ActivityIdFormat.W3C } ? activity.Id : null;
+
+        Dictionary<string, string> headersCopy;
+        if (options is not null && options.Headers.Count > 0)
+        {
+            headersCopy = new Dictionary<string, string>(options.Headers.Count, StringComparer.Ordinal);
+            foreach (var kvp in options.Headers)
+            {
+                if (kvp.Key is null)
+                {
+                    throw new ArgumentException("Header key cannot be null.", nameof(options));
+                }
+
+                if (kvp.Value is null)
+                {
+                    throw new ArgumentException("Header value cannot be null.", nameof(options));
+                }
+
+                headersCopy[kvp.Key] = kvp.Value;
+            }
+        }
+        else
+        {
+            headersCopy = new Dictionary<string, string>(StringComparer.Ordinal);
+        }
+
+        var envelope = new MessageEnvelope(
+            MessageId: messageId,
+            MessageType: contractId.Value.Name,
+            SchemaVersion: contractId.Value.Version,
+            ContentType: _config.Serializer.ContentType,
+            CreatedAtUtc: nowUtc,
+            CorrelationId: options?.CorrelationId,
+            CausationId: options?.CausationId,
+            TraceParent: traceParent,
+            TenantId: options?.TenantId,
+            PartitionKey: options?.PartitionKey,
+            Headers: headersCopy,
+            Body: body);
+
+        EnvelopeValidation.ValidateOutgoing(envelope, _config.MaxMessageBodyBytes, capabilities.MaxHeaderCount);
+        return envelope;
+    }
+
+    private MessageContractId? GetContractId(Type runtimeType) =>
+        _attributeCache.GetOrAdd(runtimeType, static t =>
+        {
+            var attrs = t.GetCustomAttributes(typeof(AsterMessageAttribute), inherit: false);
+            if (attrs.Length == 0)
+            {
+                return null;
+            }
+
+            var attr = (AsterMessageAttribute)attrs[0];
+            return new MessageContractId(attr.Name, attr.Version);
+        });
+
+    private static string GenerateMessageId(DateTimeOffset utcNow)
+    {
+#if NET9_0_OR_GREATER
+        return Guid.CreateVersion7(utcNow).ToString("N");
+#else
+        _ = utcNow;
+        return Guid.NewGuid().ToString("N");
+#endif
+    }
+
+    private async Task HandleIncomingAsync(EndpointBinding binding, TransportMessage transportMessage, CancellationToken cancellationToken)
+    {
+        var envelope = transportMessage.Envelope;
+
+        if (!EnvelopeValidation.IsValidIncoming(envelope, _config.MaxMessageBodyBytes))
+        {
+            MessagingRuntimeLog.MessageRejected(_logger, transportMessage.TransportName, transportMessage.EndpointName, "envelope-invalid");
+            throw new MessageRejectedException("Message envelope failed validation.");
+        }
+
+        if (!EnvelopeValidation.IsContentTypeMatch(envelope.ContentType, _config.Serializer.ContentType))
+        {
+            MessagingRuntimeLog.MessageRejected(_logger, transportMessage.TransportName, transportMessage.EndpointName, "content-type-mismatch");
+            throw new MessageRejectedException("Message content type is not supported.");
+        }
+
+        var contractId = new MessageContractId(envelope.MessageType, envelope.SchemaVersion);
+        if (!_config.Registry.TryGetByName(contractId.Name, contractId.Version, out var contract)
+            || !binding.AllowedContracts.Contains(contractId)
+            || !binding.Invokers.TryGetValue(contractId, out var invoker))
+        {
+            MessagingRuntimeLog.MessageRejected(_logger, transportMessage.TransportName, transportMessage.EndpointName, "contract-not-allowed");
+            throw new MessageRejectedException("Message contract is not registered for this endpoint.");
+        }
+
+        object deserialized;
+        try
+        {
+            deserialized = _config.Serializer.Deserialize(envelope.Body, contract.ClrType);
+        }
+        catch (MessageRejectedException ex) when (ex.InnerException is null)
+        {
+            MessagingRuntimeLog.MessageRejected(_logger, transportMessage.TransportName, transportMessage.EndpointName, "deserialization-failed");
+            throw;
+        }
+        catch
+        {
+            MessagingRuntimeLog.MessageRejected(_logger, transportMessage.TransportName, transportMessage.EndpointName, "deserialization-failed");
+            throw new MessageRejectedException("Message payload could not be deserialized.");
+        }
+
+        if (deserialized is null)
+        {
+            MessagingRuntimeLog.MessageRejected(_logger, transportMessage.TransportName, transportMessage.EndpointName, "deserialization-null");
+            throw new MessageRejectedException("Message payload could not be deserialized.");
+        }
+
+        var scope = _scopeFactory.CreateAsyncScope();
+        await using (scope.ConfigureAwait(false))
+        {
+            var consumer = scope.ServiceProvider.GetRequiredService(binding.ConsumerType);
+
+            var contextualPublish = new ContextualPublishEndpoint(this, transportMessage.TransportName, envelope, cancellationToken);
+            var contextualSendProvider = new ContextualSendEndpointProvider(this, transportMessage.TransportName, envelope, cancellationToken);
+
+            try
+            {
+                await invoker.InvokeAsync(
+                    consumer,
+                    deserialized,
+                    envelope,
+                    contextualPublish,
+                    contextualSendProvider,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                MessagingRuntimeLog.ConsumerFaulted(
+                    _logger,
+                    transportMessage.TransportName,
+                    transportMessage.EndpointName,
+                    envelope.MessageId,
+                    envelope.MessageType,
+                    ex.GetType().FullName);
+                throw;
+            }
+        }
+    }
+
+    private sealed class RuntimePublishEndpoint(MessagingRuntime runtime, string transportName) : IPublishEndpoint
+    {
+        public Task Publish<TMessage>(TMessage message, PublishOptions? options = null, CancellationToken cancellationToken = default)
+            where TMessage : notnull =>
+            runtime.PublishAsync(transportName, message, options, cancellationToken);
+    }
+
+    private sealed class RuntimeSendEndpointProvider(MessagingRuntime runtime, string transportName) : ISendEndpointProvider
+    {
+        public ValueTask<ISendEndpoint> GetSendEndpoint(EndpointAddress address, CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(address);
+            cancellationToken.ThrowIfCancellationRequested();
+            return ValueTask.FromResult<ISendEndpoint>(new RuntimeSendEndpoint(runtime, transportName, address.Name));
+        }
+    }
+
+    private sealed class RuntimeSendEndpoint(MessagingRuntime runtime, string transportName, string destination) : ISendEndpoint
+    {
+        public Task Send<TMessage>(TMessage message, SendOptions? options = null, CancellationToken cancellationToken = default)
+            where TMessage : notnull =>
+            runtime.SendAsync(transportName, destination, message, options, cancellationToken);
+    }
+
+    private sealed class ContextualPublishEndpoint(
+        MessagingRuntime runtime,
+        string transportName,
+        MessageEnvelope parentEnvelope,
+        CancellationToken consumeToken) : IPublishEndpoint
+    {
+        public Task Publish<TMessage>(TMessage message, PublishOptions? options = null, CancellationToken cancellationToken = default)
+            where TMessage : notnull
+        {
+            var effectiveToken = cancellationToken == default ? consumeToken : cancellationToken;
+            var merged = MergeOptions(new PublishOptions(), options, parentEnvelope);
+            return runtime.PublishAsync(transportName, message, merged, effectiveToken);
+        }
+    }
+
+    private sealed class ContextualSendEndpointProvider(
+        MessagingRuntime runtime,
+        string transportName,
+        MessageEnvelope parentEnvelope,
+        CancellationToken consumeToken) : ISendEndpointProvider
+    {
+        public ValueTask<ISendEndpoint> GetSendEndpoint(EndpointAddress address, CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(address);
+            var effectiveToken = cancellationToken == default ? consumeToken : cancellationToken;
+            effectiveToken.ThrowIfCancellationRequested();
+            return ValueTask.FromResult<ISendEndpoint>(
+                new ContextualSendEndpoint(runtime, transportName, address.Name, parentEnvelope, consumeToken));
+        }
+    }
+
+    private sealed class ContextualSendEndpoint(
+        MessagingRuntime runtime,
+        string transportName,
+        string destination,
+        MessageEnvelope parentEnvelope,
+        CancellationToken consumeToken) : ISendEndpoint
+    {
+        public Task Send<TMessage>(TMessage message, SendOptions? options = null, CancellationToken cancellationToken = default)
+            where TMessage : notnull
+        {
+            var effectiveToken = cancellationToken == default ? consumeToken : cancellationToken;
+            var merged = MergeOptions(new SendOptions(), options, parentEnvelope);
+            return runtime.SendAsync(transportName, destination, message, merged, effectiveToken);
+        }
+    }
+
+    private static TOptions MergeOptions<TOptions>(TOptions target, TOptions? source, MessageEnvelope parentEnvelope)
+        where TOptions : MessageOptions
+    {
+        target.MessageId = source?.MessageId;
+        target.CorrelationId = source?.CorrelationId ?? parentEnvelope.CorrelationId;
+        target.CausationId = source?.CausationId ?? parentEnvelope.MessageId;
+        target.TenantId = source?.TenantId;
+        target.PartitionKey = source?.PartitionKey;
+
+        if (source is not null && source.Headers.Count > 0)
+        {
+            foreach (var kvp in source.Headers)
+            {
+                target.Headers[kvp.Key] = kvp.Value;
+            }
+        }
+
+        return target;
+    }
+}
+
+internal static class MessagingRuntimeConfigurationExtensions
+{
+    public static FrozenDictionary<string, string> TransportsMap(this MessagingRuntimeConfiguration config)
+    {
+        var dict = new Dictionary<string, string>(config.TransportRegistrations.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var reg in config.TransportRegistrations)
+        {
+            dict[reg.Name] = reg.Name;
+        }
+
+        return dict.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
+    }
+}
+
+internal sealed class AsterMessagingHostedService(MessagingRuntime runtime) : IHostedService
+{
+    public Task StartAsync(CancellationToken cancellationToken) => runtime.StartAsync(cancellationToken);
+
+    public Task StopAsync(CancellationToken cancellationToken) => runtime.StopAsync(cancellationToken);
+}
+
+internal static partial class MessagingRuntimeLog
+{
+    [LoggerMessage(
+        EventId = 2001,
+        Level = LogLevel.Warning,
+        Message = "Incoming message on transport '{TransportName}' endpoint '{EndpointName}' was rejected (reason='{Reason}').")]
+    public static partial void MessageRejected(
+        ILogger logger,
+        string transportName,
+        string endpointName,
+        string reason);
+
+    [LoggerMessage(
+        EventId = 2002,
+        Level = LogLevel.Error,
+        Message = "Consumer failed processing message '{MessageId}' of type '{MessageType}' on transport '{TransportName}' endpoint '{EndpointName}' (exceptionType='{ExceptionType}').")]
+    public static partial void ConsumerFaulted(
+        ILogger logger,
+        string transportName,
+        string endpointName,
+        string messageId,
+        string messageType,
+        string? exceptionType);
+}

@@ -1,1 +1,33 @@
 #nullable enable
+Aster.Messaging.AsterMessagingBuilder
+Aster.Messaging.AsterMessagingBuilder.AddConsumer<TConsumer>() -> Aster.Messaging.AsterMessagingBuilder!
+Aster.Messaging.AsterMessagingBuilder.AddMessageContract<TMessage>() -> Aster.Messaging.AsterMessagingBuilder!
+Aster.Messaging.AsterMessagingBuilder.AddTransport<TTransport>(string! name, System.Action<TTransport!>? configure = null) -> Aster.Messaging.AsterMessagingBuilder!
+Aster.Messaging.AsterMessagingBuilder.ConfigureEndpoint<TConsumer>(System.Action<Aster.Messaging.EndpointConfigurator!>! configure) -> Aster.Messaging.AsterMessagingBuilder!
+Aster.Messaging.AsterMessagingBuilder.MaxMessageBodyBytes.get -> int
+Aster.Messaging.AsterMessagingBuilder.MaxMessageBodyBytes.set -> void
+Aster.Messaging.AsterMessagingBuilder.UseDefaultTransport(string! name) -> Aster.Messaging.AsterMessagingBuilder!
+Aster.Messaging.AsterMessagingBuilder.UseSerializer(Aster.Messaging.IMessageSerializer! serializer) -> Aster.Messaging.AsterMessagingBuilder!
+Aster.Messaging.EndpointConfigurator
+Aster.Messaging.EndpointConfigurator.ConcurrentMessageLimit.get -> int?
+Aster.Messaging.EndpointConfigurator.ConcurrentMessageLimit.set -> void
+Aster.Messaging.EndpointConfigurator.Durable.get -> bool?
+Aster.Messaging.EndpointConfigurator.Durable.set -> void
+Aster.Messaging.EndpointConfigurator.Name.get -> string?
+Aster.Messaging.EndpointConfigurator.Name.set -> void
+Aster.Messaging.EndpointConfigurator.PrefetchCount.get -> int?
+Aster.Messaging.EndpointConfigurator.PrefetchCount.set -> void
+Aster.Messaging.EndpointConfigurator.Transport.get -> string?
+Aster.Messaging.EndpointConfigurator.Transport.set -> void
+Aster.Messaging.IMessagingTopology
+Aster.Messaging.IMessagingTopology.DefaultTransport.get -> string!
+Aster.Messaging.IMessagingTopology.EndpointConsumers.get -> System.Collections.Generic.IReadOnlyDictionary<string!, System.Type!>!
+Aster.Messaging.IMessagingTopology.Endpoints.get -> System.Collections.Generic.IReadOnlyList<Aster.Messaging.Transport.EndpointDefinition!>!
+Aster.Messaging.IMessagingTopology.Transports.get -> System.Collections.Generic.IReadOnlyList<string!>!
+Aster.Messaging.SystemTextJsonMessageSerializer
+Aster.Messaging.SystemTextJsonMessageSerializer.ContentType.get -> string!
+Aster.Messaging.SystemTextJsonMessageSerializer.Deserialize(System.ReadOnlyMemory<byte> body, System.Type! messageType) -> object!
+Aster.Messaging.SystemTextJsonMessageSerializer.Serialize(object! message, System.Type! messageType) -> System.ReadOnlyMemory<byte>
+Aster.Messaging.SystemTextJsonMessageSerializer.SystemTextJsonMessageSerializer(System.Text.Json.JsonSerializerOptions? options = null) -> void
+Microsoft.Extensions.DependencyInjection.AsterMessagingServiceCollectionExtensions
+static Microsoft.Extensions.DependencyInjection.AsterMessagingServiceCollectionExtensions.AddAsterMessaging(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services, System.Action<Aster.Messaging.AsterMessagingBuilder!>! configure) -> Microsoft.Extensions.DependencyInjection.IServiceCollection!
