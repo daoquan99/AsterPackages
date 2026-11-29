@@ -74,6 +74,8 @@ internal sealed record EndpointBinding(
     FrozenSet<MessageContractId> AllowedContracts,
     FrozenDictionary<MessageContractId, IConsumerInvoker> Invokers);
 
+internal sealed record ConsumeMiddlewareRegistration(Type MiddlewareType, ConsumeMiddlewarePosition Position);
+
 internal sealed class MessagingRuntimeConfiguration
 {
     public MessagingRuntimeConfiguration(
@@ -83,7 +85,8 @@ internal sealed class MessagingRuntimeConfiguration
         IMessageSerializer serializer,
         int maxMessageBodyBytes,
         IReadOnlyList<EndpointBinding> endpointBindings,
-        IReadOnlyList<Type> consumeMiddlewareTypes)
+        IReadOnlyList<Type> outerMiddlewareTypes,
+        IReadOnlyList<Type> innermostMiddlewareTypes)
     {
         TransportRegistrations = transportRegistrations;
         Topology = topology;
@@ -91,7 +94,8 @@ internal sealed class MessagingRuntimeConfiguration
         Serializer = serializer;
         MaxMessageBodyBytes = maxMessageBodyBytes;
         EndpointBindings = endpointBindings;
-        ConsumeMiddlewareTypes = consumeMiddlewareTypes;
+        OuterMiddlewareTypes = outerMiddlewareTypes;
+        InnermostMiddlewareTypes = innermostMiddlewareTypes;
     }
 
     public IReadOnlyList<TransportRegistration> TransportRegistrations { get; }
@@ -106,7 +110,9 @@ internal sealed class MessagingRuntimeConfiguration
 
     public IReadOnlyList<EndpointBinding> EndpointBindings { get; }
 
-    public IReadOnlyList<Type> ConsumeMiddlewareTypes { get; }
+    public IReadOnlyList<Type> OuterMiddlewareTypes { get; }
+
+    public IReadOnlyList<Type> InnermostMiddlewareTypes { get; }
 }
 
 internal sealed class MessagingRuntime
@@ -139,6 +145,9 @@ internal sealed class MessagingRuntime
     private readonly HashSet<IMessageTransport> _transportStoppingOrStopped = [];
 
     private RuntimeState _state = RuntimeState.Created;
+    private CancellationTokenSource? _startCts;
+    private TaskCompletionSource? _startCompletedTcs;
+    private Type[] _effectiveMiddlewareTypes = [];
 
     public MessagingRuntime(
         MessagingRuntimeConfiguration config,
@@ -236,6 +245,9 @@ internal sealed class MessagingRuntime
 
     public async Task StartAsync(CancellationToken cancellationToken)
     {
+        CancellationTokenSource startCts;
+        TaskCompletionSource startCompletedTcs;
+
         lock (_gate)
         {
             if (_state != RuntimeState.Created)
@@ -244,13 +256,21 @@ internal sealed class MessagingRuntime
             }
 
             _state = RuntimeState.Starting;
+            startCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            startCompletedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _startCts = startCts;
+            _startCompletedTcs = startCompletedTcs;
         }
 
+        var startToken = startCts.Token;
         var startedTransports = new List<IMessageTransport>(_config.TransportRegistrations.Count);
         var startedConsumers = new List<ITransportConsumer>(_config.EndpointBindings.Count);
 
         try
         {
+            // Merge builder + DI consume middleware registrations: Outer (builder -> DI), then Innermost (builder -> DI), deduplicated keeping first.
+            _effectiveMiddlewareTypes = BuildEffectiveMiddlewarePipeline();
+
             // 1. Instantiate transports and take ownership immediately before invoking Configure callbacks.
             foreach (var reg in _config.TransportRegistrations)
             {
@@ -269,7 +289,7 @@ internal sealed class MessagingRuntime
             {
                 ThrowIfStopRequestedDuringStart();
                 var transport = _transports[reg.Name];
-                await transport.Start(reg.Name, cancellationToken).ConfigureAwait(false);
+                await transport.Start(reg.Name, startToken).ConfigureAwait(false);
                 startedTransports.Add(transport);
 
                 ThrowIfStopRequestedDuringStart();
@@ -281,7 +301,7 @@ internal sealed class MessagingRuntime
             {
                 ThrowIfStopRequestedDuringStart();
                 var transport = _transports[binding.Endpoint.TransportName];
-                await transport.Provisioner.Provision(binding.Endpoint, cancellationToken).ConfigureAwait(false);
+                await transport.Provisioner.Provision(binding.Endpoint, startToken).ConfigureAwait(false);
             }
 
             // 4. Create and start all consumers (dispatch waits on _startedGate until runtime reaches Started).
@@ -298,7 +318,7 @@ internal sealed class MessagingRuntime
                     _consumers.Add(consumer);
                 }
 
-                await consumer.Start(cancellationToken).ConfigureAwait(false);
+                await consumer.Start(startToken).ConfigureAwait(false);
                 startedConsumers.Add(consumer);
             }
 
@@ -316,9 +336,10 @@ internal sealed class MessagingRuntime
         }
         catch
         {
-            _startedGate.TrySetCanceled(CancellationToken.None);
-
-            // Best-effort rollback: stop started consumers (all started in parallel phase) then started transports, each at most once.
+            // Best-effort rollback:
+            // Phase 1: Initiate Stop on ALL started consumers with an already-cancelled token FIRST so transports cancel
+            // their in-flight tokens and follow the abandon branch (never ACK, never DLQ) before unblocking _startedGate.
+            var abortToken = new CancellationToken(canceled: true);
             var consumerStopTasks = new List<Task>(startedConsumers.Count);
             foreach (var consumer in startedConsumers)
             {
@@ -335,13 +356,15 @@ internal sealed class MessagingRuntime
 
                 try
                 {
-                    consumerStopTasks.Add(consumer.Stop(CancellationToken.None));
+                    consumerStopTasks.Add(consumer.Stop(abortToken));
                 }
                 catch
                 {
                     // Best-effort rollback cleanup.
                 }
             }
+
+            _startedGate.TrySetCanceled(CancellationToken.None);
 
             foreach (var task in consumerStopTasks)
             {
@@ -368,6 +391,11 @@ internal sealed class MessagingRuntime
                     continue;
                 }
 
+                lock (_gate)
+                {
+                    _transportStoppingOrStopped.Add(transport);
+                }
+
                 try
                 {
                     await transport.Stop(CancellationToken.None).ConfigureAwait(false);
@@ -388,12 +416,27 @@ internal sealed class MessagingRuntime
 
             throw;
         }
+        finally
+        {
+            lock (_gate)
+            {
+                if (ReferenceEquals(_startCts, startCts))
+                {
+                    _startCts = null;
+                }
+            }
+
+            startCompletedTcs.TrySetResult();
+            startCts.Dispose();
+        }
     }
 
     public async Task StopAsync(CancellationToken cancellationToken)
     {
         ITransportConsumer[] consumersToStop;
         IMessageTransport[] transportsToStop;
+        CancellationTokenSource? startCtsToCancel = null;
+        Task? pendingStart = null;
 
         lock (_gate)
         {
@@ -409,12 +452,35 @@ internal sealed class MessagingRuntime
                 return;
             }
 
-            _state = RuntimeState.Stopping;
-            consumersToStop = _consumers.Where(c => _stoppedConsumers.Add(c)).ToArray();
-            transportsToStop = _transports.Values.Where(t => _stoppedTransports.Add(t)).ToArray();
+            if (_state == RuntimeState.Starting)
+            {
+                // Do not mark transports stopped before Start finishes; cancel the linked Start token and await Start rollback.
+                _state = RuntimeState.Stopping;
+                startCtsToCancel = _startCts;
+                pendingStart = _startCompletedTcs?.Task;
+                consumersToStop = [];
+                transportsToStop = [];
+            }
+            else if (_state == RuntimeState.Stopping && _startCompletedTcs is { Task.IsCompleted: false } inProgressStart)
+            {
+                pendingStart = inProgressStart.Task;
+                consumersToStop = [];
+                transportsToStop = [];
+            }
+            else
+            {
+                _state = RuntimeState.Stopping;
+                consumersToStop = _consumers.Where(c => _stoppedConsumers.Add(c)).ToArray();
+                transportsToStop = _transports.Values.Where(t => _stoppedTransports.Add(t)).ToArray();
+            }
         }
 
-        _startedGate.TrySetCanceled(CancellationToken.None);
+        if (pendingStart is not null)
+        {
+            TryCancelStart(startCtsToCancel);
+            await pendingStart.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return;
+        }
 
         var stopErrors = new List<Exception>();
 
@@ -431,6 +497,8 @@ internal sealed class MessagingRuntime
                 stopErrors.Add(ex);
             }
         }
+
+        _startedGate.TrySetCanceled(CancellationToken.None);
 
         // Phase 2: Await all consumer stop tasks without letting one failure skip remaining consumers or transports.
         foreach (var task in consumerStopTasks)
@@ -490,6 +558,7 @@ internal sealed class MessagingRuntime
     {
         ITransportConsumer[] consumers;
         IMessageTransport[] transports;
+        CancellationTokenSource? startCtsToCancel;
 
         lock (_gate)
         {
@@ -499,21 +568,142 @@ internal sealed class MessagingRuntime
             }
 
             _state = RuntimeState.Disposed;
+            startCtsToCancel = _startCts;
             consumers = _consumers.ToArray();
             transports = _transports.Values.ToArray();
         }
 
-        _startedGate.TrySetCanceled();
+        TryCancelStart(startCtsToCancel);
 
+        // Phase 1: Initiate DisposeAsync across ALL consumers before awaiting any of them so mutually dependent cleanups unblock.
+        var consumerDisposeTasks = new List<Task>(consumers.Length);
         foreach (var consumer in consumers)
         {
-            await consumer.DisposeAsync().ConfigureAwait(false);
+            try
+            {
+                var vt = consumer.DisposeAsync();
+                if (!vt.IsCompletedSuccessfully)
+                {
+                    consumerDisposeTasks.Add(vt.AsTask());
+                }
+            }
+            catch
+            {
+                // Continue disposing remaining consumers and transports.
+            }
         }
 
+        _startedGate.TrySetCanceled(CancellationToken.None);
+
+        // Phase 2: Await all consumer disposal tasks.
+        foreach (var task in consumerDisposeTasks)
+        {
+            try
+            {
+                await task.ConfigureAwait(false);
+            }
+            catch
+            {
+                // Continue disposing remaining consumers and transports.
+            }
+        }
+
+        // Phase 3: Initiate DisposeAsync across ALL transports, then await them.
+        var transportDisposeTasks = new List<Task>(transports.Length);
         foreach (var transport in transports)
         {
-            await transport.DisposeAsync().ConfigureAwait(false);
+            try
+            {
+                var vt = transport.DisposeAsync();
+                if (!vt.IsCompletedSuccessfully)
+                {
+                    transportDisposeTasks.Add(vt.AsTask());
+                }
+            }
+            catch
+            {
+                // Continue disposing remaining transports.
+            }
         }
+
+        foreach (var task in transportDisposeTasks)
+        {
+            try
+            {
+                await task.ConfigureAwait(false);
+            }
+            catch
+            {
+                // Continue disposing remaining transports.
+            }
+        }
+    }
+
+    private static void TryCancelStart(CancellationTokenSource? cts)
+    {
+        if (cts is null)
+        {
+            return;
+        }
+
+        try
+        {
+            cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private Type[] BuildEffectiveMiddlewarePipeline()
+    {
+        var diRegistrations = _serviceProvider.GetServices<ConsumeMiddlewareRegistration>();
+        var seen = new HashSet<Type>(_config.OuterMiddlewareTypes.Count + _config.InnermostMiddlewareTypes.Count);
+
+        var outer = new List<Type>(_config.OuterMiddlewareTypes.Count);
+        foreach (var t in _config.OuterMiddlewareTypes)
+        {
+            if (seen.Add(t))
+            {
+                outer.Add(t);
+            }
+        }
+
+        var innermost = new List<Type>(_config.InnermostMiddlewareTypes.Count);
+        foreach (var t in _config.InnermostMiddlewareTypes)
+        {
+            if (seen.Add(t))
+            {
+                innermost.Add(t);
+            }
+        }
+
+        foreach (var reg in diRegistrations)
+        {
+            if (!seen.Add(reg.MiddlewareType))
+            {
+                continue;
+            }
+
+            if (reg.Position == ConsumeMiddlewarePosition.Innermost)
+            {
+                innermost.Add(reg.MiddlewareType);
+            }
+            else
+            {
+                outer.Add(reg.MiddlewareType);
+            }
+        }
+
+        if (outer.Count == 0 && innermost.Count == 0)
+        {
+            return Array.Empty<Type>();
+        }
+
+        var merged = new Type[outer.Count + innermost.Count];
+        outer.CopyTo(merged, 0);
+        innermost.CopyTo(merged, outer.Count);
+        return merged;
     }
 
     internal async Task PublishAsync<TMessage>(
@@ -759,10 +949,11 @@ internal sealed class MessagingRuntime
             {
                 await _startedGate.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
             }
-            catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
+            catch (OperationCanceledException)
             {
-                // Startup rolled back or aborted before reaching Started.
-                return;
+                // Startup rolled back/aborted or transport stop cancelled this delivery.
+                // Propagate OperationCanceledException so transports abandon (requeue on durable brokers) instead of acknowledging.
+                throw;
             }
         }
 
@@ -820,8 +1011,8 @@ internal sealed class MessagingRuntime
 
             try
             {
-                var middlewareTypes = _config.ConsumeMiddlewareTypes;
-                if (middlewareTypes.Count == 0)
+                var middlewareTypes = _effectiveMiddlewareTypes;
+                if (middlewareTypes.Length == 0)
                 {
                     var consumer = scope.ServiceProvider.GetRequiredService(binding.ConsumerType);
                     await invoker.InvokeAsync(consumer, consumeContext).ConfigureAwait(false);
@@ -863,14 +1054,14 @@ internal sealed class MessagingRuntime
     }
 
     private static Task InvokeMiddlewarePipelineAsync(
-        IReadOnlyList<Type> middlewareTypes,
+        Type[] middlewareTypes,
         int index,
         ConsumeMiddlewareContext middlewareContext,
         Type consumerType,
         IConsumerInvoker invoker,
         ConsumeContext consumeContext)
     {
-        if (index == middlewareTypes.Count)
+        if (index == middlewareTypes.Length)
         {
             var consumer = middlewareContext.Services.GetRequiredService(consumerType);
             return invoker.InvokeAsync(consumer, consumeContext);

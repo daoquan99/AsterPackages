@@ -1118,6 +1118,144 @@ public sealed class RuntimeAdditionsTests
 
         await host.StopAsync();
     }
+
+    private sealed class DiBeforeOuterMiddleware(PipelineProbe probe) : IConsumeMiddleware
+    {
+        public async Task Invoke(ConsumeMiddlewareContext context, Func<Task> next)
+        {
+            if (context.ConsumeContext.Envelope.MessageType == "sentinel.ping")
+            {
+                await next();
+                return;
+            }
+
+            probe.Events.Enqueue("di-before-outer:before");
+            await next();
+            probe.Events.Enqueue("di-before-outer:after");
+        }
+    }
+
+    private sealed class DiAfterOuterMiddleware(PipelineProbe probe) : IConsumeMiddleware
+    {
+        public async Task Invoke(ConsumeMiddlewareContext context, Func<Task> next)
+        {
+            if (context.ConsumeContext.Envelope.MessageType == "sentinel.ping")
+            {
+                await next();
+                return;
+            }
+
+            probe.Events.Enqueue("di-after-outer:before");
+            await next();
+            probe.Events.Enqueue("di-after-outer:after");
+        }
+    }
+
+    private sealed class DiBeforeInnerMiddleware(PipelineProbe probe) : IConsumeMiddleware
+    {
+        public async Task Invoke(ConsumeMiddlewareContext context, Func<Task> next)
+        {
+            if (context.ConsumeContext.Envelope.MessageType == "sentinel.ping")
+            {
+                await next();
+                return;
+            }
+
+            probe.Events.Enqueue("di-before-inner:before");
+            await next();
+            probe.Events.Enqueue("di-before-inner:after");
+        }
+    }
+
+    private sealed class DiAfterInnerMiddleware(PipelineProbe probe) : IConsumeMiddleware
+    {
+        public async Task Invoke(ConsumeMiddlewareContext context, Func<Task> next)
+        {
+            if (context.ConsumeContext.Envelope.MessageType == "sentinel.ping")
+            {
+                await next();
+                return;
+            }
+
+            probe.Events.Enqueue("di-after-inner:before");
+            await next();
+            probe.Events.Enqueue("di-after-inner:after");
+        }
+    }
+
+    [Fact]
+    public async Task AddAsterConsumeMiddleware_BeforeAndAfterAddAsterMessaging_MergesOrderAndDeduplicates()
+    {
+        var probe = new PipelineProbe { TargetDisposedCount = 1 };
+
+        var builder = Host.CreateEmptyApplicationBuilder(new HostApplicationBuilderSettings());
+        builder.Services.AddSingleton(probe);
+        builder.Services.AddScoped<ScopeToken>();
+
+        // Register via DI BEFORE AddAsterMessaging (including innermost before outer and a duplicate).
+        builder.Services.AddAsterConsumeMiddleware<DiBeforeInnerMiddleware>(ConsumeMiddlewarePosition.Innermost);
+        builder.Services.AddAsterConsumeMiddleware<DiBeforeOuterMiddleware>();
+        builder.Services.AddAsterConsumeMiddleware<DiBeforeInnerMiddleware>(ConsumeMiddlewarePosition.Outer); // duplicate -> ignored
+
+        builder.Services.AddAsterMessaging(b =>
+        {
+            b.AddTransport<InMemoryTransport>("default");
+            b.AddConsumer<ProbedConsumer>();
+            b.ConfigureEndpoint<ProbedConsumer>(e => e.ConcurrentMessageLimit = 1);
+            b.UseConsumeMiddleware<InnerFirstMiddleware>(ConsumeMiddlewarePosition.Innermost);
+            b.UseConsumeMiddleware<OuterFirstMiddleware>();
+        });
+
+        // Register via DI AFTER AddAsterMessaging (including duplicates of builder & earlier DI types).
+        builder.Services.AddAsterConsumeMiddleware<OuterFirstMiddleware>(ConsumeMiddlewarePosition.Innermost); // duplicate of builder -> ignored
+        builder.Services.AddAsterConsumeMiddleware<DiAfterOuterMiddleware>();
+        builder.Services.AddAsterConsumeMiddleware<DiAfterInnerMiddleware>(ConsumeMiddlewarePosition.Innermost);
+        builder.Services.AddAsterConsumeMiddleware<DiAfterOuterMiddleware>(); // duplicate -> ignored
+
+        using var host = builder.Build();
+        await host.StartAsync();
+
+        var publisher = host.Services.GetRequiredService<IPublishEndpoint>();
+        await publisher.Publish(new OrderCreated("merge-1", 10m));
+        await publisher.Publish(new SentinelPing("s"));
+
+        await probe.SentinelDone.Task.WaitAsync(TestAsync.SafetyTimeout);
+        await probe.DisposedDone.Task.WaitAsync(TestAsync.SafetyTimeout);
+
+        // Expected order: builder Outer -> DI Outer -> builder Innermost -> DI Innermost -> Consumer -> unwind.
+        string[] expected =
+        [
+            "outer1:before",
+            "di-before-outer:before",
+            "di-after-outer:before",
+            "inner1:before",
+            "di-before-inner:before",
+            "di-after-inner:before",
+            "consumer",
+            "di-after-inner:after",
+            "di-before-inner:after",
+            "inner1:after",
+            "di-after-outer:after",
+            "di-before-outer:after",
+            "outer1:after",
+        ];
+        Assert.Equal(expected, probe.Events.ToArray());
+
+        await host.StopAsync();
+    }
+
+    [Fact]
+    public void AddAsterConsumeMiddleware_InvalidArguments_Throw()
+    {
+        IServiceCollection nullServices = null!;
+        Assert.Throws<ArgumentNullException>(() => nullServices.AddAsterConsumeMiddleware<OuterFirstMiddleware>());
+
+        var services = new ServiceCollection();
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            services.AddAsterConsumeMiddleware<OuterFirstMiddleware>((ConsumeMiddlewarePosition)42));
+        Assert.Throws<ArgumentException>(() =>
+            services.AddAsterConsumeMiddleware<AbstractMiddleware>());
+    }
 }
 
 [Collection("Activity")]

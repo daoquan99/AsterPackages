@@ -392,6 +392,49 @@ public sealed class InMemoryTransportContractTests : TransportContractTests
         await transport.Stop();
     }
 
+    [Fact]
+    public async Task ConsumerDispose_StuckWorkerExceedingTimeout_LogsWarningAndDoesNotHang()
+    {
+        var logger = new CapturingTransportLogger();
+        var transport = new InMemoryTransport(logger)
+        {
+            WorkerDisposeTimeout = TimeSpan.FromMilliseconds(50),
+        };
+        await transport.Start("default");
+
+        var contract = new MessageContractId("disp.timeout", 1);
+        var ep = new EndpointDefinition("disp-timeout-ep", "default", [contract], null, 1, null);
+        await transport.Provisioner.Provision(ep);
+
+        var entered = NewTcs();
+        var unblocker = NewTcs();
+
+        // Handler deliberately ignores CancellationToken to simulate a hung worker during DisposeAsync.
+        var consumer = transport.CreateConsumer(ep, async (_, _) =>
+        {
+            entered.TrySetResult();
+            await unblocker.Task;
+        });
+        await consumer.Start();
+
+        await transport.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: "hung-1"), "disp-timeout-ep");
+        await entered.Task.WaitAsync(SafetyTimeout);
+
+        try
+        {
+            await transport.DisposeAsync().AsTask().WaitAsync(SafetyTimeout);
+
+            Assert.Contains(logger.Entries, e =>
+                e.Level == LogLevel.Warning
+                && e.Message.Contains("disp-timeout-ep", StringComparison.Ordinal));
+        }
+        finally
+        {
+            // Release background task so test process exits cleanly.
+            unblocker.TrySetResult();
+        }
+    }
+
     private sealed class CapturingTransportLogger : ILogger<InMemoryTransport>
     {
         public ConcurrentQueue<(LogLevel Level, string Message)> Entries { get; } = new();
