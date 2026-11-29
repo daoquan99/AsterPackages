@@ -20,9 +20,18 @@ namespace Aster.Messaging.Transport.RabbitMQ;
 /// <para>
 /// <b>Topology &amp; quorum delivery limits:</b> Provisioning an endpoint declares a durable quorum queue and binds it to durable fanout exchanges
 /// named <c>aster.&lt;name&gt;.v&lt;version&gt;</c>. Re-provisioning the same endpoint name with the same contract set is idempotent;
-/// existing bindings on the broker are never deleted automatically. Messages abandoned during graceful or cancelled <see cref="Stop"/> are
-/// requeued to the broker and increment RabbitMQ's quorum <c>x-delivery-count</c>; if an operator configures a broker <c>delivery-limit</c>
-/// policy on quorum queues, size it to account for expected shutdown abandons.
+/// existing bindings on the broker are never deleted automatically. On <see cref="Stop"/> the broker subscriptions of all consumers are
+/// cancelled first (<c>basic.cancel</c>, concurrently, with an internal timeout independent of the caller's token); prefetched deliveries
+/// that were not started are left unacknowledged and requeued once by the broker when the consumer channel closes, and in-flight
+/// handlers abandoned by a cancelled stop are requeued once. Each such return increments RabbitMQ's quorum <c>x-delivery-count</c>.
+/// RabbitMQ 4.x quorum queues apply a <b>default <c>delivery-limit</c> of 20</b> (configurable via policy or the
+/// <c>x-delivery-limit</c> argument); a message exceeding it is dead-lettered by the broker, so size the limit to account for
+/// expected shutdown abandons and crash redeliveries.
+/// </para>
+/// <para>
+/// <b>Oversized messages:</b> a delivery larger than <see cref="MaxMessageSizeBytes"/> is never copied into memory; it is rejected
+/// without requeue so the broker dead-letter exchange moves the original message intact to the endpoint's dead-letter queue
+/// (the reason is available in the broker <c>x-death</c> header).
 /// </para>
 /// </summary>
 public sealed class RabbitMqTransport : IMessageTransport
@@ -44,6 +53,8 @@ public sealed class RabbitMqTransport : IMessageTransport
 
     private static readonly TimeSpan MaxConnectRetryDelay = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan InitialProvisionRetryDelay = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan ChannelCloseTimeout = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan ConnectionCloseTimeout = TimeSpan.FromSeconds(3);
 
     private readonly ILogger<RabbitMqTransport> _logger;
     private readonly object _gate = new();
@@ -582,6 +593,10 @@ public sealed class RabbitMqTransport : IMessageTransport
 
         CancelShutdownToken();
 
+        // Cancel the broker subscriptions of ALL consumers concurrently before draining any of them, so a consumer blocked
+        // in its handler cannot keep other consumers subscribed (and their abandoned deliveries bouncing) during shutdown.
+        await CancelBrokerSubscriptionsAsync(consumers).ConfigureAwait(false);
+
         if (inFlightPublishesTask is not null && !inFlightPublishesTask.IsCompleted)
         {
             try
@@ -666,6 +681,13 @@ public sealed class RabbitMqTransport : IMessageTransport
 
         foreach (var consumer in consumers)
         {
+            consumer.BeginStopping();
+        }
+
+        await CancelBrokerSubscriptionsAsync(consumers).ConfigureAwait(false);
+
+        foreach (var consumer in consumers)
+        {
             await consumer.DisposeAsync().ConfigureAwait(false);
         }
 
@@ -684,6 +706,29 @@ public sealed class RabbitMqTransport : IMessageTransport
 
         _shutdownCts.Dispose();
         _topologyGate.Dispose();
+    }
+
+    private static async Task CancelBrokerSubscriptionsAsync(RabbitMqTransportConsumer[] consumers)
+    {
+        if (consumers.Length == 0)
+        {
+            return;
+        }
+
+        var tasks = new Task[consumers.Length];
+        for (var i = 0; i < consumers.Length; i++)
+        {
+            tasks[i] = consumers[i].CancelBrokerSubscriptionAsync();
+        }
+
+        try
+        {
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Best-effort: each cancel is individually bounded and failures are handled by the channel close that follows.
+        }
     }
 
     internal IConnection? TryGetOpenConnection()
@@ -1141,7 +1186,7 @@ public sealed class RabbitMqTransport : IMessageTransport
         {
             connection.ConnectionShutdownAsync -= OnConnectionShutdownAsync;
             connection.RecoverySucceededAsync -= OnConnectionRecoverySucceededAsync;
-            await CloseConnectionSafeAsync(connection, CancellationToken.None).ConfigureAwait(false);
+            await CloseConnectionSafeAsync(connection).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
         }
     }
@@ -1580,31 +1625,54 @@ public sealed class RabbitMqTransport : IMessageTransport
             _connection = null;
         }
 
-        foreach (var slot in slots)
+        var totalSlots = slots.Length + dlqSlots.Length;
+        if (totalSlots > 0)
         {
-            await slot.DisposeAsync(cancellationToken).ConfigureAwait(false);
-        }
+            var disposeTasks = new Task[totalSlots];
+            for (var i = 0; i < slots.Length; i++)
+            {
+                disposeTasks[i] = slots[i].DisposeAsync(cancellationToken).AsTask();
+            }
 
-        foreach (var slot in dlqSlots)
-        {
-            await slot.DisposeAsync(cancellationToken).ConfigureAwait(false);
+            for (var i = 0; i < dlqSlots.Length; i++)
+            {
+                disposeTasks[slots.Length + i] = dlqSlots[i].DisposeAsync(cancellationToken).AsTask();
+            }
+
+            await Task.WhenAll(disposeTasks).ConfigureAwait(false);
         }
 
         if (connection is not null)
         {
             connection.ConnectionShutdownAsync -= OnConnectionShutdownAsync;
             connection.RecoverySucceededAsync -= OnConnectionRecoverySucceededAsync;
-            await CloseConnectionSafeAsync(connection, cancellationToken).ConfigureAwait(false);
+            await CloseConnectionSafeAsync(connection).ConfigureAwait(false);
         }
     }
 
-    private static async Task CloseConnectionSafeAsync(IConnection connection, CancellationToken cancellationToken)
+    private static async Task CloseConnectionSafeAsync(IConnection connection)
+    {
+        // RabbitMQ.Client may wait (even synchronously on DisposeAsync) for consumer dispatchers whose handlers ignore
+        // cancellation; run off the caller stack and bound the wait so Stop/Dispose cannot hang. The self-contained
+        // cleanup continues in the background until the handler returns.
+        var closeTask = Task.Run(() => CloseAndDisposeConnectionCoreAsync(connection), CancellationToken.None);
+        try
+        {
+            await closeTask.WaitAsync(ConnectionCloseTimeout, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+        }
+    }
+
+    private static async Task CloseAndDisposeConnectionCoreAsync(IConnection connection)
     {
         try
         {
             if (connection.IsOpen)
             {
-                await connection.CloseAsync(cancellationToken).ConfigureAwait(false);
+                using var timeoutCts = new CancellationTokenSource(ConnectionCloseTimeout);
+                await connection.CloseAsync(timeoutCts.Token).ConfigureAwait(false);
             }
         }
         catch
@@ -1700,11 +1768,25 @@ public sealed class RabbitMqTransport : IMessageTransport
             }
 
             existing.ChannelShutdownAsync -= OnPublisherChannelShutdownAsync;
+            _ = cancellationToken;
+            var closeTask = Task.Run(() => CloseAndDisposePublisherChannelCoreAsync(existing), CancellationToken.None);
             try
             {
-                if (existing.IsOpen)
+                await closeTask.WaitAsync(ChannelCloseTimeout, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+            }
+        }
+
+        private static async Task CloseAndDisposePublisherChannelCoreAsync(IChannel channel)
+        {
+            try
+            {
+                if (channel.IsOpen)
                 {
-                    await existing.CloseAsync(cancellationToken).ConfigureAwait(false);
+                    using var timeoutCts = new CancellationTokenSource(ChannelCloseTimeout);
+                    await channel.CloseAsync(timeoutCts.Token).ConfigureAwait(false);
                 }
             }
             catch
@@ -1713,7 +1795,7 @@ public sealed class RabbitMqTransport : IMessageTransport
 
             try
             {
-                await existing.DisposeAsync().ConfigureAwait(false);
+                await channel.DisposeAsync().ConfigureAwait(false);
             }
             catch
             {

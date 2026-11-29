@@ -12,4 +12,8 @@ internal sealed class RabbitMqTestHooks
     public Func<CancellationToken, Task>? BeforeBasicPublish { get; set; }
 
     public Action<int>? OnConnectAttempt { get; set; }
+
+    public Func<string, Task>? AfterBasicConsume { get; set; }
+
+    public Action<TransportMessage>? BeforeHandlerInvoke { get; set; }
 }
