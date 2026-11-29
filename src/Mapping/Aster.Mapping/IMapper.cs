@@ -33,6 +33,11 @@ public interface IMapper
     /// Maps writable members from <paramref name="source"/> onto an existing <paramref name="destination"/> instance.
     /// Ignored members on <paramref name="destination"/> are preserved.
     /// </summary>
+    /// <remarks>
+    /// Mappings that target constructor-only or <c>init</c>-only members (unless explicitly marked with
+    /// <see cref="IMappingExpression{TSource, TDestination}.Ignore{TMember}"/>) throw <see cref="MappingException"/>
+    /// when invoked through this overload.
+    /// </remarks>
     /// <typeparam name="TSource">The configured source type.</typeparam>
     /// <typeparam name="TDestination">The destination type.</typeparam>
     /// <param name="source">The source object to map from.</param>
@@ -42,8 +47,8 @@ public interface IMapper
     /// Thrown when <paramref name="source"/> or <paramref name="destination"/> is <see langword="null"/>.
     /// </exception>
     /// <exception cref="MappingException">
-    /// Thrown when no mapping is configured, when the mapping has constructor-only members,
-    /// or when a runtime mapping rule fails.
+    /// Thrown when no mapping is configured, when the mapping has constructor-only or <c>init</c>-only members
+    /// (unless ignored), or when a runtime mapping rule fails.
     /// </exception>
     TDestination Map<TSource, TDestination>(TSource source, TDestination destination);
 }

@@ -8,6 +8,9 @@ namespace Aster.Mapping;
 /// <remarks>
 /// When a source enum declares multiple member names with the same underlying numeric value,
 /// enum-to-enum and enum-to-string mappings resolve using the first declared member name.
+/// Same-type collection types outside the seven supported destination collection shapes
+/// (for example <see cref="System.Collections.Immutable.ImmutableArray{T}"/> or
+/// <see cref="System.Collections.ObjectModel.ReadOnlyCollection{T}"/>) require an explicit converter.
 /// </remarks>
 public sealed class MappingConfiguration
 {

@@ -389,4 +389,71 @@ public sealed class ReviewFindingsTests
         Assert.Equal("First", mapper.Map<Box<DuplicateValueEnum>, Box<string>>(new Box<DuplicateValueEnum> { Value = DuplicateValueEnum.Alias }).Value);
         Assert.Equal(TargetAliasEnum.First, mapper.Map<Box<DuplicateValueEnum>, Box<TargetAliasEnum>>(new Box<DuplicateValueEnum> { Value = DuplicateValueEnum.Alias }).Value);
     }
+
+    [Flags]
+    private enum Permissions
+    {
+        None = 0,
+        Read = 1,
+        Write = 2,
+    }
+
+    private sealed class OptionalTypedDefaultsDest
+    {
+        public OptionalTypedDefaultsDest(
+            string name,
+            Role role = Role.Admin,
+            Role? nullableRole = Role.Admin,
+            decimal rate = 1.5m,
+            decimal? nullableRate = 2.25m)
+        {
+            Name = name;
+            Role = role;
+            NullableRole = nullableRole;
+            Rate = rate;
+            NullableRate = nullableRate;
+        }
+
+        public string Name { get; }
+        public Role Role { get; }
+        public Role? NullableRole { get; }
+        public decimal Rate { get; }
+        public decimal? NullableRate { get; }
+    }
+
+    [Fact]
+    public void Fix2_FlagsEnumToString_ReportsConfigError_AndWorksWithExplicitConverter()
+    {
+        var invalidConfig = new MappingConfiguration();
+        invalidConfig.CreateMap<Box<Permissions>, Box<string>>();
+
+        var ex = Assert.Throws<MappingConfigurationException>(() => invalidConfig.BuildMapper());
+        Assert.Contains(ex.Errors, e =>
+            e.Contains("Flags", StringComparison.OrdinalIgnoreCase)
+            && e.Contains("converter", StringComparison.OrdinalIgnoreCase));
+
+        var validConfig = new MappingConfiguration();
+        validConfig.AddConverter<Permissions, string>(p => p.ToString());
+        validConfig.CreateMap<Box<Permissions>, Box<string>>();
+        var mapper = validConfig.BuildMapper();
+
+        var mapped = mapper.Map<Box<Permissions>, Box<string>>(
+            new Box<Permissions> { Value = Permissions.Read | Permissions.Write });
+        Assert.Equal("Read, Write", mapped.Value);
+    }
+
+    [Fact]
+    public void Fix2_CtorOptionalEnumNullableEnumAndDecimalDefaults_MapToDefaultValues()
+    {
+        var config = new MappingConfiguration();
+        config.CreateMap<NameOnlySource, OptionalTypedDefaultsDest>();
+        var mapper = config.BuildMapper();
+
+        var result = mapper.Map<NameOnlySource, OptionalTypedDefaultsDest>(new NameOnlySource { Name = "Grace" });
+        Assert.Equal("Grace", result.Name);
+        Assert.Equal(Role.Admin, result.Role);
+        Assert.Equal(Role.Admin, result.NullableRole);
+        Assert.Equal(1.5m, result.Rate);
+        Assert.Equal(2.25m, result.NullableRate);
+    }
 }

@@ -123,9 +123,7 @@ internal sealed class MappingCompiler
                 var argPlan = plan.CtorArgs[i];
                 if (argPlan.ValueSource.UseDefaultValue)
                 {
-                    argExprs[i] = argPlan.ValueSource.DefaultValue is null && argPlan.Parameter.ParameterType.IsValueType
-                        ? Expression.Default(argPlan.Parameter.ParameterType)
-                        : Expression.Constant(argPlan.ValueSource.DefaultValue, argPlan.Parameter.ParameterType);
+                    argExprs[i] = BuildDefaultValueExpression(argPlan.ValueSource.DefaultValue, argPlan.Parameter.ParameterType);
                 }
                 else
                 {
@@ -236,6 +234,37 @@ internal sealed class MappingCompiler
                 Expression.Constant(_maxDepth),
                 Expression.Constant(TypeNameFormatter.Format(sourceType)),
                 Expression.Constant(TypeNameFormatter.Format(destinationType))));
+
+    private static Expression BuildDefaultValueExpression(object? defaultValue, Type parameterType)
+    {
+        if (defaultValue is null || defaultValue == DBNull.Value)
+        {
+            return Expression.Default(parameterType);
+        }
+
+        var underlying = Nullable.GetUnderlyingType(parameterType);
+        var targetType = underlying ?? parameterType;
+
+        object convertedValue;
+        if (targetType.IsEnum)
+        {
+            convertedValue = defaultValue.GetType() == targetType
+                ? defaultValue
+                : Enum.ToObject(targetType, defaultValue);
+        }
+        else if (targetType.IsInstanceOfType(defaultValue))
+        {
+            convertedValue = defaultValue;
+        }
+        else
+        {
+            convertedValue = Convert.ChangeType(defaultValue, targetType, System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        return underlying is not null
+            ? Expression.Convert(Expression.Constant(convertedValue, targetType), parameterType)
+            : Expression.Constant(convertedValue, parameterType);
+    }
 
     private static Expression EnsureNewExpression(Expression expr, Type destinationType)
     {
