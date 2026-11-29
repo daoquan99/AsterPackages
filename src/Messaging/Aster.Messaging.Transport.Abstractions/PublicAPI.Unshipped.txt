@@ -99,6 +99,10 @@ Aster.Messaging.Transport.TransportPublishResult.Reason.init -> void
 Aster.Messaging.Transport.TransportPublishResult.Routed.get -> bool
 Aster.Messaging.Transport.TransportPublishResult.Routed.init -> void
 Aster.Messaging.Transport.TransportPublishResult.TransportPublishResult(bool Confirmed, bool Routed, string? Reason = null) -> void
+Aster.Messaging.Transport.TransportUnavailableException
+Aster.Messaging.Transport.TransportUnavailableException.TransportUnavailableException() -> void
+Aster.Messaging.Transport.TransportUnavailableException.TransportUnavailableException(string? message) -> void
+Aster.Messaging.Transport.TransportUnavailableException.TransportUnavailableException(string? message, System.Exception? innerException) -> void
 override Aster.Messaging.Transport.EndpointDefinition.Equals(object? obj) -> bool
 override Aster.Messaging.Transport.EndpointDefinition.GetHashCode() -> int
 override Aster.Messaging.Transport.EndpointDefinition.ToString() -> string!

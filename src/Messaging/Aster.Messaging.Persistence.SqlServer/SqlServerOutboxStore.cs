@@ -120,7 +120,8 @@ internal sealed class SqlServerOutboxStore : IOutboxStore
                 Destination nvarchar(512) NOT NULL,
                 RoutingKey nvarchar(256) NULL,
                 OutboxMessageId uniqueidentifier NOT NULL,
-                ClaimOrder int IDENTITY(1,1) NOT NULL
+                NextAttemptAtUtc datetime2(7) NOT NULL,
+                CreatedAtUtc datetime2(7) NOT NULL
             );
 
             WITH c AS (
@@ -130,6 +131,7 @@ internal sealed class SqlServerOutboxStore : IOutboxStore
                     d.LeaseToken,
                     d.LeaseUntilUtc,
                     d.NextAttemptAtUtc,
+                    d.CreatedAtUtc,
                     d.AttemptCount,
                     d.TransportName,
                     d.Destination,
@@ -154,8 +156,10 @@ internal sealed class SqlServerOutboxStore : IOutboxStore
                 inserted.TransportName,
                 inserted.Destination,
                 inserted.RoutingKey,
-                inserted.OutboxMessageId
-            INTO @claimed (Id, LeaseToken, AttemptCount, TransportName, Destination, RoutingKey, OutboxMessageId);
+                inserted.OutboxMessageId,
+                deleted.NextAttemptAtUtc,
+                inserted.CreatedAtUtc
+            INTO @claimed (Id, LeaseToken, AttemptCount, TransportName, Destination, RoutingKey, OutboxMessageId, NextAttemptAtUtc, CreatedAtUtc);
 
             SELECT
                 cl.Id,
@@ -178,7 +182,7 @@ internal sealed class SqlServerOutboxStore : IOutboxStore
                 m.PartitionKey
             FROM @claimed cl
             LEFT JOIN [{_schema}].[OutboxMessages] m ON m.Id = cl.OutboxMessageId
-            ORDER BY cl.ClaimOrder;
+            ORDER BY cl.NextAttemptAtUtc, cl.CreatedAtUtc, cl.Id;
             """;
 
         var claimed = new List<ClaimedOutboxDelivery>();

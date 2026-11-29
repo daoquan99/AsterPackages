@@ -1256,6 +1256,143 @@ public sealed class RuntimeAdditionsTests
         Assert.Throws<ArgumentException>(() =>
             services.AddAsterConsumeMiddleware<AbstractMiddleware>());
     }
+
+    [Fact]
+    public async Task BusState_GetTransportCapabilities_ReturnsCapabilitiesWhenStarted_ThrowsOtherwise()
+    {
+        using var host = HostFactory.CreateHost(b =>
+        {
+            b.AddTransport<FakeTransport>("Primary", t =>
+            {
+                t.MutableCapabilities = new TransportCapabilities
+                {
+                    PublisherConfirms = true,
+                    Durable = true,
+                    MaxHeaderCount = 16,
+                };
+            });
+            b.AddTransport<FakeTransport>("NoConfirm", t =>
+            {
+                t.MutableCapabilities = new TransportCapabilities
+                {
+                    PublisherConfirms = false,
+                };
+            });
+            b.UseDefaultTransport("Primary");
+        });
+
+        var busState = host.Services.GetRequiredService<IMessageBusState>();
+
+        // Unknown / blank names throw ArgumentException even before start.
+        Assert.Throws<ArgumentException>(() => busState.GetTransportCapabilities("unknown"));
+        Assert.Throws<ArgumentException>(() => busState.GetTransportCapabilities(""));
+        Assert.Throws<ArgumentException>(() => busState.GetTransportCapabilities("   "));
+        Assert.Throws<ArgumentException>(() => busState.GetTransportCapabilities(null!));
+
+        // Known transport before start throws InvalidOperationException.
+        Assert.Throws<InvalidOperationException>(() => busState.GetTransportCapabilities("Primary"));
+        Assert.Throws<InvalidOperationException>(() => busState.GetTransportCapabilities("primary"));
+
+        await host.StartAsync();
+
+        var primaryCaps = busState.GetTransportCapabilities("Primary");
+        Assert.True(primaryCaps.PublisherConfirms);
+        Assert.True(primaryCaps.Durable);
+        Assert.Equal(16, primaryCaps.MaxHeaderCount);
+
+        // Case-insensitive lookup works.
+        var primaryCapsLower = busState.GetTransportCapabilities("primary");
+        Assert.Same(primaryCaps, primaryCapsLower);
+
+        var noConfirmCaps = busState.GetTransportCapabilities("noconfirm");
+        Assert.False(noConfirmCaps.PublisherConfirms);
+
+        // Unknown transport still throws ArgumentException when started.
+        Assert.Throws<ArgumentException>(() => busState.GetTransportCapabilities("missing"));
+
+        await host.StopAsync();
+
+        // After stop throws InvalidOperationException.
+        Assert.Throws<InvalidOperationException>(() => busState.GetTransportCapabilities("Primary"));
+    }
+
+    private sealed class NotReadyThrowingTransport : IMessageTransport
+    {
+        public bool ThrowAsync { get; set; }
+
+        public ITransportCapabilities Capabilities { get; } = new TransportCapabilities
+        {
+            PublisherConfirms = true,
+        };
+
+        public ITransportPublisher Publisher => new ThrowingPublisher(this);
+        public IEndpointProvisioner Provisioner { get; } = new NoOpProv();
+
+        public Task Start(string transportName, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task Stop(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public ITransportConsumer CreateConsumer(EndpointDefinition endpoint, TransportMessageHandler handler) =>
+            throw new NotSupportedException();
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+
+        private sealed class ThrowingPublisher(NotReadyThrowingTransport owner) : ITransportPublisher
+        {
+            public Task<TransportPublishResult> Publish(MessageEnvelope envelope, CancellationToken cancellationToken = default) =>
+                owner.ThrowAsync
+                    ? Task.FromException<TransportPublishResult>(new InvalidOperationException("transport-stopping"))
+                    : throw new InvalidOperationException("transport-not-ready");
+
+            public Task<TransportPublishResult> Send(MessageEnvelope envelope, string destination, CancellationToken cancellationToken = default) =>
+                owner.ThrowAsync
+                    ? Task.FromException<TransportPublishResult>(new InvalidOperationException("transport-stopping"))
+                    : throw new InvalidOperationException("transport-not-ready");
+        }
+
+        private sealed class NoOpProv : IEndpointProvisioner
+        {
+            public Task Provision(EndpointDefinition endpoint, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        }
+    }
+
+    [Fact]
+    public async Task EnvelopePublisher_WrapsTransportInvalidOperationExceptionAsTransportUnavailableException()
+    {
+        NotReadyThrowingTransport? transport = null;
+
+        using var host = HostFactory.CreateHost(b =>
+        {
+            b.AddTransport<NotReadyThrowingTransport>("default", t => transport = t);
+            b.AddMessageContract<OrderCreated>();
+        });
+
+        await host.StartAsync();
+
+        var envPublisher = host.Services.GetRequiredService<ITransportEnvelopePublisher>();
+        var pubEndpoint = host.Services.GetRequiredService<IPublishEndpoint>();
+        var sendProvider = host.Services.GetRequiredService<ISendEndpointProvider>();
+        var sendEndpoint = await sendProvider.GetSendEndpoint(new EndpointAddress("orders"));
+
+        foreach (var throwAsync in new[] { false, true })
+        {
+            transport!.ThrowAsync = throwAsync;
+
+            // ITransportEnvelopePublisher wraps transport-not-ready InvalidOperationException into TransportUnavailableException.
+            var pubEx = await Assert.ThrowsAsync<TransportUnavailableException>(() =>
+                envPublisher.Publish("default", RawValidEnvelope()));
+            Assert.IsType<InvalidOperationException>(pubEx.InnerException);
+
+            var sendEx = await Assert.ThrowsAsync<TransportUnavailableException>(() =>
+                envPublisher.Send("default", "orders", RawValidEnvelope()));
+            Assert.IsType<InvalidOperationException>(sendEx.InnerException);
+
+            // Public IPublishEndpoint / ISendEndpoint keep Phase 3 InvalidOperationException contract unchanged.
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                pubEndpoint.Publish(new OrderCreated("o1", 1m)));
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                sendEndpoint.Send(new OrderCreated("o1", 1m)));
+        }
+
+        await host.StopAsync();
+    }
 }
 
 [Collection("Activity")]

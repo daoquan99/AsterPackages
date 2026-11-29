@@ -318,6 +318,29 @@ public sealed class InboxMiddlewareTests(SqlServerContainerFixture fixture)
             await publisher.Publish(msg, new PublishOptions { MessageId = sharedMessageId });
             await secondEnteredOuter.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
+            // Prove the second delivery's SQL session is actively blocked on a LCK_* wait for [messaging].[InboxMessages]
+            // before releasing the first transaction.
+            string? observedWaitType = null;
+            await WaitUntilAsync(async () =>
+            {
+                observedWaitType = await db.QueryScalarAsync<string>("""
+                    SELECT TOP 1 r.wait_type
+                    FROM sys.dm_exec_requests r
+                    INNER JOIN sys.dm_tran_locks l ON l.request_session_id = r.session_id
+                    INNER JOIN sys.partitions p ON p.hobt_id = l.resource_associated_entity_id
+                    WHERE r.database_id = DB_ID()
+                      AND r.blocking_session_id > 0
+                      AND r.wait_type LIKE N'LCK_%'
+                      AND l.request_status = N'WAIT'
+                      AND l.resource_database_id = DB_ID()
+                      AND p.object_id = OBJECT_ID(N'[messaging].[InboxMessages]');
+                    """);
+                return !string.IsNullOrEmpty(observedWaitType);
+            });
+
+            Assert.NotNull(observedWaitType);
+            Assert.StartsWith("LCK_", observedWaitType, StringComparison.OrdinalIgnoreCase);
+
             // Second delivery must NOT complete while first is still uncommitted (blocked on SQL PK lock).
             Assert.False(bothCompleted.Task.IsCompleted);
             Assert.Equal(1, Volatile.Read(ref consumerRuns));

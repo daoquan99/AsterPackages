@@ -196,6 +196,21 @@ internal sealed class MessagingRuntime
         return _startedGate.Task.WaitAsync(cancellationToken);
     }
 
+    public ITransportCapabilities GetTransportCapabilities(string transportName)
+    {
+        var canonical = ResolveTransportName(transportName);
+
+        lock (_gate)
+        {
+            if (_state != RuntimeState.Started || !_transports.TryGetValue(canonical, out var transport))
+            {
+                throw new InvalidOperationException($"Messaging bus is in state '{_state}' and transport capabilities are only available while started.");
+            }
+
+            return transport.Capabilities;
+        }
+    }
+
     public MessageEnvelope Create(object message, MessageOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(message);
@@ -212,7 +227,7 @@ internal sealed class MessagingRuntime
         var canonical = ResolveTransportName(transportName);
         var transport = GetTransportForPublish(canonical, allowWhileStopping: false);
         EnvelopeValidation.ValidateOutgoing(envelope, _config.MaxMessageBodyBytes, transport.Capabilities.MaxHeaderCount);
-        return transport.Publisher.Publish(envelope, cancellationToken);
+        return ExecuteEnvelopePublishAsync(canonical, transport, envelope, cancellationToken);
     }
 
     public Task<TransportPublishResult> Send(
@@ -228,7 +243,44 @@ internal sealed class MessagingRuntime
         var validatedAddress = new EndpointAddress(destination);
         var transport = GetTransportForPublish(canonical, allowWhileStopping: false);
         EnvelopeValidation.ValidateOutgoing(envelope, _config.MaxMessageBodyBytes, transport.Capabilities.MaxHeaderCount);
-        return transport.Publisher.Send(envelope, validatedAddress.Name, cancellationToken);
+        return ExecuteEnvelopeSendAsync(canonical, transport, validatedAddress.Name, envelope, cancellationToken);
+    }
+
+    private static async Task<TransportPublishResult> ExecuteEnvelopePublishAsync(
+        string transportName,
+        IMessageTransport transport,
+        MessageEnvelope envelope,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await transport.Publisher.Publish(envelope, cancellationToken).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new TransportUnavailableException(
+                $"Transport '{transportName}' is not currently ready to accept publish operations.",
+                ex);
+        }
+    }
+
+    private static async Task<TransportPublishResult> ExecuteEnvelopeSendAsync(
+        string transportName,
+        IMessageTransport transport,
+        string destination,
+        MessageEnvelope envelope,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await transport.Publisher.Send(envelope, destination, cancellationToken).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new TransportUnavailableException(
+                $"Transport '{transportName}' is not currently ready to accept send operations.",
+                ex);
+        }
     }
 
     public IPublishEndpoint GetPublishEndpoint(string transportName)
@@ -550,10 +602,17 @@ internal sealed class MessagingRuntime
 
     public void Dispose()
     {
-        var task = DisposeAsync();
-        if (!task.IsCompletedSuccessfully)
+        try
         {
-            task.AsTask().GetAwaiter().GetResult();
+            var task = DisposeAsync();
+            if (!task.IsCompletedSuccessfully)
+            {
+                task.AsTask().GetAwaiter().GetResult();
+            }
+        }
+        catch
+        {
+            // Dispose never throws per .NET disposal guidelines; failures are logged inside DisposeAsync.
         }
     }
 
@@ -578,9 +637,9 @@ internal sealed class MessagingRuntime
 
         TryCancelStart(startCtsToCancel);
 
-        // Every cleanup step runs even when an earlier one fails; failures are logged (exception type only, never the
-        // exception message or any payload) and surfaced together as one AggregateException once cleanup is complete.
-        var disposeErrors = new List<Exception>();
+        // Every cleanup step runs even when an earlier one fails; failures are logged as Warning EventId 2003
+        // (component + exception type only, never exception message or payload) and swallowed per .NET disposal
+        // guidelines. Shutdown cleanup errors are surfaced via StopAsync instead.
 
         // Phase 1: Initiate DisposeAsync across ALL consumers before awaiting any of them so mutually dependent cleanups unblock.
         var consumerDisposeTasks = new List<(ITransportConsumer Consumer, Task Task)>(consumers.Length);
@@ -596,7 +655,7 @@ internal sealed class MessagingRuntime
             }
             catch (Exception ex)
             {
-                RecordConsumerDisposeFailure(disposeErrors, consumer, ex);
+                LogConsumerDisposeFailure(consumer, ex);
             }
         }
 
@@ -611,7 +670,7 @@ internal sealed class MessagingRuntime
             }
             catch (Exception ex)
             {
-                RecordConsumerDisposeFailure(disposeErrors, consumer, ex);
+                LogConsumerDisposeFailure(consumer, ex);
             }
         }
 
@@ -629,7 +688,7 @@ internal sealed class MessagingRuntime
             }
             catch (Exception ex)
             {
-                RecordTransportDisposeFailure(disposeErrors, name, ex);
+                LogTransportDisposeFailure(name, ex);
             }
         }
 
@@ -641,19 +700,13 @@ internal sealed class MessagingRuntime
             }
             catch (Exception ex)
             {
-                RecordTransportDisposeFailure(disposeErrors, name, ex);
+                LogTransportDisposeFailure(name, ex);
             }
-        }
-
-        if (disposeErrors.Count > 0)
-        {
-            throw new AggregateException("One or more errors occurred while disposing ASTER Messaging.", disposeErrors);
         }
     }
 
-    private void RecordConsumerDisposeFailure(List<Exception> errors, ITransportConsumer consumer, Exception exception)
+    private void LogConsumerDisposeFailure(ITransportConsumer consumer, Exception exception)
     {
-        errors.Add(exception);
         SafeLog(() => MessagingRuntimeLog.DisposeCleanupFailed(
             _logger,
             "consumer",
@@ -661,9 +714,8 @@ internal sealed class MessagingRuntime
             exception.GetType().FullName));
     }
 
-    private void RecordTransportDisposeFailure(List<Exception> errors, string transportName, Exception exception)
+    private void LogTransportDisposeFailure(string transportName, Exception exception)
     {
-        errors.Add(exception);
         SafeLog(() => MessagingRuntimeLog.DisposeCleanupFailed(
             _logger,
             "transport",

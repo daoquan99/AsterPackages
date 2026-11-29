@@ -101,9 +101,7 @@ public sealed class MigrationAndSchemaTests(SqlServerContainerFixture fixture)
             WHERE i.object_id = OBJECT_ID(N'[messaging].[OutboxDeliveries]')
               AND i.name = N'IX_OutboxDeliveries_Claim';
             """);
-        Assert.NotNull(claimFilter);
-        Assert.Contains("Status", claimFilter, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("2", claimFilter, StringComparison.Ordinal);
+        Assert.Equal("([Status]<(2))", claimFilter);
 
         var includedCols = await QueryStringsAsync(conn, """
             SELECT c.name
@@ -135,7 +133,20 @@ public sealed class MigrationAndSchemaTests(SqlServerContainerFixture fixture)
             WHERE s.name = 'messaging' AND i.name IS NOT NULL;
             """);
         Assert.Contains("IX_OutboxDeliveries_Cleanup", allIndexes);
+        Assert.Contains("IX_OutboxMessages_CreatedAtUtc", allIndexes);
         Assert.Contains("IX_InboxMessages_ProcessedAtUtc", allIndexes);
+
+        var createdAtIndexCols = await QueryStringsAsync(conn, """
+            SELECT c.name
+            FROM sys.indexes i
+            INNER JOIN sys.index_columns ic ON i.object_id = ic.object_id AND i.index_id = ic.index_id
+            INNER JOIN sys.columns c ON ic.object_id = c.object_id AND ic.column_id = c.column_id
+            WHERE i.object_id = OBJECT_ID(N'[messaging].[OutboxMessages]')
+              AND i.name = N'IX_OutboxMessages_CreatedAtUtc'
+              AND ic.is_included_column = 0
+            ORDER BY ic.key_ordinal;
+            """);
+        Assert.Equal(["CreatedAtUtc"], createdAtIndexCols);
     }
 
 #if NET9_0_OR_GREATER
@@ -168,15 +179,17 @@ public sealed class MigrationAndSchemaTests(SqlServerContainerFixture fixture)
     public async Task Migration_HistoryTableInMessagingSchema()
     {
         await using var db = await fixture.CreateDatabaseAsync(migrateMessagingSchema: true);
+        await using var conn = new SqlConnection(db.ConnectionString);
+        await conn.OpenAsync();
 
-        var migrationId = await db.QueryScalarAsync<string>("""
-            SELECT TOP 1 MigrationId
+        var migrationIds = await QueryStringsAsync(conn, """
+            SELECT MigrationId
             FROM [messaging].[__EFMigrationsHistory]
             ORDER BY MigrationId;
             """);
 
-        Assert.NotNull(migrationId);
-        Assert.EndsWith("_InitialMessagingSchema", migrationId, StringComparison.Ordinal);
+        Assert.Contains(migrationIds, id => id.EndsWith("_InitialMessagingSchema", StringComparison.Ordinal));
+        Assert.Contains(migrationIds, id => id.EndsWith("_AddOutboxMessagesCreatedAtIndex", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -306,6 +319,64 @@ public sealed class MigrationAndSchemaTests(SqlServerContainerFixture fixture)
             .Build();
 
         await Assert.ThrowsAsync<MessagingConfigurationException>(() => host2.StartAsync());
+    }
+
+    [Fact]
+    public async Task OutboxStore_DatabaseMismatchWithModuleDbContext_FailsAtStart()
+    {
+        await using var db1 = await fixture.CreateDatabaseAsync(migrateMessagingSchema: true);
+        await using var db2 = await fixture.CreateDatabaseAsync(migrateMessagingSchema: true);
+
+        // Case 1: Different InitialCatalog between OrdersDbContext and SQL outbox store.
+        using var hostDiffDb = Host.CreateDefaultBuilder()
+            .ConfigureServices(services =>
+            {
+                services.AddDbContext<OrdersDbContext>(o => o.UseSqlServer(db1.ConnectionString));
+                services.AddAsterMessaging(m => m.AddTransport<InMemoryTransport>("mem"));
+                services.AddAsterOutbox<OrdersDbContext>(o => o.DefaultTransport = "mem");
+                services.AddAsterSqlServerOutboxStore(db2.ConnectionString);
+            })
+            .Build();
+
+        var ex1 = await Assert.ThrowsAsync<MessagingConfigurationException>(() => hostDiffDb.StartAsync());
+        Assert.DoesNotContain("AsterTest!Passw0rd2026", ex1.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain(db1.DatabaseName, ex1.ToString(), StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(db2.DatabaseName, ex1.ToString(), StringComparison.OrdinalIgnoreCase);
+
+        // Case 2: Different DataSource between OrdersDbContext and SQL outbox store.
+        var otherServerBuilder = new SqlConnectionStringBuilder(db1.ConnectionString)
+        {
+            DataSource = "other-sql-host.invalid,1433",
+        };
+        using var hostDiffServer = Host.CreateDefaultBuilder()
+            .ConfigureServices(services =>
+            {
+                services.AddDbContext<OrdersDbContext>(o => o.UseSqlServer(db1.ConnectionString));
+                services.AddAsterMessaging(m => m.AddTransport<InMemoryTransport>("mem"));
+                services.AddAsterOutbox<OrdersDbContext>(o => o.DefaultTransport = "mem");
+                services.AddAsterSqlServerOutboxStore(otherServerBuilder.ConnectionString);
+            })
+            .Build();
+
+        var ex2 = await Assert.ThrowsAsync<MessagingConfigurationException>(() => hostDiffServer.StartAsync());
+        Assert.DoesNotContain("AsterTest!Passw0rd2026", ex2.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("other-sql-host.invalid", ex2.ToString(), StringComparison.OrdinalIgnoreCase);
+
+        // Case 3: Matching DataSource + InitialCatalog with different keyword aliases/casing succeeds.
+        var parsed = new SqlConnectionStringBuilder(db1.ConnectionString);
+        var aliasConn = $"Data Source={parsed.DataSource.ToUpperInvariant()};Initial Catalog={parsed.InitialCatalog.ToUpperInvariant()};User ID={parsed.UserID};Password={parsed.Password};Encrypt=False;TrustServerCertificate=True;";
+        using var hostMatch = Host.CreateDefaultBuilder()
+            .ConfigureServices(services =>
+            {
+                services.AddDbContext<OrdersDbContext>(o => o.UseSqlServer(db1.ConnectionString));
+                services.AddAsterMessaging(m => m.AddTransport<InMemoryTransport>("mem"));
+                services.AddAsterOutbox<OrdersDbContext>(o => o.DefaultTransport = "mem");
+                services.AddAsterSqlServerOutboxStore(aliasConn);
+            })
+            .Build();
+
+        await hostMatch.StartAsync();
+        await hostMatch.StopAsync();
     }
 
     private sealed class OrderCreatedBridgeConsumer(TaskCompletionSource<OrderCreatedEvent> tcs) : IConsumer<OrderCreatedEvent>

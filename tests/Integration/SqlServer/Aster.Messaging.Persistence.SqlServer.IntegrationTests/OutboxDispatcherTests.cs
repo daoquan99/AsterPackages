@@ -1,11 +1,14 @@
 using System.Collections.Concurrent;
 using System.Data;
+using System.Net.Sockets;
 using Aster.Messaging;
 using Aster.Messaging.Persistence;
 using Aster.Messaging.Persistence.EntityFrameworkCore;
 using Aster.Messaging.Persistence.SqlServer;
 using Aster.Messaging.Transport;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Time.Testing;
@@ -216,7 +219,7 @@ public sealed class OutboxDispatcherTests(SqlServerContainerFixture fixture)
         var store = new SqlServerOutboxStore(db.ConnectionString, "messaging");
 
         var pub = new FakeEnvelopePublisher((_, _, _) =>
-            Task.FromException<TransportPublishResult>(new MessagingException("RabbitMQ transport is not currently connected to the broker.")));
+            Task.FromException<TransportPublishResult>(new TransportUnavailableException("Transport is temporarily unavailable.")));
 
         var dispatcher = CreateDispatcher(store, pub, new FakeBusState(isStarted: true), new OutboxDispatcherOptions { MaxAttempts = 2 });
         var processed = await dispatcher.RunOnceAsync(CancellationToken.None);
@@ -498,6 +501,260 @@ public sealed class OutboxDispatcherTests(SqlServerContainerFixture fixture)
         }
     }
 
+    [Fact]
+    public async Task Dispatcher_TransportWithoutConfirms_FailsAtStart()
+    {
+        // Case 1: Real host with a fake transport advertising PublisherConfirms = false.
+        var claimCalls = 0;
+        var fakeStore = new FakeOutboxStore
+        {
+            OnClaim = _ =>
+            {
+                Interlocked.Increment(ref claimCalls);
+                return Array.Empty<ClaimedOutboxDelivery>();
+            },
+        };
+        using var logCapture = new CapturingLoggerProvider();
+
+        using var host = Host.CreateDefaultBuilder()
+            .ConfigureLogging(l =>
+            {
+                l.ClearProviders();
+                l.SetMinimumLevel(LogLevel.Trace);
+                l.AddProvider(logCapture);
+            })
+            .ConfigureServices(services =>
+            {
+                services.AddAsterMessaging(m =>
+                {
+                    m.AddTransport<NoConfirmFakeTransport>("noconfirm");
+                });
+                services.AddSingleton<IOutboxStore>(fakeStore);
+                services.AddAsterOutboxDispatcher(o => o.PollInterval = TimeSpan.FromMilliseconds(50));
+            })
+            .Build();
+
+        await Assert.ThrowsAsync<MessagingConfigurationException>(() => host.StartAsync());
+        Assert.Equal(0, Volatile.Read(ref claimCalls));
+        Assert.Contains(logCapture.Entries, e => e.Level == LogLevel.Critical && e.Message.Contains("noconfirm", StringComparison.Ordinal));
+
+        // Case 2: Async startup order where dispatcher waits on WhenStarted before bus starts.
+        var asyncClaimCalls = 0;
+        var asyncStore = new FakeOutboxStore
+        {
+            OnClaim = _ =>
+            {
+                Interlocked.Increment(ref asyncClaimCalls);
+                return Array.Empty<ClaimedOutboxDelivery>();
+            },
+        };
+        var asyncBusState = new FakeBusState(isStarted: false, publisherConfirms: false);
+        using var asyncLogCapture = new CapturingLoggerProvider();
+        using var asyncLoggerFactory = LoggerFactory.Create(b => b.AddProvider(asyncLogCapture));
+        var dispatcher = CreateDispatcher(
+            asyncStore,
+            new FakeEnvelopePublisher((_, _, _) => Task.FromResult(new TransportPublishResult(true, true))),
+            asyncBusState,
+            new OutboxDispatcherOptions(),
+            asyncLoggerFactory.CreateLogger<OutboxDispatcher>());
+
+        await dispatcher.StartAsync(CancellationToken.None);
+        try
+        {
+            asyncBusState.SetStarted();
+            Assert.NotNull(dispatcher.ExecuteTask);
+            await Assert.ThrowsAsync<MessagingConfigurationException>(() =>
+                dispatcher.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(0, Volatile.Read(ref asyncClaimCalls));
+            Assert.Contains(asyncLogCapture.Entries, e => e.Level == LogLevel.Critical);
+        }
+        finally
+        {
+            await dispatcher.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    public async Task Dispatcher_StoppingCancelledDuringReschedule_CompletesRescheduleAndReleasesRemainingWithoutAttemptPenalty()
+    {
+        await using var db = await fixture.CreateDatabaseAsync(migrateMessagingSchema: true);
+        var id1 = await InsertDeliveryAsync(db.ConnectionString, "mem", "msg-resched-cancel-1");
+        var id2 = await InsertDeliveryAsync(db.ConnectionString, "mem", "msg-resched-cancel-2");
+        var id3 = await InsertDeliveryAsync(db.ConnectionString, "mem", "msg-resched-cancel-3");
+
+        var realStore = new SqlServerOutboxStore(db.ConnectionString, "messaging");
+        using var stoppingCts = new CancellationTokenSource();
+        var rescheduleTokenWasCancelled = true;
+        var rescheduleCalled = false;
+
+        var interceptingStore = new InterceptingOutboxStore(
+            realStore,
+            onBeforeReschedule: ct =>
+            {
+                rescheduleCalled = true;
+                stoppingCts.Cancel();
+                rescheduleTokenWasCancelled = ct.IsCancellationRequested;
+            });
+
+        var pub = new FakeEnvelopePublisher((_, _, _) =>
+            Task.FromResult(new TransportPublishResult(Confirmed: false, Routed: true, Reason: "nack")));
+
+        var dispatcher = CreateDispatcher(
+            interceptingStore,
+            pub,
+            new FakeBusState(isStarted: true),
+            new OutboxDispatcherOptions { BatchSize = 10, MaxAttempts = 5, InitialRetryDelay = TimeSpan.FromSeconds(10), JitterFactor = 0 });
+
+        var processed = await dispatcher.RunOnceAsync(stoppingCts.Token);
+
+        Assert.True(rescheduleCalled);
+        Assert.False(rescheduleTokenWasCancelled);
+        Assert.Equal(1, processed);
+
+        // First item completed Reschedule (AttemptCount = 1, NextAttemptInFuture = true).
+        var first = await ReadDeliveryStateAsync(db.ConnectionString, id1);
+        Assert.Equal(OutboxDeliveryStatus.Pending, first.Status);
+        Assert.Equal(1, first.AttemptCount);
+        Assert.True(first.NextAttemptInFuture);
+
+        // Remaining items were released without attempt penalty.
+        foreach (var remainingId in new[] { id2, id3 })
+        {
+            var state = await ReadDeliveryStateAsync(db.ConnectionString, remainingId);
+            Assert.Equal(OutboxDeliveryStatus.Pending, state.Status);
+            Assert.Equal(0, state.AttemptCount);
+        }
+    }
+
+    [Fact]
+    public async Task Dispatcher_ErrorClassification_ByExceptionTypeOnly()
+    {
+        // Pure type-based classification checks.
+        Assert.True(OutboxDispatcher.IsTransportUnavailable(new TransportUnavailableException("down")));
+        Assert.True(OutboxDispatcher.IsTransportUnavailable(new InvalidOperationException("bus stopping")));
+        Assert.True(OutboxDispatcher.IsTransportUnavailable(new TimeoutException("timed out")));
+        Assert.True(OutboxDispatcher.IsTransportUnavailable(new IOException("pipe broken")));
+        Assert.True(OutboxDispatcher.IsTransportUnavailable(new SocketException()));
+        Assert.True(OutboxDispatcher.IsTransportUnavailable(new MessagingException("wrapped", new TimeoutException())));
+        Assert.True(OutboxDispatcher.IsTransportUnavailable(new MessagingException("wrapped", new IOException())));
+        Assert.True(OutboxDispatcher.IsTransportUnavailable(new MessagingException("wrapped", new SocketException())));
+        Assert.True(OutboxDispatcher.IsTransportUnavailable(new MessagingException("wrapped", new TransportUnavailableException())));
+
+        // String-matching is removed: plain MessagingException with "unavailable"/"not currently connected" text is NOT unavailable.
+        Assert.False(OutboxDispatcher.IsTransportUnavailable(new MessagingException("RabbitMQ transport is not currently connected to the broker.")));
+        Assert.False(OutboxDispatcher.IsTransportUnavailable(new MessagingException("connection is closed / unavailable / is faulted / stopping")));
+        Assert.False(OutboxDispatcher.IsTransportUnavailable(new UnroutableMessageException("unroutable", new IOException())));
+        Assert.False(OutboxDispatcher.IsTransportUnavailable(new MessageRejectedException("rejected", new IOException())));
+        Assert.False(OutboxDispatcher.IsTransportUnavailable(new ArgumentException("unavailable")));
+
+        // Verify behavioral difference in RunOnceAsync: plain MessagingException reschedules (AttemptCount = 1).
+        await using var db = await fixture.CreateDatabaseAsync(migrateMessagingSchema: true);
+        var idPlain = await InsertDeliveryAsync(db.ConnectionString, "mem", "msg-plain-msgex");
+        var store = new SqlServerOutboxStore(db.ConnectionString, "messaging");
+
+        var pub = new FakeEnvelopePublisher((_, _, _) =>
+            Task.FromException<TransportPublishResult>(new MessagingException("transport is unavailable and not currently connected")));
+
+        var dispatcher = CreateDispatcher(
+            store,
+            pub,
+            new FakeBusState(isStarted: true),
+            new OutboxDispatcherOptions { MaxAttempts = 5, InitialRetryDelay = TimeSpan.FromSeconds(10), JitterFactor = 0 });
+
+        var processed = await dispatcher.RunOnceAsync(CancellationToken.None);
+        Assert.Equal(1, processed);
+
+        var (status, attempts, lastError, isFuture) = await ReadDeliveryStateAsync(db.ConnectionString, idPlain);
+        Assert.Equal(OutboxDeliveryStatus.Pending, status);
+        Assert.Equal(1, attempts);
+        Assert.Equal(typeof(MessagingException).FullName, lastError);
+        Assert.True(isFuture);
+    }
+
+    [Fact]
+    public async Task Dispatcher_MarkPublishedThrows_LeavesRowLeasedAndDoesNotReschedule()
+    {
+        var deliveryId = Guid.NewGuid();
+        var leaseToken = Guid.NewGuid();
+        var status = OutboxDeliveryStatus.Leased;
+        var markCalls = 0;
+        var rescheduleCalls = 0;
+        var deadLetterCalls = 0;
+        var releaseCalls = 0;
+
+        var fakeStore = new FakeOutboxStore
+        {
+            OnClaim = _ =>
+            [
+                new ClaimedOutboxDelivery(
+                    deliveryId,
+                    leaseToken,
+                    AttemptCount: 1,
+                    TransportName: "mem",
+                    Destination: "publish:orders.order-created/v1",
+                    RoutingKey: null,
+                    Envelope: new MessageEnvelope(
+                        MessageId: "msg-mark-fail",
+                        MessageType: "orders.order-created",
+                        SchemaVersion: 1,
+                        ContentType: "application/json",
+                        CreatedAtUtc: DateTimeOffset.UtcNow,
+                        CorrelationId: null,
+                        CausationId: null,
+                        TraceParent: null,
+                        TenantId: null,
+                        PartitionKey: null,
+                        Headers: new Dictionary<string, string>(StringComparer.Ordinal),
+                        Body: "{}"u8.ToArray())),
+            ],
+            OnMarkPublished = (_, _, ct) =>
+            {
+                Interlocked.Increment(ref markCalls);
+                Assert.True(ct.CanBeCanceled);
+                throw new IOException("Simulated transient SQL failure during MarkPublished");
+            },
+            OnReschedule = (_, _, _, _, _) =>
+            {
+                Interlocked.Increment(ref rescheduleCalls);
+                status = OutboxDeliveryStatus.Pending;
+                return Task.FromResult(true);
+            },
+            OnMarkDeadLettered = (_, _, _, _) =>
+            {
+                Interlocked.Increment(ref deadLetterCalls);
+                status = OutboxDeliveryStatus.DeadLettered;
+                return Task.FromResult(true);
+            },
+            OnReleaseLease = (_, _, _) =>
+            {
+                Interlocked.Increment(ref releaseCalls);
+                status = OutboxDeliveryStatus.Pending;
+                return Task.FromResult(true);
+            },
+        };
+
+        using var logCapture = new CapturingLoggerProvider();
+        using var loggerFactory = LoggerFactory.Create(b => b.AddProvider(logCapture));
+
+        var pub = new FakeEnvelopePublisher((_, _, _) => Task.FromResult(new TransportPublishResult(Confirmed: true, Routed: true)));
+        var dispatcher = CreateDispatcher(
+            fakeStore,
+            pub,
+            new FakeBusState(isStarted: true),
+            new OutboxDispatcherOptions(),
+            loggerFactory.CreateLogger<OutboxDispatcher>());
+
+        var processed = await dispatcher.RunOnceAsync(CancellationToken.None);
+
+        Assert.Equal(1, processed);
+        Assert.Equal(1, markCalls);
+        Assert.Equal(0, rescheduleCalls);
+        Assert.Equal(0, deadLetterCalls);
+        Assert.Equal(0, releaseCalls);
+        Assert.Equal(OutboxDeliveryStatus.Leased, status);
+        Assert.Contains(logCapture.Messages, m => m.Contains("IOException", StringComparison.Ordinal));
+    }
+
     private static OutboxDispatcher CreateDispatcher(
         IOutboxStore store,
         ITransportEnvelopePublisher publisher,
@@ -591,11 +848,13 @@ public sealed class OutboxDispatcherTests(SqlServerContainerFixture fixture)
     private sealed class FakeBusState : IMessageBusState
     {
         private readonly TaskCompletionSource _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly ITransportCapabilities _capabilities;
         private volatile bool _isStarted;
 
-        public FakeBusState(bool isStarted)
+        public FakeBusState(bool isStarted, bool publisherConfirms = true)
         {
             _isStarted = isStarted;
+            _capabilities = new TransportCapabilities { PublisherConfirms = publisherConfirms };
             if (isStarted)
             {
                 _started.TrySetResult();
@@ -607,11 +866,76 @@ public sealed class OutboxDispatcherTests(SqlServerContainerFixture fixture)
         public Task WhenStarted(CancellationToken cancellationToken = default) =>
             _started.Task.WaitAsync(cancellationToken);
 
+        public ITransportCapabilities GetTransportCapabilities(string transportName)
+        {
+            if (!_isStarted)
+            {
+                throw new InvalidOperationException("Bus not started.");
+            }
+
+            return _capabilities;
+        }
+
         public void SetStarted()
         {
             _isStarted = true;
             _started.TrySetResult();
         }
+    }
+
+    private sealed class NoConfirmFakeTransport : IMessageTransport
+    {
+        public ITransportCapabilities Capabilities { get; } = new TransportCapabilities
+        {
+            PublisherConfirms = false,
+        };
+
+        public ITransportPublisher Publisher { get; } = new NoOpTransportPublisher();
+        public IEndpointProvisioner Provisioner { get; } = new NoOpProvisioner();
+
+        public Task Start(string transportName, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task Stop(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public ITransportConsumer CreateConsumer(EndpointDefinition endpoint, TransportMessageHandler handler) =>
+            throw new NotSupportedException();
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+
+        private sealed class NoOpTransportPublisher : ITransportPublisher
+        {
+            public Task<TransportPublishResult> Publish(MessageEnvelope envelope, CancellationToken cancellationToken = default) =>
+                Task.FromResult(new TransportPublishResult(false, true));
+            public Task<TransportPublishResult> Send(MessageEnvelope envelope, string destination, CancellationToken cancellationToken = default) =>
+                Task.FromResult(new TransportPublishResult(false, true));
+        }
+
+        private sealed class NoOpProvisioner : IEndpointProvisioner
+        {
+            public Task Provision(EndpointDefinition endpoint, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        }
+    }
+
+    private sealed class InterceptingOutboxStore(IOutboxStore inner, Action<CancellationToken>? onBeforeReschedule = null) : IOutboxStore
+    {
+        public Task<IReadOnlyList<ClaimedOutboxDelivery>> Claim(
+            int batchSize,
+            TimeSpan leaseDuration,
+            IReadOnlyCollection<string> transportNames,
+            CancellationToken cancellationToken = default) =>
+            inner.Claim(batchSize, leaseDuration, transportNames, cancellationToken);
+
+        public Task<bool> MarkPublished(Guid deliveryId, Guid leaseToken, CancellationToken cancellationToken = default) =>
+            inner.MarkPublished(deliveryId, leaseToken, cancellationToken);
+
+        public Task<bool> Reschedule(Guid deliveryId, Guid leaseToken, TimeSpan delay, string error, CancellationToken cancellationToken = default)
+        {
+            onBeforeReschedule?.Invoke(cancellationToken);
+            return inner.Reschedule(deliveryId, leaseToken, delay, error, cancellationToken);
+        }
+
+        public Task<bool> MarkDeadLettered(Guid deliveryId, Guid leaseToken, string error, CancellationToken cancellationToken = default) =>
+            inner.MarkDeadLettered(deliveryId, leaseToken, error, cancellationToken);
+
+        public Task<bool> ReleaseLease(Guid deliveryId, Guid leaseToken, CancellationToken cancellationToken = default) =>
+            inner.ReleaseLease(deliveryId, leaseToken, cancellationToken);
     }
 
     private sealed class FakeEnvelopePublisher(Func<string, MessageEnvelope, CancellationToken, Task<TransportPublishResult>> onPublish)
@@ -627,6 +951,10 @@ public sealed class OutboxDispatcherTests(SqlServerContainerFixture fixture)
     private sealed class FakeOutboxStore : IOutboxStore
     {
         public Func<CancellationToken, IReadOnlyList<ClaimedOutboxDelivery>>? OnClaim { get; set; }
+        public Func<Guid, Guid, CancellationToken, Task<bool>>? OnMarkPublished { get; set; }
+        public Func<Guid, Guid, TimeSpan, string, CancellationToken, Task<bool>>? OnReschedule { get; set; }
+        public Func<Guid, Guid, string, CancellationToken, Task<bool>>? OnMarkDeadLettered { get; set; }
+        public Func<Guid, Guid, CancellationToken, Task<bool>>? OnReleaseLease { get; set; }
 
         public Task<IReadOnlyList<ClaimedOutboxDelivery>> Claim(
             int batchSize,
@@ -635,12 +963,16 @@ public sealed class OutboxDispatcherTests(SqlServerContainerFixture fixture)
             CancellationToken cancellationToken = default) =>
             Task.FromResult(OnClaim is null ? Array.Empty<ClaimedOutboxDelivery>() : OnClaim(cancellationToken));
 
-        public Task<bool> MarkPublished(Guid deliveryId, Guid leaseToken, CancellationToken cancellationToken = default) => Task.FromResult(true);
+        public Task<bool> MarkPublished(Guid deliveryId, Guid leaseToken, CancellationToken cancellationToken = default) =>
+            OnMarkPublished is null ? Task.FromResult(true) : OnMarkPublished(deliveryId, leaseToken, cancellationToken);
 
-        public Task<bool> Reschedule(Guid deliveryId, Guid leaseToken, TimeSpan delay, string error, CancellationToken cancellationToken = default) => Task.FromResult(true);
+        public Task<bool> Reschedule(Guid deliveryId, Guid leaseToken, TimeSpan delay, string error, CancellationToken cancellationToken = default) =>
+            OnReschedule is null ? Task.FromResult(true) : OnReschedule(deliveryId, leaseToken, delay, error, cancellationToken);
 
-        public Task<bool> MarkDeadLettered(Guid deliveryId, Guid leaseToken, string error, CancellationToken cancellationToken = default) => Task.FromResult(true);
+        public Task<bool> MarkDeadLettered(Guid deliveryId, Guid leaseToken, string error, CancellationToken cancellationToken = default) =>
+            OnMarkDeadLettered is null ? Task.FromResult(true) : OnMarkDeadLettered(deliveryId, leaseToken, error, cancellationToken);
 
-        public Task<bool> ReleaseLease(Guid deliveryId, Guid leaseToken, CancellationToken cancellationToken = default) => Task.FromResult(true);
+        public Task<bool> ReleaseLease(Guid deliveryId, Guid leaseToken, CancellationToken cancellationToken = default) =>
+            OnReleaseLease is null ? Task.FromResult(true) : OnReleaseLease(deliveryId, leaseToken, cancellationToken);
     }
 }

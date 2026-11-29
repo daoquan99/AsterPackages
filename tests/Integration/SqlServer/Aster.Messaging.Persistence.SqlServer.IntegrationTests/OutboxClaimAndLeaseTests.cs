@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Data;
+using System.Transactions;
 using Aster.Messaging.Persistence;
 using Aster.Messaging.Persistence.EntityFrameworkCore;
 using Aster.Messaging.Persistence.SqlServer;
@@ -15,14 +16,19 @@ public sealed class OutboxClaimAndLeaseTests(SqlServerContainerFixture fixture)
     public async Task Claim_Concurrent8Dispatchers_NoSharedLiveLease()
     {
         await using var db = await fixture.CreateDatabaseAsync(migrateMessagingSchema: true);
+        const int workerCount = 8;
         const int totalRows = 160;
         await SeedDeliveriesAsync(db.ConnectionString, totalRows, "mem");
 
         var store = new SqlServerOutboxStore(db.ConnectionString, "messaging");
-        var claimedByAll = new ConcurrentBag<Guid>();
+        var claimedByAll = new ConcurrentBag<(Guid DeliveryId, Guid LeaseToken)>();
+        using var startBarrier = new Barrier(workerCount);
 
-        var tasks = Enumerable.Range(0, 8).Select(async _ =>
+        var tasks = Enumerable.Range(0, workerCount).Select(_ => Task.Run(async () =>
         {
+            // Synchronize all 8 worker threads so their initial Claim calls overlap on SQL Server.
+            Assert.True(startBarrier.SignalAndWait(TimeSpan.FromSeconds(15)));
+
             while (true)
             {
                 var batch = await store.Claim(10, TimeSpan.FromMinutes(5), ["mem"]);
@@ -33,15 +39,26 @@ public sealed class OutboxClaimAndLeaseTests(SqlServerContainerFixture fixture)
 
                 foreach (var d in batch)
                 {
-                    claimedByAll.Add(d.DeliveryId);
+                    claimedByAll.Add((d.DeliveryId, d.LeaseToken));
                 }
             }
-        });
+        }));
 
         await Task.WhenAll(tasks);
 
         Assert.Equal(totalRows, claimedByAll.Count);
-        Assert.Equal(totalRows, claimedByAll.Distinct().Count());
+        Assert.Equal(totalRows, claimedByAll.Select(x => x.DeliveryId).Distinct().Count());
+        Assert.Equal(totalRows, claimedByAll.Select(x => x.LeaseToken).Distinct().Count());
+
+        // Assert every claimed lease is still live and was claimed exactly once (no reclaim after expiry).
+        var liveLeasedCount = await db.QueryScalarAsync<int>("""
+            SELECT COUNT(*)
+            FROM [messaging].[OutboxDeliveries]
+            WHERE Status = 1
+              AND LeaseUntilUtc > SYSUTCDATETIME()
+              AND AttemptCount = 1;
+            """);
+        Assert.Equal(totalRows, liveLeasedCount);
     }
 
     [Fact]
@@ -206,11 +223,12 @@ public sealed class OutboxClaimAndLeaseTests(SqlServerContainerFixture fixture)
                         Destination nvarchar(512) NOT NULL,
                         RoutingKey nvarchar(256) NULL,
                         OutboxMessageId uniqueidentifier NOT NULL,
-                        ClaimOrder int IDENTITY(1,1) NOT NULL
+                        NextAttemptAtUtc datetime2(7) NOT NULL,
+                        CreatedAtUtc datetime2(7) NOT NULL
                     );
                     WITH c AS (
                         SELECT TOP (@batch)
-                            d.Id, d.Status, d.LeaseToken, d.LeaseUntilUtc, d.NextAttemptAtUtc, d.AttemptCount,
+                            d.Id, d.Status, d.LeaseToken, d.LeaseUntilUtc, d.NextAttemptAtUtc, d.CreatedAtUtc, d.AttemptCount,
                             d.TransportName, d.Destination, d.RoutingKey, d.OutboxMessageId
                         FROM [messaging].[OutboxDeliveries] d WITH (INDEX(IX_OutboxDeliveries_Claim), UPDLOCK, READPAST, ROWLOCK, READCOMMITTEDLOCK)
                         WHERE d.Status < 2
@@ -220,8 +238,8 @@ public sealed class OutboxClaimAndLeaseTests(SqlServerContainerFixture fixture)
                     )
                     UPDATE c
                     SET Status = 1, LeaseToken = NEWID(), LeaseUntilUtc = @leaseUntil, NextAttemptAtUtc = @leaseUntil, AttemptCount = AttemptCount + 1
-                    OUTPUT inserted.Id, inserted.LeaseToken, inserted.AttemptCount, inserted.TransportName, inserted.Destination, inserted.RoutingKey, inserted.OutboxMessageId
-                    INTO @claimed (Id, LeaseToken, AttemptCount, TransportName, Destination, RoutingKey, OutboxMessageId);
+                    OUTPUT inserted.Id, inserted.LeaseToken, inserted.AttemptCount, inserted.TransportName, inserted.Destination, inserted.RoutingKey, inserted.OutboxMessageId, deleted.NextAttemptAtUtc, inserted.CreatedAtUtc
+                    INTO @claimed (Id, LeaseToken, AttemptCount, TransportName, Destination, RoutingKey, OutboxMessageId, NextAttemptAtUtc, CreatedAtUtc);
                     """;
                 planCmd.Parameters.Add("@batch", SqlDbType.Int).Value = 50;
                 planCmd.Parameters.Add("@leaseSec", SqlDbType.Int).Value = 300;
@@ -320,6 +338,43 @@ public sealed class OutboxClaimAndLeaseTests(SqlServerContainerFixture fixture)
 
         Assert.Equal(3, batch.Count);
         Assert.Equal([idA, idB, idC], batch.Select(b => b.DeliveryId).ToArray());
+    }
+
+    [Fact]
+    public async Task Store_EnlistFalse_AmbientTransactionScopeRollbackDoesNotRevertClaimOrMarkPublished()
+    {
+        await using var db = await fixture.CreateDatabaseAsync(migrateMessagingSchema: true);
+        await SeedDeliveriesAsync(db.ConnectionString, 1, "mem");
+
+        var store = new SqlServerOutboxStore(db.ConnectionString, "messaging");
+
+        // 1. Claim inside an ambient TransactionScope that is NOT completed (rolled back on Dispose).
+        ClaimedOutboxDelivery claimed;
+        using (var scope = new TransactionScope(TransactionScopeOption.Required, TransactionScopeAsyncFlowOption.Enabled))
+        {
+            var batch = await store.Claim(1, TimeSpan.FromMinutes(5), ["mem"]);
+            claimed = Assert.Single(batch);
+            // Deliberately do not call scope.Complete().
+        }
+
+        var statusAfterClaimRollback = await db.QueryScalarAsync<byte>(
+            $"SELECT Status FROM [messaging].[OutboxDeliveries] WHERE Id = '{claimed.DeliveryId}';");
+        var leaseAfterClaimRollback = await db.QueryScalarAsync<Guid>(
+            $"SELECT LeaseToken FROM [messaging].[OutboxDeliveries] WHERE Id = '{claimed.DeliveryId}';");
+        Assert.Equal((byte)OutboxDeliveryStatus.Leased, statusAfterClaimRollback);
+        Assert.Equal(claimed.LeaseToken, leaseAfterClaimRollback);
+
+        // 2. MarkPublished inside an ambient TransactionScope that is NOT completed (rolled back on Dispose).
+        using (var scope = new TransactionScope(TransactionScopeOption.Required, TransactionScopeAsyncFlowOption.Enabled))
+        {
+            var marked = await store.MarkPublished(claimed.DeliveryId, claimed.LeaseToken);
+            Assert.True(marked);
+            // Deliberately do not call scope.Complete().
+        }
+
+        var statusAfterMarkRollback = await db.QueryScalarAsync<byte>(
+            $"SELECT Status FROM [messaging].[OutboxDeliveries] WHERE Id = '{claimed.DeliveryId}';");
+        Assert.Equal((byte)OutboxDeliveryStatus.Published, statusAfterMarkRollback);
     }
 
     private static async Task SeedDeliveriesAsync(string connectionString, int count, string transportName)

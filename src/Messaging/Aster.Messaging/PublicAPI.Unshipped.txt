@@ -34,6 +34,7 @@ Aster.Messaging.EndpointConfigurator.Transport.set -> void
 Aster.Messaging.IConsumeMiddleware
 Aster.Messaging.IConsumeMiddleware.Invoke(Aster.Messaging.ConsumeMiddlewareContext! context, System.Func<System.Threading.Tasks.Task!>! next) -> System.Threading.Tasks.Task!
 Aster.Messaging.IMessageBusState
+Aster.Messaging.IMessageBusState.GetTransportCapabilities(string! transportName) -> Aster.Messaging.Transport.ITransportCapabilities!
 Aster.Messaging.IMessageBusState.IsStarted.get -> bool
 Aster.Messaging.IMessageBusState.WhenStarted(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
 Aster.Messaging.IMessageEnvelopeFactory

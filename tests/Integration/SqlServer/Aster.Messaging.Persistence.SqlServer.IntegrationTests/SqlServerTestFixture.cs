@@ -311,16 +311,21 @@ public sealed class CustomSchemaDbContext(DbContextOptions<CustomSchemaDbContext
 public sealed class CapturingLoggerProvider : ILoggerProvider
 {
     private readonly ConcurrentQueue<string> _messages = new();
+    private readonly ConcurrentQueue<(LogLevel Level, EventId EventId, string Message)> _entries = new();
 
     public IReadOnlyCollection<string> Messages => _messages.ToArray();
 
-    public ILogger CreateLogger(string categoryName) => new CapturingLogger(_messages);
+    public IReadOnlyCollection<(LogLevel Level, EventId EventId, string Message)> Entries => _entries.ToArray();
+
+    public ILogger CreateLogger(string categoryName) => new CapturingLogger(_messages, _entries);
 
     public void Dispose()
     {
     }
 
-    private sealed class CapturingLogger(ConcurrentQueue<string> messages) : ILogger
+    private sealed class CapturingLogger(
+        ConcurrentQueue<string> messages,
+        ConcurrentQueue<(LogLevel Level, EventId EventId, string Message)> entries) : ILogger
     {
         public IDisposable? BeginScope<TState>(TState state)
             where TState : notnull => null;
@@ -336,6 +341,7 @@ public sealed class CapturingLoggerProvider : ILoggerProvider
             }
 
             messages.Enqueue(text);
+            entries.Enqueue((logLevel, eventId, text));
         }
     }
 }

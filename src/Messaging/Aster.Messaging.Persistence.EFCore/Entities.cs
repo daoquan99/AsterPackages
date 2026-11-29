@@ -184,7 +184,7 @@ public sealed class InboxMessage
     public string MessageType { get; set; } = string.Empty;
 
     /// <summary>
-    /// Gets or sets the UTC timestamp when the message was processed.
+    /// Gets or sets the UTC timestamp when the message was processed, recorded using the application clock (<see cref="TimeProvider"/>).
     /// </summary>
     public DateTime ProcessedAtUtc { get; set; }
 }

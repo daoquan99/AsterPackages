@@ -118,6 +118,9 @@ public static class AsterMessagingModelBuilderExtensions
                 .IsUnique()
                 .HasDatabaseName("UX_OutboxMessages_MessageId");
 
+            entity.HasIndex(e => e.CreatedAtUtc)
+                .HasDatabaseName("IX_OutboxMessages_CreatedAtUtc");
+
             entity.HasMany(e => e.Deliveries)
                 .WithOne()
                 .HasForeignKey(d => d.OutboxMessageId)

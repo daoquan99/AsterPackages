@@ -40,6 +40,17 @@ public sealed class AsterOutboxOptions
 /// Consumers registered here execute inside a database transaction that inserts an <see cref="InboxMessage"/> row
 /// and may be retried when EF Core's configured execution strategy retries transient database failures.
 /// </summary>
+/// <remarks>
+/// <para>
+/// At the start of each execution-strategy attempt (and on duplicate suppression), the inbox middleware calls
+/// <c>ChangeTracker.Clear()</c> on the scoped <c>DbContext</c>. Any entities tracked by outer consume middleware
+/// sharing the same <c>DbContext</c> scope will be detached before the consumer runs.
+/// </para>
+/// <para>
+/// <see cref="InboxMessage.ProcessedAtUtc"/> is stamped from the application clock (<see cref="TimeProvider"/>),
+/// not the database server clock.
+/// </para>
+/// </remarks>
 public sealed class AsterInboxOptions
 {
     /// <summary>
@@ -57,8 +68,15 @@ public sealed class AsterInboxOptions
 /// Configuration options for the background outbox dispatcher.
 /// </summary>
 /// <remarks>
+/// <para>
 /// Using an outbox dispatcher with an in-memory transport across multiple service replicas is not meaningful
 /// because in-memory transports are process-local and non-durable.
+/// </para>
+/// <para>
+/// Transport-unavailability circuit backoff (exponential 1 s to 30 s) is global to the dispatcher instance:
+/// when any target transport is unavailable, the dispatcher pauses polling across all transports it claims
+/// until the backoff elapses.
+/// </para>
 /// </remarks>
 public sealed class OutboxDispatcherOptions
 {
