@@ -511,9 +511,17 @@ internal sealed class MappingPlanner
             return true;
         }
 
-        // 7. Enum -> string.
+        // 7. Enum -> string (non-Flags).
         if (sourceType.IsEnum && destType == typeof(string))
         {
+            if (sourceType.IsDefined(typeof(FlagsAttribute), false))
+            {
+                errors.Add(
+                    $"{prefix}: member '{memberName}' cannot map [Flags] enum '{TypeNameFormatter.Format(sourceType)}' to '{TypeNameFormatter.Format(destType)}' without an explicit converter.");
+                plan = null!;
+                return false;
+            }
+
             plan = ConversionPlan.ForEnumToString(sourceType, destType);
             return true;
         }
