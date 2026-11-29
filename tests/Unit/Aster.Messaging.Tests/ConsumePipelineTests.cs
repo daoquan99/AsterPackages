@@ -111,17 +111,97 @@ public sealed class ConsumePipelineTests
         }
     }
 
-    private sealed class TokenObservingTransport : IMessageTransport
+    private sealed class SendTokenPropagationHolder
+    {
+        public CancellationTokenSource ExplicitTokenSource { get; } = new();
+        public TaskCompletionSource<CancellationToken> ObservedSendToken { get; } = TestAsync.NewTcs<CancellationToken>();
+    }
+
+    private sealed class SendTokenForwardingConsumer(SendTokenPropagationHolder holder) : IConsumer<OrderCreated>
+    {
+        public async Task Consume(ConsumeContext<OrderCreated> context)
+        {
+            var ep = await context.SendEndpointProvider.GetSendEndpoint(
+                new EndpointAddress("downstream"),
+                holder.ExplicitTokenSource.Token);
+            await ep.Send(new AuditLogged("sent-with-provider-token"), options: null, cancellationToken: default);
+        }
+    }
+
+    private sealed class BlockingPublishState
+    {
+        public TaskCompletionSource PublishEntered { get; } = TestAsync.NewTcs();
+        public TaskCompletionSource PublishCancelled { get; } = TestAsync.NewTcs();
+        public TaskCompletionSource NeverReleased { get; } = TestAsync.NewTcs();
+    }
+
+    private sealed class BlockingPublishTransport(BlockingPublishState state) : IMessageTransport
     {
         private readonly InMemoryTransport _inner = new();
-        public TaskCompletionSource<CancellationToken> ObservedPublishToken { get; } = TestAsync.NewTcs<CancellationToken>();
+        public ITransportCapabilities Capabilities => _inner.Capabilities;
+        public ITransportPublisher Publisher { get; } = null!;
+        public IEndpointProvisioner Provisioner => _inner.Provisioner;
+
+        public BlockingPublishTransport()
+            : this(new BlockingPublishState())
+        {
+        }
+
+        public BlockingPublishState State { get; private set; } = state;
+
+        public void AttachState(BlockingPublishState s) => State = s;
+
+        private ITransportPublisher? _publisher;
+        ITransportPublisher IMessageTransport.Publisher => _publisher ??= new BlockingPublisher(this, _inner.Publisher);
+
+        public Task Start(string transportName, CancellationToken cancellationToken = default) =>
+            _inner.Start(transportName, cancellationToken);
+
+        public Task Stop(CancellationToken cancellationToken = default) =>
+            _inner.Stop(cancellationToken);
+
+        public ITransportConsumer CreateConsumer(EndpointDefinition endpoint, TransportMessageHandler handler) =>
+            _inner.CreateConsumer(endpoint, handler);
+
+        public ValueTask DisposeAsync() => _inner.DisposeAsync();
+
+        private sealed class BlockingPublisher(BlockingPublishTransport owner, ITransportPublisher inner) : ITransportPublisher
+        {
+            public async Task<TransportPublishResult> Publish(MessageEnvelope envelope, CancellationToken cancellationToken = default)
+            {
+                if (envelope.MessageType == "audit.logged")
+                {
+                    owner.State.PublishEntered.TrySetResult();
+                    try
+                    {
+                        await owner.State.NeverReleased.Task.WaitAsync(cancellationToken);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        owner.State.PublishCancelled.TrySetResult();
+                        throw;
+                    }
+                }
+
+                return await inner.Publish(envelope, cancellationToken);
+            }
+
+            public Task<TransportPublishResult> Send(MessageEnvelope envelope, string destination, CancellationToken cancellationToken = default) =>
+                inner.Send(envelope, destination, cancellationToken);
+        }
+    }
+
+    private sealed class SendTokenObservingTransport : IMessageTransport
+    {
+        private readonly InMemoryTransport _inner = new();
+        public SendTokenPropagationHolder? Holder { get; set; }
         public ITransportCapabilities Capabilities => _inner.Capabilities;
         public ITransportPublisher Publisher { get; }
         public IEndpointProvisioner Provisioner => _inner.Provisioner;
 
-        public TokenObservingTransport()
+        public SendTokenObservingTransport()
         {
-            Publisher = new ObservingPublisher(this, _inner.Publisher);
+            Publisher = new ObservingSendPublisher(this, _inner.Publisher);
         }
 
         public Task Start(string transportName, CancellationToken cancellationToken = default) =>
@@ -135,21 +215,78 @@ public sealed class ConsumePipelineTests
 
         public ValueTask DisposeAsync() => _inner.DisposeAsync();
 
-        private sealed class ObservingPublisher(TokenObservingTransport owner, ITransportPublisher inner) : ITransportPublisher
+        private sealed class ObservingSendPublisher(SendTokenObservingTransport owner, ITransportPublisher inner) : ITransportPublisher
         {
-            public Task<TransportPublishResult> Publish(MessageEnvelope envelope, CancellationToken cancellationToken = default)
+            public Task<TransportPublishResult> Publish(MessageEnvelope envelope, CancellationToken cancellationToken = default) =>
+                inner.Publish(envelope, cancellationToken);
+
+            public Task<TransportPublishResult> Send(MessageEnvelope envelope, string destination, CancellationToken cancellationToken = default)
             {
                 if (envelope.MessageType == "audit.logged")
                 {
-                    owner.ObservedPublishToken.TrySetResult(cancellationToken);
+                    owner.Holder?.ObservedSendToken.TrySetResult(cancellationToken);
                 }
 
-                return inner.Publish(envelope, cancellationToken);
+                return inner.Send(envelope, destination, cancellationToken);
+            }
+        }
+    }
+
+    private sealed class SecretLeakingRejectedSerializer : IMessageSerializer
+    {
+        private readonly SystemTextJsonMessageSerializer _inner = new();
+
+        public string ContentType => _inner.ContentType;
+
+        public ReadOnlyMemory<byte> Serialize(object message, Type messageType) =>
+            _inner.Serialize(message, messageType);
+
+        public object Deserialize(ReadOnlyMemory<byte> body, Type messageType)
+        {
+            if (messageType == typeof(OrderCreated))
+            {
+                throw new MessageRejectedException("secret-xyz payload leak");
             }
 
-            public Task<TransportPublishResult> Send(MessageEnvelope envelope, string destination, CancellationToken cancellationToken = default) =>
-                inner.Send(envelope, destination, cancellationToken);
+            return _inner.Deserialize(body, messageType);
         }
+    }
+
+    private sealed class ExceptionInspectingTransport : IMessageTransport
+    {
+        private readonly InMemoryTransport _inner = new();
+        public TaskCompletionSource<Exception?> CapturedHandlerException { get; } = TestAsync.NewTcs<Exception?>();
+        public ITransportCapabilities Capabilities => _inner.Capabilities;
+        public ITransportPublisher Publisher => _inner.Publisher;
+        public IEndpointProvisioner Provisioner => _inner.Provisioner;
+
+        public IReadOnlyList<DeadLetteredMessage> GetDeadLetters(string endpointName) => _inner.GetDeadLetters(endpointName);
+
+        public Task Start(string transportName, CancellationToken cancellationToken = default) =>
+            _inner.Start(transportName, cancellationToken);
+
+        public Task Stop(CancellationToken cancellationToken = default) =>
+            _inner.Stop(cancellationToken);
+
+        public ITransportConsumer CreateConsumer(EndpointDefinition endpoint, TransportMessageHandler handler) =>
+            _inner.CreateConsumer(endpoint, async (msg, ct) =>
+            {
+                try
+                {
+                    await handler(msg, ct);
+                }
+                catch (Exception ex)
+                {
+                    if (msg.Envelope.MessageType == "orders.created")
+                    {
+                        CapturedHandlerException.TrySetResult(ex);
+                    }
+
+                    throw;
+                }
+            });
+
+        public ValueTask DisposeAsync() => _inner.DisposeAsync();
     }
 
     private static MessageEnvelope RawEnvelope(
@@ -176,10 +313,10 @@ public sealed class ConsumePipelineTests
             Body: body ?? Encoding.UTF8.GetBytes("{\"orderId\":\"1\",\"amount\":5}"));
     }
 
-    private static async Task SendSentinelAndWait(InMemoryTransport transport, string endpointName, SentinelTracker tracker)
+    private static async Task SendSentinelAndWait(ITransportPublisher publisher, string endpointName, SentinelTracker tracker)
     {
         var sentinelBody = Encoding.UTF8.GetBytes("{\"id\":\"s\"}");
-        await transport.Publisher.Send(RawEnvelope("sentinel.ping", 1, "application/json", sentinelBody), endpointName);
+        await publisher.Send(RawEnvelope("sentinel.ping", 1, "application/json", sentinelBody), endpointName);
         await tracker.SentinelDone.Task.WaitAsync(TestAsync.SafetyTimeout);
     }
 
@@ -201,7 +338,7 @@ public sealed class ConsumePipelineTests
         await host.StartAsync();
 
         await transport!.Publisher.Send(RawEnvelope(contentType: "application/xml"), "order-and-sentinel");
-        await SendSentinelAndWait(transport, "order-and-sentinel", tracker);
+        await SendSentinelAndWait(transport.Publisher, "order-and-sentinel", tracker);
 
         Assert.Empty(tracker.ReceivedOrders);
         var dl = Assert.Single(transport.GetDeadLetters("order-and-sentinel"));
@@ -211,8 +348,11 @@ public sealed class ConsumePipelineTests
         await host.StopAsync();
     }
 
-    [Fact]
-    public async Task Consume_ContentTypeWithCharsetUtf8_Accepted()
+    [Theory]
+    [InlineData("application/json; charset=utf-8")]
+    [InlineData("application/json; charset=\"utf-8\"")]
+    [InlineData("APPLICATION/JSON; CHARSET=\"UTF-8\"")]
+    public async Task Consume_ContentTypeWithCharsetUtf8_Accepted(string contentType)
     {
         InMemoryTransport? transport = null;
         var tracker = new SentinelTracker();
@@ -228,12 +368,42 @@ public sealed class ConsumePipelineTests
 
         await host.StartAsync();
 
-        await transport!.Publisher.Send(RawEnvelope(contentType: "application/json; charset=utf-8"), "order-and-sentinel");
-        await SendSentinelAndWait(transport, "order-and-sentinel", tracker);
+        await transport!.Publisher.Send(RawEnvelope(contentType: contentType), "order-and-sentinel");
+        await SendSentinelAndWait(transport.Publisher, "order-and-sentinel", tracker);
 
         var received = Assert.Single(tracker.ReceivedOrders);
         Assert.Equal("1", received.OrderId);
         Assert.Empty(transport.GetDeadLetters("order-and-sentinel"));
+
+        await host.StopAsync();
+    }
+
+    [Theory]
+    [InlineData("application/json; charset=\"utf-8")]
+    [InlineData("application/json; charset=utf-8\"")]
+    [InlineData("application/json; charset=\"\"utf-8\"\"")]
+    public async Task Consume_ContentTypeUnbalancedQuotes_Rejected(string contentType)
+    {
+        InMemoryTransport? transport = null;
+        var tracker = new SentinelTracker();
+
+        using var host = HostFactory.CreateHost(
+            b =>
+            {
+                b.AddTransport<InMemoryTransport>("default", t => transport = t);
+                b.AddConsumer<OrderAndSentinelConsumer>();
+                b.ConfigureEndpoint<OrderAndSentinelConsumer>(e => e.ConcurrentMessageLimit = 1);
+            },
+            s => s.AddSingleton(tracker));
+
+        await host.StartAsync();
+
+        await transport!.Publisher.Send(RawEnvelope(contentType: contentType), "order-and-sentinel");
+        await SendSentinelAndWait(transport.Publisher, "order-and-sentinel", tracker);
+
+        Assert.Empty(tracker.ReceivedOrders);
+        var dl = Assert.Single(transport.GetDeadLetters("order-and-sentinel"));
+        Assert.Equal("rejected", dl.Reason);
 
         await host.StopAsync();
     }
@@ -256,7 +426,7 @@ public sealed class ConsumePipelineTests
         await host.StartAsync();
 
         await transport!.Publisher.Send(RawEnvelope(messageType: "unknown.event", schemaVersion: 1), "order-and-sentinel");
-        await SendSentinelAndWait(transport, "order-and-sentinel", tracker);
+        await SendSentinelAndWait(transport.Publisher, "order-and-sentinel", tracker);
 
         var dl = Assert.Single(transport.GetDeadLetters("order-and-sentinel"));
         Assert.Equal("rejected", dl.Reason);
@@ -284,7 +454,7 @@ public sealed class ConsumePipelineTests
 
         var body = Encoding.UTF8.GetBytes("{\"orderId\":\"99\"}");
         await transport!.Publisher.Send(RawEnvelope("orders.cancelled", 1, "application/json", body), "order-and-sentinel");
-        await SendSentinelAndWait(transport, "order-and-sentinel", tracker);
+        await SendSentinelAndWait(transport.Publisher, "order-and-sentinel", tracker);
 
         var dl = Assert.Single(transport.GetDeadLetters("order-and-sentinel"));
         Assert.Equal("rejected", dl.Reason);
@@ -312,7 +482,7 @@ public sealed class ConsumePipelineTests
         await transport!.Publisher.Send(
             RawEnvelope(messageType: "System.Diagnostics.Process", schemaVersion: 1),
             "order-and-sentinel");
-        await SendSentinelAndWait(transport, "order-and-sentinel", tracker);
+        await SendSentinelAndWait(transport.Publisher, "order-and-sentinel", tracker);
 
         var dl = Assert.Single(transport.GetDeadLetters("order-and-sentinel"));
         Assert.Equal("rejected", dl.Reason);
@@ -341,7 +511,7 @@ public sealed class ConsumePipelineTests
 
         var oversized = Encoding.UTF8.GetBytes($"{{\"orderId\":\"{new string('a', 100)}\",\"amount\":1}}");
         await transport!.Publisher.Send(RawEnvelope(body: oversized), "order-and-sentinel");
-        await SendSentinelAndWait(transport, "order-and-sentinel", tracker);
+        await SendSentinelAndWait(transport.Publisher, "order-and-sentinel", tracker);
 
         var dl = Assert.Single(transport.GetDeadLetters("order-and-sentinel"));
         Assert.Equal("rejected", dl.Reason);
@@ -367,7 +537,7 @@ public sealed class ConsumePipelineTests
         await host.StartAsync();
 
         await transport!.Publisher.Send(RawEnvelope(body: Encoding.UTF8.GetBytes("null")), "order-and-sentinel");
-        await SendSentinelAndWait(transport, "order-and-sentinel", tracker);
+        await SendSentinelAndWait(transport.Publisher, "order-and-sentinel", tracker);
 
         var dl = Assert.Single(transport.GetDeadLetters("order-and-sentinel"));
         Assert.Equal("rejected", dl.Reason);
@@ -394,8 +564,79 @@ public sealed class ConsumePipelineTests
     }
 
     [Fact]
-    public async Task Consume_EnvelopeLimitsViolated_Rejected()
+    public async Task Consume_CustomSerializerThrowsMessageRejectedWithSecret_ReplacedWithFixedMessageNoSecret()
     {
+        ExceptionInspectingTransport? transport = null;
+        var tracker = new SentinelTracker();
+        using var loggerProvider = new CapturingLoggerProvider();
+
+        using var host = HostFactory.CreateHost(
+            b =>
+            {
+                b.AddTransport<ExceptionInspectingTransport>("default", t => transport = t);
+                b.UseSerializer(new SecretLeakingRejectedSerializer());
+                b.AddConsumer<OrderAndSentinelConsumer>();
+                b.ConfigureEndpoint<OrderAndSentinelConsumer>(e => e.ConcurrentMessageLimit = 1);
+            },
+            s =>
+            {
+                s.AddSingleton(tracker);
+                s.AddLogging(l =>
+                {
+                    l.ClearProviders();
+                    l.SetMinimumLevel(LogLevel.Trace);
+                    l.AddProvider(loggerProvider);
+                });
+            });
+
+        await host.StartAsync();
+
+        await transport!.Publisher.Send(RawEnvelope(), "order-and-sentinel");
+        await SendSentinelAndWait(transport.Publisher, "order-and-sentinel", tracker);
+
+        var caught = await transport.CapturedHandlerException.Task.WaitAsync(TestAsync.SafetyTimeout);
+        var rejectedEx = Assert.IsType<MessageRejectedException>(caught);
+        Assert.Null(rejectedEx.InnerException);
+        Assert.DoesNotContain("secret-xyz", rejectedEx.Message, StringComparison.Ordinal);
+
+        var dl = Assert.Single(transport.GetDeadLetters("order-and-sentinel"));
+        Assert.Equal("rejected", dl.Reason);
+        Assert.Equal(typeof(MessageRejectedException).FullName, dl.ExceptionType);
+
+        foreach (var entry in loggerProvider.Entries)
+        {
+            Assert.DoesNotContain("secret-xyz", entry, StringComparison.Ordinal);
+        }
+
+        await host.StopAsync();
+    }
+
+    public static TheoryData<string, MessageEnvelope> InvalidIncomingEnvelopes()
+    {
+        var tooManyHeaders = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (var i = 0; i < 65; i++)
+        {
+            tooManyHeaders[$"k-{i}"] = "v";
+        }
+
+        return new TheoryData<string, MessageEnvelope>
+        {
+            { "correlation-crlf", RawEnvelope(correlationId: "bad\r\ninjection") },
+            { "header-count-over-64", RawEnvelope(headers: tooManyHeaders) },
+            { "header-key-control-char", RawEnvelope(headers: new Dictionary<string, string> { ["bad\nkey"] = "v" }) },
+            { "header-key-over-128", RawEnvelope(headers: new Dictionary<string, string> { [new string('k', 129)] = "v" }) },
+            { "header-value-control-char", RawEnvelope(headers: new Dictionary<string, string> { ["k"] = "bad\rval" }) },
+            { "header-value-over-4096", RawEnvelope(headers: new Dictionary<string, string> { ["k"] = new string('v', 4097) }) },
+            { "message-id-over-128", RawEnvelope(messageId: new string('m', 129)) },
+            { "schema-version-zero", RawEnvelope(schemaVersion: 0) },
+        };
+    }
+
+    [Theory]
+    [MemberData(nameof(InvalidIncomingEnvelopes))]
+    public async Task Consume_EnvelopeLimitsViolated_Rejected(string caseName, MessageEnvelope invalidEnvelope)
+    {
+        Assert.NotEmpty(caseName);
         InMemoryTransport? transport = null;
         var tracker = new SentinelTracker();
 
@@ -410,9 +651,10 @@ public sealed class ConsumePipelineTests
 
         await host.StartAsync();
 
-        await transport!.Publisher.Send(RawEnvelope(correlationId: "bad\r\ninjection"), "order-and-sentinel");
-        await SendSentinelAndWait(transport, "order-and-sentinel", tracker);
+        await transport!.Publisher.Send(invalidEnvelope, "order-and-sentinel");
+        await SendSentinelAndWait(transport.Publisher, "order-and-sentinel", tracker);
 
+        Assert.Empty(tracker.ReceivedOrders);
         var dl = Assert.Single(transport.GetDeadLetters("order-and-sentinel"));
         Assert.Equal("rejected", dl.Reason);
 
@@ -550,6 +792,37 @@ public sealed class ConsumePipelineTests
     }
 
     [Fact]
+    public async Task Consume_ContextSend_GetSendEndpointCancellationTokenPropagatesToSend()
+    {
+        var downstreamTcs = TestAsync.NewTcs<MessageEnvelope>();
+        var holder = new SendTokenPropagationHolder();
+
+        using var host = HostFactory.CreateHost(
+            b =>
+            {
+                b.AddTransport<SendTokenObservingTransport>("default", t => t.Holder = holder);
+                b.AddConsumer<SendTokenForwardingConsumer>();
+                b.AddConsumer<DownstreamConsumer>();
+            },
+            s =>
+            {
+                s.AddSingleton(downstreamTcs);
+                s.AddSingleton(holder);
+            });
+
+        await host.StartAsync();
+
+        var publisher = host.Services.GetRequiredService<IPublishEndpoint>();
+        await publisher.Publish(new OrderCreated("tok-send", 1m));
+
+        var observedToken = await holder.ObservedSendToken.Task.WaitAsync(TestAsync.SafetyTimeout);
+        Assert.Equal(holder.ExplicitTokenSource.Token, observedToken);
+
+        await host.StopAsync();
+        holder.ExplicitTokenSource.Dispose();
+    }
+
+    [Fact]
     public async Task Consume_ContextPublish_CallerCausationNotOverridden()
     {
         var downstreamTcs = TestAsync.NewTcs<MessageEnvelope>();
@@ -594,32 +867,30 @@ public sealed class ConsumePipelineTests
     [Fact]
     public async Task Consume_ContextPublish_DefaultTokenUsesConsumeToken()
     {
-        TokenObservingTransport? transport = null;
-        var downstreamTcs = TestAsync.NewTcs<MessageEnvelope>();
+        var state = new BlockingPublishState();
         var holder = new ForwardingOptionsHolder { TokenToUse = default };
 
         using var host = HostFactory.CreateHost(
             b =>
             {
-                b.AddTransport<TokenObservingTransport>("default", t => transport = t);
+                b.AddTransport<BlockingPublishTransport>("default", t => t.AttachState(state));
                 b.AddConsumer<ForwardingConsumer>();
-                b.AddConsumer<DownstreamConsumer>();
             },
-            s =>
-            {
-                s.AddSingleton(downstreamTcs);
-                s.AddSingleton(holder);
-            });
+            s => s.AddSingleton(holder));
 
         await host.StartAsync();
 
         var publisher = host.Services.GetRequiredService<IPublishEndpoint>();
         await publisher.Publish(new OrderCreated("tok", 1m));
+        await state.PublishEntered.Task.WaitAsync(TestAsync.SafetyTimeout);
 
-        var observedToken = await transport!.ObservedPublishToken.Task.WaitAsync(TestAsync.SafetyTimeout);
-        Assert.True(observedToken.CanBeCanceled);
+        // Cancelling Stop cancels the consume token, which must cancel the in-flight Publish that used default token.
+        using var stopCts = new CancellationTokenSource();
+        var stopTask = host.StopAsync(stopCts.Token);
+        stopCts.Cancel();
 
-        await host.StopAsync();
+        await state.PublishCancelled.Task.WaitAsync(TestAsync.SafetyTimeout);
+        await stopTask.WaitAsync(TestAsync.SafetyTimeout);
     }
 
     [Fact]

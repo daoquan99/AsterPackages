@@ -799,7 +799,100 @@ public abstract class TransportContractTests
     }
 
     [Fact]
-    public async Task PublishRacingStop_EitherDeliveredOrThrows_NeverSilentLoss()
+    public async Task DisposeAsync_WaitsForHandlerAsyncFinallyCleanup()
+    {
+        var transport = CreateTransport();
+        await transport.Start("default");
+
+        var contract = new MessageContractId("disp.cleanup", 1);
+        var ep = new EndpointDefinition("disp-cleanup-ep", "default", [contract], null, 1, null);
+        await transport.Provisioner.Provision(ep);
+
+        var entered = NewTcs();
+        var neverDone = NewTcs();
+        var cleanupCanFinish = NewTcs();
+        var cleanupStarted = NewTcs();
+        var cleanupCompleted = 0;
+
+        var consumer = transport.CreateConsumer(ep, async (_, ct) =>
+        {
+            entered.TrySetResult();
+            try
+            {
+                await neverDone.Task.WaitAsync(ct);
+            }
+            finally
+            {
+                cleanupStarted.TrySetResult();
+                await cleanupCanFinish.Task;
+                Volatile.Write(ref cleanupCompleted, 1);
+            }
+        });
+        await consumer.Start();
+
+        await transport.Publisher.Send(CreateEnvelope(contract.Name, contract.Version), "disp-cleanup-ep");
+        await entered.Task.WaitAsync(SafetyTimeout);
+
+        var disposeTask = transport.DisposeAsync().AsTask();
+        await cleanupStarted.Task.WaitAsync(SafetyTimeout);
+        Assert.False(disposeTask.IsCompleted);
+
+        cleanupCanFinish.TrySetResult();
+        await disposeTask.WaitAsync(SafetyTimeout);
+
+        Assert.Equal(1, Volatile.Read(ref cleanupCompleted));
+    }
+
+    [Fact]
+    public async Task Stop_QueuedNotStarted_Discarded()
+    {
+        await using var transport = CreateTransport(queueCapacity: 10);
+        await transport.Start("default");
+
+        var contract = new MessageContractId("stop.discard", 1);
+        var ep = new EndpointDefinition("discard-ep", "default", [contract], null, 1, null);
+        await transport.Provisioner.Provision(ep);
+
+        var firstEntered = NewTcs();
+        var releaseFirst = NewTcs();
+        var processedIds = new ConcurrentQueue<string>();
+
+        await using var consumer = transport.CreateConsumer(ep, async (m, _) =>
+        {
+            processedIds.Enqueue(m.Envelope.MessageId);
+            if (m.Envelope.MessageId == "inflight-1")
+            {
+                firstEntered.TrySetResult();
+                await releaseFirst.Task;
+            }
+        });
+        await consumer.Start();
+
+        await transport.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: "inflight-1"), "discard-ep");
+        await firstEntered.Task.WaitAsync(SafetyTimeout);
+
+        // Queue 3 messages that have not started yet.
+        await transport.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: "queued-1"), "discard-ep");
+        await transport.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: "queued-2"), "discard-ep");
+        await transport.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: "queued-3"), "discard-ep");
+
+        var stopTask = transport.Stop();
+        Assert.False(stopTask.IsCompleted);
+
+        releaseFirst.TrySetResult();
+        await stopTask.WaitAsync(SafetyTimeout);
+
+        Assert.Equal(["inflight-1"], processedIds.ToArray());
+
+        var deadLetters = GetDeadLetters(transport, "discard-ep");
+        if (deadLetters is not null)
+        {
+            Assert.Empty(deadLetters);
+        }
+    }
+
+    [Fact]
+    public async Task PublishRacingStop_EitherDeliveredDiscardedOrThrows_NoDeadLetter()
     {
         await using var transport = CreateTransport();
         await transport.Start("default");
@@ -808,55 +901,62 @@ public abstract class TransportContractTests
         var ep = new EndpointDefinition("race-ep", "default", [contract], null, 2, null);
         await transport.Provisioner.Provision(ep);
 
-        var delivered = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
         var firstDelivered = NewTcs();
+        var firstConfirmed = NewTcs();
 
-        await using var consumer = transport.CreateConsumer(ep, (m, _) =>
+        await using var consumer = transport.CreateConsumer(ep, (_, _) =>
         {
-            delivered.TryAdd(m.Envelope.MessageId, 0);
             firstDelivered.TrySetResult();
             return Task.CompletedTask;
         });
         await consumer.Start();
 
-        var confirmedIds = new ConcurrentBag<string>();
+        var confirmedCount = 0;
+        var rejectedByStopCount = 0;
         var unexpectedErrors = new ConcurrentBag<Exception>();
-        var startGate = NewTcs();
+        var stopInitiated = NewTcs();
 
         var publisherTask = Task.Run(async () =>
         {
-            await startGate.Task;
-            for (var i = 0; i < 200; i++)
+            var i = 0;
+            while (Volatile.Read(ref rejectedByStopCount) == 0 && i < 10_000)
             {
-                var id = $"race-{i}";
+                var id = $"race-{i++}";
                 try
                 {
                     var res = await transport.Publisher.Publish(CreateEnvelope(contract.Name, contract.Version, messageId: id));
                     Assert.True(res.Confirmed);
                     Assert.True(res.Routed);
-                    confirmedIds.Add(id);
+                    Interlocked.Increment(ref confirmedCount);
+                    firstConfirmed.TrySetResult();
                 }
                 catch (InvalidOperationException)
                 {
-                    // Expected once Stop begins.
+                    Interlocked.Increment(ref rejectedByStopCount);
                 }
                 catch (Exception ex)
                 {
                     unexpectedErrors.Add(ex);
+                    break;
                 }
             }
         });
 
-        startGate.TrySetResult();
+        await firstConfirmed.Task.WaitAsync(SafetyTimeout);
         await firstDelivered.Task.WaitAsync(SafetyTimeout);
 
+        stopInitiated.TrySetResult();
         await transport.Stop().WaitAsync(SafetyTimeout);
         await publisherTask.WaitAsync(SafetyTimeout);
 
         Assert.Empty(unexpectedErrors);
-        foreach (var id in confirmedIds)
+        Assert.True(Volatile.Read(ref confirmedCount) >= 1, "Expected at least one confirmed publish before Stop.");
+        Assert.True(Volatile.Read(ref rejectedByStopCount) >= 1, "Expected at least one InvalidOperationException proving overlap with Stop.");
+
+        var deadLetters = GetDeadLetters(transport, "race-ep");
+        if (deadLetters is not null)
         {
-            Assert.True(delivered.ContainsKey(id), $"Confirmed message '{id}' was silently lost during Stop.");
+            Assert.Empty(deadLetters);
         }
     }
 

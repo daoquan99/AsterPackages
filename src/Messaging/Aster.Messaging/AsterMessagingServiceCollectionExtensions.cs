@@ -126,7 +126,17 @@ public static class AsterMessagingServiceCollectionExtensions
 
         void RegisterContractType(Type messageType, string sourceContext)
         {
-            var attrs = messageType.GetCustomAttributes(typeof(AsterMessageAttribute), inherit: false);
+            object[] attrs;
+            try
+            {
+                attrs = messageType.GetCustomAttributes(typeof(AsterMessageAttribute), inherit: false);
+            }
+            catch (Exception)
+            {
+                errors.Add($"{sourceContext}: message type '{messageType.FullName}' has an invalid [{nameof(AsterMessageAttribute)}].");
+                return;
+            }
+
             if (attrs.Length == 0)
             {
                 errors.Add($"{sourceContext}: message type '{messageType.FullName}' is missing [{nameof(AsterMessageAttribute)}].");
@@ -211,7 +221,14 @@ public static class AsterMessagingServiceCollectionExtensions
                 endpointConfigs[consumerType] = cfg;
             }
 
-            configureEndpoint(cfg);
+            try
+            {
+                configureEndpoint(cfg);
+            }
+            catch (Exception)
+            {
+                errors.Add($"ConfigureEndpoint<{consumerType.Name}> callback failed for consumer '{consumerType.FullName}'.");
+            }
         }
 
         // 5. Build and validate endpoints.
@@ -256,14 +273,14 @@ public static class AsterMessagingServiceCollectionExtensions
                 errors.Add($"Endpoint '{endpointName}' for consumer '{consumerType.FullName}' must explicitly specify Transport when multiple transports are registered.");
             }
 
-            if (cfg?.PrefetchCount is <= 0)
+            if (cfg?.PrefetchCount is < 1 or > 65_535)
             {
-                errors.Add($"Endpoint '{endpointName}' PrefetchCount must be greater than zero (actual: {cfg.PrefetchCount}).");
+                errors.Add($"Endpoint '{endpointName}' PrefetchCount must be between 1 and 65535 (actual: {cfg.PrefetchCount}).");
             }
 
-            if (cfg?.ConcurrentMessageLimit is <= 0)
+            if (cfg?.ConcurrentMessageLimit is < 1 or > 1_024)
             {
-                errors.Add($"Endpoint '{endpointName}' ConcurrentMessageLimit must be greater than zero (actual: {cfg.ConcurrentMessageLimit}).");
+                errors.Add($"Endpoint '{endpointName}' ConcurrentMessageLimit must be between 1 and 1024 (actual: {cfg.ConcurrentMessageLimit}).");
             }
 
             if (resolvedTransport is null)

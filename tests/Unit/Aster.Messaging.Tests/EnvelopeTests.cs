@@ -287,30 +287,38 @@ public sealed class EnvelopeActivityTests
         await host.StartAsync();
         var publisher = host.Services.GetRequiredService<IPublishEndpoint>();
 
-        // 1. W3C Activity -> TraceParent populated.
-        using (var w3c = new Activity("test-w3c"))
+        var previous = Activity.Current;
+        try
         {
-            w3c.SetIdFormat(ActivityIdFormat.W3C);
-            w3c.Start();
-            await publisher.Publish(new OrderCreated("w3c", 1m));
-            w3c.Stop();
-            Assert.Equal(w3c.Id, transport!.PublishedEnvelopes[0].TraceParent);
-        }
+            // 1. W3C Activity -> TraceParent populated.
+            using (var w3c = new Activity("test-w3c"))
+            {
+                w3c.SetIdFormat(ActivityIdFormat.W3C);
+                w3c.Start();
+                await publisher.Publish(new OrderCreated("w3c", 1m));
+                w3c.Stop();
+                Assert.Equal(w3c.Id, transport!.PublishedEnvelopes[0].TraceParent);
+            }
 
-        // 2. Hierarchical Activity -> TraceParent is null.
-        using (var hierarchical = new Activity("test-hier"))
+            // 2. Hierarchical Activity -> TraceParent is null.
+            using (var hierarchical = new Activity("test-hier"))
+            {
+                hierarchical.SetIdFormat(ActivityIdFormat.Hierarchical);
+                hierarchical.Start();
+                await publisher.Publish(new OrderCreated("hier", 2m));
+                hierarchical.Stop();
+                Assert.Null(transport!.PublishedEnvelopes[1].TraceParent);
+            }
+
+            // 3. No Activity -> TraceParent is null.
+            Activity.Current = null;
+            await publisher.Publish(new OrderCreated("none", 3m));
+            Assert.Null(transport!.PublishedEnvelopes[2].TraceParent);
+        }
+        finally
         {
-            hierarchical.SetIdFormat(ActivityIdFormat.Hierarchical);
-            hierarchical.Start();
-            await publisher.Publish(new OrderCreated("hier", 2m));
-            hierarchical.Stop();
-            Assert.Null(transport!.PublishedEnvelopes[1].TraceParent);
+            Activity.Current = previous;
         }
-
-        // 3. No Activity -> TraceParent is null.
-        Activity.Current = null;
-        await publisher.Publish(new OrderCreated("none", 3m));
-        Assert.Null(transport!.PublishedEnvelopes[2].TraceParent);
 
         await host.StopAsync();
     }

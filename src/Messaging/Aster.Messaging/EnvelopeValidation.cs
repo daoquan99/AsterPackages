@@ -151,7 +151,25 @@ internal static class EnvelopeValidation
             }
 
             var paramName = segment[..eq].Trim();
-            var paramValue = segment[(eq + 1)..].Trim().Trim('"');
+            var rawValue = segment[(eq + 1)..].Trim();
+            ReadOnlySpan<char> paramValue;
+            if (rawValue.Length >= 2 && rawValue[0] == '"' && rawValue[^1] == '"')
+            {
+                paramValue = rawValue[1..^1];
+                if (paramValue.Contains('"'))
+                {
+                    return false;
+                }
+            }
+            else if (rawValue.Contains('"'))
+            {
+                return false;
+            }
+            else
+            {
+                paramValue = rawValue;
+            }
+
             if (paramName.Equals("charset", StringComparison.OrdinalIgnoreCase))
             {
                 if (!paramValue.Equals("utf-8", StringComparison.OrdinalIgnoreCase))

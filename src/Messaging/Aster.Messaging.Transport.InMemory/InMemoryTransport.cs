@@ -1,3 +1,4 @@
+using System.Text;
 using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -8,15 +9,20 @@ namespace Aster.Messaging.Transport.InMemory;
 /// Deterministic, in-process messaging transport intended for automated testing and local development.
 /// <para>
 /// <b>Non-durable:</b> All queued messages and dead letters live exclusively in process memory and are lost on shutdown or crash.
-/// Messages abandoned during shutdown cancellation are discarded and are not moved to the dead-letter store.
+/// This transport does NOT guarantee at-least-once delivery across stop, crash, or faults: queued messages that have not started
+/// processing when <see cref="Stop"/> is called and in-flight messages cancelled during shutdown are discarded without dead-lettering.
 /// </para>
 /// <para>
-/// <b>Delivery semantics:</b> At-least-once (not exactly-once). <see cref="ITransportCapabilities.Ordering"/> is <see langword="false"/>
-/// across the transport; FIFO ordering per endpoint is only preserved when <c>ConcurrentMessageLimit</c> is 1.
+/// <b>Publish fan-out and ordering:</b> Fan-out <see cref="ITransportPublisher.Publish"/> across multiple bound endpoints is not atomic
+/// and may deliver to a subset of endpoints if cancelled or stopped mid-publish. <see cref="ITransportCapabilities.Ordering"/> is
+/// <see langword="false"/> across the transport; FIFO ordering per endpoint is only preserved when <c>ConcurrentMessageLimit</c> is 1.
 /// </para>
 /// </summary>
 public sealed class InMemoryTransport : IMessageTransport
 {
+    private const int MaxConcurrentMessageLimit = 1_024;
+    private const int MaxLogTokenLength = 128;
+
     private enum TransportState
     {
         Created = 0,
@@ -184,6 +190,7 @@ public sealed class InMemoryTransport : IMessageTransport
     {
         EndpointQueue[] queues;
         InMemoryTransportConsumer[] consumers;
+        string transportName;
 
         lock (_gate)
         {
@@ -199,11 +206,12 @@ public sealed class InMemoryTransport : IMessageTransport
             }
 
             _state = TransportState.Stopping;
+            transportName = _transportName;
             queues = _endpoints.Values.ToArray();
             consumers = _consumers.ToArray();
         }
 
-        // Complete all channel writers immediately to unblock any publish/send waiting on a full queue.
+        // Phase 1: Stop reading and complete all channel writers immediately across every endpoint/consumer.
         foreach (var queue in queues)
         {
             queue.CompleteWriter();
@@ -211,7 +219,29 @@ public sealed class InMemoryTransport : IMessageTransport
 
         foreach (var consumer in consumers)
         {
-            await consumer.Stop(cancellationToken).ConfigureAwait(false);
+            consumer.BeginStopping();
+        }
+
+        // Phase 2: Wait for in-flight handlers across all consumers concurrently.
+        if (consumers.Length > 0)
+        {
+            var stopTasks = new Task[consumers.Length];
+            for (var i = 0; i < consumers.Length; i++)
+            {
+                stopTasks[i] = consumers[i].Stop(cancellationToken);
+            }
+
+            await Task.WhenAll(stopTasks).ConfigureAwait(false);
+        }
+
+        // Discard any remaining unread messages across all queues and log count (no payload, no DLQ).
+        foreach (var queue in queues)
+        {
+            var discarded = queue.DiscardRemainingMessages();
+            if (discarded > 0)
+            {
+                SafeLog(() => InMemoryTransportLog.QueuedMessagesDiscarded(_logger, transportName, queue.Name, discarded));
+            }
         }
 
         lock (_gate)
@@ -229,9 +259,11 @@ public sealed class InMemoryTransport : IMessageTransport
         ArgumentNullException.ThrowIfNull(endpoint);
         ArgumentNullException.ThrowIfNull(handler);
 
-        if (endpoint.ConcurrentMessageLimit is <= 0)
+        if (endpoint.ConcurrentMessageLimit is < 1 or > MaxConcurrentMessageLimit)
         {
-            throw new ArgumentOutOfRangeException(nameof(endpoint), "ConcurrentMessageLimit must be greater than zero when specified.");
+            throw new ArgumentOutOfRangeException(
+                nameof(endpoint),
+                $"ConcurrentMessageLimit must be between 1 and {MaxConcurrentMessageLimit} when specified.");
         }
 
         EndpointQueue queue;
@@ -244,7 +276,7 @@ public sealed class InMemoryTransport : IMessageTransport
                 throw new InvalidOperationException($"Endpoint '{endpoint.Name}' has not been provisioned on transport '{_transportName}'.");
             }
 
-            var consumer = new InMemoryTransportConsumer(endpoint, queue, handler, _logger);
+            var consumer = new InMemoryTransportConsumer(endpoint, _transportName, queue, handler, _logger);
             _consumers.Add(consumer);
             return consumer;
         }
@@ -269,6 +301,7 @@ public sealed class InMemoryTransport : IMessageTransport
             consumers = _consumers.ToArray();
         }
 
+        // Phase 1: Unblock writers and cancel all consumer read/in-flight tokens before awaiting cleanup.
         foreach (var queue in queues)
         {
             queue.CompleteWriter();
@@ -276,7 +309,19 @@ public sealed class InMemoryTransport : IMessageTransport
 
         foreach (var consumer in consumers)
         {
-            await consumer.DisposeAsync().ConfigureAwait(false);
+            consumer.BeginDispose();
+        }
+
+        // Phase 2: Wait for all consumers' workers and async cleanup to finish.
+        if (consumers.Length > 0)
+        {
+            var disposeTasks = new Task[consumers.Length];
+            for (var i = 0; i < consumers.Length; i++)
+            {
+                disposeTasks[i] = consumers[i].DisposeAsync().AsTask();
+            }
+
+            await Task.WhenAll(disposeTasks).ConfigureAwait(false);
         }
     }
 
@@ -421,6 +466,54 @@ public sealed class InMemoryTransport : IMessageTransport
         };
     }
 
+    private static void SafeLog(Action logAction)
+    {
+        try
+        {
+            logAction();
+        }
+        catch
+        {
+            // Logging failures must never terminate transport workers or lifecycle operations.
+        }
+    }
+
+    private static string SanitizeForLog(string? value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return string.Empty;
+        }
+
+        var limit = Math.Min(value.Length, MaxLogTokenLength);
+        var needsSanitization = value.Length > MaxLogTokenLength;
+        if (!needsSanitization)
+        {
+            for (var i = 0; i < limit; i++)
+            {
+                if (char.IsControl(value[i]))
+                {
+                    needsSanitization = true;
+                    break;
+                }
+            }
+        }
+
+        if (!needsSanitization)
+        {
+            return value;
+        }
+
+        var sb = new StringBuilder(limit);
+        for (var i = 0; i < limit; i++)
+        {
+            var c = value[i];
+            sb.Append(char.IsControl(c) ? '?' : c);
+        }
+
+        return sb.ToString();
+    }
+
     private sealed class InMemoryTransportPublisher(InMemoryTransport owner) : ITransportPublisher
     {
         public Task<TransportPublishResult> Publish(MessageEnvelope envelope, CancellationToken cancellationToken = default) =>
@@ -466,6 +559,18 @@ public sealed class InMemoryTransport : IMessageTransport
 
         public void CompleteWriter() => Channel.Writer.TryComplete();
 
+        public int DiscardRemainingMessages()
+        {
+            var count = 0;
+            var reader = Channel.Reader;
+            while (reader.TryRead(out _))
+            {
+                count++;
+            }
+
+            return count;
+        }
+
         public void AddDeadLetter(DeadLetteredMessage deadLetter)
         {
             lock (_dlqGate)
@@ -501,6 +606,7 @@ public sealed class InMemoryTransport : IMessageTransport
             Disposed = 4,
         }
 
+        private readonly string _transportName;
         private readonly EndpointQueue _queue;
         private readonly TransportMessageHandler _handler;
         private readonly ILogger<InMemoryTransport> _logger;
@@ -510,16 +616,19 @@ public sealed class InMemoryTransport : IMessageTransport
         private readonly CancellationToken _readLoopToken;
         private readonly CancellationToken _inFlightToken;
 
+        private volatile bool _stopReading;
         private ConsumerState _state = ConsumerState.Created;
         private Task[]? _workers;
 
         public InMemoryTransportConsumer(
             EndpointDefinition endpoint,
+            string transportName,
             EndpointQueue queue,
             TransportMessageHandler handler,
             ILogger<InMemoryTransport> logger)
         {
             Endpoint = endpoint;
+            _transportName = transportName;
             _queue = queue;
             _handler = handler;
             _logger = logger;
@@ -552,6 +661,37 @@ public sealed class InMemoryTransport : IMessageTransport
             return Task.CompletedTask;
         }
 
+        public void BeginStopping()
+        {
+            lock (_gate)
+            {
+                if (_state is ConsumerState.Stopped or ConsumerState.Disposed)
+                {
+                    return;
+                }
+
+                if (_state == ConsumerState.Created)
+                {
+                    _state = ConsumerState.Stopped;
+                    return;
+                }
+
+                _state = ConsumerState.Stopping;
+            }
+
+            // Immediately stop dequeuing new messages and unblock writers waiting on a full channel.
+            _stopReading = true;
+            CancelReadLoop();
+            _queue.CompleteWriter();
+        }
+
+        public void BeginDispose()
+        {
+            _stopReading = true;
+            _queue.CompleteWriter();
+            CancelInFlight();
+        }
+
         public async Task Stop(CancellationToken cancellationToken = default)
         {
             Task[]? workers;
@@ -572,9 +712,12 @@ public sealed class InMemoryTransport : IMessageTransport
                 workers = _workers;
             }
 
-            // Unblock any writer blocked on a full queue for this endpoint.
+            // Phase 1: stop reading new items and complete writer immediately.
+            _stopReading = true;
+            CancelReadLoop();
             _queue.CompleteWriter();
 
+            // Phase 2: wait for in-flight handlers to finish unless stop cancellationToken fires.
             if (workers is not null && workers.Length > 0)
             {
                 var allWorkers = Task.WhenAll(workers);
@@ -592,6 +735,12 @@ public sealed class InMemoryTransport : IMessageTransport
                 }
             }
 
+            var discarded = _queue.DiscardRemainingMessages();
+            if (discarded > 0)
+            {
+                SafeLog(() => InMemoryTransportLog.QueuedMessagesDiscarded(_logger, _transportName, Endpoint.Name, discarded));
+            }
+
             lock (_gate)
             {
                 if (_state == ConsumerState.Stopping)
@@ -601,32 +750,40 @@ public sealed class InMemoryTransport : IMessageTransport
             }
         }
 
-        public ValueTask DisposeAsync()
+        public async ValueTask DisposeAsync()
         {
+            Task[]? workers;
             bool shouldCancel;
+
             lock (_gate)
             {
                 if (_state == ConsumerState.Disposed)
                 {
-                    return ValueTask.CompletedTask;
+                    return;
                 }
 
                 shouldCancel = _state is ConsumerState.Started or ConsumerState.Stopping;
                 _state = ConsumerState.Disposed;
+                workers = _workers;
             }
 
             if (shouldCancel)
             {
+                _stopReading = true;
                 _queue.CompleteWriter();
                 CancelInFlight();
             }
 
+            if (workers is not null && workers.Length > 0)
+            {
+                await Task.WhenAll(workers).ConfigureAwait(false);
+            }
+
             _readLoopCts.Dispose();
             _inFlightCts.Dispose();
-            return ValueTask.CompletedTask;
         }
 
-        private void CancelInFlight()
+        private void CancelReadLoop()
         {
             try
             {
@@ -635,6 +792,11 @@ public sealed class InMemoryTransport : IMessageTransport
             catch (ObjectDisposedException)
             {
             }
+        }
+
+        private void CancelInFlight()
+        {
+            CancelReadLoop();
 
             try
             {
@@ -650,9 +812,9 @@ public sealed class InMemoryTransport : IMessageTransport
             var reader = _queue.Channel.Reader;
             try
             {
-                while (await reader.WaitToReadAsync(_readLoopToken).ConfigureAwait(false))
+                while (!_stopReading && await reader.WaitToReadAsync(_readLoopToken).ConfigureAwait(false))
                 {
-                    while (!_readLoopToken.IsCancellationRequested && reader.TryRead(out var message))
+                    while (!_stopReading && reader.TryRead(out var message))
                     {
                         await ProcessMessageAsync(message).ConfigureAwait(false);
                     }
@@ -660,7 +822,7 @@ public sealed class InMemoryTransport : IMessageTransport
             }
             catch (OperationCanceledException) when (_readLoopToken.IsCancellationRequested)
             {
-                // Shutdown cancellation requested; unread items in the non-durable queue are abandoned.
+                // Shutdown requested; unread items in the non-durable queue are discarded.
             }
             catch (ObjectDisposedException)
             {
@@ -677,19 +839,34 @@ public sealed class InMemoryTransport : IMessageTransport
             catch (OperationCanceledException) when (_inFlightToken.IsCancellationRequested)
             {
                 // Transport stop cancelled in-flight handling: abandon (non-durable InMemory discards without dead-lettering).
-                InMemoryTransportLog.MessageAbandoned(_logger, message.TransportName, message.EndpointName, message.Envelope.MessageId, message.Envelope.MessageType);
+                SafeLog(() => InMemoryTransportLog.MessageAbandoned(
+                    _logger,
+                    message.TransportName,
+                    message.EndpointName));
             }
             catch (MessageRejectedException ex)
             {
                 var exType = ex.GetType().FullName;
                 _queue.AddDeadLetter(new DeadLetteredMessage(message, "rejected", exType));
-                InMemoryTransportLog.MessageDeadLettered(_logger, message.TransportName, message.EndpointName, message.Envelope.MessageId, message.Envelope.MessageType, "rejected", exType);
+                SafeLog(() => InMemoryTransportLog.MessageRejectedDeadLettered(
+                    _logger,
+                    message.TransportName,
+                    message.EndpointName,
+                    "rejected",
+                    exType));
             }
             catch (Exception ex)
             {
                 var exType = ex.GetType().FullName;
                 _queue.AddDeadLetter(new DeadLetteredMessage(message, "consumer-faulted", exType));
-                InMemoryTransportLog.MessageDeadLettered(_logger, message.TransportName, message.EndpointName, message.Envelope.MessageId, message.Envelope.MessageType, "consumer-faulted", exType);
+                var safeId = SanitizeForLog(message.Envelope.MessageId);
+                SafeLog(() => InMemoryTransportLog.MessageFaultedDeadLettered(
+                    _logger,
+                    message.TransportName,
+                    message.EndpointName,
+                    safeId,
+                    "consumer-faulted",
+                    exType));
             }
         }
     }
@@ -700,24 +877,42 @@ internal static partial class InMemoryTransportLog
     [LoggerMessage(
         EventId = 1001,
         Level = LogLevel.Warning,
-        Message = "Message '{MessageId}' of type '{MessageType}' on transport '{TransportName}' endpoint '{EndpointName}' was dead-lettered (reason='{Reason}', exceptionType='{ExceptionType}').")]
-    public static partial void MessageDeadLettered(
+        Message = "Message on transport '{TransportName}' endpoint '{EndpointName}' was rejected and dead-lettered (reason='{Reason}', exceptionType='{ExceptionType}').")]
+    public static partial void MessageRejectedDeadLettered(
         ILogger logger,
         string transportName,
         string endpointName,
-        string messageId,
-        string messageType,
         string reason,
         string? exceptionType);
 
     [LoggerMessage(
         EventId = 1002,
-        Level = LogLevel.Information,
-        Message = "Message '{MessageId}' of type '{MessageType}' on transport '{TransportName}' endpoint '{EndpointName}' was abandoned due to transport shutdown.")]
-    public static partial void MessageAbandoned(
+        Level = LogLevel.Warning,
+        Message = "Message '{MessageId}' on transport '{TransportName}' endpoint '{EndpointName}' faulted and was dead-lettered (reason='{Reason}', exceptionType='{ExceptionType}').")]
+    public static partial void MessageFaultedDeadLettered(
         ILogger logger,
         string transportName,
         string endpointName,
         string messageId,
-        string messageType);
+        string reason,
+        string? exceptionType);
+
+    [LoggerMessage(
+        EventId = 1003,
+        Level = LogLevel.Information,
+        Message = "In-flight message on transport '{TransportName}' endpoint '{EndpointName}' was abandoned due to transport shutdown.")]
+    public static partial void MessageAbandoned(
+        ILogger logger,
+        string transportName,
+        string endpointName);
+
+    [LoggerMessage(
+        EventId = 1004,
+        Level = LogLevel.Information,
+        Message = "Discarded {DiscardedCount} queued message(s) on non-durable transport '{TransportName}' endpoint '{EndpointName}' during shutdown.")]
+    public static partial void QueuedMessagesDiscarded(
+        ILogger logger,
+        string transportName,
+        string endpointName,
+        int discardedCount);
 }
