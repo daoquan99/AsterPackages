@@ -15,6 +15,18 @@ public abstract class TransportContractTests
 
     protected virtual IReadOnlyList<DeadLetterRecord>? GetDeadLetters(IMessageTransport transport, string endpointName) => null;
 
+    /// <summary>
+    /// Total number of messages the transport reported as discarded during Stop for <paramref name="endpointName"/>,
+    /// or <see langword="null"/> when the transport does not expose that observation.
+    /// </summary>
+    protected virtual int? GetDiscardedOnStopCount(IMessageTransport transport, string endpointName) => null;
+
+    /// <summary>
+    /// <see langword="true"/> when publishers block on a bounded in-process queue (QueueCapacity backpressure) so the
+    /// writer-closed-during-Stop branch can be exercised deterministically; broker transports keep the generic race.
+    /// </summary>
+    protected virtual bool SupportsBoundedQueueBackpressure => false;
+
     protected static MessageEnvelope CreateEnvelope(
         string messageType = "test.message",
         int schemaVersion = 1,
@@ -898,112 +910,205 @@ public abstract class TransportContractTests
 
         for (var iteration = 0; iteration < iterations; iteration++)
         {
-            await using var transport = CreateTransport();
-            await transport.Start("default");
-
-            var contract = new MessageContractId($"race.stop.{iteration}", 1);
-            var endpointName = $"race-ep-{iteration}";
-            var ep = new EndpointDefinition(endpointName, "default", [contract], null, 2, null);
-            await transport.Provisioner.Provision(ep);
-
-            var holdEntered = NewTcs();
-            var releaseHold = NewTcs();
-            var stopInitiated = NewTcs();
-            var stopCompleted = NewTcs();
-            var overlapAttempted = NewTcs();
-
-            await using var consumer = transport.CreateConsumer(ep, async (msg, ct) =>
+            if (SupportsBoundedQueueBackpressure)
             {
-                if (msg.Envelope.MessageId == "hold")
-                {
-                    holdEntered.TrySetResult();
-                    await releaseHold.Task.WaitAsync(ct);
-                }
-            });
-            await consumer.Start();
-
-            // Hold one handler in-flight so Stop is guaranteed to stay in Stopping while the publisher races it.
-            var holdResult = await transport.Publisher.Publish(CreateEnvelope(contract.Name, contract.Version, messageId: "hold"));
-            Assert.True(holdResult.Confirmed);
-            Assert.True(holdResult.Routed);
-            await holdEntered.Task.WaitAsync(SafetyTimeout);
-
-            var confirmedCount = 1;
-            var rejectedByStopCount = 0;
-            var unexpectedErrors = new ConcurrentBag<Exception>();
-
-            var publisherTask = Task.Run(async () =>
+                await RunBlockedPublisherRacingStopIterationAsync(iteration);
+            }
+            else
             {
-                // Handshake: wait until Stop has actually begun before racing publishes against Stop.
-                await stopInitiated.Task.WaitAsync(SafetyTimeout);
+                await RunPublisherRacingStopIterationAsync(iteration);
+            }
+        }
+    }
 
-                for (var i = 0; i < 64 && Volatile.Read(ref rejectedByStopCount) == 0; i++)
+    /// <summary>
+    /// Deterministic writer-closed race for transports with bounded in-process queues: a publisher is confirmed
+    /// started while the transport is Started and parked on a full queue (consumer handler blocked), and only THEN
+    /// Stop is called. The blocked publish must complete without exception (accept-and-discard), be counted as
+    /// discarded, and never reach the dead-letter queue.
+    /// </summary>
+    private async Task RunBlockedPublisherRacingStopIterationAsync(int iteration)
+    {
+        await using var transport = CreateTransport(queueCapacity: 1);
+        await transport.Start("default");
+
+        var contract = new MessageContractId($"race.stop.{iteration}", 1);
+        var endpointName = $"race-ep-{iteration}";
+        var ep = new EndpointDefinition(endpointName, "default", [contract], null, 1, null);
+        await transport.Provisioner.Provision(ep);
+
+        var holdEntered = NewTcs();
+        var releaseHold = NewTcs();
+        var handledIds = new ConcurrentQueue<string>();
+
+        await using var consumer = transport.CreateConsumer(ep, async (msg, _) =>
+        {
+            handledIds.Enqueue(msg.Envelope.MessageId);
+            if (msg.Envelope.MessageId == "hold")
+            {
+                holdEntered.TrySetResult();
+
+                // Deliberately ignores the delivery token so Stop stays in Stopping until the test releases it.
+                await releaseHold.Task;
+            }
+        });
+        await consumer.Start();
+
+        // Barrier 1: the single worker (limit 1, no read-ahead) is parked inside the "hold" handler.
+        var holdResult = await transport.Publisher.Publish(CreateEnvelope(contract.Name, contract.Version, messageId: "hold"));
+        Assert.True(holdResult.Confirmed);
+        Assert.True(holdResult.Routed);
+        await holdEntered.Task.WaitAsync(SafetyTimeout);
+
+        // Barrier 2: "fill" occupies the only slot of the bounded queue (capacity = 1).
+        var fillResult = await transport.Publisher.Publish(CreateEnvelope(contract.Name, contract.Version, messageId: "fill"));
+        Assert.True(fillResult.Confirmed);
+
+        // Barrier 3: while still Started, this publish passes the state check and parks on the full queue.
+        var blockedPublish = transport.Publisher.Publish(CreateEnvelope(contract.Name, contract.Version, messageId: "blocked"));
+        Assert.False(blockedPublish.IsCompleted, $"Iteration {iteration}: publish must be blocked on the full queue before Stop.");
+
+        // Only now begin Stop: it closes the queue writer underneath the blocked publisher (writer-closed branch).
+        var stopTask = transport.Stop();
+
+        var blockedResult = await blockedPublish.WaitAsync(SafetyTimeout);
+        Assert.True(blockedResult.Confirmed, $"Iteration {iteration}: blocked publish must be accepted (confirmed) during Stop.");
+        Assert.False(stopTask.IsCompleted, $"Iteration {iteration}: Stop must still be waiting on the in-flight handler.");
+
+        releaseHold.TrySetResult();
+        await stopTask.WaitAsync(SafetyTimeout);
+
+        // Neither the queued nor the blocked message was handed to the consumer.
+        Assert.Equal(["hold"], handledIds.ToArray());
+
+        var discarded = GetDiscardedOnStopCount(transport, endpointName);
+        if (discarded is not null)
+        {
+            Assert.Equal(2, discarded.Value);
+        }
+
+        var deadLetters = GetDeadLetters(transport, endpointName);
+        if (deadLetters is not null)
+        {
+            Assert.Empty(deadLetters);
+        }
+
+        // After Stop completes the transport rejects new publishes.
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            transport.Publisher.Publish(CreateEnvelope(contract.Name, contract.Version, messageId: $"after-{iteration}")));
+    }
+
+    /// <summary>
+    /// Generic race for transports without bounded in-process backpressure (e.g. broker transports): publishes
+    /// overlap Stop and each one is either confirmed or rejected with <see cref="InvalidOperationException"/>.
+    /// </summary>
+    private async Task RunPublisherRacingStopIterationAsync(int iteration)
+    {
+        await using var transport = CreateTransport();
+        await transport.Start("default");
+
+        var contract = new MessageContractId($"race.stop.{iteration}", 1);
+        var endpointName = $"race-ep-{iteration}";
+        var ep = new EndpointDefinition(endpointName, "default", [contract], null, 2, null);
+        await transport.Provisioner.Provision(ep);
+
+        var holdEntered = NewTcs();
+        var releaseHold = NewTcs();
+        var stopInitiated = NewTcs();
+        var stopCompleted = NewTcs();
+        var overlapAttempted = NewTcs();
+
+        await using var consumer = transport.CreateConsumer(ep, async (msg, ct) =>
+        {
+            if (msg.Envelope.MessageId == "hold")
+            {
+                holdEntered.TrySetResult();
+                await releaseHold.Task.WaitAsync(ct);
+            }
+        });
+        await consumer.Start();
+
+        // Hold one handler in-flight so Stop is guaranteed to stay in Stopping while the publisher races it.
+        var holdResult = await transport.Publisher.Publish(CreateEnvelope(contract.Name, contract.Version, messageId: "hold"));
+        Assert.True(holdResult.Confirmed);
+        Assert.True(holdResult.Routed);
+        await holdEntered.Task.WaitAsync(SafetyTimeout);
+
+        var confirmedCount = 1;
+        var rejectedByStopCount = 0;
+        var unexpectedErrors = new ConcurrentBag<Exception>();
+
+        var publisherTask = Task.Run(async () =>
+        {
+            // Handshake: wait until Stop has actually begun before racing publishes against Stop.
+            await stopInitiated.Task.WaitAsync(SafetyTimeout);
+
+            for (var i = 0; i < 64 && Volatile.Read(ref rejectedByStopCount) == 0; i++)
+            {
+                var id = $"race-{iteration}-{i}";
+                try
                 {
-                    var id = $"race-{iteration}-{i}";
-                    try
+                    var res = await transport.Publisher.Publish(CreateEnvelope(contract.Name, contract.Version, messageId: id));
+                    if (!res.Confirmed)
                     {
-                        var res = await transport.Publisher.Publish(CreateEnvelope(contract.Name, contract.Version, messageId: id));
-                        if (!res.Confirmed)
-                        {
-                            unexpectedErrors.Add(new InvalidOperationException("Publish returned Confirmed=false during stop race."));
-                            break;
-                        }
-
-                        Interlocked.Increment(ref confirmedCount);
-                    }
-                    catch (InvalidOperationException)
-                    {
-                        Interlocked.Increment(ref rejectedByStopCount);
-                    }
-                    catch (Exception ex)
-                    {
-                        unexpectedErrors.Add(ex);
+                        unexpectedErrors.Add(new InvalidOperationException("Publish returned Confirmed=false during stop race."));
                         break;
                     }
-                    finally
-                    {
-                        overlapAttempted.TrySetResult();
-                    }
-                }
 
-                // Wait for Stop to finish and guarantee post-stop rejection is also verified deterministically.
-                await stopCompleted.Task.WaitAsync(SafetyTimeout);
-                if (Volatile.Read(ref rejectedByStopCount) == 0)
+                    Interlocked.Increment(ref confirmedCount);
+                }
+                catch (InvalidOperationException)
                 {
-                    try
-                    {
-                        await transport.Publisher.Publish(CreateEnvelope(contract.Name, contract.Version, messageId: $"after-{iteration}"));
-                        unexpectedErrors.Add(new InvalidOperationException("Publish succeeded after transport stopped."));
-                    }
-                    catch (InvalidOperationException)
-                    {
-                        Interlocked.Increment(ref rejectedByStopCount);
-                    }
-                    catch (Exception ex)
-                    {
-                        unexpectedErrors.Add(ex);
-                    }
+                    Interlocked.Increment(ref rejectedByStopCount);
                 }
-            });
-
-            var stopTask = transport.Stop();
-            stopInitiated.TrySetResult();
-
-            await overlapAttempted.Task.WaitAsync(SafetyTimeout);
-            releaseHold.TrySetResult();
-            await stopTask.WaitAsync(SafetyTimeout);
-            stopCompleted.TrySetResult();
-            await publisherTask.WaitAsync(SafetyTimeout);
-
-            Assert.Empty(unexpectedErrors);
-            Assert.True(Volatile.Read(ref confirmedCount) >= 1, $"Iteration {iteration}: expected at least one confirmed publish before Stop.");
-            Assert.True(Volatile.Read(ref rejectedByStopCount) >= 1, $"Iteration {iteration}: expected at least one InvalidOperationException during/after Stop.");
-
-            var deadLetters = GetDeadLetters(transport, endpointName);
-            if (deadLetters is not null)
-            {
-                Assert.Empty(deadLetters);
+                catch (Exception ex)
+                {
+                    unexpectedErrors.Add(ex);
+                    break;
+                }
+                finally
+                {
+                    overlapAttempted.TrySetResult();
+                }
             }
+
+            // Wait for Stop to finish and guarantee post-stop rejection is also verified deterministically.
+            await stopCompleted.Task.WaitAsync(SafetyTimeout);
+            if (Volatile.Read(ref rejectedByStopCount) == 0)
+            {
+                try
+                {
+                    await transport.Publisher.Publish(CreateEnvelope(contract.Name, contract.Version, messageId: $"after-{iteration}"));
+                    unexpectedErrors.Add(new InvalidOperationException("Publish succeeded after transport stopped."));
+                }
+                catch (InvalidOperationException)
+                {
+                    Interlocked.Increment(ref rejectedByStopCount);
+                }
+                catch (Exception ex)
+                {
+                    unexpectedErrors.Add(ex);
+                }
+            }
+        });
+
+        var stopTask = transport.Stop();
+        stopInitiated.TrySetResult();
+
+        await overlapAttempted.Task.WaitAsync(SafetyTimeout);
+        releaseHold.TrySetResult();
+        await stopTask.WaitAsync(SafetyTimeout);
+        stopCompleted.TrySetResult();
+        await publisherTask.WaitAsync(SafetyTimeout);
+
+        Assert.Empty(unexpectedErrors);
+        Assert.True(Volatile.Read(ref confirmedCount) >= 1, $"Iteration {iteration}: expected at least one confirmed publish before Stop.");
+        Assert.True(Volatile.Read(ref rejectedByStopCount) >= 1, $"Iteration {iteration}: expected at least one InvalidOperationException during/after Stop.");
+
+        var deadLetters = GetDeadLetters(transport, endpointName);
+        if (deadLetters is not null)
+        {
+            Assert.Empty(deadLetters);
         }
     }
 

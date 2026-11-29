@@ -264,7 +264,9 @@ internal sealed class MessagingRuntime
 
         var startToken = startCts.Token;
         var startedTransports = new List<IMessageTransport>(_config.TransportRegistrations.Count);
-        var startedConsumers = new List<ITransportConsumer>(_config.EndpointBindings.Count);
+        // Every consumer is tracked BEFORE consumer.Start() is invoked: a transport may dispatch deliveries from inside
+        // Start() and then throw, and rollback must still Stop(abortToken) that consumer so those deliveries are abandoned.
+        var createdConsumers = new List<ITransportConsumer>(_config.EndpointBindings.Count);
 
         try
         {
@@ -318,8 +320,8 @@ internal sealed class MessagingRuntime
                     _consumers.Add(consumer);
                 }
 
+                createdConsumers.Add(consumer);
                 await consumer.Start(startToken).ConfigureAwait(false);
-                startedConsumers.Add(consumer);
             }
 
             lock (_gate)
@@ -337,11 +339,12 @@ internal sealed class MessagingRuntime
         catch
         {
             // Best-effort rollback:
-            // Phase 1: Initiate Stop on ALL started consumers with an already-cancelled token FIRST so transports cancel
-            // their in-flight tokens and follow the abandon branch (never ACK, never DLQ) before unblocking _startedGate.
+            // Phase 1: Initiate Stop on ALL created consumers (including one whose Start() threw after dispatching) with an
+            // already-cancelled token FIRST so transports cancel their in-flight tokens and follow the abandon branch
+            // (never ACK, never DLQ) before unblocking _startedGate. Stop on a consumer whose Start failed is tolerated.
             var abortToken = new CancellationToken(canceled: true);
-            var consumerStopTasks = new List<Task>(startedConsumers.Count);
-            foreach (var consumer in startedConsumers)
+            var consumerStopTasks = new List<Task>(createdConsumers.Count);
+            foreach (var consumer in createdConsumers)
             {
                 bool shouldStop;
                 lock (_gate)
@@ -557,7 +560,7 @@ internal sealed class MessagingRuntime
     public async ValueTask DisposeAsync()
     {
         ITransportConsumer[] consumers;
-        IMessageTransport[] transports;
+        KeyValuePair<string, IMessageTransport>[] transports;
         CancellationTokenSource? startCtsToCancel;
 
         lock (_gate)
@@ -570,13 +573,17 @@ internal sealed class MessagingRuntime
             _state = RuntimeState.Disposed;
             startCtsToCancel = _startCts;
             consumers = _consumers.ToArray();
-            transports = _transports.Values.ToArray();
+            transports = _transports.ToArray();
         }
 
         TryCancelStart(startCtsToCancel);
 
+        // Every cleanup step runs even when an earlier one fails; failures are logged (exception type only, never the
+        // exception message or any payload) and surfaced together as one AggregateException once cleanup is complete.
+        var disposeErrors = new List<Exception>();
+
         // Phase 1: Initiate DisposeAsync across ALL consumers before awaiting any of them so mutually dependent cleanups unblock.
-        var consumerDisposeTasks = new List<Task>(consumers.Length);
+        var consumerDisposeTasks = new List<(ITransportConsumer Consumer, Task Task)>(consumers.Length);
         foreach (var consumer in consumers)
         {
             try
@@ -584,59 +591,84 @@ internal sealed class MessagingRuntime
                 var vt = consumer.DisposeAsync();
                 if (!vt.IsCompletedSuccessfully)
                 {
-                    consumerDisposeTasks.Add(vt.AsTask());
+                    consumerDisposeTasks.Add((consumer, vt.AsTask()));
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                // Continue disposing remaining consumers and transports.
+                RecordConsumerDisposeFailure(disposeErrors, consumer, ex);
             }
         }
 
         _startedGate.TrySetCanceled(CancellationToken.None);
 
         // Phase 2: Await all consumer disposal tasks.
-        foreach (var task in consumerDisposeTasks)
+        foreach (var (consumer, task) in consumerDisposeTasks)
         {
             try
             {
                 await task.ConfigureAwait(false);
             }
-            catch
+            catch (Exception ex)
             {
-                // Continue disposing remaining consumers and transports.
+                RecordConsumerDisposeFailure(disposeErrors, consumer, ex);
             }
         }
 
         // Phase 3: Initiate DisposeAsync across ALL transports, then await them.
-        var transportDisposeTasks = new List<Task>(transports.Length);
-        foreach (var transport in transports)
+        var transportDisposeTasks = new List<(string Name, Task Task)>(transports.Length);
+        foreach (var (name, transport) in transports)
         {
             try
             {
                 var vt = transport.DisposeAsync();
                 if (!vt.IsCompletedSuccessfully)
                 {
-                    transportDisposeTasks.Add(vt.AsTask());
+                    transportDisposeTasks.Add((name, vt.AsTask()));
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                // Continue disposing remaining transports.
+                RecordTransportDisposeFailure(disposeErrors, name, ex);
             }
         }
 
-        foreach (var task in transportDisposeTasks)
+        foreach (var (name, task) in transportDisposeTasks)
         {
             try
             {
                 await task.ConfigureAwait(false);
             }
-            catch
+            catch (Exception ex)
             {
-                // Continue disposing remaining transports.
+                RecordTransportDisposeFailure(disposeErrors, name, ex);
             }
         }
+
+        if (disposeErrors.Count > 0)
+        {
+            throw new AggregateException("One or more errors occurred while disposing ASTER Messaging.", disposeErrors);
+        }
+    }
+
+    private void RecordConsumerDisposeFailure(List<Exception> errors, ITransportConsumer consumer, Exception exception)
+    {
+        errors.Add(exception);
+        SafeLog(() => MessagingRuntimeLog.DisposeCleanupFailed(
+            _logger,
+            "consumer",
+            consumer.Endpoint.TransportName + "/" + consumer.Endpoint.Name,
+            exception.GetType().FullName));
+    }
+
+    private void RecordTransportDisposeFailure(List<Exception> errors, string transportName, Exception exception)
+    {
+        errors.Add(exception);
+        SafeLog(() => MessagingRuntimeLog.DisposeCleanupFailed(
+            _logger,
+            "transport",
+            transportName,
+            exception.GetType().FullName));
     }
 
     private static void TryCancelStart(CancellationTokenSource? cts)
@@ -1226,5 +1258,15 @@ internal static partial class MessagingRuntimeLog
         string endpointName,
         string messageId,
         string messageType,
+        string? exceptionType);
+
+    [LoggerMessage(
+        EventId = 2003,
+        Level = LogLevel.Warning,
+        Message = "Cleanup of {Component} '{ComponentName}' failed while disposing ASTER Messaging (exceptionType='{ExceptionType}').")]
+    public static partial void DisposeCleanupFailed(
+        ILogger logger,
+        string component,
+        string componentName,
         string? exceptionType);
 }

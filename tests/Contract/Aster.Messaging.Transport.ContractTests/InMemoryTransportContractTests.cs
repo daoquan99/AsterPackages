@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using System.Text;
 using Aster.Messaging;
 using Aster.Messaging.Transport;
@@ -9,16 +10,25 @@ namespace Aster.Messaging.Transport.ContractTests;
 
 public sealed class InMemoryTransportContractTests : TransportContractTests
 {
+    private readonly ConditionalWeakTable<IMessageTransport, DiscardCapturingLogger> _discardLoggers = new();
+
     protected override IMessageTransport CreateTransport(int? queueCapacity = null)
     {
-        var transport = new InMemoryTransport();
+        var logger = new DiscardCapturingLogger();
+        var transport = new InMemoryTransport(logger);
         if (queueCapacity.HasValue)
         {
             transport.QueueCapacity = queueCapacity.Value;
         }
 
+        _discardLoggers.AddOrUpdate(transport, logger);
         return transport;
     }
+
+    protected override bool SupportsBoundedQueueBackpressure => true;
+
+    protected override int? GetDiscardedOnStopCount(IMessageTransport transport, string endpointName) =>
+        _discardLoggers.TryGetValue(transport, out var logger) ? logger.GetDiscardedCount(endpointName) : null;
 
     protected override IReadOnlyList<DeadLetterRecord>? GetDeadLetters(IMessageTransport transport, string endpointName)
     {
@@ -451,6 +461,52 @@ public sealed class InMemoryTransportContractTests : TransportContractTests
             Func<TState, Exception?, string> formatter)
         {
             Entries.Enqueue((logLevel, formatter(state, exception)));
+        }
+    }
+
+    /// <summary>Captures the structured DiscardedCount of the "queued messages discarded during shutdown" event (1004) per endpoint.</summary>
+    private sealed class DiscardCapturingLogger : ILogger<InMemoryTransport>
+    {
+        private const int QueuedMessagesDiscardedEventId = 1004;
+        private readonly ConcurrentQueue<(string EndpointName, int Count)> _discards = new();
+
+        public int GetDiscardedCount(string endpointName) =>
+            _discards.Where(d => string.Equals(d.EndpointName, endpointName, StringComparison.Ordinal)).Sum(d => d.Count);
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            if (eventId.Id != QueuedMessagesDiscardedEventId || state is not IReadOnlyList<KeyValuePair<string, object?>> values)
+            {
+                return;
+            }
+
+            string? endpoint = null;
+            var count = 0;
+            foreach (var kvp in values)
+            {
+                if (kvp.Key == "EndpointName")
+                {
+                    endpoint = kvp.Value as string;
+                }
+                else if (kvp.Key == "DiscardedCount" && kvp.Value is int c)
+                {
+                    count = c;
+                }
+            }
+
+            if (endpoint is not null)
+            {
+                _discards.Enqueue((endpoint, count));
+            }
         }
     }
 
