@@ -106,6 +106,39 @@ public sealed class PipelineBehaviorTests
 
     public sealed class NotAnOpenPipelineGeneric<T>;
 
+    public sealed record GetNumbersReq(int Count) : IRequest<List<int>>;
+
+    public sealed class GetNumbersReqHandler(ExecutionLog log) : IRequestHandler<GetNumbersReq, List<int>>
+    {
+        public Task<List<int>> Handle(GetNumbersReq request, CancellationToken ct)
+        {
+            log.Record("handler:numbers");
+            var list = new List<int>(request.Count);
+            for (var i = 1; i <= request.Count; i++)
+            {
+                list.Add(i);
+            }
+
+            return Task.FromResult(list);
+        }
+    }
+
+    public sealed class ListBehavior<TRequest, TItem>(ExecutionLog log)
+        : IPipelineBehavior<TRequest, List<TItem>>
+        where TRequest : IRequest<List<TItem>>
+    {
+        public async Task<List<TItem>> Handle(
+            TRequest request,
+            RequestHandlerDelegate<List<TItem>> next,
+            CancellationToken ct)
+        {
+            log.Record($"list<{typeof(TItem).Name}>:before");
+            var result = await next();
+            log.Record($"list<{typeof(TItem).Name}>:after");
+            return result;
+        }
+    }
+
     public abstract class AbstractPipelineBehavior : IPipelineBehavior<RegularBehaviorReq, string>
     {
         public abstract Task<string> Handle(
@@ -260,5 +293,37 @@ public sealed class PipelineBehaviorTests
 
         Assert.Throws<ArgumentException>(() =>
             services.AddAsterMediator(o => o.AddBehavior<IPipelineBehavior<RegularBehaviorReq, string>>()));
+    }
+
+    [Fact]
+    public async Task Send_OpenBehaviorWithNestedGenericResponse_ClosesForMatchingRequestAndSkipsOthers()
+    {
+        var log = new ExecutionLog();
+        var services = new ServiceCollection();
+        services.AddSingleton(log);
+        services.AddAsterMediator(o =>
+        {
+            o.RegisterServicesFromAssemblyContaining<GetNumbersReqHandler>();
+            o.AddOpenBehavior(typeof(ListBehavior<,>));
+        });
+
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var sender = scope.ServiceProvider.GetRequiredService<ISender>();
+
+        var numbers = await sender.Send(new GetNumbersReq(3));
+        Assert.Equal([1, 2, 3], numbers);
+
+        var regular = await sender.Send(new RegularBehaviorReq("plain"));
+        Assert.Equal("plain", regular);
+
+        Assert.Equal(
+            [
+                "list<Int32>:before",
+                "handler:numbers",
+                "list<Int32>:after",
+                "handler:regular",
+            ],
+            log.Snapshot());
     }
 }

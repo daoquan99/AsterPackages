@@ -33,6 +33,13 @@ public sealed class AsterMediatorOptions
     /// Gets or sets the <see cref="ServiceLifetime"/> for <see cref="IMediator"/>, <see cref="ISender"/>, and <see cref="IPublisher"/>.
     /// Defaults to <see cref="ServiceLifetime.Scoped"/>. <see cref="ServiceLifetime.Singleton"/> is not permitted.
     /// </summary>
+    /// <remarks>
+    /// Warning: when using <see cref="ServiceLifetime.Transient"/>, do not inject <see cref="IMediator"/>,
+    /// <see cref="ISender"/>, or <see cref="IPublisher"/> into a singleton service. Doing so creates a captive
+    /// dependency bound to the root <see cref="IServiceProvider"/>, which prevents handlers and behaviors from
+    /// safely resolving scoped services. Prefer <see cref="ServiceLifetime.Scoped"/> or create an explicit
+    /// <see cref="IServiceScope"/> from a singleton.
+    /// </remarks>
     public ServiceLifetime MediatorLifetime { get; set; } = ServiceLifetime.Scoped;
 
     /// <summary>
@@ -113,11 +120,18 @@ public sealed class AsterMediatorOptions
                 nameof(openBehaviorType));
         }
 
-        var matchingInterfaces = FindBindableOpenPipelineInterfaces(openBehaviorType);
+        var (hasPipelineInterface, matchingInterfaces) = FindBindableOpenPipelineInterfaces(openBehaviorType);
+        if (!hasPipelineInterface)
+        {
+            throw new ArgumentException(
+                $"Type '{openBehaviorType.FullName ?? openBehaviorType.Name}' does not implement IPipelineBehavior<,>.",
+                nameof(openBehaviorType));
+        }
+
         if (matchingInterfaces.Length == 0)
         {
             throw new ArgumentException(
-                $"Type '{openBehaviorType.FullName ?? openBehaviorType.Name}' does not implement IPipelineBehavior<,> with generic parameters bindable from (TRequest, TResponse).",
+                $"Type '{openBehaviorType.FullName ?? openBehaviorType.Name}' has generic type parameters that cannot be inferred from IPipelineBehavior<TRequest, TResponse>.",
                 nameof(openBehaviorType));
         }
 
@@ -172,9 +186,10 @@ public sealed class AsterMediatorOptions
         return this;
     }
 
-    private static Type[][] FindBindableOpenPipelineInterfaces(Type openBehaviorType)
+    private static (bool HasPipelineInterface, Type[][] BindableInterfaces) FindBindableOpenPipelineInterfaces(Type openBehaviorType)
     {
         var genericParamCount = openBehaviorType.GetGenericArguments().Length;
+        var hasPipelineInterface = false;
         var results = new List<Type[]>();
 
         foreach (var iface in openBehaviorType.GetInterfaces())
@@ -184,33 +199,26 @@ public sealed class AsterMediatorOptions
                 continue;
             }
 
+            hasPipelineInterface = true;
             var ifaceArgs = iface.GetGenericArguments();
-            if (CanBindAllGenericParameters(genericParamCount, ifaceArgs[0], ifaceArgs[1]))
+            if (CanBindAllGenericParameters(openBehaviorType, genericParamCount, ifaceArgs[0], ifaceArgs[1]))
             {
                 results.Add(ifaceArgs);
             }
         }
 
-        return [.. results];
+        return (hasPipelineInterface, [.. results]);
     }
 
-    private static bool CanBindAllGenericParameters(int genericParamCount, Type requestArg, Type responseArg)
+    private static bool CanBindAllGenericParameters(
+        Type openBehaviorType,
+        int genericParamCount,
+        Type requestArg,
+        Type responseArg)
     {
-        if (!IsDirectParamOrClosed(requestArg) || !IsDirectParamOrClosed(responseArg))
-        {
-            return false;
-        }
-
         var bound = new bool[genericParamCount];
-        if (requestArg.IsGenericParameter)
-        {
-            bound[requestArg.GenericParameterPosition] = true;
-        }
-
-        if (responseArg.IsGenericParameter)
-        {
-            bound[responseArg.GenericParameterPosition] = true;
-        }
+        CollectGenericParameterPositions(openBehaviorType, requestArg, bound);
+        CollectGenericParameterPositions(openBehaviorType, responseArg, bound);
 
         for (var i = 0; i < bound.Length; i++)
         {
@@ -223,6 +231,39 @@ public sealed class AsterMediatorOptions
         return true;
     }
 
-    private static bool IsDirectParamOrClosed(Type type) =>
-        type.IsGenericParameter || !type.ContainsGenericParameters;
+    private static void CollectGenericParameterPositions(Type openBehaviorType, Type pattern, bool[] bound)
+    {
+        if (pattern.IsGenericParameter)
+        {
+            if (pattern.DeclaringType == openBehaviorType)
+            {
+                bound[pattern.GenericParameterPosition] = true;
+            }
+
+            return;
+        }
+
+        if (!pattern.ContainsGenericParameters)
+        {
+            return;
+        }
+
+        if (pattern.IsArray || pattern.IsByRef || pattern.IsPointer)
+        {
+            if (pattern.GetElementType() is { } elementType)
+            {
+                CollectGenericParameterPositions(openBehaviorType, elementType, bound);
+            }
+
+            return;
+        }
+
+        if (pattern.IsGenericType)
+        {
+            foreach (var arg in pattern.GetGenericArguments())
+            {
+                CollectGenericParameterPositions(openBehaviorType, arg, bound);
+            }
+        }
+    }
 }

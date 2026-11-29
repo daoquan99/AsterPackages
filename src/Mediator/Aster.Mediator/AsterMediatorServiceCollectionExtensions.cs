@@ -39,10 +39,10 @@ public static class AsterMediatorServiceCollectionExtensions
         var options = new AsterMediatorOptions();
         configure(options);
 
-        ValidateOptions(options);
+        ValidateOptions(options, nameof(configure));
 
         var requestHandlers = new Dictionary<(Type RequestType, Type ResponseType), Type>();
-        var notificationHandlers = new List<NotificationHandlerEntry>();
+        var notificationHandlers = new List<NotificationHandlerRegistration>();
         var handlerConcreteTypes = new HashSet<Type>();
 
         ScanAssemblies(options.Assemblies, requestHandlers, notificationHandlers, handlerConcreteTypes);
@@ -74,19 +74,19 @@ public static class AsterMediatorServiceCollectionExtensions
         return services;
     }
 
-    private static void ValidateOptions(AsterMediatorOptions options)
+    private static void ValidateOptions(AsterMediatorOptions options, string paramName)
     {
         if (options.MediatorLifetime == ServiceLifetime.Singleton)
         {
             throw new ArgumentException(
                 "MediatorLifetime cannot be Singleton because handlers and behaviors may depend on scoped services. Use Scoped or Transient.",
-                nameof(options));
+                paramName);
         }
 
         if (options.MediatorLifetime is not (ServiceLifetime.Scoped or ServiceLifetime.Transient))
         {
             throw new ArgumentOutOfRangeException(
-                nameof(options),
+                paramName,
                 options.MediatorLifetime,
                 "Invalid MediatorLifetime value.");
         }
@@ -94,7 +94,7 @@ public static class AsterMediatorServiceCollectionExtensions
         if (options.HandlerLifetime is not (ServiceLifetime.Transient or ServiceLifetime.Scoped or ServiceLifetime.Singleton))
         {
             throw new ArgumentOutOfRangeException(
-                nameof(options),
+                paramName,
                 options.HandlerLifetime,
                 "Invalid HandlerLifetime value.");
         }
@@ -102,7 +102,7 @@ public static class AsterMediatorServiceCollectionExtensions
         if (options.NotificationPublishStrategy is not (NotificationPublishStrategy.Sequential or NotificationPublishStrategy.Parallel))
         {
             throw new ArgumentOutOfRangeException(
-                nameof(options),
+                paramName,
                 options.NotificationPublishStrategy,
                 "Invalid NotificationPublishStrategy value.");
         }
@@ -111,7 +111,7 @@ public static class AsterMediatorServiceCollectionExtensions
     private static void ScanAssemblies(
         IReadOnlyList<Assembly> assemblies,
         Dictionary<(Type RequestType, Type ResponseType), Type> requestHandlers,
-        List<NotificationHandlerEntry> notificationHandlers,
+        List<NotificationHandlerRegistration> notificationHandlers,
         HashSet<Type> handlerConcreteTypes)
     {
         for (var i = 0; i < assemblies.Count; i++)
@@ -170,10 +170,7 @@ public static class AsterMediatorServiceCollectionExtensions
                             StringComparer.Ordinal.Compare(left.FullName, right.FullName));
                     }
 
-                    for (var n = 0; n < declaredNotifications.Count; n++)
-                    {
-                        notificationHandlers.Add(new NotificationHandlerEntry(declaredNotifications[n], type));
-                    }
+                    notificationHandlers.Add(new NotificationHandlerRegistration(type, [.. declaredNotifications]));
                 }
             }
         }

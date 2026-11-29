@@ -73,6 +73,62 @@ public sealed class PublishTests
         }
     }
 
+    public sealed record ConcurrentNotification(
+        TaskCompletionSource FirstEntered,
+        TaskCompletionSource SecondEntered,
+        TaskCompletionSource ReleaseGate) : INotification;
+
+    public sealed class ConcurrentHandler1 : INotificationHandler<ConcurrentNotification>
+    {
+        public Task Handle(ConcurrentNotification notification, CancellationToken ct)
+        {
+            notification.FirstEntered.TrySetResult();
+            return notification.ReleaseGate.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+        }
+    }
+
+    public sealed class ConcurrentHandler2 : INotificationHandler<ConcurrentNotification>
+    {
+        public Task Handle(ConcurrentNotification notification, CancellationToken ct)
+        {
+            notification.SecondEntered.TrySetResult();
+            return notification.ReleaseGate.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+        }
+    }
+
+    public class BasePolymorphicNotification(ExecutionLog log) : INotification
+    {
+        public ExecutionLog Log { get; } = log;
+    }
+
+    public sealed class DerivedPolymorphicNotification(ExecutionLog log) : BasePolymorphicNotification(log);
+
+    public sealed class DualPolymorphicHandler
+        : INotificationHandler<BasePolymorphicNotification>,
+          INotificationHandler<DerivedPolymorphicNotification>
+    {
+        public Task Handle(BasePolymorphicNotification notification, CancellationToken ct)
+        {
+            notification.Log.Record("dual:base");
+            return Task.CompletedTask;
+        }
+
+        public Task Handle(DerivedPolymorphicNotification notification, CancellationToken ct)
+        {
+            notification.Log.Record("dual:derived");
+            return Task.CompletedTask;
+        }
+    }
+
+    public sealed class BaseOnlyPolymorphicHandler : INotificationHandler<BasePolymorphicNotification>
+    {
+        public Task Handle(BasePolymorphicNotification notification, CancellationToken ct)
+        {
+            notification.Log.Record("base-only");
+            return Task.CompletedTask;
+        }
+    }
+
     [Fact]
     public async Task Publish_NullNotification_ThrowsArgumentNull()
     {
@@ -267,5 +323,81 @@ public sealed class PublishTests
             publisher.Publish(new TokenNotification(captured), cts.Token));
 
         Assert.Empty(captured);
+    }
+
+    [Fact]
+    public async Task Publish_Sequential_FirstFailureSyncThrow_StopsRemainingHandlers()
+    {
+        var log = new ExecutionLog();
+        var services = new ServiceCollection();
+        services.AddAsterMediator(o =>
+        {
+            o.NotificationPublishStrategy = NotificationPublishStrategy.Sequential;
+            o.RegisterServicesFromAssemblyContaining<HandlerA_Failing>();
+        });
+
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var publisher = scope.ServiceProvider.GetRequiredService<IPublisher>();
+
+        var firstError = new InvalidOperationException("sync-first-fail");
+        var secondError = new InvalidDataException("second-fail");
+
+        var task = publisher.Publish(
+            new FailingNotification(log, firstError, secondError, FirstThrowsSynchronously: true));
+        var thrown = await Assert.ThrowsAsync<InvalidOperationException>(() => task);
+
+        Assert.Same(firstError, thrown);
+        Assert.Equal(["A"], log.Snapshot());
+    }
+
+    [Fact]
+    public async Task Publish_Parallel_RunsHandlersConcurrently()
+    {
+        var services = new ServiceCollection();
+        services.AddAsterMediator(o =>
+        {
+            o.NotificationPublishStrategy = NotificationPublishStrategy.Parallel;
+            o.RegisterServicesFromAssemblyContaining<ConcurrentHandler1>();
+        });
+
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var publisher = scope.ServiceProvider.GetRequiredService<IPublisher>();
+
+        var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var publishTask = publisher.Publish(new ConcurrentNotification(firstEntered, secondEntered, releaseGate));
+
+        // Both handlers must enter concurrently before either can complete.
+        await Task.WhenAll(firstEntered.Task, secondEntered.Task).WaitAsync(TimeSpan.FromSeconds(10));
+
+        releaseGate.TrySetResult();
+        await publishTask.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    [Fact]
+    public async Task Publish_Polymorphic_HandlerImplementingBaseAndDerived_InvokedOnceViaMostSpecificInterface()
+    {
+        var services = new ServiceCollection();
+        services.AddAsterMediator(o =>
+            o.RegisterServicesFromAssemblyContaining<DualPolymorphicHandler>());
+
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var publisher = scope.ServiceProvider.GetRequiredService<IPublisher>();
+
+        var derivedLog = new ExecutionLog();
+        await publisher.Publish(new DerivedPolymorphicNotification(derivedLog));
+
+        // BaseOnlyPolymorphicHandler runs (alphabetically before DualPolymorphicHandler),
+        // and DualPolymorphicHandler runs ONCE via INotificationHandler<DerivedPolymorphicNotification>.
+        Assert.Equal(["base-only", "dual:derived"], derivedLog.Snapshot());
+
+        var baseLog = new ExecutionLog();
+        await publisher.Publish(new BasePolymorphicNotification(baseLog));
+        Assert.Equal(["base-only", "dual:base"], baseLog.Snapshot());
     }
 }
