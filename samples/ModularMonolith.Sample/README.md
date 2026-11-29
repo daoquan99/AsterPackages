@@ -38,3 +38,14 @@ dotnet run --project samples/ModularMonolith.Sample -c Release -- \
   --in-memory \
   --ConnectionStrings:Sql="<your-sql-connection-string>"
 ```
+
+Run with `--help` to display CLI usage without requiring database or broker configuration:
+
+```bash
+dotnet run --project samples/ModularMonolith.Sample -c Release -- --help
+```
+
+## Operational Notes (Fail-Closed Validation)
+
+- **Outbox dispatcher `PublisherConfirms` check:** `OutboxDispatcher` verifies that `PublisherConfirms` is enabled for **every** transport registered in the messaging topology (fail-closed), not only transports that currently have pending outbox deliveries. If any registered transport advertises `PublisherConfirms == false`, startup fails with `MessagingConfigurationException`.
+- **SQL Server `DataSource` matching:** `AddAsterSqlServerOutboxStore` validates at startup (fail-closed) that every outbox `DbContext` targets the exact same SQL Server `DataSource` and `InitialCatalog` as the outbox store using trimmed case-insensitive **string comparison**. Server aliases that resolve to the same instance (for example, `localhost` vs `.` or `127.0.0.1`) are treated as distinct strings—use the exact same `DataSource` string in all connection strings.

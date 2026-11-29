@@ -13,7 +13,7 @@ public enum StartupConnectMode
 
     /// <summary>
     /// Returns from <see cref="RabbitMqTransport.Start"/> immediately and establishes the broker connection in the background.
-    /// Publish and send calls fail with <see cref="MessagingException"/> while disconnected, and consumers attach once connected.
+    /// Publish and send calls fail with <see cref="TransportUnavailableException"/> while disconnected, and consumers attach once connected.
     /// </summary>
     Background = 1,
 }

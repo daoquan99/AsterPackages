@@ -63,6 +63,8 @@ internal sealed class OutboxDispatcher : BackgroundService
 
     internal Func<ClaimedOutboxDelivery, CancellationToken, Task>? BeforeMarkPublished { get; set; }
 
+    internal bool LastRunHitTransportUnavailable => _lastRunHitTransportUnavailable;
+
     public override Task StartAsync(CancellationToken cancellationToken)
     {
         ValidateOptions(_options);

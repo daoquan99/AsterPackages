@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Data;
+using System.Diagnostics;
 using System.Transactions;
 using Aster.Messaging.Persistence;
 using Aster.Messaging.Persistence.EntityFrameworkCore;
@@ -17,21 +18,28 @@ public sealed class OutboxClaimAndLeaseTests(SqlServerContainerFixture fixture)
     {
         await using var db = await fixture.CreateDatabaseAsync(migrateMessagingSchema: true);
         const int workerCount = 8;
-        const int totalRows = 160;
+        const int totalRows = 240;
         await SeedDeliveriesAsync(db.ConnectionString, totalRows, "mem");
 
         var store = new SqlServerOutboxStore(db.ConnectionString, "messaging");
         var claimedByAll = new ConcurrentBag<(Guid DeliveryId, Guid LeaseToken)>();
+        var claimIntervals = new ConcurrentBag<(int WorkerId, int CallIndex, long StartTicks, long EndTicks, int ClaimedCount)>();
         using var startBarrier = new Barrier(workerCount);
 
-        var tasks = Enumerable.Range(0, workerCount).Select(_ => Task.Run(async () =>
+        var tasks = Enumerable.Range(0, workerCount).Select(workerId => Task.Run(async () =>
         {
             // Synchronize all 8 worker threads so their initial Claim calls overlap on SQL Server.
             Assert.True(startBarrier.SignalAndWait(TimeSpan.FromSeconds(15)));
 
+            var callIndex = 0;
             while (true)
             {
+                var startTicks = Stopwatch.GetTimestamp();
                 var batch = await store.Claim(10, TimeSpan.FromMinutes(5), ["mem"]);
+                var endTicks = Stopwatch.GetTimestamp();
+                claimIntervals.Add((workerId, callIndex, startTicks, endTicks, batch.Count));
+                callIndex++;
+
                 if (batch.Count == 0)
                 {
                     break;
@@ -49,6 +57,27 @@ public sealed class OutboxClaimAndLeaseTests(SqlServerContainerFixture fixture)
         Assert.Equal(totalRows, claimedByAll.Count);
         Assert.Equal(totalRows, claimedByAll.Select(x => x.DeliveryId).Distinct().Count());
         Assert.Equal(totalRows, claimedByAll.Select(x => x.LeaseToken).Distinct().Count());
+
+        // Verify genuine temporal overlap between different workers AFTER the initial barrier-synchronized round.
+        var subsequentClaims = claimIntervals
+            .Where(x => x.CallIndex >= 1 && x.ClaimedCount > 0)
+            .ToArray();
+        var hasSubsequentOverlap = false;
+        for (var i = 0; i < subsequentClaims.Length && !hasSubsequentOverlap; i++)
+        {
+            for (var j = i + 1; j < subsequentClaims.Length; j++)
+            {
+                var a = subsequentClaims[i];
+                var b = subsequentClaims[j];
+                if (a.WorkerId != b.WorkerId && a.StartTicks < b.EndTicks && b.StartTicks < a.EndTicks)
+                {
+                    hasSubsequentOverlap = true;
+                    break;
+                }
+            }
+        }
+
+        Assert.True(hasSubsequentOverlap, "Expected at least one pair of temporally overlapping Claim calls from distinct workers beyond the first call.");
 
         // Assert every claimed lease is still live and was claimed exactly once (no reclaim after expiry).
         var liveLeasedCount = await db.QueryScalarAsync<int>("""
