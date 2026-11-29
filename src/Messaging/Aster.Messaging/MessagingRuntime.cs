@@ -11,34 +11,34 @@ namespace Aster.Messaging;
 
 internal interface IConsumerInvoker
 {
-    Task InvokeAsync(
-        object consumer,
+    ConsumeContext CreateContext(
         object message,
         MessageEnvelope envelope,
         IPublishEndpoint publishEndpoint,
         ISendEndpointProvider sendEndpointProvider,
         CancellationToken cancellationToken);
+
+    Task InvokeAsync(object consumer, ConsumeContext context);
 }
 
 internal sealed class ConsumerInvoker<TConsumer, TMessage> : IConsumerInvoker
     where TConsumer : IConsumer<TMessage>
 {
-    public Task InvokeAsync(
-        object consumer,
+    public ConsumeContext CreateContext(
         object message,
         MessageEnvelope envelope,
         IPublishEndpoint publishEndpoint,
         ISendEndpointProvider sendEndpointProvider,
-        CancellationToken cancellationToken)
-    {
-        var context = new DefaultConsumeContext<TMessage>(
+        CancellationToken cancellationToken) =>
+        new DefaultConsumeContext<TMessage>(
             (TMessage)message,
             envelope,
             publishEndpoint,
             sendEndpointProvider,
             cancellationToken);
-        return ((TConsumer)consumer).Consume(context);
-    }
+
+    public Task InvokeAsync(object consumer, ConsumeContext context) =>
+        ((TConsumer)consumer).Consume((ConsumeContext<TMessage>)context);
 }
 
 internal sealed class DefaultConsumeContext<TMessage> : ConsumeContext<TMessage>
@@ -82,7 +82,8 @@ internal sealed class MessagingRuntimeConfiguration
         MessageContractRegistry registry,
         IMessageSerializer serializer,
         int maxMessageBodyBytes,
-        IReadOnlyList<EndpointBinding> endpointBindings)
+        IReadOnlyList<EndpointBinding> endpointBindings,
+        IReadOnlyList<Type> consumeMiddlewareTypes)
     {
         TransportRegistrations = transportRegistrations;
         Topology = topology;
@@ -90,6 +91,7 @@ internal sealed class MessagingRuntimeConfiguration
         Serializer = serializer;
         MaxMessageBodyBytes = maxMessageBodyBytes;
         EndpointBindings = endpointBindings;
+        ConsumeMiddlewareTypes = consumeMiddlewareTypes;
     }
 
     public IReadOnlyList<TransportRegistration> TransportRegistrations { get; }
@@ -103,9 +105,12 @@ internal sealed class MessagingRuntimeConfiguration
     public int MaxMessageBodyBytes { get; }
 
     public IReadOnlyList<EndpointBinding> EndpointBindings { get; }
+
+    public IReadOnlyList<Type> ConsumeMiddlewareTypes { get; }
 }
 
-internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable, IDisposable
+internal sealed class MessagingRuntime
+    : IMessageBusProvider, ITransportEnvelopePublisher, IMessageEnvelopeFactory, IMessageBusState, IAsyncDisposable, IDisposable
 {
     private enum RuntimeState
     {
@@ -148,6 +153,73 @@ internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable, 
         _logger = logger ?? NullLogger<MessagingRuntime>.Instance;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _canonicalTransportNames = config.TransportsMap();
+    }
+
+    public bool IsStarted
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _state == RuntimeState.Started;
+            }
+        }
+    }
+
+    public Task WhenStarted(CancellationToken cancellationToken = default)
+    {
+        lock (_gate)
+        {
+            if (_state == RuntimeState.Started)
+            {
+                return Task.CompletedTask;
+            }
+
+            if (_state is RuntimeState.Stopping or RuntimeState.Stopped or RuntimeState.Disposed)
+            {
+                return Task.FromCanceled(
+                    cancellationToken.IsCancellationRequested
+                        ? cancellationToken
+                        : new CancellationToken(canceled: true));
+            }
+        }
+
+        return _startedGate.Task.WaitAsync(cancellationToken);
+    }
+
+    public MessageEnvelope Create(object message, MessageOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(message);
+        return BuildOutgoingEnvelope(message, options, transportMaxHeaders: null);
+    }
+
+    public Task<TransportPublishResult> Publish(
+        string transportName,
+        MessageEnvelope envelope,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(envelope);
+
+        var canonical = ResolveTransportName(transportName);
+        var transport = GetTransportForPublish(canonical, allowWhileStopping: false);
+        EnvelopeValidation.ValidateOutgoing(envelope, _config.MaxMessageBodyBytes, transport.Capabilities.MaxHeaderCount);
+        return transport.Publisher.Publish(envelope, cancellationToken);
+    }
+
+    public Task<TransportPublishResult> Send(
+        string transportName,
+        string destination,
+        MessageEnvelope envelope,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(envelope);
+        ArgumentNullException.ThrowIfNull(destination);
+
+        var canonical = ResolveTransportName(transportName);
+        var validatedAddress = new EndpointAddress(destination);
+        var transport = GetTransportForPublish(canonical, allowWhileStopping: false);
+        EnvelopeValidation.ValidateOutgoing(envelope, _config.MaxMessageBodyBytes, transport.Capabilities.MaxHeaderCount);
+        return transport.Publisher.Send(envelope, validatedAddress.Name, cancellationToken);
     }
 
     public IPublishEndpoint GetPublishEndpoint(string transportName)
@@ -455,7 +527,7 @@ internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable, 
         ArgumentNullException.ThrowIfNull(message);
 
         var transport = GetTransportForPublish(transportName, allowWhileStopping);
-        var envelope = BuildOutgoingEnvelope(message, options, transport.Capabilities);
+        var envelope = BuildOutgoingEnvelope(message, options, transport.Capabilities.MaxHeaderCount);
 
         var result = await transport.Publisher.Publish(envelope, cancellationToken).ConfigureAwait(false);
         if (!result.Confirmed)
@@ -476,7 +548,7 @@ internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable, 
         ArgumentNullException.ThrowIfNull(message);
 
         var transport = GetTransportForPublish(transportName, allowWhileStopping);
-        var envelope = BuildOutgoingEnvelope(message, options, transport.Capabilities);
+        var envelope = BuildOutgoingEnvelope(message, options, transport.Capabilities.MaxHeaderCount);
 
         var result = await transport.Publisher.Send(envelope, destination, cancellationToken).ConfigureAwait(false);
         if (!result.Routed)
@@ -573,7 +645,7 @@ internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable, 
         }
     }
 
-    private MessageEnvelope BuildOutgoingEnvelope(object message, MessageOptions? options, ITransportCapabilities capabilities)
+    private MessageEnvelope BuildOutgoingEnvelope(object message, MessageOptions? options, int? transportMaxHeaders)
     {
         var runtimeType = message.GetType();
         var contractId = GetContractId(runtimeType);
@@ -597,17 +669,31 @@ internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable, 
         var messageId = options?.MessageId ?? GenerateMessageId(nowUtc);
 
         var activity = Activity.Current;
-        var traceParent = activity is { IdFormat: ActivityIdFormat.W3C } ? activity.Id : null;
+        string? traceParent = null;
+        string? traceState = null;
+        if (activity is { IdFormat: ActivityIdFormat.W3C })
+        {
+            traceParent = activity.Id;
+            if (!string.IsNullOrEmpty(activity.TraceStateString))
+            {
+                traceState = activity.TraceStateString;
+            }
+        }
 
-        Dictionary<string, string> headersCopy;
+        var initialCapacity = (options?.Headers.Count ?? 0) + (traceState is not null ? 1 : 0);
+        var headersCopy = new Dictionary<string, string>(initialCapacity, StringComparer.Ordinal);
         if (options is not null && options.Headers.Count > 0)
         {
-            headersCopy = new Dictionary<string, string>(options.Headers.Count, StringComparer.Ordinal);
             foreach (var kvp in options.Headers)
             {
                 if (kvp.Key is null)
                 {
                     throw new ArgumentException("Header key cannot be null.", nameof(options));
+                }
+
+                if (EnvelopeValidation.IsReservedUserHeader(kvp.Key))
+                {
+                    throw new ArgumentException($"Header key '{kvp.Key}' is reserved and cannot be specified in MessageOptions.Headers.", nameof(options));
                 }
 
                 if (kvp.Value is null)
@@ -618,9 +704,10 @@ internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable, 
                 headersCopy[kvp.Key] = kvp.Value;
             }
         }
-        else
+
+        if (traceState is not null)
         {
-            headersCopy = new Dictionary<string, string>(StringComparer.Ordinal);
+            headersCopy["tracestate"] = traceState;
         }
 
         var envelope = new MessageEnvelope(
@@ -637,7 +724,7 @@ internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable, 
             Headers: headersCopy,
             Body: body);
 
-        EnvelopeValidation.ValidateOutgoing(envelope, _config.MaxMessageBodyBytes, capabilities.MaxHeaderCount);
+        EnvelopeValidation.ValidateOutgoing(envelope, _config.MaxMessageBodyBytes, transportMaxHeaders);
         return envelope;
     }
 
@@ -722,20 +809,40 @@ internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable, 
         var scope = _scopeFactory.CreateAsyncScope();
         await using (scope.ConfigureAwait(false))
         {
-            var consumer = scope.ServiceProvider.GetRequiredService(binding.ConsumerType);
-
             var contextualPublish = new ContextualPublishEndpoint(this, transportMessage.TransportName, envelope, cancellationToken);
             var contextualSendProvider = new ContextualSendEndpointProvider(this, transportMessage.TransportName, envelope, cancellationToken);
+            var consumeContext = invoker.CreateContext(
+                deserialized,
+                envelope,
+                contextualPublish,
+                contextualSendProvider,
+                cancellationToken);
 
             try
             {
-                await invoker.InvokeAsync(
-                    consumer,
-                    deserialized,
-                    envelope,
-                    contextualPublish,
-                    contextualSendProvider,
-                    cancellationToken).ConfigureAwait(false);
+                var middlewareTypes = _config.ConsumeMiddlewareTypes;
+                if (middlewareTypes.Count == 0)
+                {
+                    var consumer = scope.ServiceProvider.GetRequiredService(binding.ConsumerType);
+                    await invoker.InvokeAsync(consumer, consumeContext).ConfigureAwait(false);
+                }
+                else
+                {
+                    var middlewareContext = new ConsumeMiddlewareContext(
+                        consumeContext,
+                        binding.ConsumerType,
+                        transportMessage.EndpointName,
+                        transportMessage.TransportName,
+                        scope.ServiceProvider);
+
+                    await InvokeMiddlewarePipelineAsync(
+                        middlewareTypes,
+                        0,
+                        middlewareContext,
+                        binding.ConsumerType,
+                        invoker,
+                        consumeContext).ConfigureAwait(false);
+                }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -753,6 +860,32 @@ internal sealed class MessagingRuntime : IMessageBusProvider, IAsyncDisposable, 
                 throw;
             }
         }
+    }
+
+    private static Task InvokeMiddlewarePipelineAsync(
+        IReadOnlyList<Type> middlewareTypes,
+        int index,
+        ConsumeMiddlewareContext middlewareContext,
+        Type consumerType,
+        IConsumerInvoker invoker,
+        ConsumeContext consumeContext)
+    {
+        if (index == middlewareTypes.Count)
+        {
+            var consumer = middlewareContext.Services.GetRequiredService(consumerType);
+            return invoker.InvokeAsync(consumer, consumeContext);
+        }
+
+        var middleware = (IConsumeMiddleware)middlewareContext.Services.GetRequiredService(middlewareTypes[index]);
+        return middleware.Invoke(
+            middlewareContext,
+            () => InvokeMiddlewarePipelineAsync(
+                middlewareTypes,
+                index + 1,
+                middlewareContext,
+                consumerType,
+                invoker,
+                consumeContext));
     }
 
     private static void SafeLog(Action logAction)

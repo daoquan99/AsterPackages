@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text;
 using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
@@ -395,6 +396,8 @@ public sealed class InMemoryTransport : IMessageTransport
             _bindings.TryGetValue(key, out targets);
         }
 
+        ValidateReservedHeaders(envelope);
+
         if (targets is null || targets.Length == 0)
         {
             return new TransportPublishResult(Confirmed: true, Routed: false);
@@ -433,6 +436,8 @@ public sealed class InMemoryTransport : IMessageTransport
             _endpoints.TryGetValue(destination, out target);
         }
 
+        ValidateReservedHeaders(envelope);
+
         if (target is null)
         {
             return new TransportPublishResult(Confirmed: true, Routed: false, Reason: "Destination endpoint not found.");
@@ -450,6 +455,26 @@ public sealed class InMemoryTransport : IMessageTransport
         }
 
         return new TransportPublishResult(Confirmed: true, Routed: true);
+    }
+
+    private static void ValidateReservedHeaders(MessageEnvelope envelope)
+    {
+        if (envelope.Headers is null || envelope.Headers.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var kvp in envelope.Headers)
+        {
+            if (kvp.Key is not null
+                && (kvp.Key.StartsWith("aster-", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(kvp.Key, "traceparent", StringComparison.OrdinalIgnoreCase)))
+            {
+                throw new ArgumentException(
+                    $"Header key '{kvp.Key}' is reserved and cannot be used in message headers.",
+                    nameof(envelope));
+            }
+        }
     }
 
     private static MessageEnvelope CloneEnvelope(MessageEnvelope source)
@@ -533,6 +558,7 @@ public sealed class InMemoryTransport : IMessageTransport
     {
         private readonly object _dlqGate = new();
         private readonly Queue<DeadLetteredMessage> _deadLetters;
+        private readonly ConcurrentQueue<TransportMessage> _overflowRedeliveries = new();
         private readonly int _deadLetterCapacity;
 
         public EndpointQueue(string name, HashSet<MessageContractId> messageTypes, int queueCapacity, int deadLetterCapacity)
@@ -559,9 +585,19 @@ public sealed class InMemoryTransport : IMessageTransport
 
         public void CompleteWriter() => Channel.Writer.TryComplete();
 
+        public void EnqueueOverflowRedelivery(TransportMessage message) => _overflowRedeliveries.Enqueue(message);
+
+        public bool TryDequeueOverflowRedelivery(out TransportMessage message) =>
+            _overflowRedeliveries.TryDequeue(out message!);
+
         public int DiscardRemainingMessages()
         {
             var count = 0;
+            while (_overflowRedeliveries.TryDequeue(out _))
+            {
+                count++;
+            }
+
             var reader = Channel.Reader;
             while (reader.TryRead(out _))
             {
@@ -812,10 +848,31 @@ public sealed class InMemoryTransport : IMessageTransport
             var reader = _queue.Channel.Reader;
             try
             {
-                while (!_stopReading && await reader.WaitToReadAsync(_readLoopToken).ConfigureAwait(false))
+                while (!_stopReading)
                 {
-                    while (!_stopReading && reader.TryRead(out var message))
+                    while (!_stopReading && _queue.TryDequeueOverflowRedelivery(out var redelivered))
                     {
+                        await ProcessMessageAsync(redelivered).ConfigureAwait(false);
+                    }
+
+                    if (_stopReading || !await reader.WaitToReadAsync(_readLoopToken).ConfigureAwait(false))
+                    {
+                        break;
+                    }
+
+                    while (!_stopReading)
+                    {
+                        if (_queue.TryDequeueOverflowRedelivery(out var redelivered))
+                        {
+                            await ProcessMessageAsync(redelivered).ConfigureAwait(false);
+                            continue;
+                        }
+
+                        if (!reader.TryRead(out var message))
+                        {
+                            break;
+                        }
+
                         await ProcessMessageAsync(message).ConfigureAwait(false);
                     }
                 }
@@ -843,6 +900,23 @@ public sealed class InMemoryTransport : IMessageTransport
                     _logger,
                     message.TransportName,
                     message.EndpointName));
+            }
+            catch (Exception ex) when (ex is SimulatedCrashException)
+            {
+                // Test-only seam (tech-design-p4-p5 §6.5): simulate crash before ACK — neither ack nor dead-letter; requeue with DeliveryCount + 1.
+                if (!_stopReading && !_inFlightToken.IsCancellationRequested)
+                {
+                    var redelivery = new TransportMessage(
+                        CloneEnvelope(message.Envelope),
+                        message.TransportName,
+                        message.EndpointName,
+                        checked(message.DeliveryCount + 1));
+
+                    if (!_queue.Channel.Writer.TryWrite(redelivery) && !_stopReading && !_inFlightToken.IsCancellationRequested)
+                    {
+                        _queue.EnqueueOverflowRedelivery(redelivery);
+                    }
+                }
             }
             catch (MessageRejectedException ex)
             {
