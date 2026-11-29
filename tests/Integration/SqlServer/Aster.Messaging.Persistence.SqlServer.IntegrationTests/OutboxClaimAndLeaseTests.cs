@@ -253,20 +253,24 @@ public sealed class OutboxClaimAndLeaseTests(SqlServerContainerFixture fixture)
                 try
                 {
                     await using var cmd = conn.CreateCommand();
+                    // Only the table's data lock (empty resource_subtype) matters: an OBJECT X data lock means
+                    // lock escalation / table lock. Sub-resource OBJECT locks such as UPDSTATS (taken by
+                    // auto-update-statistics after the bulk seed) never block row access and are excluded.
                     cmd.CommandText = """
                         SELECT l.request_mode, l.request_status, l.request_session_id,
-                               ISNULL(r.command, 'IDLE')
+                               ISNULL(r.command, 'IDLE'), l.resource_subtype
                         FROM sys.dm_tran_locks l
                         LEFT JOIN sys.dm_exec_requests r ON r.session_id = l.request_session_id
                         WHERE l.resource_database_id = DB_ID()
                           AND l.resource_type = 'OBJECT'
                           AND l.resource_associated_entity_id = OBJECT_ID(N'[messaging].[OutboxDeliveries]')
-                          AND l.request_mode = 'X';
+                          AND l.request_mode IN ('X', 'SIX')
+                          AND l.resource_subtype = '';
                         """;
                     await using var reader = await cmd.ExecuteReaderAsync(monitorCts.Token);
                     while (await reader.ReadAsync(monitorCts.Token))
                     {
-                        objectLocksObserved.Add($"{reader.GetString(0)}:{reader.GetString(1)} spid={reader.GetInt32(2)} cmd={reader.GetString(3)}");
+                        objectLocksObserved.Add($"{reader.GetString(0)}:{reader.GetString(1)} spid={reader.GetInt32(2)} cmd={reader.GetString(3)} subtype='{reader.GetString(4)}'");
                     }
 
                     await Task.Delay(5, monitorCts.Token);

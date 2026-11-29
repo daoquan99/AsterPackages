@@ -12,7 +12,7 @@ using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 namespace Aster.Messaging.Persistence.SqlServer.Migrations
 {
     [DbContext(typeof(AsterMessagingSchemaDbContext))]
-    [Migration("20261129130818_InitialMessagingSchema")]
+    [Migration("20261129141730_InitialMessagingSchema")]
     partial class InitialMessagingSchema
     {
         /// <inheritdoc />
