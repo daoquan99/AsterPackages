@@ -157,7 +157,9 @@ public sealed class ConstructorAndConventionTests
         config.CreateMap<OrderSource, UnsatisfiableCtorDest>();
 
         var ex = Assert.Throws<MappingConfigurationException>(() => config.BuildMapper());
-        Assert.NotEmpty(ex.Errors);
+        Assert.Contains(ex.Errors, e =>
+            e.Contains("no suitable public constructor", StringComparison.OrdinalIgnoreCase)
+            && e.Contains(nameof(UnsatisfiableCtorDest), StringComparison.Ordinal));
     }
 
     [Fact]

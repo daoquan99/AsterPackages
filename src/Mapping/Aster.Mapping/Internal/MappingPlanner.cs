@@ -48,21 +48,31 @@ internal sealed class MappingPlanner
 
         var effectiveRules = BuildEffectiveRules(definition, prefix, errors);
 
+        // Validate Ignore on required members upfront, before constructor matching can skip properties.
+        foreach (var (ruleName, rule) in effectiveRules)
+        {
+            if (rule.Kind == MemberRuleKind.Ignore && IsRequired(rule.DestinationProperty))
+            {
+                errors.Add($"{prefix}: cannot ignore required member '{ruleName}'.");
+            }
+        }
+
         if (definition.DestinationType.IsAbstract || definition.DestinationType.IsInterface)
         {
             errors.Add($"{prefix}: destination type '{TypeNameFormatter.Format(definition.DestinationType)}' cannot be instantiated.");
             return null;
         }
 
-        var (ctor, useDefaultStructCtor, ctorArgs, ctorMatchedPropNames, usedRuleKeys, hasCtorOnlyMembers, existingCtorBindings, ctorSucceeded) =
+        var (ctor, useDefaultStructCtor, ctorArgs, ctorAssignedProps, usedRuleKeys, hasCtorOnlyMembers, existingCtorBindings, ctorSucceeded) =
             SelectConstructorAndArgs(definition, sourceReadableProps, destWritableProps, effectiveRules, prefix, errors);
 
         var createBindings = new List<PropertyBindingPlan>();
         var existingBindings = new List<PropertyBindingPlan>(existingCtorBindings);
+        var hasCtorOrInitOnlyMembers = hasCtorOnlyMembers;
 
         foreach (var destProp in destWritableProps)
         {
-            if (ctorMatchedPropNames.Contains(destProp.Name))
+            if (ctorAssignedProps.Contains(destProp))
             {
                 continue;
             }
@@ -72,11 +82,6 @@ internal sealed class MappingPlanner
                 usedRuleKeys.Add(destProp.Name);
                 if (rule.Kind == MemberRuleKind.Ignore)
                 {
-                    if (IsRequired(destProp))
-                    {
-                        errors.Add($"{prefix}: cannot ignore required member '{destProp.Name}'.");
-                    }
-
                     continue;
                 }
 
@@ -85,7 +90,14 @@ internal sealed class MappingPlanner
                 {
                     var binding = new PropertyBindingPlan(destProp, ValueSourcePlan.FromExpression(expr), conv);
                     createBindings.Add(binding);
-                    existingBindings.Add(binding);
+                    if (IsInitOnly(destProp))
+                    {
+                        hasCtorOrInitOnlyMembers = true;
+                    }
+                    else
+                    {
+                        existingBindings.Add(binding);
+                    }
                 }
 
                 continue;
@@ -109,7 +121,14 @@ internal sealed class MappingPlanner
             {
                 var binding = new PropertyBindingPlan(destProp, ValueSourcePlan.FromProperty(matchResult.Property), propConv);
                 createBindings.Add(binding);
-                existingBindings.Add(binding);
+                if (IsInitOnly(destProp))
+                {
+                    hasCtorOrInitOnlyMembers = true;
+                }
+                else
+                {
+                    existingBindings.Add(binding);
+                }
             }
         }
 
@@ -141,7 +160,7 @@ internal sealed class MappingPlanner
             ctorArgs,
             createBindings,
             existingBindings,
-            hasCtorOnlyMembers);
+            hasCtorOrInitOnlyMembers);
     }
 
     private static Dictionary<string, MemberRule> BuildEffectiveRules(
@@ -157,9 +176,7 @@ internal sealed class MappingPlanner
 
         var forward = definition.ReverseOf;
         var reversedTargets = new Dictionary<string, PropertyInfo>(StringComparer.Ordinal);
-        var destProps = definition.DestinationType
-            .GetProperties(BindingFlags.Public | BindingFlags.Instance)
-            .Where(p => p.GetIndexParameters().Length == 0)
+        var destProps = CollectPublicProperties(definition.DestinationType)
             .GroupBy(p => p.Name, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => SelectMostDerived(g), StringComparer.Ordinal);
 
@@ -216,7 +233,7 @@ internal sealed class MappingPlanner
         ConstructorInfo? Ctor,
         bool UseDefaultStructCtor,
         List<CtorArgPlan> Args,
-        HashSet<string> MatchedPropNames,
+        HashSet<PropertyInfo> AssignedProps,
         HashSet<string> UsedRuleKeys,
         bool HasCtorOnlyMembers,
         List<PropertyBindingPlan> ExistingCtorBindings,
@@ -233,12 +250,12 @@ internal sealed class MappingPlanner
         var parameterless = ctors.FirstOrDefault(c => c.GetParameters().Length == 0);
         if (parameterless is not null)
         {
-            return (parameterless, false, [], new HashSet<string>(StringComparer.OrdinalIgnoreCase), new HashSet<string>(StringComparer.Ordinal), false, [], true);
+            return (parameterless, false, [], new HashSet<PropertyInfo>(), new HashSet<string>(StringComparer.Ordinal), false, [], true);
         }
 
         if (definition.DestinationType.IsValueType && ctors.Length == 0)
         {
-            return (null, true, [], new HashSet<string>(StringComparer.OrdinalIgnoreCase), new HashSet<string>(StringComparer.Ordinal), false, [], true);
+            return (null, true, [], new HashSet<PropertyInfo>(), new HashSet<string>(StringComparer.Ordinal), false, [], true);
         }
 
         var orderedCtors = ctors
@@ -269,11 +286,6 @@ internal sealed class MappingPlanner
 
         if (satisfiable.Count == 0)
         {
-            if (definition.DestinationType.IsValueType && ignoredRequiredCandidates.Count == 0 && ambiguousCandidates.Count == 0)
-            {
-                return (null, true, [], new HashSet<string>(StringComparer.OrdinalIgnoreCase), new HashSet<string>(StringComparer.Ordinal), false, [], true);
-            }
-
             if (ignoredRequiredCandidates.Count > 0)
             {
                 var bestIgnored = ignoredRequiredCandidates[0];
@@ -299,7 +311,7 @@ internal sealed class MappingPlanner
                 errors.Add($"{prefix}: no suitable public constructor found.");
             }
 
-            return (null, false, [], new HashSet<string>(StringComparer.OrdinalIgnoreCase), new HashSet<string>(StringComparer.Ordinal), false, [], false);
+            return (null, false, [], new HashSet<PropertyInfo>(), new HashSet<string>(StringComparer.Ordinal), false, [], false);
         }
 
         var maxParamCount = satisfiable[0].Parameters.Length;
@@ -307,12 +319,12 @@ internal sealed class MappingPlanner
         if (topCandidates.Count > 1)
         {
             errors.Add($"{prefix}: multiple public constructors with {maxParamCount} parameters are equally satisfiable (ambiguous).");
-            return (null, false, [], new HashSet<string>(StringComparer.OrdinalIgnoreCase), new HashSet<string>(StringComparer.Ordinal), false, [], false);
+            return (null, false, [], new HashSet<PropertyInfo>(), new HashSet<string>(StringComparer.Ordinal), false, [], false);
         }
 
         var chosen = topCandidates[0];
         var args = new List<CtorArgPlan>(chosen.Parameters.Length);
-        var matchedPropNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var assignedProps = new HashSet<PropertyInfo>();
         var usedRuleKeys = new HashSet<string>(StringComparer.Ordinal);
         var existingCtorBindings = new List<PropertyBindingPlan>();
         var hasCtorOnlyMembers = false;
@@ -324,14 +336,11 @@ internal sealed class MappingPlanner
                 usedRuleKeys.Add(resolved.RuleKey);
             }
 
-            if (resolved.Parameter.Name is not null)
+            var paramName = resolved.Parameter.Name ?? resolved.Parameter.Position.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            var writableMatch = FindMatchingWritableProperty(paramName, resolved.RuleKey, destWritableProps);
+            if (writableMatch is not null)
             {
-                matchedPropNames.Add(resolved.Parameter.Name);
-            }
-
-            if (resolved.RuleKey is not null)
-            {
-                matchedPropNames.Add(resolved.RuleKey);
+                assignedProps.Add(writableMatch);
             }
 
             if (resolved.ValueSource.UseDefaultValue)
@@ -344,12 +353,10 @@ internal sealed class MappingPlanner
                 ? resolved.ValueSource.CustomExpression.ReturnType
                 : resolved.ValueSource.SourceProperty!.PropertyType;
 
-            var paramName = resolved.Parameter.Name ?? resolved.Parameter.Position.ToString(System.Globalization.CultureInfo.InvariantCulture);
             if (TryPlanConversion(srcType, resolved.Parameter.ParameterType, prefix, paramName, errors, out var conv))
             {
                 args.Add(new CtorArgPlan(resolved.Parameter, resolved.ValueSource, conv));
 
-                var writableMatch = FindMatchingWritableProperty(paramName, resolved.RuleKey, destWritableProps);
                 if (writableMatch is not null && !IsInitOnly(writableMatch))
                 {
                     if (TryPlanConversion(srcType, writableMatch.PropertyType, prefix, writableMatch.Name, errors, out var existingConv))
@@ -364,7 +371,7 @@ internal sealed class MappingPlanner
             }
         }
 
-        return (chosen.Ctor, false, args, matchedPropNames, usedRuleKeys, hasCtorOnlyMembers, existingCtorBindings, true);
+        return (chosen.Ctor, false, args, assignedProps, usedRuleKeys, hasCtorOnlyMembers, existingCtorBindings, true);
     }
 
     private static CandidateCtor EvaluateConstructor(
@@ -451,7 +458,7 @@ internal sealed class MappingPlanner
         }
 
         // 2. Identity S == D (non-collection, and no explicit map (S, S)).
-        if (sourceType == destType && !IsCollectionCandidate(sourceType) && !_mapKeys.Contains(key))
+        if (sourceType == destType && !IsCollectionType(sourceType) && !_mapKeys.Contains(key))
         {
             plan = ConversionPlan.ForIdentity(sourceType);
             return true;
@@ -593,14 +600,32 @@ internal sealed class MappingPlanner
         return false;
     }
 
-    private static bool IsCollectionCandidate(Type type)
+    private static bool IsCollectionType(Type type)
     {
         if (type == typeof(string))
         {
             return false;
         }
 
-        return TryGetSupportedDestinationCollection(type, out _, out _);
+        if (type.IsArray)
+        {
+            return true;
+        }
+
+        if (type.IsGenericType && type.GetGenericTypeDefinition() == typeof(IEnumerable<>))
+        {
+            return true;
+        }
+
+        foreach (var iface in type.GetInterfaces())
+        {
+            if (iface.IsGenericType && iface.GetGenericTypeDefinition() == typeof(IEnumerable<>))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool TryGetSupportedDestinationCollection(
@@ -687,16 +712,62 @@ internal sealed class MappingPlanner
         return false;
     }
 
+    private static PropertyInfo[] CollectPublicProperties(Type type)
+    {
+        if (!type.IsInterface)
+        {
+            return type.GetProperties(BindingFlags.Public | BindingFlags.Instance)
+                .Where(p => p.GetIndexParameters().Length == 0)
+                .ToArray();
+        }
+
+        var seenTypes = new HashSet<Type>();
+        var queue = new Queue<Type>();
+        var collected = new List<PropertyInfo>();
+        var seenMembers = new HashSet<(Type DeclaringType, string Name)>();
+
+        seenTypes.Add(type);
+        queue.Enqueue(type);
+
+        while (queue.Count > 0)
+        {
+            var current = queue.Dequeue();
+            foreach (var prop in current.GetProperties(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly))
+            {
+                if (prop.GetIndexParameters().Length != 0)
+                {
+                    continue;
+                }
+
+                var declaringType = prop.DeclaringType ?? current;
+                if (seenMembers.Add((declaringType, prop.Name)))
+                {
+                    collected.Add(prop);
+                }
+            }
+
+            foreach (var parent in current.GetInterfaces())
+            {
+                if (seenTypes.Add(parent))
+                {
+                    queue.Enqueue(parent);
+                }
+            }
+        }
+
+        return collected.ToArray();
+    }
+
     private static PropertyInfo[] GetReadablePublicProperties(Type type) =>
-        type.GetProperties(BindingFlags.Public | BindingFlags.Instance)
-            .Where(p => p.GetMethod is { IsPublic: true } && p.GetIndexParameters().Length == 0)
+        CollectPublicProperties(type)
+            .Where(p => p.GetMethod is { IsPublic: true })
             .GroupBy(p => p.Name, StringComparer.Ordinal)
             .Select(SelectMostDerived)
             .ToArray();
 
     private static PropertyInfo[] GetWritablePublicProperties(Type type) =>
-        type.GetProperties(BindingFlags.Public | BindingFlags.Instance)
-            .Where(p => p.SetMethod is { IsPublic: true } && p.GetIndexParameters().Length == 0)
+        CollectPublicProperties(type)
+            .Where(p => p.SetMethod is { IsPublic: true })
             .GroupBy(p => p.Name, StringComparer.Ordinal)
             .Select(SelectMostDerived)
             .ToArray();
@@ -706,9 +777,19 @@ internal sealed class MappingPlanner
         PropertyInfo? best = null;
         foreach (var candidate in group)
         {
-            if (best is null || (candidate.DeclaringType is not null && best.DeclaringType is not null && candidate.DeclaringType.IsSubclassOf(best.DeclaringType)))
+            if (best is null)
             {
                 best = candidate;
+                continue;
+            }
+
+            if (candidate.DeclaringType is not null && best.DeclaringType is not null)
+            {
+                if (candidate.DeclaringType.IsSubclassOf(best.DeclaringType)
+                    || (candidate.DeclaringType.IsInterface && candidate.DeclaringType.GetInterfaces().Contains(best.DeclaringType)))
+                {
+                    best = candidate;
+                }
             }
         }
 

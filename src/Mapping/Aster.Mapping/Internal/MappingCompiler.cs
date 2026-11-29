@@ -11,8 +11,8 @@ internal sealed class CompiledMapSlot<TSource, TDestination>
 
 internal sealed class MappingCompiler
 {
-    private static readonly MethodInfo ThrowDepthExceededMethod =
-        typeof(MappingRuntimeHelpers).GetMethod(nameof(MappingRuntimeHelpers.ThrowDepthExceeded), BindingFlags.Public | BindingFlags.Static)!;
+    private static readonly MethodInfo CheckDepthAndStackMethod =
+        typeof(MappingRuntimeHelpers).GetMethod(nameof(MappingRuntimeHelpers.CheckDepthAndStack), BindingFlags.Public | BindingFlags.Static)!;
 
     private static readonly MethodInfo ThrowNullToNonNullableMethod =
         typeof(MappingRuntimeHelpers).GetMethod(nameof(MappingRuntimeHelpers.ThrowNullToNonNullable), BindingFlags.Public | BindingFlags.Static)!;
@@ -22,6 +22,9 @@ internal sealed class MappingCompiler
 
     private static readonly MethodInfo MapStringToEnumMethod =
         typeof(MappingRuntimeHelpers).GetMethod(nameof(MappingRuntimeHelpers.MapStringToEnum), BindingFlags.Public | BindingFlags.Static)!;
+
+    private static readonly MethodInfo MapEnumToStringMethod =
+        typeof(MappingRuntimeHelpers).GetMethod(nameof(MappingRuntimeHelpers.MapEnumToString), BindingFlags.Public | BindingFlags.Static)!;
 
     private static readonly MethodInfo MapEnumByNameMethod =
         typeof(MappingRuntimeHelpers).GetMethod(nameof(MappingRuntimeHelpers.MapEnumByName), BindingFlags.Public | BindingFlags.Static)!;
@@ -35,16 +38,20 @@ internal sealed class MappingCompiler
     private static readonly MethodInfo BuildStringEnumLookupMethod =
         typeof(MappingCompiler).GetMethod(nameof(BuildStringToEnumLookup), BindingFlags.NonPublic | BindingFlags.Static)!;
 
+    private static readonly MethodInfo BuildEnumToStringLookupMethod =
+        typeof(MappingCompiler).GetMethod(nameof(BuildEnumToStringLookup), BindingFlags.NonPublic | BindingFlags.Static)!;
+
     private static readonly MethodInfo BuildEnumByNameLookupMethod =
         typeof(MappingCompiler).GetMethod(nameof(BuildEnumByNameLookup), BindingFlags.NonPublic | BindingFlags.Static)!;
 
     private readonly int _maxDepth;
+    private readonly CompileCounter _compileCounter;
     private readonly Dictionary<MapKey, object> _slots = [];
-    private int _compileCount;
 
-    public MappingCompiler(int maxDepth)
+    public MappingCompiler(int maxDepth, CompileCounter compileCounter)
     {
         _maxDepth = maxDepth;
+        _compileCounter = compileCounter;
     }
 
     public CompiledMapper Compile(
@@ -86,7 +93,7 @@ internal sealed class MappingCompiler
             createMaps.ToFrozenDictionary(),
             objectCreateMaps.ToFrozenDictionary(),
             intoExistingMaps.ToFrozenDictionary(),
-            _compileCount);
+            _compileCounter);
     }
 
     private Delegate CompileCreateDelegate(MapPlan plan)
@@ -116,7 +123,9 @@ internal sealed class MappingCompiler
                 var argPlan = plan.CtorArgs[i];
                 if (argPlan.ValueSource.UseDefaultValue)
                 {
-                    argExprs[i] = Expression.Constant(argPlan.ValueSource.DefaultValue, argPlan.Parameter.ParameterType);
+                    argExprs[i] = argPlan.ValueSource.DefaultValue is null && argPlan.Parameter.ParameterType.IsValueType
+                        ? Expression.Default(argPlan.Parameter.ParameterType)
+                        : Expression.Constant(argPlan.ValueSource.DefaultValue, argPlan.Parameter.ParameterType);
                 }
                 else
                 {
@@ -149,7 +158,7 @@ internal sealed class MappingCompiler
         var body = Expression.Block(plan.DestinationType, bodyExpressions);
         var funcType = typeof(Func<,,>).MakeGenericType(plan.SourceType, typeof(int), plan.DestinationType);
         var lambda = Expression.Lambda(funcType, body, srcParam, depthParam);
-        _compileCount++;
+        _compileCounter.Increment();
         return lambda.Compile();
     }
 
@@ -188,7 +197,7 @@ internal sealed class MappingCompiler
 
         var funcType = typeof(Func<,,,>).MakeGenericType(plan.SourceType, plan.DestinationType, typeof(int), plan.DestinationType);
         var lambda = Expression.Lambda(funcType, body, srcParam, dstParam, depthParam);
-        _compileCount++;
+        _compileCounter.Increment();
         return lambda.Compile();
     }
 
@@ -199,7 +208,7 @@ internal sealed class MappingCompiler
         var invokeExpr = Expression.Invoke(Expression.Constant(converter.InvokeDelegate), srcParam);
         var funcType = typeof(Func<,,>).MakeGenericType(converter.SourceType, typeof(int), converter.DestinationType);
         var lambda = Expression.Lambda(funcType, invokeExpr, srcParam, depthParam);
-        _compileCount++;
+        _compileCounter.Increment();
         return lambda.Compile();
     }
 
@@ -214,15 +223,16 @@ internal sealed class MappingCompiler
         var invoke = Expression.Invoke(Expression.Constant(typedDelegate), castSource, depthParam);
         var funcType = typeof(Func<,,>).MakeGenericType(typeof(object), typeof(int), destinationType);
         var lambda = Expression.Lambda(funcType, invoke, objParam, depthParam);
-        _compileCount++;
+        _compileCounter.Increment();
         return lambda.Compile();
     }
 
     private ConditionalExpression BuildDepthCheck(ParameterExpression depthParam, Type sourceType, Type destinationType) =>
         Expression.IfThen(
-            Expression.GreaterThan(depthParam, Expression.Constant(_maxDepth)),
+            Expression.GreaterThan(depthParam, Expression.Constant(0)),
             Expression.Call(
-                ThrowDepthExceededMethod,
+                CheckDepthAndStackMethod,
+                depthParam,
                 Expression.Constant(_maxDepth),
                 Expression.Constant(TypeNameFormatter.Format(sourceType)),
                 Expression.Constant(TypeNameFormatter.Format(destinationType))));
@@ -265,7 +275,15 @@ internal sealed class MappingCompiler
                 return Expression.Convert(sourceExpr, plan.DestinationType);
 
             case ConversionKind.EnumToString:
-                return Expression.Call(sourceExpr, typeof(object).GetMethod(nameof(ToString))!);
+            {
+                var lookup = BuildEnumToStringLookupMethod.MakeGenericMethod(plan.SourceType).Invoke(null, null)!;
+                var helper = MapEnumToStringMethod.MakeGenericMethod(plan.SourceType);
+                return Expression.Call(
+                    helper,
+                    sourceExpr,
+                    Expression.Constant(lookup),
+                    Expression.Constant(TypeNameFormatter.Format(plan.SourceType)));
+            }
 
             case ConversionKind.StringToEnum:
             {
@@ -425,7 +443,7 @@ internal sealed class MappingCompiler
 
         var elemFuncType = typeof(Func<,,>).MakeGenericType(srcElemType, typeof(int), dstElemType);
         var elemLambda = Expression.Lambda(elemFuncType, elemBody, elemParam, elemDepthParam);
-        _compileCount++;
+        _compileCounter.Increment();
         var elemDelegate = elemLambda.Compile();
 
         // Increment depth on nested collections that do not already increment via a nested map call.
@@ -465,16 +483,30 @@ internal sealed class MappingCompiler
         return dict.ToFrozenDictionary(StringComparer.Ordinal);
     }
 
+    private static FrozenDictionary<TEnum, string> BuildEnumToStringLookup<TEnum>()
+        where TEnum : struct, Enum
+    {
+        var fields = typeof(TEnum).GetFields(BindingFlags.Public | BindingFlags.Static);
+        var dict = new Dictionary<TEnum, string>(fields.Length);
+        foreach (var field in fields)
+        {
+            var value = (TEnum)field.GetRawConstantValue()!;
+            dict.TryAdd(value, field.Name);
+        }
+
+        return dict.ToFrozenDictionary();
+    }
+
     private static FrozenDictionary<TSourceEnum, TDestEnum> BuildEnumByNameLookup<TSourceEnum, TDestEnum>()
         where TSourceEnum : struct, Enum
         where TDestEnum : struct, Enum
     {
-        var names = Enum.GetNames<TSourceEnum>();
-        var dict = new Dictionary<TSourceEnum, TDestEnum>(names.Length);
-        foreach (var name in names)
+        var fields = typeof(TSourceEnum).GetFields(BindingFlags.Public | BindingFlags.Static);
+        var dict = new Dictionary<TSourceEnum, TDestEnum>(fields.Length);
+        foreach (var field in fields)
         {
-            var srcVal = Enum.Parse<TSourceEnum>(name, ignoreCase: false);
-            var dstVal = Enum.Parse<TDestEnum>(name, ignoreCase: false);
+            var srcVal = (TSourceEnum)field.GetRawConstantValue()!;
+            var dstVal = Enum.Parse<TDestEnum>(field.Name, ignoreCase: false);
             dict.TryAdd(srcVal, dstVal);
         }
 

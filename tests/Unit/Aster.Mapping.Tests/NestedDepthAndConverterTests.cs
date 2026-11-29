@@ -67,7 +67,11 @@ public sealed class NestedDepthAndConverterTests
         var config = new MappingConfiguration();
         config.CreateMap<ParentSource, ParentDest>();
 
-        Assert.Throws<MappingConfigurationException>(() => config.BuildMapper());
+        var ex = Assert.Throws<MappingConfigurationException>(() => config.BuildMapper());
+        Assert.Contains(ex.Errors, e =>
+            e.Contains("Child", StringComparison.Ordinal)
+            && e.Contains(nameof(ChildSource), StringComparison.Ordinal)
+            && e.Contains(nameof(ChildDest), StringComparison.Ordinal));
     }
 
     [Fact]

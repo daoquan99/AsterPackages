@@ -1,10 +1,31 @@
 using System.Collections.Frozen;
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
 
 namespace Aster.Mapping.Internal;
 
 internal static class MappingRuntimeHelpers
 {
+    private const int MaxPreallocationCount = 1_000_000;
+
+    public static void CheckDepthAndStack(int depth, int maxDepth, string sourceName, string destinationName)
+    {
+        if (depth > maxDepth)
+        {
+            ThrowDepthExceeded(maxDepth, sourceName, destinationName);
+        }
+
+        try
+        {
+            RuntimeHelpers.EnsureSufficientExecutionStack();
+        }
+        catch (InsufficientExecutionStackException)
+        {
+            throw new MappingException(
+                $"Insufficient execution stack while mapping from '{sourceName}' to '{destinationName}'.");
+        }
+    }
+
     [DoesNotReturn]
     public static void ThrowDepthExceeded(int maxDepth, string sourceName, string destinationName) =>
         throw new MappingException(
@@ -17,7 +38,7 @@ internal static class MappingRuntimeHelpers
     [DoesNotReturn]
     public static T ThrowCtorOnlyIntoExisting<T>(string sourceName, string destinationName) =>
         throw new MappingException(
-            $"Cannot map from '{sourceName}' into an existing instance of '{destinationName}' because the mapping contains constructor-only members.");
+            $"Cannot map from '{sourceName}' into an existing instance of '{destinationName}' because the mapping contains constructor-only or init-only members.");
 
     public static TEnum MapStringToEnum<TEnum>(string? value, FrozenDictionary<string, TEnum> lookup, string enumTypeName)
         where TEnum : struct, Enum
@@ -28,6 +49,17 @@ internal static class MappingRuntimeHelpers
         }
 
         throw new MappingException($"Cannot map string value to enum '{enumTypeName}'.");
+    }
+
+    public static string MapEnumToString<TEnum>(TEnum value, FrozenDictionary<TEnum, string> lookup, string enumTypeName)
+        where TEnum : struct, Enum
+    {
+        if (lookup.TryGetValue(value, out var name))
+        {
+            return name;
+        }
+
+        throw new MappingException($"Undefined enum value for source enum '{enumTypeName}'.");
     }
 
     public static TDestEnum MapEnumByName<TSourceEnum, TDestEnum>(
@@ -60,9 +92,9 @@ internal static class MappingRuntimeHelpers
         }
 
         var nextDepth = incrementDepth ? depth + 1 : depth;
-        if (nextDepth > maxDepth)
+        if (nextDepth > 0)
         {
-            ThrowDepthExceeded(maxDepth, sourceName, destinationName);
+            CheckDepthAndStack(nextDepth, maxDepth, sourceName, destinationName);
         }
 
         if (source is TSourceElem[] srcArray)
@@ -87,28 +119,38 @@ internal static class MappingRuntimeHelpers
             return result;
         }
 
-        if (source is ICollection<TSourceElem> col)
+        var hintedCount = TryGetSafeHintCount(source);
+        if (hintedCount >= 0)
         {
-            var result = new TDestElem[col.Count];
+            var result = new TDestElem[hintedCount];
             var index = 0;
-            foreach (var item in col)
+            List<TDestElem>? overflow = null;
+
+            foreach (var item in source)
             {
-                result[index++] = elementMapper(item, nextDepth);
+                var mapped = elementMapper(item, nextDepth);
+                if (overflow is not null)
+                {
+                    overflow.Add(mapped);
+                }
+                else if (index < result.Length)
+                {
+                    result[index++] = mapped;
+                }
+                else
+                {
+                    overflow = new List<TDestElem>(result.Length == 0 ? 4 : result.Length * 2);
+                    overflow.AddRange(result);
+                    overflow.Add(mapped);
+                }
             }
 
-            return result;
-        }
-
-        if (source is IReadOnlyCollection<TSourceElem> roCol)
-        {
-            var result = new TDestElem[roCol.Count];
-            var index = 0;
-            foreach (var item in roCol)
+            if (overflow is not null)
             {
-                result[index++] = elementMapper(item, nextDepth);
+                return overflow.ToArray();
             }
 
-            return result;
+            return index == result.Length ? result : result[..index];
         }
 
         var buffer = new List<TDestElem>();
@@ -135,9 +177,9 @@ internal static class MappingRuntimeHelpers
         }
 
         var nextDepth = incrementDepth ? depth + 1 : depth;
-        if (nextDepth > maxDepth)
+        if (nextDepth > 0)
         {
-            ThrowDepthExceeded(maxDepth, sourceName, destinationName);
+            CheckDepthAndStack(nextDepth, maxDepth, sourceName, destinationName);
         }
 
         if (source is TSourceElem[] srcArray)
@@ -162,34 +204,30 @@ internal static class MappingRuntimeHelpers
             return result;
         }
 
-        if (source is ICollection<TSourceElem> col)
-        {
-            var result = new List<TDestElem>(col.Count);
-            foreach (var item in col)
-            {
-                result.Add(elementMapper(item, nextDepth));
-            }
-
-            return result;
-        }
-
-        if (source is IReadOnlyCollection<TSourceElem> roCol)
-        {
-            var result = new List<TDestElem>(roCol.Count);
-            foreach (var item in roCol)
-            {
-                result.Add(elementMapper(item, nextDepth));
-            }
-
-            return result;
-        }
-
-        var buffer = new List<TDestElem>();
+        var hintedCount = TryGetSafeHintCount(source);
+        var buffer = hintedCount > 0 ? new List<TDestElem>(hintedCount) : new List<TDestElem>();
         foreach (var item in source)
         {
             buffer.Add(elementMapper(item, nextDepth));
         }
 
         return buffer;
+    }
+
+    private static int TryGetSafeHintCount<T>(IEnumerable<T> source)
+    {
+        if (source is ICollection<T> col)
+        {
+            var count = col.Count;
+            return count is >= 0 and <= MaxPreallocationCount ? count : -1;
+        }
+
+        if (source is IReadOnlyCollection<T> roCol)
+        {
+            var count = roCol.Count;
+            return count is >= 0 and <= MaxPreallocationCount ? count : -1;
+        }
+
+        return -1;
     }
 }
