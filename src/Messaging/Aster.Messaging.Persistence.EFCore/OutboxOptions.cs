@@ -1,0 +1,111 @@
+namespace Aster.Messaging.Persistence.EntityFrameworkCore;
+
+/// <summary>
+/// Options controlling how a message is enqueued into the transactional outbox.
+/// </summary>
+public sealed class OutboxPublishOptions : MessageOptions
+{
+    /// <summary>
+    /// Gets the list of target transport names. When empty, <see cref="AsterOutboxOptions.DefaultTransport"/> is used.
+    /// Transport names are normalized to canonical registered names and deduplicated.
+    /// </summary>
+    public IList<string> Transports { get; } = new List<string>();
+
+    /// <summary>
+    /// Gets or sets an optional point-to-point destination endpoint name.
+    /// When <see langword="null"/>, the delivery destination is <c>"publish:&lt;message-type&gt;/v&lt;schema-version&gt;"</c>;
+    /// otherwise it is <c>"send:&lt;endpoint&gt;"</c>.
+    /// </summary>
+    public string? SendTo { get; set; }
+}
+
+/// <summary>
+/// Configuration options for <see cref="IOutboxPublisher{TDbContext}"/> bound to a module <c>DbContext</c>.
+/// </summary>
+public sealed class AsterOutboxOptions
+{
+    /// <summary>
+    /// Gets or sets the database schema hosting the shared outbox tables. Defaults to <c>"messaging"</c>.
+    /// </summary>
+    public string Schema { get; set; } = PersistenceSchemaValidation.DefaultSchema;
+
+    /// <summary>
+    /// Gets or sets the default target transport name used when <see cref="OutboxPublishOptions.Transports"/> is empty.
+    /// </summary>
+    public string? DefaultTransport { get; set; }
+}
+
+/// <summary>
+/// Configuration options for the transactional inbox consume middleware bound to a module <c>DbContext</c>.
+/// Consumers registered here execute inside a database transaction that inserts an <see cref="InboxMessage"/> row
+/// and may be retried when EF Core's configured execution strategy retries transient database failures.
+/// </summary>
+public sealed class AsterInboxOptions
+{
+    /// <summary>
+    /// Gets or sets the database schema hosting the shared inbox table. Defaults to <c>"messaging"</c>.
+    /// </summary>
+    public string Schema { get; set; } = PersistenceSchemaValidation.DefaultSchema;
+
+    /// <summary>
+    /// Gets the set of concrete consumer CLR types whose consumption executes inside the inbox transaction.
+    /// </summary>
+    public ISet<Type> Consumers { get; } = new HashSet<Type>();
+}
+
+/// <summary>
+/// Configuration options for the background outbox dispatcher.
+/// </summary>
+/// <remarks>
+/// Using an outbox dispatcher with an in-memory transport across multiple service replicas is not meaningful
+/// because in-memory transports are process-local and non-durable.
+/// </remarks>
+public sealed class OutboxDispatcherOptions
+{
+    /// <summary>
+    /// Gets or sets the maximum number of deliveries claimed per polling batch. Defaults to 50.
+    /// </summary>
+    public int BatchSize { get; set; } = 50;
+
+    /// <summary>
+    /// Gets or sets the lease duration granted per claimed batch. Defaults to 30 seconds.
+    /// Must be strictly greater than <c>2 * PublishTimeout</c>.
+    /// </summary>
+    public TimeSpan LeaseDuration { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Gets or sets the per-delivery publish/send timeout. Defaults to 10 seconds.
+    /// Must satisfy <c>PublishTimeout * 2 &lt; LeaseDuration</c>.
+    /// </summary>
+    public TimeSpan PublishTimeout { get; set; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// Gets or sets the delay between polls when no deliveries are due. Defaults to 1 second.
+    /// </summary>
+    public TimeSpan PollInterval { get; set; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// Gets or sets the maximum number of delivery attempts before dead-lettering. Defaults to 10.
+    /// </summary>
+    public int MaxAttempts { get; set; } = 10;
+
+    /// <summary>
+    /// Gets or sets the initial exponential backoff delay after the first retryable failure. Defaults to 1 second.
+    /// </summary>
+    public TimeSpan InitialRetryDelay { get; set; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// Gets or sets the upper bound for exponential retry backoff delay. Defaults to 5 minutes.
+    /// </summary>
+    public TimeSpan MaxRetryDelay { get; set; } = TimeSpan.FromMinutes(5);
+
+    /// <summary>
+    /// Gets or sets the symmetric jitter fraction (<c>±JitterFactor</c>) applied to retry delays, in <c>[0.0, 1.0]</c>. Defaults to 0.2.
+    /// </summary>
+    public double JitterFactor { get; set; } = 0.2;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether background polling is enabled. Defaults to <see langword="true"/>.
+    /// </summary>
+    public bool Enabled { get; set; } = true;
+}
