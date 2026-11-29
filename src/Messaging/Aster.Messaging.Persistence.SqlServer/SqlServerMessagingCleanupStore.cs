@@ -1,0 +1,123 @@
+using System.Data;
+using Microsoft.Data.SqlClient;
+
+namespace Aster.Messaging.Persistence.SqlServer;
+
+internal sealed class SqlServerMessagingCleanupStore : IMessagingCleanupStore
+{
+    private readonly string _connectionString;
+    private readonly string _deletePublishedSql;
+    private readonly string _deleteInboxSql;
+
+    public SqlServerMessagingCleanupStore(string connectionString, string schema)
+    {
+        _connectionString = SqlServerSchemaValidation.ValidateAndBuildStoreConnectionString(connectionString, disableEnlist: true);
+        var validatedSchema = SqlServerSchemaValidation.ValidateSchema(schema, nameof(schema));
+
+        // Deletes messages only when they have at least one delivery and ALL deliveries are Published
+        // with PublishedAtUtc strictly older than cutoff. Cascading FK removes child deliveries.
+        _deletePublishedSql = $"""
+            DECLARE @cutoff datetime2(7) = DATEADD(second, -@ageSec, DATEADD(millisecond, -@ageMs, SYSUTCDATETIME()));
+
+            ;WITH targets AS (
+                SELECT TOP (@batch) m.Id
+                FROM [{validatedSchema}].[OutboxMessages] m
+                WHERE EXISTS (
+                    SELECT 1
+                    FROM [{validatedSchema}].[OutboxDeliveries] d
+                    WHERE d.OutboxMessageId = m.Id
+                )
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM [{validatedSchema}].[OutboxDeliveries] d
+                    WHERE d.OutboxMessageId = m.Id
+                      AND (d.Status <> 2 OR d.PublishedAtUtc IS NULL OR d.PublishedAtUtc >= @cutoff)
+                )
+                ORDER BY m.CreatedAtUtc
+            )
+            DELETE m
+            FROM [{validatedSchema}].[OutboxMessages] m
+            INNER JOIN targets t ON t.Id = m.Id;
+            """;
+
+        _deleteInboxSql = $"""
+            DECLARE @cutoff datetime2(7) = DATEADD(second, -@ageSec, DATEADD(millisecond, -@ageMs, SYSUTCDATETIME()));
+
+            ;WITH targets AS (
+                SELECT TOP (@batch) ConsumerName, TransportName, MessageId
+                FROM [{validatedSchema}].[InboxMessages]
+                WHERE ProcessedAtUtc < @cutoff
+                ORDER BY ProcessedAtUtc
+            )
+            DELETE i
+            FROM [{validatedSchema}].[InboxMessages] i
+            INNER JOIN targets t
+                ON t.ConsumerName = i.ConsumerName
+               AND t.TransportName = i.TransportName
+               AND t.MessageId = i.MessageId;
+            """;
+    }
+
+    public async Task<int> DeletePublishedOlderThan(
+        TimeSpan age,
+        int batchSize,
+        CancellationToken cancellationToken = default)
+    {
+        ValidateCleanupArgs(age, batchSize);
+        SqlServerOutboxStore.SplitDuration(age, out var ageSec, out var ageMs);
+
+        var connection = new SqlConnection(_connectionString);
+        await using (connection.ConfigureAwait(false))
+        {
+            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+            var command = connection.CreateCommand();
+            await using (command.ConfigureAwait(false))
+            {
+                command.CommandText = _deletePublishedSql;
+                command.Parameters.Add("@batch", SqlDbType.Int).Value = batchSize;
+                command.Parameters.Add("@ageSec", SqlDbType.Int).Value = ageSec;
+                command.Parameters.Add("@ageMs", SqlDbType.Int).Value = ageMs;
+
+                return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    public async Task<int> DeleteProcessedInboxOlderThan(
+        TimeSpan age,
+        int batchSize,
+        CancellationToken cancellationToken = default)
+    {
+        ValidateCleanupArgs(age, batchSize);
+        SqlServerOutboxStore.SplitDuration(age, out var ageSec, out var ageMs);
+
+        var connection = new SqlConnection(_connectionString);
+        await using (connection.ConfigureAwait(false))
+        {
+            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+            var command = connection.CreateCommand();
+            await using (command.ConfigureAwait(false))
+            {
+                command.CommandText = _deleteInboxSql;
+                command.Parameters.Add("@batch", SqlDbType.Int).Value = batchSize;
+                command.Parameters.Add("@ageSec", SqlDbType.Int).Value = ageSec;
+                command.Parameters.Add("@ageMs", SqlDbType.Int).Value = ageMs;
+
+                return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static void ValidateCleanupArgs(TimeSpan age, int batchSize)
+    {
+        if (age < TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(age), age, "Retention age cannot be negative.");
+        }
+
+        if (batchSize < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(batchSize), batchSize, "Batch size must be at least 1.");
+        }
+    }
+}
