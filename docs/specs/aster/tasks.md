@@ -44,3 +44,10 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
 - Đã bỏ `SuppressTfmSupportBuildWarnings`, thêm ngày review NETSDK1138 vào ADR-002, và thêm `timeout-minutes`/`concurrency` cho CI.
 - Kết quả: 33/33 test pass ở cả 3 TFM. Bằng chứng phủ định: chèn tạm một ProjectReference cấm thì test fail đúng chỗ, sau đó đã hoàn nguyên.
 - **Rủi ro chấp nhận (P2):** chưa pin action theo SHA, chưa dùng lock file. Hai việc này ghi lại cho Pha 9 (hardening).
+- **Wave 0 vòng 2:** security cho `[approved]` (0 P0/P1, chỉ còn P2 R2-1..4), QA cho `[approved]` nhưng còn 2 khe.
+- **[revise]** Đã đóng luôn cả các P2:
+  - đọc graph đã evaluate trong `project.assets.json` theo từng TFM (đóng lách bằng dấu `;`, `Directory.Build.targets`, import, condition);
+  - graph bắc cầu chuyển sang allow-list dương theo prefix;
+  - allow-list assembly dẫn xuất từ một nguồn duy nhất;
+  - project nằm ngoài `src` không được packable.
+- **Kết quả:** 39/39 pass ở cả net8, net10 và net11. Test phủ định: chèn reference qua `Directory.Build.targets` thì 2 test fail, sau đó đã hoàn nguyên. Wave 0 **[approved]**.

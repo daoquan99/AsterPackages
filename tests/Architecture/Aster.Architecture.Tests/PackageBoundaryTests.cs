@@ -9,16 +9,9 @@ public sealed class PackageBoundaryTests
 {
     private static readonly string[] ForbiddenEverywhere = ["RabbitMQ", "Microsoft.EntityFrameworkCore", "Autofac"];
 
-    /// <summary>Allowed Aster.* references per Aster assembly (anything else Aster.* is a violation).</summary>
-    private static readonly Dictionary<string, string[]> AllowedAsterReferences = new(StringComparer.Ordinal)
-    {
-        ["Aster.Mediator"] = [],
-        ["Aster.Mapping"] = [],
-        ["Aster.Messaging.Abstractions"] = [],
-        ["Aster.Messaging.Transport.Abstractions"] = ["Aster.Messaging.Abstractions"],
-        ["Aster.Messaging"] = ["Aster.Messaging.Abstractions", "Aster.Messaging.Transport.Abstractions"],
-        ["Aster.Messaging.Transport.InMemory"] = ["Aster.Messaging.Abstractions", "Aster.Messaging.Transport.Abstractions"],
-    };
+    /// <summary>Allowed Aster.* references per assembly: derived from the single source of truth in <see cref="ProjectDependencyTests.Allowed"/>.</summary>
+    private static readonly Dictionary<string, string[]> AllowedAsterReferences =
+        ProjectDependencyTests.Allowed.ToDictionary(kv => kv.Key, kv => kv.Value.Projects, StringComparer.Ordinal);
 
     public static TheoryData<string> AsterAssemblies()
     {
@@ -88,14 +81,6 @@ public sealed class PackageBoundaryTests
             Assert.DoesNotContain(refs, r => r.StartsWith("Aster.Messaging", StringComparison.Ordinal));
             Assert.DoesNotContain(refs, r => r is "Aster.Mediator" or "Aster.Mapping");
         }
-    }
-
-    [Fact]
-    public void AssemblyAllowList_MatchesProjectAllowList()
-    {
-        Assert.Equal(
-            ProjectDependencyTests.Allowed.Keys.OrderBy(k => k, StringComparer.Ordinal),
-            AllowedAsterReferences.Keys.OrderBy(k => k, StringComparer.Ordinal));
     }
 
     /// <summary>

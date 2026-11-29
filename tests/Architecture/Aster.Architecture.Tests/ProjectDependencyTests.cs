@@ -75,20 +75,94 @@ public sealed class ProjectDependencyTests
         Assert.True(badPackages.Length == 0, $"{project}: forbidden PackageReference(s): {string.Join(", ", badPackages)}");
     }
 
+    /// <summary>
+    /// Package-id prefixes allowed anywhere in a library's transitive closure (positive allow-list).
+    /// Everything ASTER libraries legitimately pull in comes from the BCL / Microsoft.Extensions family.
+    /// </summary>
+    private static readonly string[] AllowedTransitivePrefixes =
+        ["Microsoft.Extensions.", "System.", "Microsoft.Bcl.", "Microsoft.NETCore.", "Microsoft.CodeAnalysis.PublicApiAnalyzers"];
+
+    /// <summary>
+    /// Reads the MSBuild-evaluated graph from obj/project.assets.json, so references added through
+    /// Directory.Build.targets, nested props, imports, conditions or ';'-joined Include values are all seen.
+    /// </summary>
     [Theory]
     [MemberData(nameof(LibraryProjects))]
-    public void RestoredGraph_HasNoForbiddenTransitivePackages(string project)
+    public void EvaluatedGraph_PerTargetFramework_MatchesAllowList(string project)
+    {
+        using var json = LoadAssets(project);
+        var (allowedProjects, allowedPackages) = Allowed[project];
+        var root = json.RootElement.GetProperty("project");
+        var failures = new List<string>();
+
+        foreach (var tfm in root.GetProperty("frameworks").EnumerateObject())
+        {
+            var direct = tfm.Value.TryGetProperty("dependencies", out var deps)
+                ? deps.EnumerateObject().Select(d => d.Name).ToArray()
+                : [];
+            failures.AddRange(direct.Except(allowedPackages, StringComparer.OrdinalIgnoreCase)
+                .Select(p => $"{tfm.Name}: direct package '{p}'"));
+        }
+
+        foreach (var tfm in root.GetProperty("restore").GetProperty("frameworks").EnumerateObject())
+        {
+            var refs = tfm.Value.TryGetProperty("projectReferences", out var pr)
+                ? pr.EnumerateObject().Select(r => Path.GetFileNameWithoutExtension(r.Name)).ToArray()
+                : [];
+            failures.AddRange(refs.Except(allowedProjects, StringComparer.Ordinal)
+                .Select(r => $"{tfm.Name}: project reference '{r}'"));
+        }
+
+        Assert.True(failures.Count == 0, $"{project}: {string.Join("; ", failures)}");
+    }
+
+    [Theory]
+    [MemberData(nameof(LibraryProjects))]
+    public void RestoredGraph_TransitiveClosure_OnlyAllowedPackagesAndProjects(string project)
+    {
+        using var json = LoadAssets(project);
+        var (allowedProjects, _) = Allowed[project];
+        var bad = new List<string>();
+        foreach (var lib in json.RootElement.GetProperty("libraries").EnumerateObject())
+        {
+            var id = lib.Name.Split('/')[0];
+            var type = lib.Value.TryGetProperty("type", out var t) ? t.GetString() : "package";
+            if (type == "project")
+            {
+                if (!allowedProjects.Contains(id, StringComparer.Ordinal))
+                {
+                    bad.Add($"project {id}");
+                }
+            }
+            else if (ForbiddenTransitive.Any(f => id.StartsWith(f, StringComparison.OrdinalIgnoreCase))
+                     || !AllowedTransitivePrefixes.Any(a => id.StartsWith(a, StringComparison.OrdinalIgnoreCase)))
+            {
+                bad.Add($"package {id}");
+            }
+        }
+
+        Assert.True(bad.Count == 0, $"{project}: not allowed in restored graph: {string.Join(", ", bad)}");
+    }
+
+    [Fact]
+    public void NoProjectOutsideSrc_IsPackable()
+    {
+        var root = RepoRoot();
+        var src = Path.Combine(root, "src") + Path.DirectorySeparatorChar;
+        var offenders = Directory.GetFiles(root, "*.csproj", SearchOption.AllDirectories)
+            .Where(p => !p.StartsWith(src, StringComparison.OrdinalIgnoreCase))
+            .Where(p => !p.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
+            .Where(p => XDocument.Load(p).Descendants("IsPackable").Any(e => string.Equals(e.Value.Trim(), "true", StringComparison.OrdinalIgnoreCase)))
+            .ToArray();
+        Assert.True(offenders.Length == 0, "Packable projects must live under src/: " + string.Join(", ", offenders));
+    }
+
+    private static JsonDocument LoadAssets(string project)
     {
         var dir = Path.GetDirectoryName(SrcProjects().Single(p => Path.GetFileNameWithoutExtension(p) == project))!;
         var assets = Path.Combine(dir, "obj", "project.assets.json");
         Assert.True(File.Exists(assets), $"Restore output missing for {project}: {assets}");
-
-        using var json = JsonDocument.Parse(File.ReadAllText(assets));
-        var libraries = json.RootElement.GetProperty("libraries").EnumerateObject()
-            .Select(p => p.Name.Split('/')[0])
-            .ToArray();
-        var bad = libraries.Where(l => ForbiddenTransitive.Any(f => l.StartsWith(f, StringComparison.OrdinalIgnoreCase))).ToArray();
-        Assert.True(bad.Length == 0, $"{project}: forbidden packages in restored graph: {string.Join(", ", bad)}");
+        return JsonDocument.Parse(File.ReadAllText(assets));
     }
 
     internal static string RepoRoot()
