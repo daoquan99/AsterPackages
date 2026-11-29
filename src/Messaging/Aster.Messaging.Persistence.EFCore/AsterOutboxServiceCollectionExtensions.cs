@@ -51,6 +51,12 @@ public static class AsterOutboxServiceCollectionExtensions
     /// Registers the innermost transactional inbox <see cref="IConsumeMiddleware"/> for the configured consumers
     /// using <typeparamref name="TDbContext"/>.
     /// </summary>
+    /// <remarks>
+    /// The inbox middleware calls <c>ChangeTracker.Clear()</c> on the scoped <typeparamref name="TDbContext"/> at the
+    /// start of every execution-strategy attempt (and on duplicate suppression), which clears any entities tracked by
+    /// outer middleware sharing the same <typeparamref name="TDbContext"/> scope. <see cref="InboxMessage.ProcessedAtUtc"/>
+    /// is recorded using the application's <see cref="TimeProvider"/>.
+    /// </remarks>
     /// <typeparam name="TDbContext">The module <see cref="DbContext"/> type owning the inbox transaction.</typeparam>
     /// <param name="services">The target service collection.</param>
     /// <param name="configure">Callback to configure <see cref="AsterInboxOptions"/> and target consumer types.</param>
@@ -81,6 +87,10 @@ public static class AsterOutboxServiceCollectionExtensions
     /// Registers the background outbox dispatcher hosted service that claims and publishes persisted outbox deliveries.
     /// Requires an <see cref="Aster.Messaging.Persistence.IOutboxStore"/> implementation (for example from <c>Aster.Messaging.Persistence.SqlServer</c>).
     /// </summary>
+    /// <remarks>
+    /// Fails fast if any target transport advertises <c>PublisherConfirms == false</c>. Transport-unavailability
+    /// circuit backoff (1 s to 30 s) applies globally across the dispatcher instance.
+    /// </remarks>
     /// <param name="services">The target service collection.</param>
     /// <param name="configure">Optional callback to configure <see cref="OutboxDispatcherOptions"/>.</param>
     /// <returns>The <paramref name="services"/> collection for chaining.</returns>

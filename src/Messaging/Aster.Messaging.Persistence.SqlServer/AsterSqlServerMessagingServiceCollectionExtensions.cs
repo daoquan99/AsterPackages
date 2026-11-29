@@ -37,11 +37,13 @@ public static class AsterSqlServerMessagingServiceCollectionExtensions
 
         services.AddSingleton<IHostedService>(sp =>
         {
-            var dbContextTypes = CollectModuleDbContextTypes(services);
+            var (dbContextTypes, outboxDbContextTypes) = CollectModuleDbContextTypes(services);
             return new SqlServerStoreSchemaValidator(
                 sp.GetRequiredService<IServiceScopeFactory>(),
                 schema,
-                dbContextTypes);
+                storeConnectionString,
+                dbContextTypes,
+                outboxDbContextTypes);
         });
 
         return services;
@@ -80,10 +82,11 @@ public static class AsterSqlServerMessagingServiceCollectionExtensions
         return services;
     }
 
-    private static List<Type> CollectModuleDbContextTypes(IServiceCollection services)
+    private static (List<Type> AllModuleContexts, HashSet<Type> OutboxContexts) CollectModuleDbContextTypes(IServiceCollection services)
     {
         var result = new List<Type>();
         var seen = new HashSet<Type>();
+        var outboxContexts = new HashSet<Type>();
 
         foreach (var descriptor in services)
         {
@@ -100,13 +103,17 @@ public static class AsterSqlServerMessagingServiceCollectionExtensions
                 && serviceType.GetGenericTypeDefinition() == typeof(IOutboxPublisher<>))
             {
                 var dbType = serviceType.GetGenericArguments()[0];
-                if (dbType != typeof(AsterMessagingSchemaDbContext) && seen.Add(dbType))
+                if (dbType != typeof(AsterMessagingSchemaDbContext))
                 {
-                    result.Add(dbType);
+                    outboxContexts.Add(dbType);
+                    if (seen.Add(dbType))
+                    {
+                        result.Add(dbType);
+                    }
                 }
             }
         }
 
-        return result;
+        return (result, outboxContexts);
     }
 }

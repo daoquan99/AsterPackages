@@ -215,6 +215,9 @@ namespace Aster.Messaging.Persistence.SqlServer.Migrations
                     b.HasKey("Id")
                         .HasName("PK_OutboxMessages");
 
+                    b.HasIndex("CreatedAtUtc")
+                        .HasDatabaseName("IX_OutboxMessages_CreatedAtUtc");
+
                     b.HasIndex("MessageId")
                         .IsUnique()
                         .HasDatabaseName("UX_OutboxMessages_MessageId");

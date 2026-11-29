@@ -16,6 +16,7 @@ internal sealed class OutboxDispatcherTestHooks
 internal sealed class OutboxDispatcher : BackgroundService
 {
     private static readonly TimeSpan ShutdownReleaseTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan CompletionTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan CircuitInitialBackoff = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan CircuitMaxBackoff = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan DefaultLeaseSafetyMargin = TimeSpan.FromSeconds(2);
@@ -31,6 +32,7 @@ internal sealed class OutboxDispatcher : BackgroundService
     private readonly HashSet<string> _knownTransports;
 
     private bool _lastRunHitTransportUnavailable;
+    private bool _capabilitiesValidated;
 
     public OutboxDispatcher(
         IOutboxStore store,
@@ -64,6 +66,11 @@ internal sealed class OutboxDispatcher : BackgroundService
     public override Task StartAsync(CancellationToken cancellationToken)
     {
         ValidateOptions(_options);
+        if (_options.Enabled && _busState.IsStarted)
+        {
+            ValidateTransportCapabilities();
+        }
+
         return base.StartAsync(cancellationToken);
     }
 
@@ -83,6 +90,8 @@ internal sealed class OutboxDispatcher : BackgroundService
         {
             return;
         }
+
+        ValidateTransportCapabilities();
 
         var circuitBackoff = CircuitInitialBackoff;
         var storeBackoff = CircuitInitialBackoff;
@@ -148,6 +157,8 @@ internal sealed class OutboxDispatcher : BackgroundService
             return 0;
         }
 
+        ValidateTransportCapabilities();
+
         var transports = _topology.Transports;
         if (transports.Count == 0)
         {
@@ -163,132 +174,178 @@ internal sealed class OutboxDispatcher : BackgroundService
 
         var safetyMargin = ComputeLeaseSafetyMargin(_options.LeaseDuration, _options.PublishTimeout);
         var processed = 0;
+        var nextUnprocessedIndex = 0;
 
-        for (var i = 0; i < batch.Count; i++)
+        try
         {
-            var delivery = batch[i];
+            for (var i = 0; i < batch.Count; i++)
+            {
+                var delivery = batch[i];
 
-            if (cancellationToken.IsCancellationRequested)
-            {
-                await ReleaseRemainingAsync(batch, i).ConfigureAwait(false);
-                return processed;
-            }
-
-            var elapsed = _timeProvider.GetElapsedTime(batchStartTimestamp);
-            if (elapsed + _options.PublishTimeout >= _options.LeaseDuration - safetyMargin)
-            {
-                PersistenceLog.LeaseBudgetExhausted(_logger, (long)elapsed.TotalMilliseconds, batch.Count - i);
-                await ReleaseRemainingAsync(batch, i).ConfigureAwait(false);
-                return processed;
-            }
-
-            if (!_knownTransports.Contains(delivery.TransportName))
-            {
-                // Foreign transport: never dead-letter, just release lease without attempt penalty.
-                await ReleaseSingleSafeAsync(delivery, cancellationToken).ConfigureAwait(false);
-                continue;
-            }
-
-            if (delivery.AttemptCount > _options.MaxAttempts)
-            {
-                await MarkDeadLetteredSafeAsync(delivery, "max-attempts-exceeded", cancellationToken).ConfigureAwait(false);
-                processed++;
-                continue;
-            }
-
-            if (!TryParseDestination(delivery.Destination, out var isSend, out var targetEndpoint)
-                || !IsStructurallyValidEnvelope(delivery.Envelope))
-            {
-                await MarkDeadLetteredSafeAsync(delivery, "invalid-envelope", cancellationToken).ConfigureAwait(false);
-                processed++;
-                continue;
-            }
-
-            TransportPublishResult result;
-            using var timeoutCts = new CancellationTokenSource(_options.PublishTimeout, _timeProvider);
-            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
-
-            try
-            {
-                result = isSend
-                    ? await _publisher.Send(delivery.TransportName, targetEndpoint!, delivery.Envelope, linkedCts.Token).ConfigureAwait(false)
-                    : await _publisher.Publish(delivery.TransportName, delivery.Envelope, linkedCts.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                await ReleaseRemainingAsync(batch, i).ConfigureAwait(false);
-                return processed;
-            }
-            catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested)
-            {
-                _lastRunHitTransportUnavailable = true;
-                PersistenceLog.TransportUnavailable(_logger, delivery.TransportName, "PublishTimeout", batch.Count - i, (long)CircuitInitialBackoff.TotalMilliseconds);
-                await ReleaseRemainingAsync(batch, i).ConfigureAwait(false);
-                return processed;
-            }
-            catch (ArgumentException ex)
-            {
-                await MarkDeadLetteredSafeAsync(delivery, FormatSafeError(ex), cancellationToken).ConfigureAwait(false);
-                processed++;
-                continue;
-            }
-            catch (MessageRejectedException ex)
-            {
-                await MarkDeadLetteredSafeAsync(delivery, FormatSafeError(ex), cancellationToken).ConfigureAwait(false);
-                processed++;
-                continue;
-            }
-            catch (Exception ex) when (IsTransportUnavailable(ex))
-            {
-                _lastRunHitTransportUnavailable = true;
-                PersistenceLog.TransportUnavailable(_logger, delivery.TransportName, FormatSafeError(ex), batch.Count - i, (long)CircuitInitialBackoff.TotalMilliseconds);
-                await ReleaseRemainingAsync(batch, i).ConfigureAwait(false);
-                return processed;
-            }
-            catch (Exception ex)
-            {
-                await HandleMessageFailureAsync(delivery, FormatSafeError(ex), cancellationToken).ConfigureAwait(false);
-                processed++;
-                continue;
-            }
-
-            if (result.Confirmed && result.Routed)
-            {
-                var beforeMark = BeforeMarkPublished ?? _testHooks?.BeforeMarkPublished;
-                if (beforeMark is not null)
+                if (cancellationToken.IsCancellationRequested)
                 {
-                    await beforeMark(delivery, cancellationToken).ConfigureAwait(false);
+                    break;
                 }
+
+                var elapsed = _timeProvider.GetElapsedTime(batchStartTimestamp);
+                if (elapsed + _options.PublishTimeout >= _options.LeaseDuration - safetyMargin)
+                {
+                    PersistenceLog.LeaseBudgetExhausted(_logger, (long)elapsed.TotalMilliseconds, batch.Count - i);
+                    break;
+                }
+
+                if (!_knownTransports.Contains(delivery.TransportName))
+                {
+                    // Foreign transport: never dead-letter, just release lease without attempt penalty.
+                    nextUnprocessedIndex = i + 1;
+                    using var releaseCts = new CancellationTokenSource(CompletionTimeout);
+                    await ReleaseSingleSafeAsync(delivery, releaseCts.Token).ConfigureAwait(false);
+                    continue;
+                }
+
+                if (delivery.AttemptCount > _options.MaxAttempts)
+                {
+                    nextUnprocessedIndex = i + 1;
+                    await MarkDeadLetteredSafeAsync(delivery, "max-attempts-exceeded").ConfigureAwait(false);
+                    processed++;
+                    continue;
+                }
+
+                if (!TryParseDestination(delivery.Destination, out var isSend, out var targetEndpoint)
+                    || !IsStructurallyValidEnvelope(delivery.Envelope))
+                {
+                    nextUnprocessedIndex = i + 1;
+                    await MarkDeadLetteredSafeAsync(delivery, "invalid-envelope").ConfigureAwait(false);
+                    processed++;
+                    continue;
+                }
+
+                TransportPublishResult result;
+                using var timeoutCts = new CancellationTokenSource(_options.PublishTimeout, _timeProvider);
+                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
 
                 try
                 {
-                    var marked = await _store.MarkPublished(delivery.DeliveryId, delivery.LeaseToken, CancellationToken.None).ConfigureAwait(false);
-                    if (!marked)
-                    {
-                        PersistenceLog.LeaseLost(_logger, delivery.DeliveryId, delivery.TransportName, nameof(IOutboxStore.MarkPublished));
-                    }
+                    result = isSend
+                        ? await _publisher.Send(delivery.TransportName, targetEndpoint!, delivery.Envelope, linkedCts.Token).ConfigureAwait(false)
+                        : await _publisher.Publish(delivery.TransportName, delivery.Envelope, linkedCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested)
+                {
+                    _lastRunHitTransportUnavailable = true;
+                    PersistenceLog.TransportUnavailable(_logger, delivery.TransportName, "PublishTimeout", batch.Count - i, (long)CircuitInitialBackoff.TotalMilliseconds);
+                    break;
+                }
+                catch (ArgumentException ex)
+                {
+                    nextUnprocessedIndex = i + 1;
+                    await MarkDeadLetteredSafeAsync(delivery, FormatSafeError(ex)).ConfigureAwait(false);
+                    processed++;
+                    continue;
+                }
+                catch (MessageRejectedException ex)
+                {
+                    nextUnprocessedIndex = i + 1;
+                    await MarkDeadLetteredSafeAsync(delivery, FormatSafeError(ex)).ConfigureAwait(false);
+                    processed++;
+                    continue;
+                }
+                catch (Exception ex) when (IsTransportUnavailable(ex))
+                {
+                    _lastRunHitTransportUnavailable = true;
+                    PersistenceLog.TransportUnavailable(_logger, delivery.TransportName, FormatSafeError(ex), batch.Count - i, (long)CircuitInitialBackoff.TotalMilliseconds);
+                    break;
                 }
                 catch (Exception ex)
                 {
-                    // Confirmed by transport; never Reschedule on SQL failure. Let lease expire (at-least-once duplicate, never loss).
-                    PersistenceLog.MarkPublishedFailed(_logger, delivery.DeliveryId, delivery.TransportName, FormatSafeError(ex));
+                    nextUnprocessedIndex = i + 1;
+                    await HandleMessageFailureAsync(delivery, FormatSafeError(ex)).ConfigureAwait(false);
+                    processed++;
+                    continue;
                 }
 
-                processed++;
+                nextUnprocessedIndex = i + 1;
+
+                if (result.Confirmed && result.Routed)
+                {
+                    var beforeMark = BeforeMarkPublished ?? _testHooks?.BeforeMarkPublished;
+                    if (beforeMark is not null)
+                    {
+                        await beforeMark(delivery, cancellationToken).ConfigureAwait(false);
+                    }
+
+                    try
+                    {
+                        using var markCts = new CancellationTokenSource(CompletionTimeout);
+                        var marked = await _store.MarkPublished(delivery.DeliveryId, delivery.LeaseToken, markCts.Token).ConfigureAwait(false);
+                        if (!marked)
+                        {
+                            PersistenceLog.LeaseLost(_logger, delivery.DeliveryId, delivery.TransportName, nameof(IOutboxStore.MarkPublished));
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        // Confirmed by transport; never Reschedule on SQL failure. Let lease expire (at-least-once duplicate, never loss).
+                        PersistenceLog.MarkPublishedFailed(_logger, delivery.DeliveryId, delivery.TransportName, FormatSafeError(ex));
+                    }
+
+                    processed++;
+                }
+                else if (!result.Routed)
+                {
+                    await HandleMessageFailureAsync(delivery, "TransportPublishResult:Unroutable").ConfigureAwait(false);
+                    processed++;
+                }
+                else
+                {
+                    await HandleMessageFailureAsync(delivery, "TransportPublishResult:NotConfirmed").ConfigureAwait(false);
+                    processed++;
+                }
             }
-            else if (!result.Routed)
+        }
+        finally
+        {
+            if (nextUnprocessedIndex < batch.Count)
             {
-                await HandleMessageFailureAsync(delivery, "TransportPublishResult:Unroutable", cancellationToken).ConfigureAwait(false);
-                processed++;
-            }
-            else
-            {
-                await HandleMessageFailureAsync(delivery, "TransportPublishResult:NotConfirmed", cancellationToken).ConfigureAwait(false);
-                processed++;
+                await ReleaseRemainingAsync(batch, nextUnprocessedIndex).ConfigureAwait(false);
             }
         }
 
         return processed;
+    }
+
+    private void ValidateTransportCapabilities()
+    {
+        if (_capabilitiesValidated)
+        {
+            return;
+        }
+
+        var missingConfirms = new List<string>();
+        var errors = new List<string>();
+
+        foreach (var transportName in _topology.Transports)
+        {
+            var capabilities = _busState.GetTransportCapabilities(transportName);
+            if (!capabilities.PublisherConfirms)
+            {
+                missingConfirms.Add(transportName);
+                errors.Add(
+                    $"Outbox dispatcher cannot dispatch to transport '{transportName}' because PublisherConfirms is disabled.");
+            }
+        }
+
+        if (errors.Count > 0)
+        {
+            PersistenceLog.TransportMissingPublisherConfirms(_logger, string.Join(", ", missingConfirms));
+            throw new MessagingConfigurationException(errors);
+        }
+
+        _capabilitiesValidated = true;
     }
 
     internal static TimeSpan ComputeRetryDelay(int attempt, OutboxDispatcherOptions options, double jitterSample)
@@ -368,17 +425,17 @@ internal sealed class OutboxDispatcher : BackgroundService
 
     private async Task HandleMessageFailureAsync(
         ClaimedOutboxDelivery delivery,
-        string errorCode,
-        CancellationToken cancellationToken)
+        string errorCode)
     {
         if (delivery.AttemptCount >= _options.MaxAttempts)
         {
-            await MarkDeadLetteredSafeAsync(delivery, errorCode, cancellationToken).ConfigureAwait(false);
+            await MarkDeadLetteredSafeAsync(delivery, errorCode).ConfigureAwait(false);
             return;
         }
 
         var delay = ComputeRetryDelay(delivery.AttemptCount, _options, Random.Shared.NextDouble());
-        var updated = await _store.Reschedule(delivery.DeliveryId, delivery.LeaseToken, delay, errorCode, cancellationToken).ConfigureAwait(false);
+        using var completionCts = new CancellationTokenSource(CompletionTimeout);
+        var updated = await _store.Reschedule(delivery.DeliveryId, delivery.LeaseToken, delay, errorCode, completionCts.Token).ConfigureAwait(false);
         if (!updated)
         {
             PersistenceLog.LeaseLost(_logger, delivery.DeliveryId, delivery.TransportName, nameof(IOutboxStore.Reschedule));
@@ -391,10 +448,10 @@ internal sealed class OutboxDispatcher : BackgroundService
 
     private async Task MarkDeadLetteredSafeAsync(
         ClaimedOutboxDelivery delivery,
-        string errorCode,
-        CancellationToken cancellationToken)
+        string errorCode)
     {
-        var updated = await _store.MarkDeadLettered(delivery.DeliveryId, delivery.LeaseToken, errorCode, cancellationToken).ConfigureAwait(false);
+        using var completionCts = new CancellationTokenSource(CompletionTimeout);
+        var updated = await _store.MarkDeadLettered(delivery.DeliveryId, delivery.LeaseToken, errorCode, completionCts.Token).ConfigureAwait(false);
         if (!updated)
         {
             PersistenceLog.LeaseLost(_logger, delivery.DeliveryId, delivery.TransportName, nameof(IOutboxStore.MarkDeadLettered));
@@ -493,29 +550,25 @@ internal sealed class OutboxDispatcher : BackgroundService
         && !string.IsNullOrWhiteSpace(envelope.ContentType)
         && envelope.Headers is not null;
 
-    private static bool IsTransportUnavailable(Exception ex)
+    internal static bool IsTransportUnavailable(Exception ex)
     {
-        if (ex is InvalidOperationException or TimeoutException or SocketException or IOException)
+        if (ex is TransportUnavailableException
+            or InvalidOperationException
+            or TimeoutException
+            or SocketException
+            or IOException)
         {
             return true;
         }
 
         if (ex is MessagingException and not UnroutableMessageException and not MessageRejectedException)
         {
-            if (ex.InnerException is SocketException or IOException or TimeoutException)
+            for (var inner = ex.InnerException; inner is not null; inner = inner.InnerException)
             {
-                return true;
-            }
-
-            var msg = ex.Message;
-            if (!string.IsNullOrEmpty(msg)
-                && (msg.Contains("not currently connected", StringComparison.OrdinalIgnoreCase)
-                    || msg.Contains("connection is closed", StringComparison.OrdinalIgnoreCase)
-                    || msg.Contains("unavailable", StringComparison.OrdinalIgnoreCase)
-                    || msg.Contains("is faulted", StringComparison.OrdinalIgnoreCase)
-                    || msg.Contains("stopping", StringComparison.OrdinalIgnoreCase)))
-            {
-                return true;
+                if (inner is TransportUnavailableException or TimeoutException or SocketException or IOException)
+                {
+                    return true;
+                }
             }
         }
 

@@ -9,13 +9,16 @@ namespace Aster.Messaging.Tests;
 
 public sealed class RollbackAndDisposeErrorTests
 {
-    private sealed class RecordingOrderConsumer : IConsumer<OrderCreated>
+    private sealed class OrderConsumeGate
     {
-        public static int Consumed;
+        public TaskCompletionSource Invoked { get; } = TestAsync.NewTcs();
+    }
 
+    private sealed class RecordingOrderConsumer(OrderConsumeGate gate) : IConsumer<OrderCreated>
+    {
         public Task Consume(ConsumeContext<OrderCreated> context)
         {
-            Interlocked.Increment(ref Consumed);
+            gate.Invoked.TrySetResult();
             return Task.CompletedTask;
         }
     }
@@ -153,13 +156,15 @@ public sealed class RollbackAndDisposeErrorTests
     public async Task Start_ConsumerStartDispatchesThenThrows_RollbackStopsThatConsumerAndAbandonsMessage()
     {
         DispatchThenThrowTransport? transport = null;
-        Volatile.Write(ref RecordingOrderConsumer.Consumed, 0);
+        var consumeGate = new OrderConsumeGate();
 
-        using var host = HostFactory.CreateHost(b =>
-        {
-            b.AddTransport<DispatchThenThrowTransport>("default", t => transport = t);
-            b.AddConsumer<RecordingOrderConsumer>();
-        });
+        using var host = HostFactory.CreateHost(
+            b =>
+            {
+                b.AddTransport<DispatchThenThrowTransport>("default", t => transport = t);
+                b.AddConsumer<RecordingOrderConsumer>();
+            },
+            s => s.AddSingleton(consumeGate));
 
         var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => host.StartAsync());
         Assert.Equal("consumer-start-boom", ex.Message);
@@ -173,7 +178,7 @@ public sealed class RollbackAndDisposeErrorTests
         Assert.Equal(1, transport.Abandoned);
         Assert.Equal(1, transport.ConsumerStopCalls);
         Assert.True(transport.StopTokenWasCancelled);
-        Assert.Equal(0, Volatile.Read(ref RecordingOrderConsumer.Consumed));
+        Assert.False(consumeGate.Invoked.Task.IsCompleted);
 
         var bus = host.Services.GetRequiredService<IMessageBusState>();
         Assert.False(bus.IsStarted);
@@ -237,7 +242,7 @@ public sealed class RollbackAndDisposeErrorTests
     }
 
     [Fact]
-    public async Task DisposeAsync_OneConsumerDisposeThrows_StillDisposesOthersAndTransports_ThenThrowsAggregateAndLogsTypeOnly()
+    public async Task DisposeAsync_OneConsumerDisposeThrows_StillDisposesOthersAndTransports_SwallowsAndLogsTypeOnly()
     {
         var probe = new DisposeProbe();
         using var loggerProvider = new CapturingLoggerProvider();
@@ -253,20 +258,21 @@ public sealed class RollbackAndDisposeErrorTests
                 b.ConfigureEndpoint<RecordingOrderConsumer>(e => e.Transport = "default");
                 b.ConfigureEndpoint<NoOpCancelledConsumer>(e => e.Transport = "default");
             },
-            s => s.AddLogging(l =>
+            s =>
             {
-                l.ClearProviders();
-                l.SetMinimumLevel(LogLevel.Information);
-                l.AddProvider(loggerProvider);
-            }));
+                s.AddSingleton(new OrderConsumeGate());
+                s.AddLogging(l =>
+                {
+                    l.ClearProviders();
+                    l.SetMinimumLevel(LogLevel.Information);
+                    l.AddProvider(loggerProvider);
+                });
+            });
 
         await host.StartAsync();
 
         var runtime = host.Services.GetRequiredService<MessagingRuntime>();
-        var aggregate = await Assert.ThrowsAsync<AggregateException>(() => runtime.DisposeAsync().AsTask());
-
-        var inner = Assert.Single(aggregate.InnerExceptions);
-        Assert.IsType<InvalidOperationException>(inner);
+        await runtime.DisposeAsync();
 
         Assert.Equal(1, Volatile.Read(ref probe.ConsumersDisposed));
         Assert.Equal(2, Volatile.Read(ref probe.TransportsDisposed));
@@ -279,5 +285,59 @@ public sealed class RollbackAndDisposeErrorTests
         var entries = loggerProvider.Entries;
         Assert.Contains(entries, e => e.Contains(typeof(InvalidOperationException).FullName!, StringComparison.Ordinal));
         Assert.All(entries, e => Assert.DoesNotContain(DisposeFaultTransport.SecretMessage, e, StringComparison.Ordinal));
+        Assert.Contains(
+            loggerProvider.Records,
+            r => r.Level == LogLevel.Warning
+                && r.EventId.Id == 2003
+                && r.Message.Contains("consumer", StringComparison.Ordinal)
+                && r.Message.Contains(typeof(InvalidOperationException).FullName!, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Dispose_OneConsumerDisposeThrows_StillDisposesOthersAndTransports_SwallowsAndLogsTypeOnly()
+    {
+        var probe = new DisposeProbe();
+        using var loggerProvider = new CapturingLoggerProvider();
+
+        using var host = HostFactory.CreateHost(
+            b =>
+            {
+                b.AddTransport<DisposeFaultTransport>("default", t => t.Probe = probe);
+                b.AddTransport<DisposeFaultTransport>("secondary", t => t.Probe = probe);
+                b.UseDefaultTransport("default");
+                b.AddConsumer<RecordingOrderConsumer>();
+                b.AddConsumer<NoOpCancelledConsumer>();
+                b.ConfigureEndpoint<RecordingOrderConsumer>(e => e.Transport = "default");
+                b.ConfigureEndpoint<NoOpCancelledConsumer>(e => e.Transport = "default");
+            },
+            s =>
+            {
+                s.AddSingleton(new OrderConsumeGate());
+                s.AddLogging(l =>
+                {
+                    l.ClearProviders();
+                    l.SetMinimumLevel(LogLevel.Information);
+                    l.AddProvider(loggerProvider);
+                });
+            });
+
+        await host.StartAsync();
+
+        var runtime = host.Services.GetRequiredService<MessagingRuntime>();
+        runtime.Dispose();
+
+        Assert.Equal(1, Volatile.Read(ref probe.ConsumersDisposed));
+        Assert.Equal(2, Volatile.Read(ref probe.TransportsDisposed));
+        Assert.False(runtime.IsStarted);
+
+        var entries = loggerProvider.Entries;
+        Assert.Contains(entries, e => e.Contains(typeof(InvalidOperationException).FullName!, StringComparison.Ordinal));
+        Assert.All(entries, e => Assert.DoesNotContain(DisposeFaultTransport.SecretMessage, e, StringComparison.Ordinal));
+        Assert.Contains(
+            loggerProvider.Records,
+            r => r.Level == LogLevel.Warning
+                && r.EventId.Id == 2003
+                && r.Message.Contains("consumer", StringComparison.Ordinal)
+                && r.Message.Contains(typeof(InvalidOperationException).FullName!, StringComparison.Ordinal));
     }
 }

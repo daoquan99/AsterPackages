@@ -63,4 +63,10 @@ internal static partial class PersistenceLog
         Level = LogLevel.Information,
         Message = "Outbox dispatcher is disabled via OutboxDispatcherOptions.Enabled=false.")]
     public static partial void DispatcherDisabled(ILogger logger);
+
+    [LoggerMessage(
+        EventId = 2011,
+        Level = LogLevel.Critical,
+        Message = "Outbox dispatcher cannot start because target transport(s) '{TransportNames}' do not support publisher confirms.")]
+    public static partial void TransportMissingPublisherConfirms(ILogger logger, string transportNames);
 }

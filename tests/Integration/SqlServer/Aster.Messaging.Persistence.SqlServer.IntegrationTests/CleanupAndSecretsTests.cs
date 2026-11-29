@@ -232,5 +232,8 @@ public sealed class CleanupAndSecretsTests(SqlServerContainerFixture fixture)
         public bool IsStarted => true;
 
         public Task WhenStarted(CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+        public Transport.ITransportCapabilities GetTransportCapabilities(string transportName) =>
+            new Transport.TransportCapabilities { PublisherConfirms = true };
     }
 }

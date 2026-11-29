@@ -20,6 +20,7 @@ public interface ITransportEnvelopePublisher
     /// <exception cref="ArgumentNullException"><paramref name="envelope"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException"><paramref name="transportName"/> is not registered or <paramref name="envelope"/> fails validation.</exception>
     /// <exception cref="InvalidOperationException">The messaging bus is not currently in the started state.</exception>
+    /// <exception cref="TransportUnavailableException">The target transport is not currently ready to accept publish operations.</exception>
     Task<TransportPublishResult> Publish(
         string transportName,
         MessageEnvelope envelope,
@@ -38,6 +39,7 @@ public interface ITransportEnvelopePublisher
     /// <exception cref="ArgumentNullException"><paramref name="destination"/> or <paramref name="envelope"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException"><paramref name="transportName"/> is not registered, <paramref name="destination"/> is invalid, or <paramref name="envelope"/> fails validation.</exception>
     /// <exception cref="InvalidOperationException">The messaging bus is not currently in the started state.</exception>
+    /// <exception cref="TransportUnavailableException">The target transport is not currently ready to accept send operations.</exception>
     Task<TransportPublishResult> Send(
         string transportName,
         string destination,
