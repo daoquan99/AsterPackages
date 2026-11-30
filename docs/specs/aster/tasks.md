@@ -132,3 +132,10 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
     - **[ruling]** Nhận diện `SimulatedCrashException` theo assembly + FullName được chấp nhận; security chứng minh không khai thác được.
   - **mediator:** hiệu năng Send 41.1→28.7 ns, 248→168 B. Allocation budget đạt đúng 184 B. QA [approved]. Security tìm 1 P1 (generator gặp kiểu internal khác assembly thì build fail, đã repro) → vòng sửa 1/3, kèm 3 P2 của QA.
   - **mapping:** đang code.
+- **Sửa chẩn đoán quota agy (16:55):** lỗi agy ở W1 thực chất là `model gemini-4-neon-high is not recognized` (account agy mới chỉ có tên dạng hiển thị), nhưng `ai-worker.ps1` phân loại nhầm thành quota. Theo lựa chọn của người dùng, đặt `agyModel = "Gemini 4 Hydrogen (XHigh)"` (probe SUCCESS). Từ W2, agy là builder chính trở lại.
+- **Trạng thái khi chạm usage limit (≈17:30, 30/11).**
+  - **w1-runtime** [approved]: security xác nhận `1926b9d`, 0 P0/P1. NIT N-a cần làm: ghi doc observer là at-least-once.
+  - **w1-mediator-p6** [approved] tại `c497be7`. Agent đang chạy lại test cho polish ASTER1001-nullability (commit `ai(w1-mediator-polish)`, chưa xác nhận).
+  - **w1-mapping-p6** `a80bdbc`: đang review (security opus và QA haiku). Còn mở 2 việc: điểm nghi đọc env `ASTER_MAPPING_INLINE_NESTED_MAPS` trong src; benchmark inline phải đo lại khi máy rảnh, nếu không nhanh hơn thì [ruling] tắt inline mặc định.
+  - **Bước tiếp theo:** đọc kết quả review Mapping và commit polish Mediator → merge 3 lane vào `integration/aster-p6` (kiểm `git diff bbf02f4` các file frozen) → package smoke 2 generator → W2 trên agy (`agyModel = Gemini 4 Hydrogen (XHigh)`).
+  - **Đưa vào W2-inmemory:** `Redelivery_StopCancelsPendingTimers` và `Redelivery_AfterInterval…`.
