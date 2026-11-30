@@ -40,7 +40,19 @@ public sealed class ExponentialBackoffRetryPolicy : IRetryPolicy
         _backoffFactor = options.BackoffFactor;
         _jitterFactor = options.JitterFactor;
         AttemptTimeout = options.AttemptTimeout;
+        Options = new RetryPolicyOptions
+        {
+            MaxAttempts = options.MaxAttempts,
+            InitialDelay = options.InitialDelay,
+            MaxDelay = options.MaxDelay,
+            BackoffFactor = options.BackoffFactor,
+            JitterFactor = options.JitterFactor,
+            AttemptTimeout = options.AttemptTimeout,
+        };
     }
+
+    /// <summary>Snapshot of the options captured at construction (used for static MaxRetryBudget validation).</summary>
+    internal RetryPolicyOptions Options { get; }
 
     internal Func<double> JitterSource { get; set; } = static () => Random.Shared.NextDouble();
 

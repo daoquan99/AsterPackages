@@ -17,6 +17,9 @@ public sealed class RuntimeLogPrivacyTests
 {
     private const string Sentinel = "ASTER-SECRET-SENTINEL";
 
+    private static readonly Action<ILogger, string, Exception?> ControlLog =
+        LoggerMessage.Define<string>(LogLevel.Warning, new EventId(9999, "PrivacyControl"), "control {Value}");
+
     private sealed class ScopeCapturingLoggerProvider : ILoggerProvider, ISupportExternalScope
     {
         private IExternalScopeProvider? _scopes;
@@ -125,6 +128,23 @@ public sealed class RuntimeLogPrivacyTests
                 envelope with { MessageType = "forged.contract" });
         }
 
+        // Positive controls: the sentinel really entered every input path, so the negative assertions below cannot pass vacuously.
+        Assert.Contains(Sentinel, Encoding.UTF8.GetString(envelope.Body.Span), StringComparison.Ordinal);
+        Assert.Equal(Sentinel, envelope.TenantId);
+        Assert.Equal(Sentinel, envelope.PartitionKey);
+        Assert.Equal(Sentinel, envelope.Headers["x-user"]);
+        Assert.Equal(2, fx.Script.CallCount);
+        var childPublishes = fx.Transport.Published.ToArray();
+        Assert.Equal(2, childPublishes.Length);
+        Assert.All(childPublishes, p => Assert.Equal(Sentinel, p.TenantId));
+        Assert.All(childPublishes, p => Assert.Equal(Sentinel, p.Headers["x-user"]));
+        Assert.Equal(typeof(InvalidOperationException).FullName, fx.Observer.Contexts.First().ExceptionType);
+        Assert.Contains(logs.Texts, t => t.Contains("Consumer failed processing message", StringComparison.Ordinal) && t.Contains(typeof(InvalidOperationException).FullName!, StringComparison.Ordinal));
+        Assert.Contains(logs.Texts, t => t.Contains("Scheduling delayed redelivery", StringComparison.Ordinal) && t.Contains(typeof(InvalidOperationException).FullName!, StringComparison.Ordinal));
+        Assert.Contains(logs.Texts, t => t.StartsWith("MessageId=", StringComparison.Ordinal));
+        Assert.Contains(capture.Activities, a => a.Kind == ActivityKind.Consumer && Equals(a.GetTagItem("messaging.message.id"), envelope.MessageId));
+        Assert.Contains(capture.Activities, a => a.Kind == ActivityKind.Producer);
+
         // Runtime-created exceptions handed to the transport.
         var redeliveryException = Assert.IsType<MessagingException>(redeliveryFailed.Exception);
         Assert.DoesNotContain(Sentinel, redeliveryException.ToString(), StringComparison.Ordinal);
@@ -151,5 +171,13 @@ public sealed class RuntimeLogPrivacyTests
         // Metrics: no sentinel in any tag value.
         Assert.NotEmpty(capture.Measurements);
         Assert.All(capture.Measurements, m => Assert.All(m.Tags, t => Assert.DoesNotContain(Sentinel, t.Value?.ToString() ?? string.Empty, StringComparison.Ordinal)));
+
+        // Capture control: the same log capture path does see the sentinel when something does log it (message, state, scope).
+        using (logger.BeginScope(Sentinel))
+        {
+            ControlLog(logger, Sentinel, null);
+        }
+
+        Assert.True(logs.Texts.Count(t => t.Contains(Sentinel, StringComparison.Ordinal)) >= 3);
     }
 }

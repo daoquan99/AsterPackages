@@ -174,7 +174,11 @@ public sealed class ConsumeRetryPipelineTests
     [Fact]
     public async Task Retry_DelayHonoured_ViaFakeTime()
     {
-        await using var fx = await ReliabilityFixture.StartAsync(endpoint: Retry(2, delay: TimeSpan.FromMilliseconds(200)));
+        var delay = TimeSpan.FromMilliseconds(200);
+        TimerRecordingTimeProvider? timers = null;
+        await using var fx = await ReliabilityFixture.StartAsync(
+            endpoint: Retry(2, delay: delay),
+            wrapTime: fake => timers = new TimerRecordingTimeProvider(fake, delay));
         var secondAttempt = TestAsync.NewTcs();
         fx.Script.Behavior = (_, call) =>
         {
@@ -193,11 +197,17 @@ public sealed class ConsumeRetryPipelineTests
         Assert.Equal(TimeSpan.FromMilliseconds(200), Assert.Single(fx.Armed.Delays));
         Assert.Equal(1, fx.Script.CallCount);
 
-        fx.Time.Advance(TimeSpan.FromMilliseconds(199));
+        // Deterministic oracle: exactly one timer with the policy delay was armed on the runtime TimeProvider, and FakeTimeProvider
+        // runs due callbacks inline inside Advance, so "not fired" right after Advance(delay - 1 ms) is a synchronous fact.
+        Assert.NotNull(timers);
+        Assert.Equal(1, timers.CreatedCount);
+        fx.Time.Advance(delay - TimeSpan.FromMilliseconds(1));
+        Assert.False(timers.Fired.Task.IsCompleted);
         Assert.Equal(1, fx.Script.CallCount);
-        Assert.False(delivery.IsCompleted);
+        Assert.False(secondAttempt.Task.IsCompleted);
 
         fx.Time.Advance(TimeSpan.FromMilliseconds(1));
+        Assert.True(timers.Fired.Task.IsCompleted);
         await secondAttempt.Task.WaitAsync(TestAsync.SafetyTimeout);
 
         var outcome = await delivery.WaitAsync(TestAsync.SafetyTimeout);
@@ -432,20 +442,24 @@ public sealed class ConsumeRetryPipelineTests
     public async Task RetryBudget_CustomPolicy_StopsAtBudget_ViaFakeTime()
     {
         await using var fx = await ReliabilityFixture.StartAsync(
-            configure: m => m.UseRetryPolicy(new DelegateRetryPolicy((_, _) => TimeSpan.FromMinutes(6))));
+            configure: m =>
+            {
+                m.MaxRetryBudget = TimeSpan.FromMinutes(1);
+                m.UseRetryPolicy(new DelegateRetryPolicy((_, _) => TimeSpan.FromSeconds(25)));
+            });
         fx.Script.Behavior = FailAlways;
 
         var delivery = fx.Deliver(new OrderCreated("o-1", 1m));
 
-        // attempt 1 at t=0: 0 + 6 <= 15 -> wait.
+        // attempt 1 at t=0 s: 0 + 25 <= 60 -> wait.
         await fx.Armed.WaitAsync();
-        fx.Time.Advance(TimeSpan.FromMinutes(6));
+        fx.Time.Advance(TimeSpan.FromSeconds(25));
 
-        // attempt 2 at t=6: 6 + 6 <= 15 -> wait.
+        // attempt 2 at t=25 s: 25 + 25 <= 60 -> wait.
         await fx.Armed.WaitAsync();
-        fx.Time.Advance(TimeSpan.FromMinutes(6));
+        fx.Time.Advance(TimeSpan.FromSeconds(25));
 
-        // attempt 3 at t=12: 12 + 6 > 15 -> stop and dead-letter.
+        // attempt 3 at t=50 s: 50 + 25 > 60 -> stop and dead-letter.
         var outcome = await delivery.WaitAsync(TestAsync.SafetyTimeout);
         Assert.Equal(DeliveryDisposition.DeadLettered, outcome.Disposition);
         Assert.Equal(3, fx.Script.CallCount);

@@ -253,9 +253,25 @@ internal sealed class MessagingTelemetry : IDisposable
             }
         }
 
+        // NIT-3: without a valid remote parent the process span must be a trace root, not a child of whatever ambient activity the
+        // transport worker happens to carry. Activity.Current is an AsyncLocal, so clearing it here only affects the calling async
+        // method (HandleIncomingAsync) and is undone for its caller when that method completes; the ambient value is restored
+        // immediately if no activity is created.
+        Activity? ambient = null;
+        if (parentContext == default && Activity.Current is { } current)
+        {
+            ambient = current;
+            Activity.Current = null;
+        }
+
         var activity = source.StartActivity("process " + message.EndpointName, ActivityKind.Consumer, parentContext);
         if (activity is null)
         {
+            if (ambient is not null)
+            {
+                Activity.Current = ambient;
+            }
+
             return null;
         }
 
@@ -394,8 +410,8 @@ internal sealed class MessagingTelemetry : IDisposable
     public void RecordRetry(string transportName, string endpointName, string contractTag, string? messagingSystem, Exception error) =>
         AddSimple(_retries, transportName, endpointName, contractTag, messagingSystem, error, reason: null);
 
-    public void RecordRedelivery(string transportName, string endpointName, string contractTag, string? messagingSystem) =>
-        AddSimple(_redeliveries, transportName, endpointName, contractTag, messagingSystem, error: null, reason: null);
+    public void RecordRedelivery(string transportName, string endpointName, string contractTag, string? messagingSystem, Exception error) =>
+        AddSimple(_redeliveries, transportName, endpointName, contractTag, messagingSystem, error, reason: null);
 
     public void RecordDeadLetter(string transportName, string endpointName, string contractTag, string? messagingSystem, DeadLetterReason reason, Exception? error) =>
         AddSimple(_deadLetters, transportName, endpointName, contractTag, messagingSystem, error, ReasonTag(reason));

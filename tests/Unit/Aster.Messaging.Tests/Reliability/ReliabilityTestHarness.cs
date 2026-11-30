@@ -102,7 +102,10 @@ internal class PlainScriptedTransport : IMessageTransport
     public Task<DeliveryOutcome> Deliver(string endpoint, MessageEnvelope envelope, int deliveryCount = 1, int redeliveryCount = 0) =>
         Deliver(new TransportMessage(envelope, TransportName, endpoint, deliveryCount, redeliveryCount));
 
-    public async Task<DeliveryOutcome> Deliver(TransportMessage message)
+    public Task<DeliveryOutcome> Deliver(TransportMessage message) =>
+        DeliverCore(message).WaitAsync(TestAsync.SafetyTimeout);
+
+    private async Task<DeliveryOutcome> DeliverCore(TransportMessage message)
     {
         var handler = _handlers[message.EndpointName];
         var token = _stopCts.Token;
@@ -315,8 +318,9 @@ internal sealed class ReliabilityFixture : IAsyncDisposable
         bool plainTransport = false,
         Action<IServiceCollection>? services = null,
         bool start = true,
-        Action<PlainScriptedTransport>? configureTransport = null) =>
-        StartCoreAsync(configure, endpoint, plainTransport, services, start, configureTransport);
+        Action<PlainScriptedTransport>? configureTransport = null,
+        Func<FakeTimeProvider, TimeProvider>? wrapTime = null) =>
+        StartCoreAsync(configure, endpoint, plainTransport, services, start, configureTransport, wrapTime);
 
     public MessageEnvelope Envelope(object message, MessageOptions? options = null) =>
         Host.Services.GetRequiredService<IMessageEnvelopeFactory>().Create(message, options);
@@ -348,7 +352,8 @@ internal sealed class ReliabilityFixture : IAsyncDisposable
         bool plainTransport,
         Action<IServiceCollection>? services,
         bool start,
-        Action<PlainScriptedTransport>? configureTransport)
+        Action<PlainScriptedTransport>? configureTransport,
+        Func<FakeTimeProvider, TimeProvider>? wrapTime)
     {
         var time = new FakeTimeProvider(new DateTimeOffset(2026, 11, 30, 0, 0, 0, TimeSpan.Zero));
         var script = new AttemptScript();
@@ -379,7 +384,7 @@ internal sealed class ReliabilityFixture : IAsyncDisposable
             },
             s =>
             {
-                s.AddSingleton<TimeProvider>(time);
+                s.AddSingleton<TimeProvider>(wrapTime?.Invoke(time) ?? time);
                 s.AddSingleton(script);
                 s.AddScoped<ScopedMarker>();
                 s.AddSingleton<ILoggerProvider>(logs);
@@ -397,5 +402,50 @@ internal sealed class ReliabilityFixture : IAsyncDisposable
         }
 
         return new ReliabilityFixture(host, () => transport!, time, script, armed, logs);
+    }
+}
+
+/// <summary>
+/// Decorates a <see cref="FakeTimeProvider"/> and records, synchronously, when timers with a given due time fire.
+/// FakeTimeProvider runs due timer callbacks inline inside <see cref="FakeTimeProvider.Advance"/>, so the fired signal is a
+/// deterministic oracle that needs no waiting.
+/// </summary>
+internal sealed class TimerRecordingTimeProvider(FakeTimeProvider inner, TimeSpan trackedDueTime) : TimeProvider
+{
+    private int _created;
+
+    public TaskCompletionSource Created { get; } = TestAsync.NewTcs();
+
+    public TaskCompletionSource Fired { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public int CreatedCount => Volatile.Read(ref _created);
+
+    public override DateTimeOffset GetUtcNow() => inner.GetUtcNow();
+
+    public override long GetTimestamp() => inner.GetTimestamp();
+
+    public override long TimestampFrequency => inner.TimestampFrequency;
+
+    public override TimeZoneInfo LocalTimeZone => inner.LocalTimeZone;
+
+    public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+    {
+        if (dueTime != trackedDueTime)
+        {
+            return inner.CreateTimer(callback, state, dueTime, period);
+        }
+
+        Interlocked.Increment(ref _created);
+        var timer = inner.CreateTimer(
+            s =>
+            {
+                Fired.TrySetResult();
+                callback(s);
+            },
+            state,
+            dueTime,
+            period);
+        Created.TrySetResult();
+        return timer;
     }
 }

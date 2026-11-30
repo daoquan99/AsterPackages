@@ -1521,8 +1521,11 @@ internal sealed class MessagingRuntime
             var retryDelay = GetRetryDelay(binding, attempt, attemptFailure, transportMessage);
             if (retryDelay is { } delay)
             {
+                // Overflow-safe budget check (R1.4): the next delay plus the next attempt's AttemptTimeout must fit in the remaining budget.
+                // GetRetryDelay caps delay at 30 s, so delay + AttemptTimeout (<= 10 min) cannot overflow.
                 var elapsed = _timeProvider.GetElapsedTime(retryStart);
-                if (elapsed + delay > _config.MaxRetryBudget)
+                var nextAttemptCost = delay + (binding.AttemptTimeout ?? TimeSpan.Zero);
+                if (nextAttemptCost > _config.MaxRetryBudget - elapsed)
                 {
                     SafeLog(() => MessagingRuntimeLog.RetryBudgetExhausted(
                         _logger,
@@ -1572,6 +1575,7 @@ internal sealed class MessagingRuntime
                     }
                     catch (Exception scheduleFailure)
                     {
+                        LogConsumerFaulted(transportMessage, attemptFailure);
                         SafeLog(() => MessagingRuntimeLog.RedeliveryScheduleFailed(
                             _logger,
                             transportName,
@@ -1583,14 +1587,16 @@ internal sealed class MessagingRuntime
                     }
 
                     state.Redelivered = true;
+                    var failureType = attemptFailure.GetType().FullName;
                     SafeLog(() => MessagingRuntimeLog.RedeliveryScheduled(
                         _logger,
                         transportName,
                         endpointName,
                         envelope.MessageId,
                         nextCount,
-                        (long)redeliveryDelay.TotalMilliseconds));
-                    _telemetry.RecordRedelivery(transportName, endpointName, contractTag, messagingSystem);
+                        (long)redeliveryDelay.TotalMilliseconds,
+                        failureType));
+                    _telemetry.RecordRedelivery(transportName, endpointName, contractTag, messagingSystem, attemptFailure);
                     return;
                 }
             }
@@ -1732,7 +1738,25 @@ internal sealed class MessagingRuntime
             return null;
         }
 
-        return delay is { } value && value >= TimeSpan.Zero ? value : null;
+        if (delay is not { } value)
+        {
+            return null;
+        }
+
+        if (value < TimeSpan.Zero || value > ReliabilityValidation.MaxImmediateDelay)
+        {
+            // Immediate retries are capped at 30 s per delay (use delayed redelivery for longer waits): stop retrying -> step 7/8.
+            var reason = value < TimeSpan.Zero ? "delay-negative" : "delay-exceeds-30s";
+            SafeLog(() => MessagingRuntimeLog.RetryPolicyFailed(
+                _logger,
+                transportMessage.TransportName,
+                transportMessage.EndpointName,
+                policy.GetType().FullName,
+                reason));
+            return null;
+        }
+
+        return value;
     }
 
     private TimeSpan? GetRedeliveryDelay(EndpointBinding binding, IRedeliveryPolicy policy, TransportMessage transportMessage, Exception failure)
@@ -1793,11 +1817,15 @@ internal sealed class MessagingRuntime
     {
         var transportName = binding.Endpoint.TransportName;
         var endpointName = binding.Endpoint.Name;
-        _telemetry.RecordDeadLetter(transportName, endpointName, contractTag, messagingSystem, reason, failure);
+
+        // Shutdown wins over dead-lettering: once the stop token is cancelled the delivery is abandoned (OperationCanceledException on the
+        // stop token) so the transport redelivers it later, and observers are never told about a dead-letter that did not happen.
+        stopToken.ThrowIfCancellationRequested();
 
         var observers = _observers;
         if (observers.Length == 0)
         {
+            _telemetry.RecordDeadLetter(transportName, endpointName, contractTag, messagingSystem, reason, failure);
             return;
         }
 
@@ -1816,10 +1844,7 @@ internal sealed class MessagingRuntime
         // Observers run sequentially in registration order; each is bounded by the stop token and a 5 second timeout.
         foreach (var observer in observers)
         {
-            if (stopToken.IsCancellationRequested)
-            {
-                return;
-            }
+            stopToken.ThrowIfCancellationRequested();
 
             using var timeoutCts = new CancellationTokenSource(DeadLetterObserverTimeout, _timeProvider);
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(stopToken, timeoutCts.Token);
@@ -1838,6 +1863,10 @@ internal sealed class MessagingRuntime
 
                 await task.WaitAsync(linkedCts.Token).ConfigureAwait(false);
             }
+            catch (Exception) when (stopToken.IsCancellationRequested)
+            {
+                throw new OperationCanceledException("ASTER Messaging is stopping; the delivery is abandoned instead of dead-lettered.", stopToken);
+            }
             catch (Exception observerFailure)
             {
                 var timedOut = timeoutCts.IsCancellationRequested;
@@ -1851,6 +1880,9 @@ internal sealed class MessagingRuntime
                     timedOut));
             }
         }
+
+        stopToken.ThrowIfCancellationRequested();
+        _telemetry.RecordDeadLetter(transportName, endpointName, contractTag, messagingSystem, reason, failure);
     }
 
     private void LogConsumerFaulted(TransportMessage transportMessage, Exception failure)
@@ -2120,14 +2152,15 @@ internal static partial class MessagingRuntimeLog
     [LoggerMessage(
         EventId = 2105,
         Level = LogLevel.Information,
-        Message = "Scheduled delayed redelivery {RedeliveryCount} of message '{MessageId}' on transport '{TransportName}' endpoint '{EndpointName}' after {DelayMilliseconds} ms.")]
+        Message = "Scheduled delayed redelivery {RedeliveryCount} of message '{MessageId}' on transport '{TransportName}' endpoint '{EndpointName}' after {DelayMilliseconds} ms (exceptionType='{ExceptionType}').")]
     public static partial void RedeliveryScheduled(
         ILogger logger,
         string transportName,
         string endpointName,
         string messageId,
         int redeliveryCount,
-        long delayMilliseconds);
+        long delayMilliseconds,
+        string? exceptionType);
 
     [LoggerMessage(
         EventId = 2106,
@@ -2143,13 +2176,13 @@ internal static partial class MessagingRuntimeLog
     [LoggerMessage(
         EventId = 2107,
         Level = LogLevel.Error,
-        Message = "Retry policy '{PolicyType}' failed on transport '{TransportName}' endpoint '{EndpointName}' (exceptionType='{ExceptionType}'); immediate retries are stopped.")]
+        Message = "Retry policy '{PolicyType}' produced no usable delay on transport '{TransportName}' endpoint '{EndpointName}' (reason='{Reason}'); immediate retries are stopped.")]
     public static partial void RetryPolicyFailed(
         ILogger logger,
         string transportName,
         string endpointName,
         string? policyType,
-        string? exceptionType);
+        string? reason);
 
     [LoggerMessage(
         EventId = 2108,

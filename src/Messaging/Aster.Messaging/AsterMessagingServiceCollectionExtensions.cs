@@ -143,6 +143,11 @@ public static class AsterMessagingServiceCollectionExtensions
             ReliabilityValidation.ValidateRetryBudget(builder.DefaultRetry, builder.MaxRetryBudget, "DefaultRetry", errors);
         }
 
+        if (budgetValid && builder.CustomRetryPolicy is ExponentialBackoffRetryPolicy customBackoff)
+        {
+            ReliabilityValidation.ValidateRetryBudget(customBackoff.Options, builder.MaxRetryBudget, "UseRetryPolicy", errors);
+        }
+
         var defaultRedeliveryErrorCount = errors.Count;
         ReliabilityValidation.ValidateRedeliveryIntervals(builder.DefaultRedelivery.Intervals, "DefaultRedelivery", errors);
         IRedeliveryPolicy? defaultRedelivery = null;
@@ -527,6 +532,11 @@ public static class AsterMessagingServiceCollectionExtensions
         }
         else if (cfg?.RetryPolicy is { } endpointPolicy)
         {
+            if (endpointPolicy is ExponentialBackoffRetryPolicy endpointBackoff && IsBudgetInRange(builder.MaxRetryBudget))
+            {
+                ReliabilityValidation.ValidateRetryBudget(endpointBackoff.Options, builder.MaxRetryBudget, $"{context} RetryPolicy", errors);
+            }
+
             retryPolicy = endpointPolicy;
             attemptTimeout = (endpointPolicy as ExponentialBackoffRetryPolicy)?.AttemptTimeout;
         }
@@ -586,6 +596,9 @@ public static class AsterMessagingServiceCollectionExtensions
         IReadOnlyList<TimeSpan> intervals = redeliveryPolicy is null ? [] : redeliveryPolicy.Intervals.ToArray();
         return new EndpointReliability(retryPolicy, attemptTimeout, redeliveryPolicy, intervals);
     }
+
+    private static bool IsBudgetInRange(TimeSpan budget) =>
+        budget >= ReliabilityValidation.MinRetryBudget && budget <= ReliabilityValidation.MaxRetryBudget;
 
     private sealed record EndpointReliability(
         IRetryPolicy RetryPolicy,
