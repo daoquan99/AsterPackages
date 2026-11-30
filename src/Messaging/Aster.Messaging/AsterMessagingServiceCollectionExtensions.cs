@@ -1,5 +1,7 @@
 using System.Collections.Frozen;
 using Aster.Messaging;
+using Aster.Messaging.RequestReply;
+using Aster.Messaging.Sagas;
 using Aster.Messaging.Transport;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
@@ -74,6 +76,14 @@ public static class AsterMessagingServiceCollectionExtensions
         services.AddSingleton<ISendEndpointProvider>(sp =>
             sp.GetRequiredService<IMessageBusProvider>().GetSendEndpointProvider(config.Topology.DefaultTransport));
         services.AddSingleton<IHostedService, AsterMessagingHostedService>();
+
+        foreach (var rc in config.RequestClients)
+        {
+            var serviceType = typeof(IRequestClient<,>).MakeGenericType(rc.RequestType, rc.ResponseType);
+            var registration = rc;
+            services.AddSingleton(serviceType, sp =>
+                sp.GetRequiredService<MessagingRuntime>().CreateRequestClient(registration));
+        }
 
         return services;
     }
@@ -222,7 +232,7 @@ public static class AsterMessagingServiceCollectionExtensions
         var contractsById = new Dictionary<MessageContractId, MessageContract>();
         var contractsByType = new Dictionary<Type, MessageContract>();
 
-        void RegisterContractType(Type messageType, string sourceContext)
+        MessageContract? RegisterContractType(Type messageType, string sourceContext)
         {
             object[] attrs;
             try
@@ -232,22 +242,22 @@ public static class AsterMessagingServiceCollectionExtensions
             catch (Exception)
             {
                 errors.Add($"{sourceContext}: message type '{messageType.FullName}' has an invalid [{nameof(AsterMessageAttribute)}].");
-                return;
+                return null;
             }
 
             if (attrs.Length == 0)
             {
                 errors.Add($"{sourceContext}: message type '{messageType.FullName}' is missing [{nameof(AsterMessageAttribute)}].");
-                return;
+                return null;
             }
 
             var attr = (AsterMessageAttribute)attrs[0];
             var contractId = new MessageContractId(attr.Name, attr.Version);
             var contract = new MessageContract(contractId, messageType);
 
-            if (contractsByType.ContainsKey(messageType))
+            if (contractsByType.TryGetValue(messageType, out var existingByType))
             {
-                return;
+                return existingByType;
             }
 
             if (contractsById.TryGetValue(contractId, out var existing))
@@ -256,13 +266,15 @@ public static class AsterMessagingServiceCollectionExtensions
                 {
                     errors.Add(
                         $"Duplicate message contract '{contractId}': both '{existing.ClrType.FullName}' and '{messageType.FullName}' declare the same name and version.");
+                    return null;
                 }
 
-                return;
+                return existing;
             }
 
             contractsById.Add(contractId, contract);
             contractsByType.Add(messageType, contract);
+            return contract;
         }
 
         foreach (var consumerType in builder.Consumers)
@@ -303,6 +315,33 @@ public static class AsterMessagingServiceCollectionExtensions
             RegisterContractType(explicitType, "AddMessageContract");
         }
 
+        // 3b. Validate sagas and request clients.
+        var validatedSagas = new List<SagaRegistration>(builder.Sagas.Count);
+        var seenSagaNames = new HashSet<string>(StringComparer.Ordinal);
+        var sagaArgs = new SagaValidationArgs(RegisterContractType, IsValidEndpointName, seenSagaNames, errors);
+        foreach (var rawSaga in builder.Sagas)
+        {
+            if (!registeredConsumers.Add(rawSaga.SagaType))
+            {
+                errors.Add($"Consumer or saga '{rawSaga.SagaType.FullName}' is registered more than once.");
+                continue;
+            }
+
+            if (rawSaga.Validate(sagaArgs) is { } validatedSaga)
+            {
+                validatedSagas.Add(validatedSaga);
+            }
+        }
+
+        var validatedRequestClients = RequestReplyConfigurationValidator.Validate(
+            builder.RequestClients,
+            transportMap,
+            validTransports.Count,
+            defaultTransport,
+            RegisterContractType,
+            IsValidEndpointName,
+            errors);
+
         // 4. Apply ConfigureEndpoint callbacks and validate unregistered consumers.
         var endpointConfigs = new Dictionary<Type, EndpointConfigurator>();
         foreach (var (consumerType, configureEndpoint) in builder.EndpointConfigurators)
@@ -329,25 +368,25 @@ public static class AsterMessagingServiceCollectionExtensions
             }
         }
 
-        // 5. Build and validate endpoints.
+        // 5. Build and validate endpoints (consumers and sagas).
         var endpoints = new List<EndpointDefinition>();
         var endpointConsumers = new Dictionary<string, Type>(StringComparer.Ordinal);
         var endpointBindings = new List<EndpointBinding>();
         var seenEndpointsPerTransport = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var consumerType in builder.Consumers.Distinct())
+        void BuildEndpoint(
+            Type targetType,
+            string targetKind,
+            IReadOnlyList<Type> msgTypes,
+            Func<Type, IConsumerInvoker> createInvoker,
+            bool isSaga)
         {
-            if (!consumerMessageTypes.TryGetValue(consumerType, out var msgTypes))
-            {
-                continue;
-            }
+            endpointConfigs.TryGetValue(targetType, out var cfg);
 
-            endpointConfigs.TryGetValue(consumerType, out var cfg);
-
-            var endpointName = cfg?.Name ?? EndpointNaming.GetDefaultEndpointName(consumerType);
+            var endpointName = cfg?.Name ?? EndpointNaming.GetDefaultEndpointName(targetType);
             if (!IsValidEndpointName(endpointName))
             {
-                errors.Add($"Endpoint name '{endpointName}' for consumer '{consumerType.FullName}' is invalid.");
+                errors.Add($"Endpoint name '{endpointName}' for {targetKind} '{targetType.FullName}' is invalid.");
             }
 
             string? resolvedTransport = null;
@@ -359,7 +398,7 @@ public static class AsterMessagingServiceCollectionExtensions
                 }
                 else
                 {
-                    errors.Add($"Endpoint '{endpointName}' for consumer '{consumerType.FullName}' references unknown transport '{cfg.Transport}'.");
+                    errors.Add($"Endpoint '{endpointName}' for {targetKind} '{targetType.FullName}' references unknown transport '{cfg.Transport}'.");
                 }
             }
             else if (validTransports.Count == 1)
@@ -368,7 +407,7 @@ public static class AsterMessagingServiceCollectionExtensions
             }
             else if (validTransports.Count > 1)
             {
-                errors.Add($"Endpoint '{endpointName}' for consumer '{consumerType.FullName}' must explicitly specify Transport when multiple transports are registered.");
+                errors.Add($"Endpoint '{endpointName}' for {targetKind} '{targetType.FullName}' must explicitly specify Transport when multiple transports are registered.");
             }
 
             if (cfg?.PrefetchCount is < 1 or > 65_535)
@@ -383,14 +422,14 @@ public static class AsterMessagingServiceCollectionExtensions
 
             if (resolvedTransport is null)
             {
-                continue;
+                return;
             }
 
             var endpointKey = $"{resolvedTransport}/{endpointName}";
             if (!seenEndpointsPerTransport.Add(endpointKey))
             {
                 errors.Add($"Duplicate endpoint name '{endpointName}' on transport '{resolvedTransport}'.");
-                continue;
+                return;
             }
 
             var boundContracts = new List<MessageContractId>(msgTypes.Count);
@@ -400,12 +439,11 @@ public static class AsterMessagingServiceCollectionExtensions
                 if (contractsByType.TryGetValue(msgType, out var contract))
                 {
                     boundContracts.Add(contract.Id);
-                    var invokerType = typeof(ConsumerInvoker<,>).MakeGenericType(consumerType, msgType);
-                    invokers[contract.Id] = (IConsumerInvoker)Activator.CreateInstance(invokerType)!;
+                    invokers[contract.Id] = createInvoker(msgType);
                 }
             }
 
-            var reliability = ResolveEndpointReliability(builder, cfg, endpointName, defaultRetryValid, defaultRedelivery, errors);
+            var reliability = ResolveEndpointReliability(builder, cfg, endpointName, defaultRetryValid, defaultRedelivery, isSaga, errors);
 
             var definition = new EndpointDefinition(
                 Name: endpointName,
@@ -419,17 +457,47 @@ public static class AsterMessagingServiceCollectionExtensions
             };
 
             endpoints.Add(definition);
-            endpointConsumers[endpointKey] = consumerType;
+            endpointConsumers[endpointKey] = targetType;
             endpointBindings.Add(new EndpointBinding(
                 definition,
-                consumerType,
+                targetType,
                 boundContracts.ToFrozenSet(),
                 invokers.ToFrozenDictionary())
             {
                 RetryPolicy = reliability.RetryPolicy,
                 AttemptTimeout = reliability.AttemptTimeout,
                 RedeliveryPolicy = reliability.Intervals.Count > 0 ? reliability.RedeliveryPolicy : null,
+                ExplicitSingleAttemptWarning = reliability.ExplicitSingleAttemptWarning,
             });
+        }
+
+        foreach (var consumerType in builder.Consumers.Distinct())
+        {
+            if (!consumerMessageTypes.TryGetValue(consumerType, out var msgTypes))
+            {
+                continue;
+            }
+
+            BuildEndpoint(
+                consumerType,
+                "consumer",
+                msgTypes,
+                msgType =>
+                {
+                    var invokerType = typeof(ConsumerInvoker<,>).MakeGenericType(consumerType, msgType);
+                    return (IConsumerInvoker)Activator.CreateInstance(invokerType)!;
+                },
+                isSaga: false);
+        }
+
+        foreach (var saga in validatedSagas)
+        {
+            BuildEndpoint(
+                saga.SagaType,
+                "saga",
+                saga.MessageTypes,
+                msgType => saga.InvokersByMessageType[msgType],
+                isSaga: true);
         }
 
         // 5b. Validate dead-letter observers.
@@ -510,6 +578,8 @@ public static class AsterMessagingServiceCollectionExtensions
             RecordExceptionType = builder.DeadLetter.RecordExceptionType,
             MaxRetryBudget = builder.MaxRetryBudget,
             TelemetryEnabled = builder.Telemetry.Enabled,
+            RequestClients = validatedRequestClients,
+            Sagas = validatedSagas,
         };
     }
 
@@ -519,13 +589,15 @@ public static class AsterMessagingServiceCollectionExtensions
         string endpointName,
         bool defaultRetryValid,
         IRedeliveryPolicy? defaultRedelivery,
+        bool isSaga,
         List<string> errors)
     {
         var context = $"Endpoint '{endpointName}'";
 
-        // Immediate retry: RetryPolicy > Retry > UseRetryPolicy > DefaultRetry.
+        // Immediate retry: RetryPolicy > Retry > UseRetryPolicy > DefaultRetry (saga endpoints default to at least 5 attempts per NIT13).
         IRetryPolicy retryPolicy = ReliabilityDefaults.NoRetry;
         TimeSpan? attemptTimeout = null;
+        var explicitSingleAttemptWarning = false;
         if (cfg?.Retry is not null && cfg.RetryPolicy is not null)
         {
             errors.Add($"{context}: Retry and RetryPolicy cannot both be set.");
@@ -535,6 +607,7 @@ public static class AsterMessagingServiceCollectionExtensions
             if (endpointPolicy is ExponentialBackoffRetryPolicy endpointBackoff && IsBudgetInRange(builder.MaxRetryBudget))
             {
                 ReliabilityValidation.ValidateRetryBudget(endpointBackoff.Options, builder.MaxRetryBudget, $"{context} RetryPolicy", errors);
+                explicitSingleAttemptWarning = isSaga && endpointBackoff.Options.MaxAttempts == 1;
             }
 
             retryPolicy = endpointPolicy;
@@ -550,16 +623,86 @@ public static class AsterMessagingServiceCollectionExtensions
                 var policy = new ExponentialBackoffRetryPolicy(endpointRetry);
                 retryPolicy = policy;
                 attemptTimeout = policy.AttemptTimeout;
+                explicitSingleAttemptWarning = isSaga && endpointRetry.MaxAttempts == 1;
             }
         }
         else if (builder.CustomRetryPolicy is { } customRetry)
         {
-            retryPolicy = customRetry;
-            attemptTimeout = (customRetry as ExponentialBackoffRetryPolicy)?.AttemptTimeout;
+            if (isSaga)
+            {
+                if (customRetry is ExponentialBackoffRetryPolicy customBackoff)
+                {
+                    if (customBackoff.Options.MaxAttempts < 5)
+                    {
+                        var effectiveOptions = new RetryPolicyOptions
+                        {
+                            MaxAttempts = 5,
+                            InitialDelay = customBackoff.Options.InitialDelay,
+                            MaxDelay = customBackoff.Options.MaxDelay,
+                            BackoffFactor = customBackoff.Options.BackoffFactor,
+                            JitterFactor = customBackoff.Options.JitterFactor,
+                            AttemptTimeout = customBackoff.Options.AttemptTimeout,
+                        };
+                        if (IsBudgetInRange(builder.MaxRetryBudget))
+                        {
+                            ReliabilityValidation.ValidateRetryBudget(effectiveOptions, builder.MaxRetryBudget, $"{context} UseRetryPolicy (saga minimum 5 attempts)", errors);
+                        }
+
+                        var raisedPolicy = new ExponentialBackoffRetryPolicy(effectiveOptions)
+                        {
+                            JitterSource = customBackoff.JitterSource,
+                        };
+                        retryPolicy = raisedPolicy;
+                        attemptTimeout = raisedPolicy.AttemptTimeout;
+                    }
+                    else
+                    {
+                        retryPolicy = customBackoff;
+                        attemptTimeout = customBackoff.AttemptTimeout;
+                    }
+                }
+                else
+                {
+                    var fallbackOptions = defaultRetryValid
+                        ? new RetryPolicyOptions
+                        {
+                            MaxAttempts = Math.Max(builder.DefaultRetry.MaxAttempts, 5),
+                            InitialDelay = builder.DefaultRetry.InitialDelay,
+                            MaxDelay = builder.DefaultRetry.MaxDelay,
+                            BackoffFactor = builder.DefaultRetry.BackoffFactor,
+                            JitterFactor = builder.DefaultRetry.JitterFactor,
+                        }
+                        : new RetryPolicyOptions { MaxAttempts = 5 };
+                    retryPolicy = new SagaMinimumAttemptsRetryPolicy(customRetry, new ExponentialBackoffRetryPolicy(fallbackOptions));
+                }
+            }
+            else
+            {
+                retryPolicy = customRetry;
+                attemptTimeout = (customRetry as ExponentialBackoffRetryPolicy)?.AttemptTimeout;
+            }
         }
         else if (defaultRetryValid)
         {
-            var policy = new ExponentialBackoffRetryPolicy(builder.DefaultRetry);
+            var effectiveOptions = builder.DefaultRetry;
+            if (isSaga && builder.DefaultRetry.MaxAttempts < 5)
+            {
+                effectiveOptions = new RetryPolicyOptions
+                {
+                    MaxAttempts = 5,
+                    InitialDelay = builder.DefaultRetry.InitialDelay,
+                    MaxDelay = builder.DefaultRetry.MaxDelay,
+                    BackoffFactor = builder.DefaultRetry.BackoffFactor,
+                    JitterFactor = builder.DefaultRetry.JitterFactor,
+                    AttemptTimeout = builder.DefaultRetry.AttemptTimeout,
+                };
+                if (IsBudgetInRange(builder.MaxRetryBudget))
+                {
+                    ReliabilityValidation.ValidateRetryBudget(effectiveOptions, builder.MaxRetryBudget, $"{context} DefaultRetry (saga minimum 5 attempts)", errors);
+                }
+            }
+
+            var policy = new ExponentialBackoffRetryPolicy(effectiveOptions);
             retryPolicy = policy;
             attemptTimeout = policy.AttemptTimeout;
         }
@@ -594,7 +737,7 @@ public static class AsterMessagingServiceCollectionExtensions
         }
 
         IReadOnlyList<TimeSpan> intervals = redeliveryPolicy is null ? [] : redeliveryPolicy.Intervals.ToArray();
-        return new EndpointReliability(retryPolicy, attemptTimeout, redeliveryPolicy, intervals);
+        return new EndpointReliability(retryPolicy, attemptTimeout, redeliveryPolicy, intervals, explicitSingleAttemptWarning);
     }
 
     private static bool IsBudgetInRange(TimeSpan budget) =>
@@ -604,7 +747,8 @@ public static class AsterMessagingServiceCollectionExtensions
         IRetryPolicy RetryPolicy,
         TimeSpan? AttemptTimeout,
         IRedeliveryPolicy? RedeliveryPolicy,
-        IReadOnlyList<TimeSpan> Intervals);
+        IReadOnlyList<TimeSpan> Intervals,
+        bool ExplicitSingleAttemptWarning);
 
     private static bool IsValidEndpointName(string? name)
     {
@@ -621,6 +765,20 @@ public static class AsterMessagingServiceCollectionExtensions
         catch (ArgumentException)
         {
             return false;
+        }
+    }
+
+    private sealed class SagaMinimumAttemptsRetryPolicy(IRetryPolicy inner, IRetryPolicy fallback) : IRetryPolicy
+    {
+        public TimeSpan? GetRetryDelay(int failedAttempt, Exception exception)
+        {
+            var delay = inner.GetRetryDelay(failedAttempt, exception);
+            if (delay is null && failedAttempt < 5)
+            {
+                return fallback.GetRetryDelay(failedAttempt, exception);
+            }
+
+            return delay;
         }
     }
 

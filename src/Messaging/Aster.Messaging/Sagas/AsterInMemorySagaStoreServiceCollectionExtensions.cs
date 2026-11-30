@@ -13,8 +13,17 @@ public static class AsterInMemorySagaStoreServiceCollectionExtensions
     /// <param name="services">The target service collection.</param>
     /// <param name="configure">Optional callback to scope the store to specific saga CLR types.</param>
     /// <returns>The <paramref name="services"/> collection for chaining.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="services"/> is <see langword="null"/>.</exception>
     public static IServiceCollection AddAsterInMemorySagaStore(
         this IServiceCollection services,
-        Action<InMemorySagaStoreOptions>? configure = null) =>
-        throw new NotImplementedException("Planned: w3-runtime-adv");
+        Action<InMemorySagaStoreOptions>? configure = null)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+
+        var options = new InMemorySagaStoreOptions();
+        configure?.Invoke(options);
+
+        services.AddSingleton<ISagaStore>(new InMemorySagaStore(options.Sagas));
+        return services;
+    }
 }

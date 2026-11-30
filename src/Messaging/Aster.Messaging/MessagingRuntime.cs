@@ -3,6 +3,8 @@ using System.Collections.Frozen;
 using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.ExceptionServices;
+using Aster.Messaging.RequestReply;
+using Aster.Messaging.Sagas;
 using Aster.Messaging.Transport;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -46,8 +48,13 @@ internal sealed class ConsumerInvoker<TConsumer, TMessage> : IConsumerInvoker
         ((TConsumer)consumer).Consume((ConsumeContext<TMessage>)context);
 }
 
-internal sealed class DefaultConsumeContext<TMessage> : ConsumeContext<TMessage>
+internal sealed class DefaultConsumeContext<TMessage> : ConsumeContext<TMessage>, IRuntimeAttemptContext, IBufferedResponseContext
 {
+    private MessagingRuntime? _runtime;
+    private TransportMessage? _transportMessage;
+    private IServiceProvider? _services;
+    private AttemptResponseBuffer? _responseBuffer;
+
     public DefaultConsumeContext(
         TMessage message,
         MessageEnvelope envelope,
@@ -75,6 +82,43 @@ internal sealed class DefaultConsumeContext<TMessage> : ConsumeContext<TMessage>
     public override ISendEndpointProvider SendEndpointProvider { get; }
 
     public override DeliveryInfo Delivery { get; }
+
+    IServiceProvider IRuntimeAttemptContext.Services => _services!;
+
+    string IRuntimeAttemptContext.TransportName => _transportMessage!.TransportName;
+
+    string IRuntimeAttemptContext.EndpointName => _transportMessage!.EndpointName;
+
+    MessagingRuntime IRuntimeAttemptContext.Runtime => _runtime!;
+
+    AttemptResponseBuffer? IBufferedResponseContext.ResponseBuffer => Volatile.Read(ref _responseBuffer);
+
+    void IRuntimeAttemptContext.InitializeAttempt(MessagingRuntime runtime, TransportMessage transportMessage, IServiceProvider services)
+    {
+        _runtime = runtime;
+        _transportMessage = transportMessage;
+        _services = services;
+    }
+
+    public override Task Respond<TResponse>(TResponse response, CancellationToken cancellationToken = default)
+    {
+        if (_runtime is null || _transportMessage is null)
+        {
+            return base.Respond(response, cancellationToken);
+        }
+
+        var prepared = _runtime.PrepareBufferedResponse(
+            _transportMessage,
+            Volatile.Read(ref _responseBuffer),
+            response,
+            cancellationToken);
+        if (Interlocked.CompareExchange(ref _responseBuffer, prepared, null) is not null)
+        {
+            throw new InvalidOperationException("A response has already been prepared for this consume attempt.");
+        }
+
+        return Task.CompletedTask;
+    }
 }
 
 internal sealed record EndpointBinding(
@@ -91,6 +135,9 @@ internal sealed record EndpointBinding(
 
     /// <summary>Effective delayed redelivery policy, or <see langword="null"/> when the endpoint has no redelivery intervals.</summary>
     public IRedeliveryPolicy? RedeliveryPolicy { get; init; }
+
+    /// <summary>Indicates a saga endpoint was explicitly configured with a single retry attempt.</summary>
+    public bool ExplicitSingleAttemptWarning { get; init; }
 }
 
 internal static class ReliabilityDefaults
@@ -147,6 +194,10 @@ internal sealed class MessagingRuntimeConfiguration
     public TimeSpan MaxRetryBudget { get; init; } = TimeSpan.FromMinutes(15);
 
     public bool TelemetryEnabled { get; init; } = true;
+
+    public IReadOnlyList<RequestClientRegistration> RequestClients { get; init; } = [];
+
+    public IReadOnlyList<SagaRegistration> Sagas { get; init; } = [];
 }
 
 internal sealed class MessagingRuntime
@@ -186,6 +237,8 @@ internal sealed class MessagingRuntime
     private FrozenDictionary<string, IMessageTransport> _transportSnapshot = FrozenDictionary<string, IMessageTransport>.Empty;
     private FrozenDictionary<string, string?> _messagingSystems = FrozenDictionary<string, string?>.Empty;
     private readonly MessagingTelemetry _telemetry;
+    private readonly RequestReplyCoordinator _requestReply;
+    private readonly SagaMetrics _sagaMetrics;
 
     private const int MaxTransportRedeliveryCount = 1_000;
     private const string SimulatedCrashTypeName = "Aster.Messaging.Transport.SimulatedCrashException";
@@ -206,6 +259,8 @@ internal sealed class MessagingRuntime
         _timeProvider = timeProvider ?? TimeProvider.System;
         _canonicalTransportNames = config.TransportsMap();
         _telemetry = new MessagingTelemetry(config);
+        _requestReply = new RequestReplyCoordinator(this, config, _timeProvider, _logger, _telemetry);
+        _sagaMetrics = new SagaMetrics(_telemetry);
     }
 
     public bool IsStarted
@@ -321,6 +376,131 @@ internal sealed class MessagingRuntime
     }
 
     internal MessagingRuntimeTestHooks? TestHooks { get; set; }
+
+    internal SagaTestHooks? SagaTestHooks { get; set; }
+
+    internal MessagingRuntimeConfiguration Configuration => _config;
+
+    internal TimeProvider TimeProvider => _timeProvider;
+
+    internal ILogger Logger => _logger;
+
+    internal SagaMetrics SagaMetrics => _sagaMetrics;
+
+    internal SagaTestHooks? GetEffectiveSagaTestHooks() =>
+        SagaTestHooks ?? _serviceProvider.GetService<SagaTestHooks>();
+
+    internal object CreateRequestClient(RequestClientRegistration registration) =>
+        typeof(RequestReplyCoordinator)
+            .GetMethod(nameof(RequestReplyCoordinator.CreateClient))!
+            .MakeGenericMethod(registration.RequestType, registration.ResponseType)
+            .Invoke(_requestReply, [registration])!;
+
+    internal Task WaitUntilStartedAsync(CancellationToken cancellationToken) =>
+        _startedGate.Task.IsCompletedSuccessfully
+            ? Task.CompletedTask
+            : _startedGate.Task.WaitAsync(cancellationToken);
+
+    internal IMessageTransport GetStartedTransportForRequest(string transportName)
+    {
+        lock (_gate)
+        {
+            if (_state != RuntimeState.Started || !_transports.TryGetValue(transportName, out var transport))
+            {
+                throw new InvalidOperationException(
+                    $"Messaging bus is in state '{_state}' and request client operations are only available while started.");
+            }
+
+            return transport;
+        }
+    }
+
+    internal int? GetTransportMaxHeaderCount(string transportName) =>
+        _transportSnapshot.TryGetValue(transportName, out var transport)
+            ? transport.Capabilities.MaxHeaderCount
+            : null;
+
+    internal bool SupportsTemporaryEndpoints(string transportName) =>
+        _transportSnapshot.TryGetValue(transportName, out var transport)
+        && transport.Capabilities.TemporaryEndpoints;
+
+    internal MessageEnvelope BuildInternalEnvelope(
+        object message,
+        MessageOptions? options,
+        int? transportMaxHeaders,
+        string internalHeaderKey,
+        string internalHeaderValue,
+        bool forceGeneratedMessageId = false)
+    {
+        var envelope = BuildOutgoingEnvelope(message, options, transportMaxHeaders, forceGeneratedMessageId);
+        var effectiveMaxHeaders = transportMaxHeaders.HasValue
+            ? Math.Min(EnvelopeValidation.MaxHeaderCount, transportMaxHeaders.Value)
+            : EnvelopeValidation.MaxHeaderCount;
+
+        if (envelope.Headers.Count + 1 > effectiveMaxHeaders)
+        {
+            throw new ArgumentException(
+                $"Header count ({envelope.Headers.Count + 1}) exceeds maximum allowed ({effectiveMaxHeaders}).",
+                nameof(options));
+        }
+
+        var headers = new Dictionary<string, string>(envelope.Headers, StringComparer.Ordinal)
+        {
+            [internalHeaderKey] = internalHeaderValue,
+        };
+        return envelope with { Headers = headers };
+    }
+
+    internal async Task<TransportPublishResult> SendInternalEnvelopeAsync(
+        string transportName,
+        string destination,
+        string spanTarget,
+        string destinationTag,
+        MessageEnvelope envelope,
+        bool allowWhileStopping,
+        CancellationToken cancellationToken)
+    {
+        var transport = GetTransportForPublish(transportName, allowWhileStopping);
+        var telemetry = _telemetry;
+        var contractTag = telemetry.Enabled
+            ? telemetry.ContractTag(envelope.MessageType, envelope.SchemaVersion)
+            : MessagingTelemetry.UnknownContract;
+        var system = transport.Capabilities.MessagingSystem;
+        var start = Stopwatch.GetTimestamp();
+        using var activity = telemetry.StartProducer("send", spanTarget, transportName, destinationTag, contractTag, system);
+        MessagingTelemetry.EnrichProducer(activity, envelope);
+        try
+        {
+            TransportPublishResult result;
+            try
+            {
+                result = await transport.Publisher.Send(envelope, destination, cancellationToken).ConfigureAwait(false);
+            }
+            catch (InvalidOperationException ex)
+            {
+                throw new TransportUnavailableException(
+                    $"Transport '{transportName}' is not currently ready to accept send operations.",
+                    ex);
+            }
+
+            RecordEnvelopeResult(telemetry, activity, "send", transportName, destinationTag, contractTag, system, start, result, requireRouted: true);
+            return result;
+        }
+        catch (Exception ex)
+        {
+            MessagingTelemetry.SetError(activity, ex, MessagingTelemetry.PublishErrorStatusDescription);
+            telemetry.RecordSent("send", transportName, destinationTag, contractTag, system, Stopwatch.GetElapsedTime(start).TotalSeconds, ex);
+            throw;
+        }
+    }
+
+    internal AttemptResponseBuffer PrepareBufferedResponse<TResponse>(
+        TransportMessage requestMessage,
+        AttemptResponseBuffer? existing,
+        TResponse response,
+        CancellationToken cancellationToken)
+        where TResponse : notnull =>
+        _requestReply.PrepareBufferedResponse(requestMessage, existing, response, cancellationToken);
 
     public MessageEnvelope Create(object message, MessageOptions? options = null)
     {
@@ -519,6 +699,8 @@ internal sealed class MessagingRuntime
 
             _observers = observers;
 
+            SagaValidator.ValidateSagaStoresAtStart(_config.Sagas, _scopeFactory, _config.EndpointBindings, _logger);
+
             // 1. Instantiate transports and take ownership immediately before invoking Configure callbacks.
             foreach (var reg in _config.TransportRegistrations)
             {
@@ -542,6 +724,7 @@ internal sealed class MessagingRuntime
 
                 ThrowIfStopRequestedDuringStart();
                 ValidateCapabilities(reg.Name, transport);
+                _requestReply.ValidateTransportCapability(reg.Name, transport);
             }
 
             // Immutable per-start snapshot used by the consume pipeline (redelivery scheduler, messaging.system attribute).
@@ -555,7 +738,7 @@ internal sealed class MessagingRuntime
                 kvp => kvp.Value.Capabilities.MessagingSystem,
                 StringComparer.OrdinalIgnoreCase);
 
-            // 3. Provision all endpoints.
+            // 3. Provision all endpoints (plus per-transport temporary reply endpoints for request clients).
             foreach (var binding in _config.EndpointBindings)
             {
                 ThrowIfStopRequestedDuringStart();
@@ -563,7 +746,10 @@ internal sealed class MessagingRuntime
                 await transport.Provisioner.Provision(binding.Endpoint, startToken).ConfigureAwait(false);
             }
 
-            // 4. Create and start all consumers (dispatch waits on _startedGate until runtime reaches Started).
+            ThrowIfStopRequestedDuringStart();
+            await _requestReply.ProvisionAndStartReplyConsumersAsync(_transports, _consumers, createdConsumers, _gate, startToken).ConfigureAwait(false);
+
+            // 4. Create and start all regular endpoint consumers (dispatch waits on _startedGate until runtime reaches Started).
             foreach (var binding in _config.EndpointBindings)
             {
                 ThrowIfStopRequestedDuringStart();
@@ -601,8 +787,9 @@ internal sealed class MessagingRuntime
             // (never ACK, never DLQ) before unblocking _startedGate. Stop on a consumer whose Start failed is tolerated.
             var abortToken = new CancellationToken(canceled: true);
             var consumerStopTasks = new List<Task>(createdConsumers.Count);
-            foreach (var consumer in createdConsumers)
+            for (var i = createdConsumers.Count - 1; i >= 0; i--)
             {
+                var consumer = createdConsumers[i];
                 bool shouldStop;
                 lock (_gate)
                 {
@@ -730,7 +917,7 @@ internal sealed class MessagingRuntime
             else
             {
                 _state = RuntimeState.Stopping;
-                consumersToStop = _consumers.Where(c => _stoppedConsumers.Add(c)).ToArray();
+                consumersToStop = _consumers.Where(c => _stoppedConsumers.Add(c)).Reverse().ToArray();
                 transportsToStop = _transports.Values.Where(t => _stoppedTransports.Add(t)).ToArray();
             }
         }
@@ -743,6 +930,8 @@ internal sealed class MessagingRuntime
         }
 
         var stopErrors = new List<Exception>();
+
+        _requestReply.OnStopping();
 
         // Phase 1: Initiate Stop across ALL consumers before awaiting any in-flight handler so cross-endpoint writers unblock immediately.
         var consumerStopTasks = new List<Task>(consumersToStop.Length);
@@ -836,11 +1025,12 @@ internal sealed class MessagingRuntime
 
             _state = RuntimeState.Disposed;
             startCtsToCancel = _startCts;
-            consumers = _consumers.ToArray();
+            consumers = _consumers.AsEnumerable().Reverse().ToArray();
             transports = _transports.ToArray();
         }
 
         TryCancelStart(startCtsToCancel);
+        _requestReply.OnStopping();
 
         // Every cleanup step runs even when an earlier one fails; failures are logged as Warning EventId 2003
         // (component + exception type only, never exception message or payload) and swallowed per .NET disposal
@@ -911,6 +1101,7 @@ internal sealed class MessagingRuntime
 
         try
         {
+            _requestReply.Dispose();
             _telemetry.Dispose();
         }
         catch
@@ -1210,7 +1401,11 @@ internal sealed class MessagingRuntime
         }
     }
 
-    private MessageEnvelope BuildOutgoingEnvelope(object message, MessageOptions? options, int? transportMaxHeaders)
+    private MessageEnvelope BuildOutgoingEnvelope(
+        object message,
+        MessageOptions? options,
+        int? transportMaxHeaders,
+        bool forceGeneratedMessageId = false)
     {
         var runtimeType = message.GetType();
         var contractId = GetContractId(runtimeType);
@@ -1231,7 +1426,9 @@ internal sealed class MessagingRuntime
 
         var body = _config.Serializer.Serialize(message, runtimeType);
         var nowUtc = _timeProvider.GetUtcNow();
-        var messageId = options?.MessageId ?? GenerateMessageId(nowUtc);
+        var messageId = forceGeneratedMessageId
+            ? GenerateMessageId(nowUtc)
+            : options?.MessageId ?? GenerateMessageId(nowUtc);
 
         var activity = Activity.Current;
         string? traceParent = null;
@@ -1480,7 +1677,8 @@ internal sealed class MessagingRuntime
                     invoker,
                     deserialized,
                     new DeliveryInfo(transportMessage.DeliveryCount, transportMessage.RedeliveryCount, attempt),
-                    attemptToken).ConfigureAwait(false);
+                    attemptToken,
+                    stopToken).ConfigureAwait(false);
                 return;
             }
             catch (OperationCanceledException) when (stopToken.IsCancellationRequested)
@@ -1652,22 +1850,29 @@ internal sealed class MessagingRuntime
         IConsumerInvoker invoker,
         object message,
         DeliveryInfo delivery,
-        CancellationToken attemptToken)
+        CancellationToken attemptToken,
+        CancellationToken stopToken)
     {
         // Step 1: every attempt runs in a new DI scope (new inbox transaction) with a new ConsumeContext.
         var envelope = transportMessage.Envelope;
+        ConsumeContext consumeContext;
         var scope = _scopeFactory.CreateAsyncScope();
         await using (scope.ConfigureAwait(false))
         {
             var contextualPublish = new ContextualPublishEndpoint(this, transportMessage.TransportName, envelope, attemptToken);
             var contextualSendProvider = new ContextualSendEndpointProvider(this, transportMessage.TransportName, envelope, attemptToken);
-            var consumeContext = invoker.CreateContext(
+            consumeContext = invoker.CreateContext(
                 message,
                 envelope,
                 contextualPublish,
                 contextualSendProvider,
                 delivery,
                 attemptToken);
+
+            if (consumeContext is IRuntimeAttemptContext attemptContext)
+            {
+                attemptContext.InitializeAttempt(this, transportMessage, scope.ServiceProvider);
+            }
 
             var middlewareTypes = _effectiveMiddlewareTypes;
             if (middlewareTypes.Length == 0)
@@ -1692,6 +1897,17 @@ internal sealed class MessagingRuntime
                     invoker,
                     consumeContext).ConfigureAwait(false);
             }
+        }
+
+        // B2: flush any buffered Respond() only after middleware/inbox commit succeeded and before returning (ACK).
+        if (consumeContext is IBufferedResponseContext { ResponseBuffer: { } bufferedResponse })
+        {
+            if (TestHooks?.BeforeSendBufferedResponses is { } beforeSend)
+            {
+                await beforeSend().ConfigureAwait(false);
+            }
+
+            await _requestReply.FlushBufferedResponseAsync(transportMessage, bufferedResponse, stopToken).ConfigureAwait(false);
         }
     }
 
@@ -1906,7 +2122,7 @@ internal sealed class MessagingRuntime
             && string.Equals(type.FullName, SimulatedCrashTypeName, StringComparison.Ordinal);
     }
 
-    private string? GetMessagingSystem(string transportName) =>
+    internal string? GetMessagingSystem(string transportName) =>
         _messagingSystems.TryGetValue(transportName, out var system) ? system : null;
 
     private sealed class DeliveryState
