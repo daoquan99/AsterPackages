@@ -187,11 +187,51 @@ internal static class TypeShapes
     /// <summary>Equivalent of the runtime <c>MappingFingerprint.Compute</c>.</summary>
     public static string Fingerprint(ITypeSymbol source, ITypeSymbol destination)
     {
-        var builder = new StringBuilder("v1|");
-        Describe(builder, source);
+        var builder = new StringBuilder("v2|");
+        var enums = new Dictionary<string, ITypeSymbol>(StringComparer.Ordinal);
+        Describe(builder, source, enums);
         builder.Append('|');
-        Describe(builder, destination);
+        Describe(builder, destination, enums);
+        var described = enums.Values.Select(DescribeEnum).ToList();
+        described.Sort(StringComparer.Ordinal);
+        builder.Append("|{").Append(string.Join(";", described)).Append('}');
         return builder.ToString();
+    }
+
+    private static void CollectEnums(ITypeSymbol type, Dictionary<string, ITypeSymbol> enums)
+    {
+        switch (type)
+        {
+            case IArrayTypeSymbol array:
+                CollectEnums(array.ElementType, enums);
+                return;
+            case INamedTypeSymbol { TypeKind: TypeKind.Enum }:
+                enums[Format(type)] = type;
+                return;
+            case INamedTypeSymbol named:
+            {
+                if (named.IsTupleType && named.TupleUnderlyingType is { } underlying)
+                {
+                    named = underlying;
+                }
+
+                var args = new List<ITypeSymbol>();
+                CollectTypeArguments(named, args);
+                foreach (var argument in args)
+                {
+                    CollectEnums(argument, enums);
+                }
+
+                return;
+            }
+        }
+    }
+
+    private static string DescribeEnum(ITypeSymbol enumType)
+    {
+        var fields = GetEnumFields(enumType)
+            .Select(f => f.Name + ":" + Convert.ToString(f.ConstantValue, CultureInfo.InvariantCulture));
+        return Format(enumType) + (HasFlagsAttribute(enumType) ? "[F]" : string.Empty) + "=" + string.Join(",", fields);
     }
 
     public static bool IsNullableValueType(ITypeSymbol type, out ITypeSymbol underlying)
@@ -213,14 +253,27 @@ internal static class TypeShapes
     public static List<IFieldSymbol> GetEnumFields(ITypeSymbol enumType) =>
         enumType.GetMembers().OfType<IFieldSymbol>().Where(f => f.IsStatic && f.HasConstantValue && f.DeclaredAccessibility == Accessibility.Public).ToList();
 
-    private static void Describe(StringBuilder builder, ITypeSymbol type)
+    private static void Describe(StringBuilder builder, ITypeSymbol type, Dictionary<string, ITypeSymbol> enums)
     {
+        CollectEnums(type, enums);
         builder.Append(Format(type)).Append('{');
-        var props = GetPublicProperties(type).Select(DescribeProperty).ToList();
+        var properties = GetPublicProperties(type);
+        foreach (var property in properties)
+        {
+            CollectEnums(property.Type, enums);
+        }
+
+        var props = properties.Select(DescribeProperty).ToList();
         props.Sort(StringComparer.Ordinal);
         builder.Append(string.Join(";", props));
         builder.Append("}{");
-        var ctors = GetPublicConstructors(type).Select(DescribeConstructor).ToList();
+        var constructors = GetPublicConstructors(type);
+        foreach (var parameter in constructors.SelectMany(c => c.Parameters))
+        {
+            CollectEnums(parameter.Type, enums);
+        }
+
+        var ctors = constructors.Select(DescribeConstructor).ToList();
         ctors.Sort(StringComparer.Ordinal);
         builder.Append(string.Join(";", ctors));
         builder.Append('}');

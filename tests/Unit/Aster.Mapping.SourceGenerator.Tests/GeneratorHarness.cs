@@ -55,6 +55,16 @@ internal static class GeneratorHarness
         return new RunResult(driver, output, generatorDiagnostics, driver.GetRunResult());
     }
 
+    /// <summary>Runs the generator over several files, in the given syntax-tree order.</summary>
+    public static RunResult RunTrees(IReadOnlyList<(string Path, string Text)> files)
+    {
+        var parseOptions = new CSharpParseOptions(LanguageVersion.Latest);
+        var compilation = CreateCompilation(string.Empty).RemoveAllSyntaxTrees()
+            .AddSyntaxTrees(files.Select(f => CSharpSyntaxTree.ParseText(f.Text, parseOptions, path: f.Path)));
+        var driver = CreateDriver().RunGeneratorsAndUpdateCompilation(compilation, out var output, out var generatorDiagnostics);
+        return new RunResult(driver, output, generatorDiagnostics, driver.GetRunResult());
+    }
+
     /// <summary>Generator diagnostics with the given id.</summary>
     public static IReadOnlyList<Diagnostic> WithId(this RunResult result, string id) =>
         result.GeneratorDiagnostics.Where(d => d.Id == id).ToList();

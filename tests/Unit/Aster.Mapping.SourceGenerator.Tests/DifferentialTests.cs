@@ -44,6 +44,7 @@ public sealed class DifferentialTests
             .SelectMany(p => p.Name == "string" ? new[] { (p.Name, Nullable: false) } : new[] { (p.Name, Nullable: false), (p.Name, Nullable: true) })
             .ToList();
         var pairs = (from s in variants from d in variants select (Source: s, Destination: d)).ToList();
+        Assert.Equal(1225, pairs.Count); // 17 non-string types x {T, T?} + string = 35 variants; 35 x 35 pairs.
 
         static string CSharp((string Name, bool Nullable) v) => v.Nullable ? v.Name + "?" : v.Name;
 
@@ -331,7 +332,7 @@ public sealed class DifferentialTests
         foreach (var (s, d) in new[] { ("Shapes.Derived", "Shapes.Derived"), ("Shapes.Derived", "Shapes.Target"), ("Shapes.Outer+Inner", "Shapes.Outer+Inner"), ("Shapes.ValuePoint", "Shapes.ValuePoint2") })
         {
             var fingerprint = GeneratedMappingSupport.ComputeFingerprint(assembly.GetType(s)!, assembly.GetType(d)!);
-            Assert.StartsWith("v1|", fingerprint, StringComparison.Ordinal);
+            Assert.StartsWith("v2|", fingerprint, StringComparison.Ordinal);
         }
     }
 }

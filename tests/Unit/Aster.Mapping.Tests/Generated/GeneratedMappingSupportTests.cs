@@ -61,13 +61,60 @@ public sealed class GeneratedMappingSupportTests
         var a = GeneratedMappingSupport.ComputeFingerprint(typeof(Holder), typeof(IntHolder));
         var b = GeneratedMappingSupport.ComputeFingerprint(typeof(Holder), typeof(IntHolder));
         Assert.Equal(a, b);
-        Assert.StartsWith("v1|", a, StringComparison.Ordinal);
+        Assert.StartsWith("v2|", a, StringComparison.Ordinal);
         Assert.Equal(
-            $"v1|{typeof(Holder).FullName}{{Color:{typeof(Color).FullName}:rw;Name:System.String:rw;Value:System.Int32?:rw}}{{()}}"
-            + $"|{typeof(IntHolder).FullName}{{Color:System.String:rw;Name:{typeof(Color).FullName}:rw;Value:System.Int32:rw}}{{()}}",
+            $"v2|{typeof(Holder).FullName}{{Color:{typeof(Color).FullName}:rw;Name:System.String:rw;Value:System.Int32?:rw}}{{()}}"
+            + $"|{typeof(IntHolder).FullName}{{Color:System.String:rw;Name:{typeof(Color).FullName}:rw;Value:System.Int32:rw}}{{()}}"
+            + $"|{{{typeof(Color).FullName}=Red:0,Green:1}}",
             a);
         Assert.NotEqual(a, GeneratedMappingSupport.ComputeFingerprint(typeof(IntHolder), typeof(Holder)));
         Assert.Throws<ArgumentNullException>(() => GeneratedMappingSupport.ComputeFingerprint(null!, typeof(Holder)));
+    }
+
+    public enum Level : byte
+    {
+        Low = 1,
+        High = 200,
+    }
+
+    [Flags]
+    public enum Perm : long
+    {
+        None = 0,
+        Read = 1,
+        Write = 1L << 40,
+    }
+
+    public enum Unused
+    {
+        A,
+    }
+
+    public sealed class EnumShapes
+    {
+        public EnumShapes(Unused? viaCtor = null)
+        {
+        }
+
+        public Level? MaybeLevel { get; set; }
+        public List<Perm[]> Perms { get; set; } = [];
+        public Dictionary<string, KeyValuePair<int, Level>> Nested { get; set; } = [];
+    }
+
+    [Fact]
+    public void ComputeFingerprint_V2_ListsReachableEnumsWithValues()
+    {
+        var fp = GeneratedMappingSupport.ComputeFingerprint(typeof(EnumShapes), typeof(Holder));
+        var enums = fp[(fp.LastIndexOf("|{", StringComparison.Ordinal) + 2)..^1].Split(';');
+        Assert.Equal(
+            new[]
+            {
+                $"{typeof(Color).FullName}=Red:0,Green:1",
+                $"{typeof(Level).FullName}=Low:1,High:200",
+                $"{typeof(Perm).FullName}[F]=None:0,Read:1,Write:1099511627776",
+                $"{typeof(Unused).FullName}=A:0",
+            }.OrderBy(s => s, StringComparer.Ordinal),
+            enums);
     }
 
     public sealed record Positional(int Id, string? Name = null)
@@ -82,6 +129,6 @@ public sealed class GeneratedMappingSupportTests
     {
         var fp = GeneratedMappingSupport.ComputeFingerprint(typeof(Positional), typeof(Positional));
         var describe = $"{typeof(Positional).FullName}{{Code:System.String:rwiq;Id:System.Int32:rwi;Name:System.String:rwi;ReadOnly:System.String:r}}{{(System.Int32,System.String=)}}";
-        Assert.Equal($"v1|{describe}|{describe}", fp);
+        Assert.Equal($"v2|{describe}|{describe}|{{}}", fp);
     }
 }

@@ -148,7 +148,15 @@ internal static class MappingClassAnalyzer
     private static List<MethodInfo> CollectMethods(INamedTypeSymbol type, List<DiagnosticInfo> diagnostics, CancellationToken cancellationToken)
     {
         var result = new List<MethodInfo>();
-        foreach (var member in type.GetMembers())
+
+        // Partial class parts may live in several files; GetMembers() follows syntax-tree order, which is not stable
+        // across builds. Sort by (file path, position) so output is byte-identical for any input tree order.
+        var members = type.GetMembers()
+            .Select(m => (Member: m, Location: m.Locations.FirstOrDefault()))
+            .OrderBy(x => x.Location?.SourceTree?.FilePath ?? string.Empty, StringComparer.Ordinal)
+            .ThenBy(x => x.Location?.SourceSpan.Start ?? 0)
+            .Select(x => x.Member);
+        foreach (var member in members)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (member is not IMethodSymbol { MethodKind: MethodKind.Ordinary, IsPartialDefinition: true, PartialImplementationPart: null } method)
