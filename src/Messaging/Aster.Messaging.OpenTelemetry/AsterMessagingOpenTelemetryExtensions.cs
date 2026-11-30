@@ -1,3 +1,4 @@
+using Aster.Messaging;
 using OpenTelemetry.Metrics;
 using OpenTelemetry.Trace;
 
@@ -13,8 +14,12 @@ namespace OpenTelemetry.Trace
         /// </summary>
         /// <param name="builder">The OpenTelemetry tracer provider builder.</param>
         /// <returns>The <paramref name="builder"/> for chaining.</returns>
-        public static TracerProviderBuilder AddAsterMessagingInstrumentation(this TracerProviderBuilder builder) =>
-            throw new NotImplementedException("Planned: w2-persistence");
+        /// <exception cref="ArgumentNullException"><paramref name="builder"/> is <see langword="null"/>.</exception>
+        public static TracerProviderBuilder AddAsterMessagingInstrumentation(this TracerProviderBuilder builder)
+        {
+            ArgumentNullException.ThrowIfNull(builder);
+            return builder.AddSource(AsterTelemetry.MessagingSourceName, AsterTelemetry.PersistenceSourceName);
+        }
     }
 }
 
@@ -30,7 +35,11 @@ namespace OpenTelemetry.Metrics
         /// </summary>
         /// <param name="builder">The OpenTelemetry meter provider builder.</param>
         /// <returns>The <paramref name="builder"/> for chaining.</returns>
-        public static MeterProviderBuilder AddAsterMessagingInstrumentation(this MeterProviderBuilder builder) =>
-            throw new NotImplementedException("Planned: w2-persistence");
+        /// <exception cref="ArgumentNullException"><paramref name="builder"/> is <see langword="null"/>.</exception>
+        public static MeterProviderBuilder AddAsterMessagingInstrumentation(this MeterProviderBuilder builder)
+        {
+            ArgumentNullException.ThrowIfNull(builder);
+            return builder.AddMeter(AsterTelemetry.MessagingSourceName, AsterTelemetry.PersistenceSourceName);
+        }
     }
 }
