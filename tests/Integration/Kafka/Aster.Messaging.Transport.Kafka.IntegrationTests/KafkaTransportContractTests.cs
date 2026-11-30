@@ -156,7 +156,28 @@ public sealed class KafkaTransportContractTests(KafkaSharedContainerFixture fixt
                 "Kafka orders strictly sequentially within each partition; multi-consumer concurrency requires distinct PartitionKeys across partitions (verified by Kafka_ConcurrencyLimit_KeyedAcrossPartitions).",
             [nameof(Stop_QueuedNotStarted_Discarded)] =
                 "Kafka retains uncommitted records durably on broker log; records are redelivered rather than discarded after Stop (verified by Kafka_Stop_QueuedNotStarted_RedeliveredAfterRestart).",
+            [nameof(Provision_Idempotent_SameSet_NoDuplicateBindings)] =
+                "Kafka does not order records across topics; the base test's sentinel on a second contract topic can overtake the target (Decision Log R3-K1; verified by Kafka_Provision_Idempotent_SameSet_NoDuplicateBindings).",
         }.ToFrozenDictionary(StringComparer.Ordinal);
+
+    /// <summary>Whitelisted base test -> mandatory Kafka replacement test (§3.8, Decision Log R3-K1).</summary>
+    internal static readonly FrozenDictionary<string, string> MandatoryReplacements =
+        new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [nameof(ConcurrencyLimit_N_ReachesAndNeverExceedsN)] = nameof(Kafka_ConcurrencyLimit_KeyedAcrossPartitions),
+            [nameof(Stop_QueuedNotStarted_Discarded)] = nameof(Kafka_Stop_QueuedNotStarted_RedeliveredAfterRestart),
+            [nameof(Provision_Idempotent_SameSet_NoDuplicateBindings)] = nameof(Kafka_Provision_Idempotent_SameSet_NoDuplicateBindings),
+        }.ToFrozenDictionary(StringComparer.Ordinal);
+
+    /// <summary>§3.8 "cấm skip" list.</summary>
+    internal static readonly string[] ForbiddenSkips =
+    [
+        nameof(Send_UnknownEndpoint_RoutedFalse),
+        nameof(PublishRacingStop_EitherDeliveredDiscardedOrThrows_NoDeadLetter),
+        nameof(HandlerThrows_DeadLetteredOnce_NoHotLoop),
+        nameof(Ack_Success_NotRedelivered),
+        nameof(Ordering_Limit1_PreservesFifo),
+    ];
 
     internal static readonly ConcurrentDictionary<string, byte> DiscoveredContractMethods = new(StringComparer.Ordinal);
     internal static readonly ConcurrentDictionary<string, byte> SkippedContractMethods = new(StringComparer.Ordinal);
@@ -305,6 +326,7 @@ public sealed class KafkaTransportContractTests(KafkaSharedContainerFixture fixt
             nameof(Queue_Full_PublishWaits_CancellationUnblocks),
             nameof(ConcurrencyLimit_N_ReachesAndNeverExceedsN),
             nameof(Stop_QueuedNotStarted_Discarded),
+            nameof(Provision_Idempotent_SameSet_NoDuplicateBindings),
         };
 
         Assert.Equal(expected, ContractSkipWhitelist.Keys.ToHashSet(StringComparer.Ordinal));
@@ -328,8 +350,31 @@ public sealed class KafkaTransportContractTests(KafkaSharedContainerFixture fixt
     }
 
     [Fact]
+    public void ReplacedContractTests_HaveMandatoryReplacementFacts()
+    {
+        foreach (var (skipped, replacement) in MandatoryReplacements)
+        {
+            Assert.True(ContractSkipWhitelist.ContainsKey(skipped), $"'{skipped}' has a replacement but is not whitelisted.");
+
+            var method = typeof(KafkaTransportContractTests).GetMethod(
+                replacement,
+                BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly);
+            Assert.True(method is not null, $"Mandatory replacement '{replacement}' for '{skipped}' is missing.");
+            Assert.NotNull(method!.GetCustomAttribute<FactAttribute>());
+            Assert.Null(method.GetCustomAttribute<FactAttribute>()!.Skip);
+            Assert.Contains(replacement, ContractSkipWhitelist[skipped], StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
     public void ForbiddenSkips_NotSkipped()
     {
+        foreach (var forbidden in ForbiddenSkips)
+        {
+            Assert.False(ContractSkipWhitelist.ContainsKey(forbidden), $"'{forbidden}' is on the §3.8 forbidden-skip list.");
+            Assert.False(SkippedContractMethods.ContainsKey(forbidden), $"'{forbidden}' was skipped.");
+        }
+
         var baseContractMethods = typeof(TransportContractTests)
             .GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly)
             .Select(static m => m.Name)
@@ -349,7 +394,7 @@ public sealed class KafkaTransportContractTests(KafkaSharedContainerFixture fixt
     /// Kafka form of <c>Provision_Idempotent_SameSet_NoDuplicateBindings</c>. The base test uses a sentinel on a second
     /// contract topic, but Kafka gives no ordering across topics, so that sentinel can overtake the target. Here the sentinel
     /// follows the target on the same single-partition contract topic (FIFO), which proves "delivered exactly once after a
-    /// repeated Provision" deterministically. Proposed whitelist replacement: see handoff [challenge].
+    /// repeated Provision" deterministically. Mandatory whitelist replacement (Decision Log R3-K1).
     /// </summary>
     [Fact]
     public async Task Kafka_Provision_Idempotent_SameSet_NoDuplicateBindings()
