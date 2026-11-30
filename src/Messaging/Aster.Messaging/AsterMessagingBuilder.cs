@@ -1,3 +1,4 @@
+using Aster.Messaging.RequestReply;
 using Aster.Messaging.Sagas;
 using Aster.Messaging.Transport;
 
@@ -15,6 +16,8 @@ public sealed class AsterMessagingBuilder
     internal List<(Type ConsumerType, Action<EndpointConfigurator> Configure)> EndpointConfigurators { get; } = [];
     internal List<Type> ExplicitContracts { get; } = [];
     internal List<(Type MiddlewareType, ConsumeMiddlewarePosition Position)> ConsumeMiddlewares { get; } = [];
+    internal List<RawRequestClientRegistration> RequestClients { get; } = [];
+    internal List<RawSagaRegistration> Sagas { get; } = [];
     internal string? DefaultTransportName { get; private set; }
     internal bool DefaultTransportExplicitlySet { get; private set; }
     internal IMessageSerializer? Serializer { get; private set; }
@@ -238,10 +241,15 @@ public sealed class AsterMessagingBuilder
     /// <typeparam name="TResponse">The response message contract CLR type.</typeparam>
     /// <param name="configure">Callback to configure destination, transport, and default timeout.</param>
     /// <returns>This builder instance for chaining.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="configure"/> is <see langword="null"/>.</exception>
     public AsterMessagingBuilder AddRequestClient<TRequest, TResponse>(Action<RequestClientOptions> configure)
         where TRequest : notnull
-        where TResponse : notnull =>
-        throw new NotImplementedException("Planned: w3-runtime-adv");
+        where TResponse : notnull
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        RequestClients.Add(new RawRequestClientRegistration(typeof(TRequest), typeof(TResponse), configure));
+        return this;
+    }
 
     /// <summary>
     /// Registers a stateful saga endpoint backed by an <see cref="ISagaStore"/>.
@@ -250,10 +258,18 @@ public sealed class AsterMessagingBuilder
     /// <typeparam name="TData">The serializable saga state payload type.</typeparam>
     /// <param name="configure">Callback to configure saga name, events, correlation, and allowed states.</param>
     /// <returns>This builder instance for chaining.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="configure"/> is <see langword="null"/>.</exception>
     public AsterMessagingBuilder AddSaga<TSaga, TData>(Action<SagaConfigurator<TData>> configure)
         where TSaga : class
-        where TData : class, new() =>
-        throw new NotImplementedException("Planned: w3-runtime-adv");
+        where TData : class, new()
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        Sagas.Add(new RawSagaRegistration(
+            typeof(TSaga),
+            typeof(TData),
+            args => SagaValidator.ValidateAndBuild<TSaga, TData>(configure, args)));
+        return this;
+    }
 }
 
 /// <summary>
