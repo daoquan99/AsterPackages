@@ -145,3 +145,6 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
   - `w2-rabbitmq-p6` (codex → agy)
   - `w2-persistence` mở khi có slot trống (giới hạn song song 3).
 - **Mapping:** security [approved] với NIT-1–4; QA xanh (904 lượt). Vòng sửa 1: fingerprint tính enum, assert 1225 cặp, determinism với input hoán vị.
+- **W1 hoàn tất.** `w1-mapping` (`3d03834`) có security [approved] và QA xanh (185×3, generator 36, parity 15×3), đã merge vào integration; frozen-diff rỗng.
+  - **[ruling]** Benchmark inline (lần đo nhiễu cho thấy inline chậm hơn) chuyển sang lane W4.bench, đo khi máy rảnh. Nếu inline không nhanh hơn thì đổi mặc định `InlineNestedMaps=false` trước rc.1.
+  - **Follow-up W4:** test stale-map bị `BuildMapper` từ chối khi enum đổi (QA-1); test inline-mode chặt hơn và gỡ static mutable `DefaultInlineNestedMaps` (QA cũ #4); CHANGELOG cho NIT-2 (fold chỉ ASCII); NIT-3 (diagnostic CS9035) để v1.1.
