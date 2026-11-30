@@ -34,24 +34,8 @@ internal sealed class RequestDispatcher<TRequest, TResponse>(
             return handler.Handle(typedRequest, ct);
         }
 
-        RequestHandlerDelegate<TResponse> next = () =>
-        {
-            var handler = (IRequestHandler<TRequest, TResponse>)serviceProvider.GetRequiredService(handlerType);
-            return handler.Handle(typedRequest, ct);
-        };
-
-        for (var i = behaviorTypes.Length - 1; i >= 0; i--)
-        {
-            var behaviorType = behaviorTypes[i];
-            var currentNext = next;
-            next = () =>
-            {
-                var behavior = (IPipelineBehavior<TRequest, TResponse>)serviceProvider.GetRequiredService(behaviorType);
-                return behavior.Handle(typedRequest, currentNext, ct);
-            };
-        }
-
-        return next();
+        return new PipelineInvocation<TRequest, TResponse>(typedRequest, serviceProvider, behaviorTypes, handlerType, ct)
+            .Invoke(0);
     }
 }
 
@@ -96,12 +80,33 @@ internal sealed class NotificationDispatcher(NotificationInvokerBase[] invokers)
             : PublishSequentialAsync(notification, serviceProvider, ct);
     }
 
-    private async Task PublishSequentialAsync(
+    private Task PublishSequentialAsync(
         INotification notification,
         IServiceProvider serviceProvider,
         CancellationToken ct)
     {
+        // Fast path: no state machine until the first handler that does not complete synchronously and successfully.
         for (var i = 0; i < invokers.Length; i++)
+        {
+            var task = invokers[i].Invoke(serviceProvider, notification, ct);
+            if (!task.IsCompletedSuccessfully)
+            {
+                return AwaitRemainingAsync(task, i + 1, notification, serviceProvider, ct);
+            }
+        }
+
+        return Task.CompletedTask;
+    }
+
+    private async Task AwaitRemainingAsync(
+        Task pending,
+        int nextIndex,
+        INotification notification,
+        IServiceProvider serviceProvider,
+        CancellationToken ct)
+    {
+        await pending.ConfigureAwait(false);
+        for (var i = nextIndex; i < invokers.Length; i++)
         {
             await invokers[i].Invoke(serviceProvider, notification, ct).ConfigureAwait(false);
         }
@@ -170,10 +175,16 @@ internal sealed class NotificationDispatcher(NotificationInvokerBase[] invokers)
     }
 }
 
+internal readonly record struct DispatchKey(Type Request, Type Response);
+
 internal sealed class MediatorDispatchCache(MediatorRegistry registry)
 {
-    private readonly ConcurrentDictionary<(Type RequestType, Type ResponseType), Lazy<RequestDispatcherBase>> _requestDispatchers = new();
-    private readonly ConcurrentDictionary<Type, Lazy<NotificationDispatcher>> _notificationDispatchers = new();
+    // Built dispatchers are stored directly; the Lazy<> maps exist only while a key is being built for the first time,
+    // so every key is built exactly once even under concurrent first calls (WrapperBuildCount semantics preserved).
+    private readonly ConcurrentDictionary<DispatchKey, RequestDispatcherBase> _requestDispatchers = new();
+    private readonly ConcurrentDictionary<DispatchKey, Lazy<RequestDispatcherBase>> _pendingRequestDispatchers = new();
+    private readonly ConcurrentDictionary<Type, NotificationDispatcher> _notificationDispatchers = new();
+    private readonly ConcurrentDictionary<Type, Lazy<NotificationDispatcher>> _pendingNotificationDispatchers = new();
     private int _wrapperBuildCount;
     private int _makeGenericTypeCount;
 
@@ -185,47 +196,68 @@ internal sealed class MediatorDispatchCache(MediatorRegistry registry)
 
     public RequestDispatcherBase<TResponse> GetRequestDispatcher<TResponse>(Type requestType)
     {
-        var key = (requestType, typeof(TResponse));
+        var key = new DispatchKey(requestType, typeof(TResponse));
         if (_requestDispatchers.TryGetValue(key, out var existing))
         {
-            return (RequestDispatcherBase<TResponse>)existing.Value;
+            return (RequestDispatcherBase<TResponse>)existing;
         }
 
-        if (!registry.TryGetRequestHandler(key, out var handlerType))
-        {
-            ThrowMissingOrMismatchedHandler(requestType, typeof(TResponse));
-        }
-
-        var lazy = _requestDispatchers.GetOrAdd(
-            key,
-            k => new Lazy<RequestDispatcherBase>(
-                () => BuildRequestDispatcher(k.RequestType, k.ResponseType, handlerType!),
-                LazyThreadSafetyMode.ExecutionAndPublication));
-
-        return (RequestDispatcherBase<TResponse>)lazy.Value;
+        return (RequestDispatcherBase<TResponse>)GetOrBuildRequestDispatcher(key);
     }
 
     public NotificationDispatcher GetNotificationDispatcher(Type notificationType)
     {
         if (_notificationDispatchers.TryGetValue(notificationType, out var existing))
         {
-            return existing.Value;
+            return existing;
         }
 
-        var lazy = _notificationDispatchers.GetOrAdd(
+        var lazy = _pendingNotificationDispatchers.GetOrAdd(
             notificationType,
             t => new Lazy<NotificationDispatcher>(
-                () => BuildNotificationDispatcher(t),
+                () => _notificationDispatchers.TryGetValue(t, out var built) ? built : BuildNotificationDispatcher(t),
                 LazyThreadSafetyMode.ExecutionAndPublication));
 
-        return lazy.Value;
+        var dispatcher = lazy.Value;
+        _notificationDispatchers.TryAdd(notificationType, dispatcher);
+        _pendingNotificationDispatchers.TryRemove(new KeyValuePair<Type, Lazy<NotificationDispatcher>>(notificationType, lazy));
+        return dispatcher;
     }
 
-    private RequestDispatcherBase BuildRequestDispatcher(Type requestType, Type responseType, Type handlerType)
+    private RequestDispatcherBase GetOrBuildRequestDispatcher(DispatchKey key)
+    {
+        if (!registry.TryGetRequestHandler((key.Request, key.Response), out var handlerType))
+        {
+            ThrowMissingOrMismatchedHandler(key.Request, key.Response);
+        }
+
+        var lazy = _pendingRequestDispatchers.GetOrAdd(
+            key,
+            k => new Lazy<RequestDispatcherBase>(
+                () => _requestDispatchers.TryGetValue(k, out var built) ? built : BuildRequestDispatcher(k, handlerType),
+                LazyThreadSafetyMode.ExecutionAndPublication));
+
+        var dispatcher = lazy.Value;
+
+        // Publish before removing the pending entry: a racing caller that creates a new Lazy after the removal finds the
+        // published dispatcher inside its factory instead of building a second one.
+        _requestDispatchers.TryAdd(key, dispatcher);
+        _pendingRequestDispatchers.TryRemove(new KeyValuePair<DispatchKey, Lazy<RequestDispatcherBase>>(key, lazy));
+        return dispatcher;
+    }
+
+    private RequestDispatcherBase BuildRequestDispatcher(DispatchKey key, Type handlerType)
     {
         Interlocked.Increment(ref _wrapperBuildCount);
-        var behaviorTypes = registry.ResolveBehaviorTypes(requestType, responseType);
-        var dispatcherType = typeof(RequestDispatcher<,>).MakeGenericType(requestType, responseType);
+        var behaviorTypes = registry.ResolveBehaviorTypes(key.Request, key.Response);
+
+        if (registry.TryGetRequestDispatcherFactory((key.Request, key.Response), out var factory))
+        {
+            return factory(behaviorTypes);
+        }
+
+        IncrementMakeGenericTypeCount();
+        var dispatcherType = typeof(RequestDispatcher<,>).MakeGenericType(key.Request, key.Response);
         return (RequestDispatcherBase)Activator.CreateInstance(dispatcherType, handlerType, behaviorTypes)!;
     }
 
@@ -261,11 +293,32 @@ internal sealed class MediatorDispatchCache(MediatorRegistry registry)
                 : SelectMostSpecificNotificationType(notificationType, registration.HandlerType, matches);
 
             invokers ??= [];
-            var invokerType = typeof(NotificationInvoker<>).MakeGenericType(selectedNotificationType);
-            invokers.Add((NotificationInvokerBase)Activator.CreateInstance(invokerType, registration.HandlerType)!);
+            invokers.Add(CreateNotificationInvoker(registration, selectedNotificationType));
         }
 
         return invokers is null ? NotificationDispatcher.Empty : new NotificationDispatcher([.. invokers]);
+    }
+
+    private NotificationInvokerBase CreateNotificationInvoker(
+        NotificationHandlerRegistration registration,
+        Type selectedNotificationType)
+    {
+        var factories = registration.InvokerFactories;
+        if (factories is not null)
+        {
+            var declaredTypes = registration.DeclaredNotificationTypes;
+            for (var i = 0; i < declaredTypes.Length; i++)
+            {
+                if (declaredTypes[i] == selectedNotificationType)
+                {
+                    return factories[i]();
+                }
+            }
+        }
+
+        IncrementMakeGenericTypeCount();
+        var invokerType = typeof(NotificationInvoker<>).MakeGenericType(selectedNotificationType);
+        return (NotificationInvokerBase)Activator.CreateInstance(invokerType, registration.HandlerType)!;
     }
 
     private static Type SelectMostSpecificNotificationType(
