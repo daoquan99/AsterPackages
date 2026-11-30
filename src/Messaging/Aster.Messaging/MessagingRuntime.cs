@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
 using System.Collections.Frozen;
 using System.Diagnostics;
+using System.Reflection;
+using System.Runtime.ExceptionServices;
 using Aster.Messaging.Transport;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -16,6 +18,7 @@ internal interface IConsumerInvoker
         MessageEnvelope envelope,
         IPublishEndpoint publishEndpoint,
         ISendEndpointProvider sendEndpointProvider,
+        DeliveryInfo delivery,
         CancellationToken cancellationToken);
 
     Task InvokeAsync(object consumer, ConsumeContext context);
@@ -29,12 +32,14 @@ internal sealed class ConsumerInvoker<TConsumer, TMessage> : IConsumerInvoker
         MessageEnvelope envelope,
         IPublishEndpoint publishEndpoint,
         ISendEndpointProvider sendEndpointProvider,
+        DeliveryInfo delivery,
         CancellationToken cancellationToken) =>
         new DefaultConsumeContext<TMessage>(
             (TMessage)message,
             envelope,
             publishEndpoint,
             sendEndpointProvider,
+            delivery,
             cancellationToken);
 
     public Task InvokeAsync(object consumer, ConsumeContext context) =>
@@ -48,12 +53,14 @@ internal sealed class DefaultConsumeContext<TMessage> : ConsumeContext<TMessage>
         MessageEnvelope envelope,
         IPublishEndpoint publishEndpoint,
         ISendEndpointProvider sendEndpointProvider,
+        DeliveryInfo delivery,
         CancellationToken cancellationToken)
     {
         Message = message;
         Envelope = envelope;
         PublishEndpoint = publishEndpoint;
         SendEndpointProvider = sendEndpointProvider;
+        Delivery = delivery;
         CancellationToken = cancellationToken;
     }
 
@@ -66,13 +73,30 @@ internal sealed class DefaultConsumeContext<TMessage> : ConsumeContext<TMessage>
     public override IPublishEndpoint PublishEndpoint { get; }
 
     public override ISendEndpointProvider SendEndpointProvider { get; }
+
+    public override DeliveryInfo Delivery { get; }
 }
 
 internal sealed record EndpointBinding(
     EndpointDefinition Endpoint,
     Type ConsumerType,
     FrozenSet<MessageContractId> AllowedContracts,
-    FrozenDictionary<MessageContractId, IConsumerInvoker> Invokers);
+    FrozenDictionary<MessageContractId, IConsumerInvoker> Invokers)
+{
+    /// <summary>Effective immediate retry policy (defaults to a single attempt, i.e. retries disabled).</summary>
+    public IRetryPolicy RetryPolicy { get; init; } = ReliabilityDefaults.NoRetry;
+
+    /// <summary>Per-attempt timeout from the effective <see cref="RetryPolicyOptions"/>, or <see langword="null"/>.</summary>
+    public TimeSpan? AttemptTimeout { get; init; }
+
+    /// <summary>Effective delayed redelivery policy, or <see langword="null"/> when the endpoint has no redelivery intervals.</summary>
+    public IRedeliveryPolicy? RedeliveryPolicy { get; init; }
+}
+
+internal static class ReliabilityDefaults
+{
+    public static readonly IRetryPolicy NoRetry = new ExponentialBackoffRetryPolicy(new RetryPolicyOptions());
+}
 
 internal sealed record ConsumeMiddlewareRegistration(Type MiddlewareType, ConsumeMiddlewarePosition Position);
 
@@ -113,6 +137,16 @@ internal sealed class MessagingRuntimeConfiguration
     public IReadOnlyList<Type> OuterMiddlewareTypes { get; }
 
     public IReadOnlyList<Type> InnermostMiddlewareTypes { get; }
+
+    public IErrorClassifier ErrorClassifier { get; init; } = DefaultErrorClassifier.Instance;
+
+    public IReadOnlyList<Type> DeadLetterObserverTypes { get; init; } = [];
+
+    public bool RecordExceptionType { get; init; } = true;
+
+    public TimeSpan MaxRetryBudget { get; init; } = TimeSpan.FromMinutes(15);
+
+    public bool TelemetryEnabled { get; init; } = true;
 }
 
 internal sealed class MessagingRuntime
@@ -148,6 +182,15 @@ internal sealed class MessagingRuntime
     private CancellationTokenSource? _startCts;
     private TaskCompletionSource? _startCompletedTcs;
     private Type[] _effectiveMiddlewareTypes = [];
+    private IDeadLetterObserver[] _observers = [];
+    private FrozenDictionary<string, IMessageTransport> _transportSnapshot = FrozenDictionary<string, IMessageTransport>.Empty;
+    private FrozenDictionary<string, string?> _messagingSystems = FrozenDictionary<string, string?>.Empty;
+    private readonly MessagingTelemetry _telemetry;
+
+    private const int MaxTransportRedeliveryCount = 1_000;
+    private const string SimulatedCrashTypeName = "Aster.Messaging.Transport.SimulatedCrashException";
+    private static readonly TimeSpan DeadLetterObserverTimeout = TimeSpan.FromSeconds(5);
+    private static readonly Assembly TransportAbstractionsAssembly = typeof(ITransportCapabilities).Assembly;
 
     public MessagingRuntime(
         MessagingRuntimeConfiguration config,
@@ -162,6 +205,7 @@ internal sealed class MessagingRuntime
         _logger = logger ?? NullLogger<MessagingRuntime>.Instance;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _canonicalTransportNames = config.TransportsMap();
+        _telemetry = new MessagingTelemetry(config);
     }
 
     public bool IsStarted
@@ -211,8 +255,70 @@ internal sealed class MessagingRuntime
         }
     }
 
-    public TransportHealth GetTransportHealth(string transportName) =>
-        throw new NotImplementedException("Planned: w1-runtime");
+    public TransportHealth GetTransportHealth(string transportName)
+    {
+        var canonical = ResolveTransportName(transportName);
+
+        IMessageTransport? transport;
+        RuntimeState state;
+        bool transportStopping;
+        lock (_gate)
+        {
+            state = _state;
+            _transports.TryGetValue(canonical, out transport);
+            transportStopping = transport is not null && _transportStoppingOrStopped.Contains(transport);
+        }
+
+        if (state is RuntimeState.Stopping or RuntimeState.Stopped or RuntimeState.Disposed || transportStopping)
+        {
+            return new TransportHealth(TransportHealthStatus.Unhealthy, "transport-stopped");
+        }
+
+        if (state != RuntimeState.Started || transport is null)
+        {
+            return new TransportHealth(TransportHealthStatus.Unhealthy, "transport-not-started");
+        }
+
+        if (transport is not ITransportHealthProbe probe)
+        {
+            return new TransportHealth(TransportHealthStatus.Healthy, "healthy");
+        }
+
+        try
+        {
+            var health = probe.GetHealth();
+            return Enum.IsDefined(health.Status) && !string.IsNullOrEmpty(health.Description)
+                ? health
+                : new TransportHealth(TransportHealthStatus.Unhealthy, "health-probe-invalid");
+        }
+        catch
+        {
+            return new TransportHealth(TransportHealthStatus.Unhealthy, "health-probe-failed");
+        }
+    }
+
+    internal IMessagingTopology Topology => _config.Topology;
+
+    internal MessagingTelemetry Telemetry => _telemetry;
+
+    /// <summary>
+    /// Resolves a started transport for <see cref="DeadLetterAdmin"/>.
+    /// </summary>
+    /// <exception cref="ArgumentException">The transport is not registered.</exception>
+    /// <exception cref="InvalidOperationException">The bus is not started.</exception>
+    internal (string CanonicalName, IMessageTransport Transport) GetStartedTransportForAdmin(string transportName)
+    {
+        var canonical = ResolveTransportName(transportName);
+        lock (_gate)
+        {
+            if (_state != RuntimeState.Started || !_transports.TryGetValue(canonical, out var transport))
+            {
+                throw new InvalidOperationException($"Messaging bus is in state '{_state}'; dead-letter administration is only available while started.");
+            }
+
+            return (canonical, transport);
+        }
+    }
 
     internal MessagingRuntimeTestHooks? TestHooks { get; set; }
 
@@ -251,41 +357,115 @@ internal sealed class MessagingRuntime
         return ExecuteEnvelopeSendAsync(canonical, transport, validatedAddress.Name, envelope, cancellationToken);
     }
 
-    private static async Task<TransportPublishResult> ExecuteEnvelopePublishAsync(
+    private async Task<TransportPublishResult> ExecuteEnvelopePublishAsync(
         string transportName,
         IMessageTransport transport,
         MessageEnvelope envelope,
         CancellationToken cancellationToken)
     {
+        var telemetry = _telemetry;
+        var contractTag = telemetry.Enabled ? telemetry.ContractTag(envelope.MessageType, envelope.SchemaVersion) : MessagingTelemetry.UnknownContract;
+        var system = transport.Capabilities.MessagingSystem;
+        var start = Stopwatch.GetTimestamp();
+        using var activity = telemetry.StartProducer(
+            "publish",
+            $"{envelope.MessageType}/v{envelope.SchemaVersion}",
+            transportName,
+            contractTag,
+            contractTag,
+            system);
+        MessagingTelemetry.EnrichProducer(activity, envelope);
         try
         {
-            return await transport.Publisher.Publish(envelope, cancellationToken).ConfigureAwait(false);
+            TransportPublishResult result;
+            try
+            {
+                result = await transport.Publisher.Publish(envelope, cancellationToken).ConfigureAwait(false);
+            }
+            catch (InvalidOperationException ex)
+            {
+                throw new TransportUnavailableException(
+                    $"Transport '{transportName}' is not currently ready to accept publish operations.",
+                    ex);
+            }
+
+            RecordEnvelopeResult(telemetry, activity, "publish", transportName, contractTag, contractTag, system, start, result, requireRouted: false);
+            return result;
         }
-        catch (InvalidOperationException ex)
+        catch (Exception ex)
         {
-            throw new TransportUnavailableException(
-                $"Transport '{transportName}' is not currently ready to accept publish operations.",
-                ex);
+            MessagingTelemetry.SetError(activity, ex, MessagingTelemetry.PublishErrorStatusDescription);
+            telemetry.RecordSent("publish", transportName, contractTag, contractTag, system, Stopwatch.GetElapsedTime(start).TotalSeconds, ex);
+            throw;
         }
     }
 
-    private static async Task<TransportPublishResult> ExecuteEnvelopeSendAsync(
+    private async Task<TransportPublishResult> ExecuteEnvelopeSendAsync(
         string transportName,
         IMessageTransport transport,
         string destination,
         MessageEnvelope envelope,
         CancellationToken cancellationToken)
     {
+        var telemetry = _telemetry;
+        var contractTag = telemetry.Enabled ? telemetry.ContractTag(envelope.MessageType, envelope.SchemaVersion) : MessagingTelemetry.UnknownContract;
+        var destinationTag = telemetry.Enabled ? telemetry.DestinationTag(destination) : MessagingTelemetry.OtherDestination;
+        var system = transport.Capabilities.MessagingSystem;
+        var start = Stopwatch.GetTimestamp();
+        using var activity = telemetry.StartProducer("send", destination, transportName, destinationTag, contractTag, system);
+        MessagingTelemetry.EnrichProducer(activity, envelope);
         try
         {
-            return await transport.Publisher.Send(envelope, destination, cancellationToken).ConfigureAwait(false);
+            TransportPublishResult result;
+            try
+            {
+                result = await transport.Publisher.Send(envelope, destination, cancellationToken).ConfigureAwait(false);
+            }
+            catch (InvalidOperationException ex)
+            {
+                throw new TransportUnavailableException(
+                    $"Transport '{transportName}' is not currently ready to accept send operations.",
+                    ex);
+            }
+
+            RecordEnvelopeResult(telemetry, activity, "send", transportName, destinationTag, contractTag, system, start, result, requireRouted: true);
+            return result;
         }
-        catch (InvalidOperationException ex)
+        catch (Exception ex)
         {
-            throw new TransportUnavailableException(
-                $"Transport '{transportName}' is not currently ready to accept send operations.",
-                ex);
+            MessagingTelemetry.SetError(activity, ex, MessagingTelemetry.PublishErrorStatusDescription);
+            telemetry.RecordSent("send", transportName, destinationTag, contractTag, system, Stopwatch.GetElapsedTime(start).TotalSeconds, ex);
+            throw;
         }
+    }
+
+    private static void RecordEnvelopeResult(
+        MessagingTelemetry telemetry,
+        Activity? activity,
+        string operation,
+        string transportName,
+        string destinationTag,
+        string contractTag,
+        string? system,
+        long start,
+        TransportPublishResult result,
+        bool requireRouted)
+    {
+        if (!telemetry.Enabled)
+        {
+            return;
+        }
+
+        var elapsed = Stopwatch.GetElapsedTime(start).TotalSeconds;
+        if (result.Confirmed && (result.Routed || !requireRouted))
+        {
+            telemetry.RecordSent(operation, transportName, destinationTag, contractTag, system, elapsed, error: null);
+            return;
+        }
+
+        // Unconfirmed or unrouted results are returned to the caller (not thrown); record a fixed-description error status only.
+        activity?.SetStatus(ActivityStatusCode.Error, MessagingTelemetry.PublishErrorStatusDescription);
+        telemetry.RecordUnconfirmed(operation, transportName, destinationTag, contractTag, system, elapsed);
     }
 
     public IPublishEndpoint GetPublishEndpoint(string transportName)
@@ -330,6 +510,15 @@ internal sealed class MessagingRuntime
             // Merge builder + DI consume middleware registrations: Outer (builder -> DI), then Innermost (builder -> DI), deduplicated keeping first.
             _effectiveMiddlewareTypes = BuildEffectiveMiddlewarePipeline();
 
+            // Resolve dead-letter observers (singletons) in registration order before any delivery can be dispatched.
+            var observers = new IDeadLetterObserver[_config.DeadLetterObserverTypes.Count];
+            for (var i = 0; i < observers.Length; i++)
+            {
+                observers[i] = (IDeadLetterObserver)_serviceProvider.GetRequiredService(_config.DeadLetterObserverTypes[i]);
+            }
+
+            _observers = observers;
+
             // 1. Instantiate transports and take ownership immediately before invoking Configure callbacks.
             foreach (var reg in _config.TransportRegistrations)
             {
@@ -354,6 +543,17 @@ internal sealed class MessagingRuntime
                 ThrowIfStopRequestedDuringStart();
                 ValidateCapabilities(reg.Name, transport);
             }
+
+            // Immutable per-start snapshot used by the consume pipeline (redelivery scheduler, messaging.system attribute).
+            lock (_gate)
+            {
+                _transportSnapshot = _transports.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
+            }
+
+            _messagingSystems = _transportSnapshot.ToFrozenDictionary(
+                kvp => kvp.Key,
+                kvp => kvp.Value.Capabilities.MessagingSystem,
+                StringComparer.OrdinalIgnoreCase);
 
             // 3. Provision all endpoints.
             foreach (var binding in _config.EndpointBindings)
@@ -708,6 +908,15 @@ internal sealed class MessagingRuntime
                 LogTransportDisposeFailure(name, ex);
             }
         }
+
+        try
+        {
+            _telemetry.Dispose();
+        }
+        catch
+        {
+            // Telemetry disposal is best-effort.
+        }
     }
 
     private void LogConsumerDisposeFailure(ITransportConsumer consumer, Exception exception)
@@ -806,7 +1015,42 @@ internal sealed class MessagingRuntime
         ArgumentNullException.ThrowIfNull(message);
 
         var transport = GetTransportForPublish(transportName, allowWhileStopping);
+        var telemetry = _telemetry;
+        var contractId = telemetry.Enabled ? GetContractId(message.GetType()) : null;
+        if (contractId is not { } id)
+        {
+            await PublishCoreAsync(transport, message, options, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        var contractTag = telemetry.ContractTag(id);
+        var system = transport.Capabilities.MessagingSystem;
+        var start = Stopwatch.GetTimestamp();
+
+        // The producer span becomes Activity.Current while the envelope is built, so the outgoing traceparent is the producer span.
+        using var activity = telemetry.StartProducer("publish", id.ToString(), transportName, contractTag, contractTag, system);
+        try
+        {
+            await PublishCoreAsync(transport, message, options, cancellationToken, activity).ConfigureAwait(false);
+            telemetry.RecordSent("publish", transportName, contractTag, contractTag, system, Stopwatch.GetElapsedTime(start).TotalSeconds, error: null);
+        }
+        catch (Exception ex)
+        {
+            MessagingTelemetry.SetError(activity, ex, MessagingTelemetry.PublishErrorStatusDescription);
+            telemetry.RecordSent("publish", transportName, contractTag, contractTag, system, Stopwatch.GetElapsedTime(start).TotalSeconds, ex);
+            throw;
+        }
+    }
+
+    private async Task PublishCoreAsync(
+        IMessageTransport transport,
+        object message,
+        PublishOptions? options,
+        CancellationToken cancellationToken,
+        Activity? activity = null)
+    {
         var envelope = BuildOutgoingEnvelope(message, options, transport.Capabilities.MaxHeaderCount);
+        MessagingTelemetry.EnrichProducer(activity, envelope);
 
         var result = await transport.Publisher.Publish(envelope, cancellationToken).ConfigureAwait(false);
         if (!result.Confirmed)
@@ -827,7 +1071,43 @@ internal sealed class MessagingRuntime
         ArgumentNullException.ThrowIfNull(message);
 
         var transport = GetTransportForPublish(transportName, allowWhileStopping);
+        var telemetry = _telemetry;
+        var contractId = telemetry.Enabled ? GetContractId(message.GetType()) : null;
+        if (contractId is not { } id)
+        {
+            await SendCoreAsync(transport, destination, message, options, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        var contractTag = telemetry.ContractTag(id);
+        var destinationTag = telemetry.DestinationTag(destination);
+        var system = transport.Capabilities.MessagingSystem;
+        var start = Stopwatch.GetTimestamp();
+
+        using var activity = telemetry.StartProducer("send", destination, transportName, destinationTag, contractTag, system);
+        try
+        {
+            await SendCoreAsync(transport, destination, message, options, cancellationToken, activity).ConfigureAwait(false);
+            telemetry.RecordSent("send", transportName, destinationTag, contractTag, system, Stopwatch.GetElapsedTime(start).TotalSeconds, error: null);
+        }
+        catch (Exception ex)
+        {
+            MessagingTelemetry.SetError(activity, ex, MessagingTelemetry.PublishErrorStatusDescription);
+            telemetry.RecordSent("send", transportName, destinationTag, contractTag, system, Stopwatch.GetElapsedTime(start).TotalSeconds, ex);
+            throw;
+        }
+    }
+
+    private async Task SendCoreAsync(
+        IMessageTransport transport,
+        string destination,
+        object message,
+        SendOptions? options,
+        CancellationToken cancellationToken,
+        Activity? activity = null)
+    {
         var envelope = BuildOutgoingEnvelope(message, options, transport.Capabilities.MaxHeaderCount);
+        MessagingTelemetry.EnrichProducer(activity, envelope);
 
         var result = await transport.Publisher.Send(envelope, destination, cancellationToken).ConfigureAwait(false);
         if (!result.Routed)
@@ -921,6 +1201,12 @@ internal sealed class MessagingRuntime
                 throw new UnsupportedTransportCapabilityException(
                     $"Endpoint '{ep.Name}' configures ConcurrentMessageLimit={ep.ConcurrentMessageLimit.Value}, which transport '{transportName}' does not support.");
             }
+
+            if (ep.RedeliveryIntervals.Count > 0 && (!caps.DelayedRedelivery || transport is not ITransportRedeliveryScheduler))
+            {
+                throw new UnsupportedTransportCapabilityException(
+                    $"Endpoint '{ep.Name}' configures delayed redelivery, which transport '{transportName}' does not support.");
+            }
         }
     }
 
@@ -953,7 +1239,8 @@ internal sealed class MessagingRuntime
         if (activity is { IdFormat: ActivityIdFormat.W3C })
         {
             traceParent = activity.Id;
-            if (!string.IsNullOrEmpty(activity.TraceStateString))
+            // NIT9: tracestate longer than 512 characters is not propagated; baggage is never read or written.
+            if (!string.IsNullOrEmpty(activity.TraceStateString) && activity.TraceStateString.Length <= MessagingTelemetry.MaxTraceStateLength)
             {
                 traceState = activity.TraceStateString;
             }
@@ -1046,18 +1333,86 @@ internal sealed class MessagingRuntime
             }
         }
 
+        var telemetry = _telemetry;
         var envelope = transportMessage.Envelope;
+        var transportName = binding.Endpoint.TransportName;
+        var messagingSystem = GetMessagingSystem(transportName);
+        var contractTag = telemetry.Enabled ? telemetry.ContractTag(envelope.MessageType, envelope.SchemaVersion) : MessagingTelemetry.UnknownContract;
+        var startTimestamp = Stopwatch.GetTimestamp();
+        var state = new DeliveryState();
+        var outcome = "dead_lettered";
+        Exception? failure = null;
 
+        using var activity = telemetry.StartProcess(transportMessage, contractTag, messagingSystem);
+        try
+        {
+            await ProcessDeliveryAsync(binding, transportMessage, activity, contractTag, messagingSystem, state, cancellationToken).ConfigureAwait(false);
+            outcome = state.Redelivered ? "redelivered" : "success";
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            outcome = "abandoned";
+            throw;
+        }
+        catch (Exception ex) when (IsSimulatedCrash(ex))
+        {
+            outcome = "abandoned";
+            throw;
+        }
+        catch (Exception ex)
+        {
+            failure = ex;
+            MessagingTelemetry.SetError(activity, ex, MessagingTelemetry.ErrorStatusDescription);
+            throw;
+        }
+        finally
+        {
+            if (activity is { IsAllDataRequested: true })
+            {
+                activity.SetTag(MessagingTelemetry.DeliveryAttempt, state.Attempts);
+            }
+
+            if (telemetry.Enabled)
+            {
+                telemetry.RecordProcessed(
+                    transportName,
+                    binding.Endpoint.Name,
+                    contractTag,
+                    messagingSystem,
+                    outcome,
+                    Stopwatch.GetElapsedTime(startTimestamp).TotalSeconds,
+                    failure);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Consume pipeline with immediate retry, delayed redelivery, and dead-letter observers (tech-design-p6-p9 §2.2, §R1.4).
+    /// Completing normally acknowledges the delivery; throwing dead-letters it; <see cref="OperationCanceledException"/>
+    /// on the stop token abandons it.
+    /// </summary>
+    private async Task ProcessDeliveryAsync(
+        EndpointBinding binding,
+        TransportMessage transportMessage,
+        Activity? activity,
+        string contractTag,
+        string? messagingSystem,
+        DeliveryState state,
+        CancellationToken stopToken)
+    {
+        var envelope = transportMessage.Envelope;
+        var transportName = binding.Endpoint.TransportName;
+        var endpointName = binding.Endpoint.Name;
+
+        // Step 0: envelope, content type, contract, and payload validation. Failures are never retried or redelivered.
         if (!EnvelopeValidation.IsValidIncoming(envelope, _config.MaxMessageBodyBytes))
         {
-            SafeLog(() => MessagingRuntimeLog.MessageRejected(_logger, transportMessage.TransportName, transportMessage.EndpointName, "envelope-invalid"));
-            throw new MessageRejectedException("Message envelope failed validation.");
+            throw await RejectAsync(binding, transportMessage, "envelope-invalid", "Message envelope failed validation.", contractTag, messagingSystem, state, stopToken).ConfigureAwait(false);
         }
 
         if (!EnvelopeValidation.IsContentTypeMatch(envelope.ContentType, _config.Serializer.ContentType))
         {
-            SafeLog(() => MessagingRuntimeLog.MessageRejected(_logger, transportMessage.TransportName, transportMessage.EndpointName, "content-type-mismatch"));
-            throw new MessageRejectedException("Message content type is not supported.");
+            throw await RejectAsync(binding, transportMessage, "content-type-mismatch", "Message content type is not supported.", contractTag, messagingSystem, state, stopToken).ConfigureAwait(false);
         }
 
         var contractId = new MessageContractId(envelope.MessageType, envelope.SchemaVersion);
@@ -1065,81 +1420,468 @@ internal sealed class MessagingRuntime
             || !binding.AllowedContracts.Contains(contractId)
             || !binding.Invokers.TryGetValue(contractId, out var invoker))
         {
-            SafeLog(() => MessagingRuntimeLog.MessageRejected(_logger, transportMessage.TransportName, transportMessage.EndpointName, "contract-not-allowed"));
-            throw new MessageRejectedException("Message contract is not registered for this endpoint.");
+            throw await RejectAsync(binding, transportMessage, "contract-not-allowed", "Message contract is not registered for this endpoint.", contractTag, messagingSystem, state, stopToken).ConfigureAwait(false);
         }
 
-        object deserialized;
-        try
-        {
-            deserialized = _config.Serializer.Deserialize(envelope.Body, contract.ClrType);
-        }
-        catch
-        {
-            SafeLog(() => MessagingRuntimeLog.MessageRejected(_logger, transportMessage.TransportName, transportMessage.EndpointName, "deserialization-failed"));
-            throw new MessageRejectedException("Message payload could not be deserialized.");
-        }
-
+        var deserialized = TryDeserialize(envelope, contract.ClrType, out var nullResult);
         if (deserialized is null)
         {
-            SafeLog(() => MessagingRuntimeLog.MessageRejected(_logger, transportMessage.TransportName, transportMessage.EndpointName, "deserialization-null"));
-            throw new MessageRejectedException("Message payload could not be deserialized.");
+            throw await RejectAsync(
+                binding,
+                transportMessage,
+                nullResult ? "deserialization-null" : "deserialization-failed",
+                "Message payload could not be deserialized.",
+                contractTag,
+                messagingSystem,
+                state,
+                stopToken).ConfigureAwait(false);
         }
 
-        var scope = _scopeFactory.CreateAsyncScope();
-        await using (scope.ConfigureAwait(false))
+        var retryStart = _timeProvider.GetTimestamp();
+        for (var attempt = 1; ; attempt++)
         {
-            var contextualPublish = new ContextualPublishEndpoint(this, transportMessage.TransportName, envelope, cancellationToken);
-            var contextualSendProvider = new ContextualSendEndpointProvider(this, transportMessage.TransportName, envelope, cancellationToken);
-            var consumeContext = invoker.CreateContext(
-                deserialized,
-                envelope,
-                contextualPublish,
-                contextualSendProvider,
-                cancellationToken);
+            state.Attempts = attempt;
+
+            // NIT2: every attempt after the first consumes a freshly deserialized instance (the consumer may have mutated the previous one).
+            if (attempt > 1)
+            {
+                deserialized = TryDeserialize(envelope, contract.ClrType, out nullResult);
+                if (deserialized is null)
+                {
+                    throw await RejectAsync(
+                        binding,
+                        transportMessage,
+                        nullResult ? "deserialization-null" : "deserialization-failed",
+                        "Message payload could not be deserialized.",
+                        contractTag,
+                        messagingSystem,
+                        state,
+                        stopToken).ConfigureAwait(false);
+                }
+            }
+
+            Exception attemptFailure;
+            CancellationTokenSource? timeoutCts = null;
+            CancellationTokenSource? linkedCts = null;
+            var attemptToken = stopToken;
+            if (binding.AttemptTimeout is { } attemptTimeout)
+            {
+                // NIT2: the timeout only cancels the consumer token; there is no Task.WhenAny race with the consumer task.
+                timeoutCts = new CancellationTokenSource(attemptTimeout, _timeProvider);
+                linkedCts = CancellationTokenSource.CreateLinkedTokenSource(stopToken, timeoutCts.Token);
+                attemptToken = linkedCts.Token;
+            }
 
             try
             {
-                var middlewareTypes = _effectiveMiddlewareTypes;
-                if (middlewareTypes.Length == 0)
-                {
-                    var consumer = scope.ServiceProvider.GetRequiredService(binding.ConsumerType);
-                    await invoker.InvokeAsync(consumer, consumeContext).ConfigureAwait(false);
-                }
-                else
-                {
-                    var middlewareContext = new ConsumeMiddlewareContext(
-                        consumeContext,
-                        binding.ConsumerType,
-                        transportMessage.EndpointName,
-                        transportMessage.TransportName,
-                        scope.ServiceProvider);
-
-                    await InvokeMiddlewarePipelineAsync(
-                        middlewareTypes,
-                        0,
-                        middlewareContext,
-                        binding.ConsumerType,
-                        invoker,
-                        consumeContext).ConfigureAwait(false);
-                }
+                await InvokeAttemptAsync(
+                    binding,
+                    transportMessage,
+                    invoker,
+                    deserialized,
+                    new DeliveryInfo(transportMessage.DeliveryCount, transportMessage.RedeliveryCount, attempt),
+                    attemptToken).ConfigureAwait(false);
+                return;
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            catch (OperationCanceledException) when (stopToken.IsCancellationRequested)
             {
+                // Step 3: shutdown abandons the delivery regardless of retry configuration.
                 throw;
+            }
+            catch (Exception ex) when (IsSimulatedCrash(ex))
+            {
+                // Step 3: the crash-before-ACK test seam is rethrown unchanged and never retried.
+                LogConsumerFaulted(transportMessage, ex);
+                throw;
+            }
+            catch (OperationCanceledException) when (timeoutCts is { IsCancellationRequested: true })
+            {
+                // Step 4: AttemptTimeout is a transient timeout.
+                attemptFailure = new TimeoutException("The consume attempt exceeded the configured AttemptTimeout.");
             }
             catch (Exception ex)
             {
-                SafeLog(() => MessagingRuntimeLog.ConsumerFaulted(
-                    _logger,
-                    transportMessage.TransportName,
+                attemptFailure = ex;
+            }
+            finally
+            {
+                linkedCts?.Dispose();
+                timeoutCts?.Dispose();
+            }
+
+            // Step 5: permanent failures are dead-lettered immediately.
+            if (Classify(attemptFailure, transportName, endpointName) == ErrorDisposition.Permanent)
+            {
+                LogConsumerFaulted(transportMessage, attemptFailure);
+                await NotifyDeadLetterAsync(binding, transportMessage, contractId, DeadLetterReason.PermanentFailure, attemptFailure, attempt, contractTag, messagingSystem, stopToken).ConfigureAwait(false);
+                ExceptionDispatchInfo.Throw(attemptFailure);
+            }
+
+            // Step 6: transient failures are retried immediately (bounded by MaxRetryBudget and the hard attempt limit).
+            var retryDelay = GetRetryDelay(binding, attempt, attemptFailure, transportMessage);
+            if (retryDelay is { } delay)
+            {
+                var elapsed = _timeProvider.GetElapsedTime(retryStart);
+                if (elapsed + delay > _config.MaxRetryBudget)
+                {
+                    SafeLog(() => MessagingRuntimeLog.RetryBudgetExhausted(
+                        _logger,
+                        transportName,
+                        endpointName,
+                        envelope.MessageId,
+                        attempt,
+                        (long)_config.MaxRetryBudget.TotalSeconds));
+                }
+                else
+                {
+                    SafeLog(() => MessagingRuntimeLog.RetryingMessage(
+                        _logger,
+                        transportName,
+                        endpointName,
+                        envelope.MessageId,
+                        envelope.MessageType,
+                        attempt,
+                        attemptFailure.GetType().FullName,
+                        (long)delay.TotalMilliseconds));
+                    _telemetry.RecordRetry(transportName, endpointName, contractTag, messagingSystem, attemptFailure);
+                    MessagingTelemetry.RecordRetryEvent(activity, attempt, attemptFailure);
+
+                    // Cancellation of the stop token throws OperationCanceledException here, which abandons the delivery.
+                    var delayTask = Task.Delay(delay, _timeProvider, stopToken);
+                    TestHooks?.OnRetryDelayArmed?.Invoke(delay);
+                    await delayTask.ConfigureAwait(false);
+                    continue;
+                }
+            }
+
+            // Step 7: delayed redelivery when the endpoint provisions redelivery intervals.
+            if (binding.RedeliveryPolicy is { } redeliveryPolicy
+                && GetRedeliveryDelay(binding, redeliveryPolicy, transportMessage, attemptFailure) is { } redeliveryDelay)
+            {
+                if (_transportSnapshot.TryGetValue(transportName, out var transport) && transport is ITransportRedeliveryScheduler scheduler)
+                {
+                    var nextCount = transportMessage.RedeliveryCount + 1;
+                    try
+                    {
+                        await scheduler.ScheduleRedelivery(transportMessage, redeliveryDelay, nextCount, stopToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (stopToken.IsCancellationRequested)
+                    {
+                        // NIT1: shutdown while scheduling abandons the delivery instead of dead-lettering it.
+                        throw;
+                    }
+                    catch (Exception scheduleFailure)
+                    {
+                        SafeLog(() => MessagingRuntimeLog.RedeliveryScheduleFailed(
+                            _logger,
+                            transportName,
+                            endpointName,
+                            envelope.MessageId,
+                            scheduleFailure.GetType().FullName));
+                        await NotifyDeadLetterAsync(binding, transportMessage, contractId, DeadLetterReason.RedeliveryFailed, attemptFailure, attempt, contractTag, messagingSystem, stopToken).ConfigureAwait(false);
+                        throw new MessagingException("Delayed redelivery could not be scheduled.");
+                    }
+
+                    state.Redelivered = true;
+                    SafeLog(() => MessagingRuntimeLog.RedeliveryScheduled(
+                        _logger,
+                        transportName,
+                        endpointName,
+                        envelope.MessageId,
+                        nextCount,
+                        (long)redeliveryDelay.TotalMilliseconds));
+                    _telemetry.RecordRedelivery(transportName, endpointName, contractTag, messagingSystem);
+                    return;
+                }
+            }
+
+            // Step 8: retries and redeliveries exhausted.
+            LogConsumerFaulted(transportMessage, attemptFailure);
+            await NotifyDeadLetterAsync(binding, transportMessage, contractId, DeadLetterReason.RetriesExhausted, attemptFailure, attempt, contractTag, messagingSystem, stopToken).ConfigureAwait(false);
+            ExceptionDispatchInfo.Throw(attemptFailure);
+        }
+    }
+
+    private object? TryDeserialize(MessageEnvelope envelope, Type clrType, out bool nullResult)
+    {
+        nullResult = false;
+        object? deserialized;
+        try
+        {
+            deserialized = _config.Serializer.Deserialize(envelope.Body, clrType);
+        }
+        catch
+        {
+            return null;
+        }
+
+        nullResult = deserialized is null;
+        return deserialized;
+    }
+
+    private async Task<MessageRejectedException> RejectAsync(
+        EndpointBinding binding,
+        TransportMessage transportMessage,
+        string reasonCode,
+        string exceptionMessage,
+        string contractTag,
+        string? messagingSystem,
+        DeliveryState state,
+        CancellationToken stopToken)
+    {
+        SafeLog(() => MessagingRuntimeLog.MessageRejected(_logger, transportMessage.TransportName, transportMessage.EndpointName, reasonCode));
+        var rejection = new MessageRejectedException(exceptionMessage);
+        var envelope = transportMessage.Envelope;
+
+        // Identifiers from an envelope that failed validation are only forwarded when within the envelope metadata limits.
+        var messageType = envelope.MessageType is { Length: > 0 and <= EnvelopeValidation.MaxMessageTypeLength } type ? type : string.Empty;
+        var contract = new MessageContractId(messageType, envelope.SchemaVersion);
+        await NotifyDeadLetterAsync(binding, transportMessage, contract, DeadLetterReason.Rejected, rejection, state.Attempts, contractTag, messagingSystem, stopToken).ConfigureAwait(false);
+        return rejection;
+    }
+
+    private async Task InvokeAttemptAsync(
+        EndpointBinding binding,
+        TransportMessage transportMessage,
+        IConsumerInvoker invoker,
+        object message,
+        DeliveryInfo delivery,
+        CancellationToken attemptToken)
+    {
+        // Step 1: every attempt runs in a new DI scope (new inbox transaction) with a new ConsumeContext.
+        var envelope = transportMessage.Envelope;
+        var scope = _scopeFactory.CreateAsyncScope();
+        await using (scope.ConfigureAwait(false))
+        {
+            var contextualPublish = new ContextualPublishEndpoint(this, transportMessage.TransportName, envelope, attemptToken);
+            var contextualSendProvider = new ContextualSendEndpointProvider(this, transportMessage.TransportName, envelope, attemptToken);
+            var consumeContext = invoker.CreateContext(
+                message,
+                envelope,
+                contextualPublish,
+                contextualSendProvider,
+                delivery,
+                attemptToken);
+
+            var middlewareTypes = _effectiveMiddlewareTypes;
+            if (middlewareTypes.Length == 0)
+            {
+                var consumer = scope.ServiceProvider.GetRequiredService(binding.ConsumerType);
+                await invoker.InvokeAsync(consumer, consumeContext).ConfigureAwait(false);
+            }
+            else
+            {
+                var middlewareContext = new ConsumeMiddlewareContext(
+                    consumeContext,
+                    binding.ConsumerType,
                     transportMessage.EndpointName,
-                    envelope.MessageId,
-                    envelope.MessageType,
-                    ex.GetType().FullName));
-                throw;
+                    transportMessage.TransportName,
+                    scope.ServiceProvider);
+
+                await InvokeMiddlewarePipelineAsync(
+                    middlewareTypes,
+                    0,
+                    middlewareContext,
+                    binding.ConsumerType,
+                    invoker,
+                    consumeContext).ConfigureAwait(false);
             }
         }
+    }
+
+    private ErrorDisposition Classify(Exception failure, string transportName, string endpointName)
+    {
+        var classifier = _config.ErrorClassifier;
+        try
+        {
+            return classifier.Classify(failure);
+        }
+        catch (Exception classifierFailure)
+        {
+            SafeLog(() => MessagingRuntimeLog.ClassifierFailed(
+                _logger,
+                transportName,
+                endpointName,
+                classifier.GetType().FullName,
+                classifierFailure.GetType().FullName));
+            return ErrorDisposition.Permanent;
+        }
+    }
+
+    private TimeSpan? GetRetryDelay(EndpointBinding binding, int attempt, Exception failure, TransportMessage transportMessage)
+    {
+        if (attempt >= ReliabilityValidation.MaxMaxAttempts)
+        {
+            return null;
+        }
+
+        var policy = binding.RetryPolicy;
+        TimeSpan? delay;
+        try
+        {
+            delay = policy.GetRetryDelay(attempt, failure);
+        }
+        catch (Exception policyFailure)
+        {
+            SafeLog(() => MessagingRuntimeLog.RetryPolicyFailed(
+                _logger,
+                transportMessage.TransportName,
+                transportMessage.EndpointName,
+                policy.GetType().FullName,
+                policyFailure.GetType().FullName));
+            return null;
+        }
+
+        return delay is { } value && value >= TimeSpan.Zero ? value : null;
+    }
+
+    private TimeSpan? GetRedeliveryDelay(EndpointBinding binding, IRedeliveryPolicy policy, TransportMessage transportMessage, Exception failure)
+    {
+        if (transportMessage.RedeliveryCount >= MaxTransportRedeliveryCount)
+        {
+            return null;
+        }
+
+        TimeSpan? delay;
+        try
+        {
+            delay = policy.GetRedeliveryDelay(transportMessage.RedeliveryCount, failure);
+        }
+        catch (Exception policyFailure)
+        {
+            SafeLog(() => MessagingRuntimeLog.RedeliveryPolicyFailed(
+                _logger,
+                transportMessage.TransportName,
+                transportMessage.EndpointName,
+                policy.GetType().FullName,
+                policyFailure.GetType().FullName));
+            return null;
+        }
+
+        if (delay is not { } value)
+        {
+            return null;
+        }
+
+        var intervals = binding.Endpoint.RedeliveryIntervals;
+        for (var i = 0; i < intervals.Count; i++)
+        {
+            if (intervals[i] == value)
+            {
+                return value;
+            }
+        }
+
+        SafeLog(() => MessagingRuntimeLog.RedeliveryDelayNotProvisioned(
+            _logger,
+            transportMessage.TransportName,
+            transportMessage.EndpointName,
+            (long)value.TotalMilliseconds));
+        return null;
+    }
+
+    private async Task NotifyDeadLetterAsync(
+        EndpointBinding binding,
+        TransportMessage transportMessage,
+        MessageContractId contract,
+        DeadLetterReason reason,
+        Exception? failure,
+        int attempts,
+        string contractTag,
+        string? messagingSystem,
+        CancellationToken stopToken)
+    {
+        var transportName = binding.Endpoint.TransportName;
+        var endpointName = binding.Endpoint.Name;
+        _telemetry.RecordDeadLetter(transportName, endpointName, contractTag, messagingSystem, reason, failure);
+
+        var observers = _observers;
+        if (observers.Length == 0)
+        {
+            return;
+        }
+
+        var envelope = transportMessage.Envelope;
+        var messageId = envelope.MessageId is { Length: > 0 and <= EnvelopeValidation.MaxMessageIdLength } id ? id : string.Empty;
+        var context = new DeadLetterContext(
+            transportName,
+            endpointName,
+            messageId,
+            contract,
+            reason,
+            _config.RecordExceptionType ? failure?.GetType().FullName : null,
+            attempts,
+            transportMessage.RedeliveryCount);
+
+        // Observers run sequentially in registration order; each is bounded by the stop token and a 5 second timeout.
+        foreach (var observer in observers)
+        {
+            if (stopToken.IsCancellationRequested)
+            {
+                return;
+            }
+
+            using var timeoutCts = new CancellationTokenSource(DeadLetterObserverTimeout, _timeProvider);
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(stopToken, timeoutCts.Token);
+            try
+            {
+                var task = observer.OnDeadLettering(context, linkedCts.Token) ?? Task.CompletedTask;
+                if (!task.IsCompleted)
+                {
+                    // Observe late faults of an observer that ignores its token so they never surface as unobserved exceptions.
+                    _ = task.ContinueWith(
+                        static t => _ = t.Exception,
+                        CancellationToken.None,
+                        TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default);
+                }
+
+                await task.WaitAsync(linkedCts.Token).ConfigureAwait(false);
+            }
+            catch (Exception observerFailure)
+            {
+                var timedOut = timeoutCts.IsCancellationRequested;
+                SafeLog(() => MessagingRuntimeLog.DeadLetterObserverFailed(
+                    _logger,
+                    transportName,
+                    endpointName,
+                    messageId,
+                    observer.GetType().FullName,
+                    observerFailure.GetType().FullName,
+                    timedOut));
+            }
+        }
+    }
+
+    private void LogConsumerFaulted(TransportMessage transportMessage, Exception failure)
+    {
+        var envelope = transportMessage.Envelope;
+        SafeLog(() => MessagingRuntimeLog.ConsumerFaulted(
+            _logger,
+            transportMessage.TransportName,
+            transportMessage.EndpointName,
+            envelope.MessageId,
+            envelope.MessageType,
+            failure.GetType().FullName));
+    }
+
+    private static bool IsSimulatedCrash(Exception exception)
+    {
+        // SimulatedCrashException is internal to Aster.Messaging.Transport.Abstractions (no IVT to the runtime): recognise it by identity of
+        // its assembly and full name only. Production code never constructs or unwraps it.
+        var type = exception.GetType();
+        return ReferenceEquals(type.Assembly, TransportAbstractionsAssembly)
+            && string.Equals(type.FullName, SimulatedCrashTypeName, StringComparison.Ordinal);
+    }
+
+    private string? GetMessagingSystem(string transportName) =>
+        _messagingSystems.TryGetValue(transportName, out var system) ? system : null;
+
+    private sealed class DeliveryState
+    {
+        public int Attempts { get; set; }
+
+        public bool Redelivered { get; set; }
     }
 
     private static Task InvokeMiddlewarePipelineAsync(
@@ -1325,5 +2067,110 @@ internal static partial class MessagingRuntimeLog
         ILogger logger,
         string component,
         string componentName,
+        string? exceptionType);
+
+    [LoggerMessage(
+        EventId = 2101,
+        Level = LogLevel.Error,
+        Message = "Error classifier '{ClassifierType}' failed on transport '{TransportName}' endpoint '{EndpointName}' (exceptionType='{ExceptionType}'); the failure is treated as permanent.")]
+    public static partial void ClassifierFailed(
+        ILogger logger,
+        string transportName,
+        string endpointName,
+        string? classifierType,
+        string? exceptionType);
+
+    [LoggerMessage(
+        EventId = 2102,
+        Level = LogLevel.Warning,
+        Message = "Retrying message '{MessageId}' of type '{MessageType}' on transport '{TransportName}' endpoint '{EndpointName}' after attempt {Attempt} failed (exceptionType='{ExceptionType}', delayMs={DelayMilliseconds}).")]
+    public static partial void RetryingMessage(
+        ILogger logger,
+        string transportName,
+        string endpointName,
+        string messageId,
+        string messageType,
+        int attempt,
+        string? exceptionType,
+        long delayMilliseconds);
+
+    [LoggerMessage(
+        EventId = 2103,
+        Level = LogLevel.Error,
+        Message = "Redelivery policy for transport '{TransportName}' endpoint '{EndpointName}' returned a delay ({DelayMilliseconds} ms) that is not one of the endpoint's provisioned redelivery intervals; the message is dead-lettered instead.")]
+    public static partial void RedeliveryDelayNotProvisioned(
+        ILogger logger,
+        string transportName,
+        string endpointName,
+        long delayMilliseconds);
+
+    [LoggerMessage(
+        EventId = 2104,
+        Level = LogLevel.Warning,
+        Message = "Dead-letter observer '{ObserverType}' failed for message '{MessageId}' on transport '{TransportName}' endpoint '{EndpointName}' (exceptionType='{ExceptionType}', timedOut={TimedOut}).")]
+    public static partial void DeadLetterObserverFailed(
+        ILogger logger,
+        string transportName,
+        string endpointName,
+        string messageId,
+        string? observerType,
+        string? exceptionType,
+        bool timedOut);
+
+    [LoggerMessage(
+        EventId = 2105,
+        Level = LogLevel.Information,
+        Message = "Scheduled delayed redelivery {RedeliveryCount} of message '{MessageId}' on transport '{TransportName}' endpoint '{EndpointName}' after {DelayMilliseconds} ms.")]
+    public static partial void RedeliveryScheduled(
+        ILogger logger,
+        string transportName,
+        string endpointName,
+        string messageId,
+        int redeliveryCount,
+        long delayMilliseconds);
+
+    [LoggerMessage(
+        EventId = 2106,
+        Level = LogLevel.Error,
+        Message = "Scheduling delayed redelivery of message '{MessageId}' on transport '{TransportName}' endpoint '{EndpointName}' failed (exceptionType='{ExceptionType}'); the message is dead-lettered.")]
+    public static partial void RedeliveryScheduleFailed(
+        ILogger logger,
+        string transportName,
+        string endpointName,
+        string messageId,
+        string? exceptionType);
+
+    [LoggerMessage(
+        EventId = 2107,
+        Level = LogLevel.Error,
+        Message = "Retry policy '{PolicyType}' failed on transport '{TransportName}' endpoint '{EndpointName}' (exceptionType='{ExceptionType}'); immediate retries are stopped.")]
+    public static partial void RetryPolicyFailed(
+        ILogger logger,
+        string transportName,
+        string endpointName,
+        string? policyType,
+        string? exceptionType);
+
+    [LoggerMessage(
+        EventId = 2108,
+        Level = LogLevel.Warning,
+        Message = "Immediate retries of message '{MessageId}' on transport '{TransportName}' endpoint '{EndpointName}' stopped after attempt {Attempt} because the next delay would exceed MaxRetryBudget ({BudgetSeconds} s).")]
+    public static partial void RetryBudgetExhausted(
+        ILogger logger,
+        string transportName,
+        string endpointName,
+        string messageId,
+        int attempt,
+        long budgetSeconds);
+
+    [LoggerMessage(
+        EventId = 2109,
+        Level = LogLevel.Error,
+        Message = "Redelivery policy '{PolicyType}' failed on transport '{TransportName}' endpoint '{EndpointName}' (exceptionType='{ExceptionType}'); the message is dead-lettered.")]
+    public static partial void RedeliveryPolicyFailed(
+        ILogger logger,
+        string transportName,
+        string endpointName,
+        string? policyType,
         string? exceptionType);
 }
