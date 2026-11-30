@@ -202,3 +202,7 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
   - **P1-3:** bản DLQ rút gọn giữ mọi header `aster-*` và `tracestate` → một record độc chặn partition vĩnh viễn. Hướng sửa: chỉ giữ header theo allow-list, mỗi giá trị cắt 256 ký tự.
   - Có thêm 7 NIT.
   - Chờ QA xong rồi giao vòng sửa 1/3 cho agy.
+- **w3-kafka review, QA:** 2 BLOCKER (test thay thế `Kafka_Stop_QueuedNotStarted…` không có message queued thật; thiếu `CrashBeforeCommit_Redelivered_InboxSuppresses`), 1 P1 (§3.8 chưa ghi R3-K1, oracle của test Provision còn yếu).
+  - **[ruling] R3-K2:** `CrashBeforeCommit_Redelivered_InboxSuppresses` chuyển sang suite E2E ở cổng W3, chạy sau khi kafka và persistence đã merge. Coordinator áp thay đổi csproj; agy viết test.
+  - §3.8 đã cập nhật R3-K1 trên integration.
+  - Vòng sửa **w3-kafka-fix1** (agy) gồm 3 P1 security, BLOCKER-1, P1 QA và 4 NIT.
