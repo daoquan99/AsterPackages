@@ -107,6 +107,59 @@ public sealed class AsterMessagingHealthChecksTests
     }
 
     [Fact]
+    public async Task TransportDescription_NotAStableCode_SubstitutedPerStatus()
+    {
+        var tooLong = new string('a', 65);
+        var state = new FakeHealthBusState(
+            isStarted: true,
+            transports:
+            [
+                ("ok", new TransportHealth(TransportHealthStatus.Healthy, "Connected to amqp://" + Sentinel + "@broker:5672/")),
+                ("slow", new TransportHealth(TransportHealthStatus.Degraded, "Recovering " + Sentinel)),
+                ("long", new TransportHealth(TransportHealthStatus.Degraded, tooLong)),
+                ("upper", new TransportHealth(TransportHealthStatus.Degraded, "Recovering")),
+                ("rabbit", new TransportHealth(TransportHealthStatus.Unhealthy, "user:" + Sentinel + "@host")),
+                ("max", new TransportHealth(TransportHealthStatus.Healthy, new string('z', 64))),
+                ("code", new TransportHealth(TransportHealthStatus.Healthy, "connected-2")),
+            ]);
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton<IMessageBusState>(state);
+        services.AddSingleton<IMessagingTopology>(state);
+        services.AddHealthChecks().AddAsterMessaging();
+
+        await using var sp = services.BuildServiceProvider();
+        var hc = sp.GetRequiredService<HealthCheckService>();
+
+        var report = await hc.CheckHealthAsync();
+        var entry = report.Entries["aster-messaging"];
+        Assert.Equal(HealthStatus.Unhealthy, entry.Status);
+        Assert.Equal("unhealthy", entry.Description);
+        Assert.Equal("healthy", entry.Data["ok"]);
+        Assert.Equal("degraded", entry.Data["slow"]);
+        Assert.Equal("degraded", entry.Data["long"]);
+        Assert.Equal("degraded", entry.Data["upper"]);
+        Assert.Equal("unhealthy", entry.Data["rabbit"]);
+        Assert.Equal(new string('z', 64), entry.Data["max"]);
+        Assert.Equal("connected-2", entry.Data["code"]);
+
+        var serialized = string.Join(";", entry.Data.Select(kv => $"{kv.Key}={kv.Value}")) + "|" + entry.Description;
+        Assert.DoesNotContain(Sentinel, serialized, StringComparison.Ordinal);
+        Assert.DoesNotContain("amqp", serialized, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AddAsterOutbox_InvalidOptions_ParamNameIsConfigure()
+    {
+        var builder = new ServiceCollection().AddHealthChecks();
+        Assert.Equal("configure", Assert.Throws<ArgumentOutOfRangeException>(() => builder.AddAsterOutbox(o => o.QueryTimeout = TimeSpan.Zero)).ParamName);
+        Assert.Equal("configure", Assert.Throws<ArgumentOutOfRangeException>(() => builder.AddAsterOutbox(o => o.DegradedPendingThreshold = 0)).ParamName);
+        Assert.Equal("configure", Assert.Throws<ArgumentOutOfRangeException>(() => builder.AddAsterOutbox(o => o.DegradedOldestPendingAge = TimeSpan.Zero)).ParamName);
+        Assert.Equal("configure", Assert.Throws<ArgumentOutOfRangeException>(() => builder.AddAsterOutbox(o => o.UnhealthyDeadLetteredThreshold = 0)).ParamName);
+    }
+
+    [Fact]
     public async Task NoProbe_Healthy()
     {
         using var host = Host.CreateDefaultBuilder()

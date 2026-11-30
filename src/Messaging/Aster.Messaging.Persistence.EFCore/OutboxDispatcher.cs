@@ -25,6 +25,12 @@ internal sealed class OutboxDispatcher : BackgroundService
     private static readonly TimeSpan DefaultLeaseSafetyMargin = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan MinStatisticsInterval = TimeSpan.FromSeconds(5);
 
+    /// <summary>
+    /// Upper bound for one statistics refresh query (same default as <c>AsterOutboxHealthCheckOptions.QueryTimeout</c>);
+    /// never exceeds the minimum <see cref="OutboxDispatcherOptions.StatisticsInterval"/>.
+    /// </summary>
+    internal static readonly TimeSpan StatisticsRefreshTimeout = TimeSpan.FromSeconds(5);
+
     private readonly IOutboxStore _store;
     private readonly ITransportEnvelopePublisher _publisher;
     private readonly IMessagingTopology _topology;
@@ -600,9 +606,12 @@ internal sealed class OutboxDispatcher : BackgroundService
             return;
         }
 
+        // Bounded by its own timeout so a slow COUNT query can never stall the dispatch loop.
+        using var timeoutCts = new CancellationTokenSource(StatisticsRefreshTimeout, _timeProvider);
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
         try
         {
-            var stats = await _outboxAdmin.GetStatistics(cancellationToken).ConfigureAwait(false);
+            var stats = await _outboxAdmin.GetStatistics(linkedCts.Token).ConfigureAwait(false);
             _statisticsSnapshot = new StatisticsSnapshot(stats, _timeProvider.GetTimestamp());
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)

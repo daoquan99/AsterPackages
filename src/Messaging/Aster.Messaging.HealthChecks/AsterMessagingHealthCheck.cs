@@ -31,14 +31,16 @@ internal sealed class AsterMessagingHealthCheck(IServiceProvider serviceProvider
         foreach (var transportName in topology.Transports)
         {
             var health = busState.GetTransportHealth(transportName);
-            var code = string.IsNullOrWhiteSpace(health.Description)
-                ? health.Status switch
+            // Only stable machine codes (^[a-z0-9-]{1,64}$) pass through; any free text (which could carry host, URI or
+            // credential fragments from a third-party transport) is replaced by a fixed code for the status.
+            var code = IsStableCode(health.Description)
+                ? health.Description!
+                : health.Status switch
                 {
                     TransportHealthStatus.Healthy => "healthy",
                     TransportHealthStatus.Degraded => "degraded",
                     _ => "unhealthy",
-                }
-                : health.Description;
+                };
 
             data[transportName] = code;
 
@@ -64,5 +66,23 @@ internal sealed class AsterMessagingHealthCheck(IServiceProvider serviceProvider
         };
 
         return Task.FromResult(result);
+    }
+
+    internal static bool IsStableCode(string? description)
+    {
+        if (description is null || description.Length is < 1 or > 64)
+        {
+            return false;
+        }
+
+        foreach (var c in description)
+        {
+            if (c is not ((>= 'a' and <= 'z') or (>= '0' and <= '9') or '-'))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 }

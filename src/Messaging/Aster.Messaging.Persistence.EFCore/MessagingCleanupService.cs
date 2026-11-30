@@ -110,40 +110,65 @@ internal sealed class MessagingCleanupService : BackgroundService
             throw new InvalidOperationException("IMessagingCleanupStore is not registered.");
         }
 
-        var totalDeleted = 0;
-
-        try
+        var sagaStore = _sagaCleanupStore;
+        if (_options.CompletedSagaRetention.HasValue && sagaStore is null)
         {
-            totalDeleted += await DeleteKindAsync(
-                "outbox",
-                ct => _cleanupStore.DeletePublishedOlderThan(_options.PublishedOutboxRetention, _options.BatchSize, ct),
-                cancellationToken).ConfigureAwait(false);
-
-            totalDeleted += await DeleteKindAsync(
-                "inbox",
-                ct => _cleanupStore.DeleteProcessedInboxOlderThan(_options.ProcessedInboxRetention, _options.BatchSize, ct),
-                cancellationToken).ConfigureAwait(false);
-
-            if (_options.CompletedSagaRetention is { } sagaRetention)
-            {
-                if (_sagaCleanupStore is null)
-                {
-                    throw new InvalidOperationException("ISagaCleanupStore is not registered.");
-                }
-
-                totalDeleted += await DeleteKindAsync(
-                    "saga",
-                    ct => _sagaCleanupStore.DeleteCompletedSagasOlderThan(sagaRetention, _options.BatchSize, ct),
-                    cancellationToken).ConfigureAwait(false);
-            }
+            throw new InvalidOperationException("ISagaCleanupStore is not registered.");
         }
-        catch (MessagingException ex)
+
+        // Each kind is isolated: a failure in one step is logged and never skips the remaining steps.
+        var totalDeleted = await RunStepAsync(
+            "outbox",
+            ct => _cleanupStore.DeletePublishedOlderThan(_options.PublishedOutboxRetention, _options.BatchSize, ct),
+            cancellationToken).ConfigureAwait(false);
+
+        totalDeleted += await RunStepAsync(
+            "inbox",
+            ct => _cleanupStore.DeleteProcessedInboxOlderThan(_options.ProcessedInboxRetention, _options.BatchSize, ct),
+            cancellationToken).ConfigureAwait(false);
+
+        if (_options.CompletedSagaRetention is { } sagaRetention && sagaStore is not null)
         {
-            // Exhausted SQL deadlock 1205 retries: log Warning 3202 and defer to the next interval (tech-design §R1.11).
-            PersistenceLog.CleanupDeadlockExhausted(_logger, FormatSafeError(ex));
+            totalDeleted += await RunStepAsync(
+                "saga",
+                ct => sagaStore.DeleteCompletedSagasOlderThan(sagaRetention, _options.BatchSize, ct),
+                cancellationToken).ConfigureAwait(false);
         }
 
         return totalDeleted;
+    }
+
+    /// <summary>Must match <c>SqlServerOutboxStore.DeadlockRetryExhaustedDataKey</c> in the SQL Server package.</summary>
+    internal const string DeadlockRetryExhaustedDataKey = "Aster.Messaging.Persistence.DeadlockRetryExhausted";
+
+    internal static bool IsDeadlockRetryExhausted(Exception exception) =>
+        exception is MessagingException && exception.Data[DeadlockRetryExhaustedDataKey] is true;
+
+    private async Task<int> RunStepAsync(
+        string kind,
+        Func<CancellationToken, Task<int>> deleteBatch,
+        CancellationToken cancellationToken)
+    {
+        var deleted = 0;
+        try
+        {
+            await DeleteKindAsync(kind, deleteBatch, count => deleted += count, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (IsDeadlockRetryExhausted(ex))
+        {
+            // Exhausted SQL deadlock 1205 retries: log Warning 3202 and defer this kind to the next interval (tech-design §R1.11).
+            PersistenceLog.CleanupDeadlockExhausted(_logger, FormatSafeError(ex));
+        }
+        catch (Exception ex)
+        {
+            PersistenceLog.CleanupSweepFailed(_logger, FormatSafeError(ex));
+        }
+
+        return deleted;
     }
 
     public override void Dispose()
@@ -155,12 +180,12 @@ internal sealed class MessagingCleanupService : BackgroundService
         }
     }
 
-    private async Task<int> DeleteKindAsync(
+    private async Task DeleteKindAsync(
         string kind,
         Func<CancellationToken, Task<int>> deleteBatch,
+        Action<int> onDeleted,
         CancellationToken cancellationToken)
     {
-        var deletedForKind = 0;
         for (var batch = 0; batch < _options.MaxBatchesPerRun; batch++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -168,7 +193,8 @@ internal sealed class MessagingCleanupService : BackgroundService
             var deleted = await deleteBatch(cancellationToken).ConfigureAwait(false);
             if (deleted > 0)
             {
-                deletedForKind += deleted;
+                // Rows already deleted by earlier batches stay counted even if a later batch of this kind fails.
+                onDeleted(deleted);
                 _telemetry.RecordCleanupDeleted(kind, deleted);
             }
 
@@ -177,8 +203,6 @@ internal sealed class MessagingCleanupService : BackgroundService
                 break;
             }
         }
-
-        return deletedForKind;
     }
 
     private void ValidateConfiguration()

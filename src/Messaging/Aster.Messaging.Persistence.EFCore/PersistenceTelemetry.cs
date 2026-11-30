@@ -322,14 +322,23 @@ internal sealed class PersistenceTelemetry : IDisposable
         return RuntimeConfigurationInspector.IsTelemetryEnabled(serviceProvider);
     }
 
+    /// <summary>
+    /// Scope of one dispatch span. Disposing stops the span and restores the ambient <see cref="System.Diagnostics.Activity.Current"/>
+    /// that was current before <see cref="StartDispatch"/>; a default (no span started) scope is a strict no-op.
+    /// </summary>
     internal readonly struct DispatchActivityScope(Activity? activity, Activity? previous) : IDisposable
     {
         public Activity? Activity => activity;
 
         public void Dispose()
         {
-            activity?.Dispose();
-            Activity.Current = previous;
+            if (activity is null)
+            {
+                return;
+            }
+
+            activity.Dispose();
+            System.Diagnostics.Activity.Current = previous;
         }
     }
 }

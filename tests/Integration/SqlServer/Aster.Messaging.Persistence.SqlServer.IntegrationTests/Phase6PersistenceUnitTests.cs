@@ -103,8 +103,14 @@ public sealed class Phase6PersistenceUnitTests
         await host.StartAsync();
         try
         {
-            fakeTime.Advance(TimeSpan.FromHours(2));
-            await Task.Yield();
+            // Sync point: the disabled service's ExecuteAsync must have run to completion (no loop, no timer armed).
+            var cleanupService = Assert.Single(host.Services.GetServices<IHostedService>().OfType<MessagingCleanupService>());
+            var executeTask = Assert.IsAssignableFrom<Task>(cleanupService.ExecuteTask);
+            await executeTask.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(executeTask.IsCompletedSuccessfully);
+
+            // Even after advancing far beyond any interval, nothing can call the store.
+            fakeTime.Advance(TimeSpan.FromDays(2));
             Assert.Equal(0, store.OutboxCalls);
             Assert.Equal(0, store.InboxCalls);
         }
@@ -285,18 +291,155 @@ public sealed class Phase6PersistenceUnitTests
         using var loggerFactory = LoggerFactory.Create(b => b.AddProvider(logCapture));
         var store = new FakeCleanupStore
         {
-            OnDeleteOutbox = _ => throw new MessagingException("The operation was chosen as a deadlock victim repeatedly."),
+            // The real exhausted-retry exception produced by the SQL Server store's deadlock retry wrapper.
+            OnDeleteOutbox = _ => throw SqlServerOutboxStore.CreateDeadlockRetryExhaustedException(),
+            InboxResponses = new Queue<int>([2]),
         };
+        var sagaStore = new FakeSagaCleanupStore(3);
 
         var service = new MessagingCleanupService(
-            Options.Create(new MessagingCleanupOptions { Enabled = true }),
+            Options.Create(new MessagingCleanupOptions { Enabled = true, BatchSize = 10, CompletedSagaRetention = TimeSpan.FromDays(1) }),
             store,
+            sagaStore,
             logger: loggerFactory.CreateLogger<MessagingCleanupService>());
 
-        // Must catch MessagingException, log Warning 3202, and NOT throw.
+        // Must log Warning 3202 for the outbox step, NOT throw, and still run the inbox and saga steps.
         var deleted = await service.RunOnceAsync(CancellationToken.None);
-        Assert.Equal(0, deleted);
-        Assert.Contains(logCapture.Entries, e => e.Level == LogLevel.Warning && e.EventId.Id == 3202);
+        Assert.Equal(5, deleted);
+        Assert.Equal(1, store.OutboxCalls);
+        Assert.Equal(1, store.InboxCalls);
+        Assert.Equal(1, sagaStore.Calls);
+        Assert.Single(logCapture.Entries, e => e.Level == LogLevel.Warning && e.EventId.Id == 3202);
+        Assert.DoesNotContain(logCapture.Entries, e => e.EventId.Id == 3203);
+    }
+
+    [Fact]
+    public async Task Cleanup_NonDeadlockMessagingException_LogsError3203_NotDeadlock_OtherStepsStillRun()
+    {
+        var logCapture = new CapturingLoggerProvider();
+        using var loggerFactory = LoggerFactory.Create(b => b.AddProvider(logCapture));
+        var store = new FakeCleanupStore
+        {
+            // A plain MessagingException (e.g. third-party store failure) must not be reported as a deadlock.
+            OnDeleteOutbox = _ => throw new MessagingException("The operation was chosen as a deadlock victim repeatedly."),
+            OnDeleteInbox = _ => throw new InvalidOperationException(Sentinel),
+        };
+        var sagaStore = new FakeSagaCleanupStore(4);
+
+        var service = new MessagingCleanupService(
+            Options.Create(new MessagingCleanupOptions { Enabled = true, BatchSize = 10, CompletedSagaRetention = TimeSpan.FromDays(1) }),
+            store,
+            sagaStore,
+            logger: loggerFactory.CreateLogger<MessagingCleanupService>());
+
+        var deleted = await service.RunOnceAsync(CancellationToken.None);
+
+        Assert.Equal(4, deleted);
+        Assert.Equal(1, store.OutboxCalls);
+        Assert.Equal(1, store.InboxCalls);
+        Assert.Equal(1, sagaStore.Calls);
+        Assert.DoesNotContain(logCapture.Entries, e => e.EventId.Id == 3202);
+        Assert.Equal(2, logCapture.Entries.Count(e => e.Level == LogLevel.Error && e.EventId.Id == 3203));
+        Assert.All(logCapture.Messages, m => Assert.DoesNotContain(Sentinel, m, StringComparison.Ordinal));
+
+        // Cancellation is still propagated (not swallowed by step isolation).
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.RunOnceAsync(cts.Token));
+    }
+
+    [Fact]
+    public async Task Dispatcher_RefreshStatistics_SlowQuery_BoundedByTimeout_Logs3204()
+    {
+        var fakeTime = new FakeTimeProvider();
+        var logCapture = new CapturingLoggerProvider();
+        using var loggerFactory = LoggerFactory.Create(b => b.AddProvider(logCapture));
+        var admin = new HangingStatisticsAdmin();
+
+        var dispatcher = new OutboxDispatcher(
+            new FakeOutboxStore(),
+            new NoOpEnvelopePublisher(),
+            new SingleTopology("mem"),
+            new StartedBusState(),
+            Options.Create(new OutboxDispatcherOptions { StatisticsInterval = TimeSpan.FromSeconds(30) }),
+            loggerFactory.CreateLogger<OutboxDispatcher>(),
+            fakeTime,
+            outboxAdmin: admin);
+
+        var refresh = dispatcher.RefreshStatisticsAsync(CancellationToken.None);
+        await admin.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(refresh.IsCompleted);
+
+        // Not yet at the bound: still waiting.
+        fakeTime.Advance(OutboxDispatcher.StatisticsRefreshTimeout - TimeSpan.FromMilliseconds(1));
+        Assert.False(refresh.IsCompleted);
+
+        // At the bound: the linked CTS cancels the query; refresh completes without throwing and logs 3204.
+        fakeTime.Advance(TimeSpan.FromMilliseconds(1));
+        await refresh.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(admin.ObservedCancellation);
+        Assert.Null(dispatcher.GetCachedStatisticsSnapshot());
+        Assert.Contains(logCapture.Entries, e => e.Level == LogLevel.Warning && e.EventId.Id == 3204);
+    }
+
+    [Fact]
+    public void Telemetry_DispatchScope_RestoresPreviousActivity_WithAndWithoutListener()
+    {
+        using var outerSource = new ActivitySource("Aster.Tests.Outer." + Guid.NewGuid().ToString("N"));
+        using var outerListener = new ActivityListener
+        {
+            ShouldListenTo = s => ReferenceEquals(s, outerSource),
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+        };
+        ActivitySource.AddActivityListener(outerListener);
+
+        var previousAmbient = Activity.Current;
+        try
+        {
+            using var outer = outerSource.StartActivity("outer");
+            Assert.NotNull(outer);
+            var delivery = MakeClaimed("mem", "publish:orders.order-created/v1", "orders.order-created", 1);
+
+            // 1. No listener on the persistence source: the no-op scope must leave Activity.Current untouched.
+            using (var telemetry = new PersistenceTelemetry())
+            {
+                using (var scope = telemetry.StartDispatch(delivery, "mem", "orders", "orders.order-created", null, null))
+                {
+                    Assert.Null(scope.Activity);
+                    Assert.Same(outer, Activity.Current);
+                }
+
+                Assert.Same(outer, Activity.Current);
+            }
+
+            // 2. Listener present: the dispatch span is a new root, and disposing restores the previous Activity.Current.
+            using (var telemetry = new PersistenceTelemetry())
+            {
+                using var listener = new ActivityListener
+                {
+                    ShouldListenTo = s => ReferenceEquals(s, telemetry.Source),
+                    Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+                };
+                ActivitySource.AddActivityListener(listener);
+
+                using (var scope = telemetry.StartDispatch(delivery, "mem", "orders", "orders.order-created", null, null))
+                {
+                    Assert.NotNull(scope.Activity);
+                    Assert.Null(scope.Activity!.Parent);
+                    Assert.Same(scope.Activity, Activity.Current);
+                }
+
+                Assert.Same(outer, Activity.Current);
+
+                // 3. Default (never-started) scope disposal is a no-op.
+                default(PersistenceTelemetry.DispatchActivityScope).Dispose();
+                Assert.Same(outer, Activity.Current);
+            }
+        }
+        finally
+        {
+            Activity.Current = previousAmbient;
+        }
     }
 
     [Fact]
@@ -404,6 +547,7 @@ public sealed class Phase6PersistenceUnitTests
         var ex = await Assert.ThrowsAsync<MessagingException>(() => runTask.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.Equal("The operation was chosen as a deadlock victim repeatedly.", ex.Message);
         Assert.Null(ex.InnerException);
+        Assert.Equal(true, ex.Data[SqlServerOutboxStore.DeadlockRetryExhaustedDataKey]);
         Assert.DoesNotContain("SQL 1205", ex.ToString(), StringComparison.Ordinal);
         Assert.Equal(4, attempts); // 1 initial + 3 retries
         Assert.Equal([TimeSpan.FromMilliseconds(50), TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(200)], delays);
@@ -657,6 +801,7 @@ public sealed class Phase6PersistenceUnitTests
         public Queue<int> InboxResponses { get; set; } = new();
         public int DefaultReturn { get; set; }
         public Func<CancellationToken, Task<int>>? OnDeleteOutbox { get; set; }
+        public Func<CancellationToken, Task<int>>? OnDeleteInbox { get; set; }
 
         public Task<int> DeletePublishedOlderThan(TimeSpan age, int batchSize, CancellationToken cancellationToken = default)
         {
@@ -672,6 +817,11 @@ public sealed class Phase6PersistenceUnitTests
         public Task<int> DeleteProcessedInboxOlderThan(TimeSpan age, int batchSize, CancellationToken cancellationToken = default)
         {
             InboxCalls++;
+            if (OnDeleteInbox is not null)
+            {
+                return OnDeleteInbox(cancellationToken);
+            }
+
             return Task.FromResult(InboxResponses.Count > 0 ? InboxResponses.Dequeue() : DefaultReturn);
         }
     }
@@ -680,8 +830,37 @@ public sealed class Phase6PersistenceUnitTests
     {
         private int _calls;
 
+        public int Calls => Volatile.Read(ref _calls);
+
         public Task<int> DeleteCompletedSagasOlderThan(TimeSpan age, int batchSize, CancellationToken cancellationToken = default) =>
             Task.FromResult(Interlocked.Increment(ref _calls) == 1 ? toReturn : 0);
+    }
+
+    private sealed class HangingStatisticsAdmin : IOutboxAdmin
+    {
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public bool ObservedCancellation { get; private set; }
+
+        public async Task<OutboxStatistics> GetStatistics(CancellationToken cancellationToken = default)
+        {
+            Entered.TrySetResult();
+            try
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                ObservedCancellation = true;
+                throw;
+            }
+
+            throw new InvalidOperationException("unreachable");
+        }
+
+        public Task<IReadOnlyList<OutboxDeadLetteredDelivery>> GetDeadLettered(int maxCount, CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<OutboxDeadLetteredDelivery>>([]);
+        public Task<int> Replay(IReadOnlyCollection<Guid> deliveryIds, CancellationToken cancellationToken = default) => Task.FromResult(0);
+        public Task<bool> CancelScheduled(string messageId, CancellationToken cancellationToken = default) => Task.FromResult(false);
     }
 
     private sealed class FakeOutboxStore : IOutboxStore, IOutboxAdmin

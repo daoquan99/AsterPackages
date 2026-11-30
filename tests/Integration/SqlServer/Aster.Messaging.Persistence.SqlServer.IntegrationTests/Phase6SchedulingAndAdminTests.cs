@@ -495,6 +495,36 @@ public sealed class Phase6SchedulingAndAdminTests(SqlServerContainerFixture fixt
         const int replicas = 3;
         const int rounds = 200;
 
+        // Phase 1 (deterministic oracle): force a real SQL 1205 on a replica's CancelScheduled and prove it is retried.
+        // A DEADLOCK_PRIORITY HIGH session X-locks OutboxMessages (TABLOCKX); CancelScheduled takes its UPDLOCK/HOLDLOCK probe locks on
+        // OutboxDeliveries and blocks on the message row; the winner then requests TABLOCKX on OutboxDeliveries -> cycle -> the store is the victim.
+        await using (var seedConn = new SqlConnection(db.ConnectionString))
+        {
+            await seedConn.OpenAsync();
+            await InsertRowInConnectionAsync(seedConn, "multi-deadlock-target", OutboxDeliveryStatus.Pending, nextAttemptOffsetSec: 3600);
+        }
+
+        var deadlockStore = new SqlServerOutboxStore(db.ConnectionString, "messaging");
+        var deadlocksBefore = await SqlDeadlockHarness.GetDeadlockCountAsync(db.ConnectionString);
+        bool forcedCancelResult;
+        await using (var winner = await SqlDeadlockHarness.WinnerSession.BeginAsync(
+            SqlDeadlockHarness.Unpooled(db.ConnectionString),
+            "SELECT COUNT(*) FROM [messaging].[OutboxMessages] WITH (TABLOCKX, HOLDLOCK);",
+            CancellationToken.None))
+        {
+            var cancelTask = deadlockStore.CancelScheduled("multi-deadlock-target");
+            await winner.WaitUntilAnotherSessionIsBlockedAsync();
+            await winner.ExecuteAsync("SELECT COUNT(*) FROM [messaging].[OutboxDeliveries] WITH (TABLOCKX, HOLDLOCK);");
+            await winner.CommitAsync();
+            forcedCancelResult = await cancelTask.WaitAsync(TimeSpan.FromSeconds(60));
+        }
+
+        Assert.True(await SqlDeadlockHarness.GetDeadlockCountAsync(db.ConnectionString) > deadlocksBefore, "A real SQL 1205 deadlock must have occurred.");
+        Assert.True(forcedCancelResult, "CancelScheduled must succeed transparently after being chosen as deadlock victim.");
+        Assert.Equal(0, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[OutboxMessages] WHERE MessageId = N'multi-deadlock-target';"));
+
+        // Phase 2 (stress): concurrent replicas cancel/claim/cleanup; every outcome must be exact with zero unhandled exceptions.
+
         // Pre-seed mix of old published rows (for cleanup) and pending rows (for cancel/claim).
         var cancelIds = new ConcurrentQueue<string>();
         await using (var conn = new SqlConnection(db.ConnectionString))
@@ -515,6 +545,10 @@ public sealed class Phase6SchedulingAndAdminTests(SqlServerContainerFixture fixt
                 Cleanup: new SqlServerMessagingCleanupStore(db.ConnectionString, "messaging")))
             .ToArray();
 
+        var cancelled = new ConcurrentBag<string>();
+        var claimedMessageIds = new ConcurrentBag<string>();
+        var cleanupDeleted = 0;
+
         using var barrier = new Barrier(replicas);
         var tasks = stores.Select(replica => Task.Run(async () =>
         {
@@ -522,19 +556,35 @@ public sealed class Phase6SchedulingAndAdminTests(SqlServerContainerFixture fixt
 
             for (var r = 0; r < rounds; r++)
             {
-                if (cancelIds.TryDequeue(out var msgId))
+                if (cancelIds.TryDequeue(out var msgId) && await replica.Outbox.CancelScheduled(msgId))
                 {
-                    _ = await replica.Outbox.CancelScheduled(msgId);
+                    cancelled.Add(msgId);
                 }
 
-                _ = await replica.Outbox.Claim(5, TimeSpan.FromMinutes(5), ["mem"]);
-                _ = await replica.Cleanup.DeletePublishedOlderThan(TimeSpan.FromHours(1), 5);
+                foreach (var item in await replica.Outbox.Claim(5, TimeSpan.FromMinutes(5), ["mem"]))
+                {
+                    claimedMessageIds.Add(item.Envelope.MessageId);
+                }
+
+                Interlocked.Add(ref cleanupDeleted, await replica.Cleanup.DeletePublishedOlderThan(TimeSpan.FromHours(1), 5));
             }
         }));
 
         // Zero unhandled exceptions (any 1205 deadlock must be retried transparently).
         await Task.WhenAll(tasks);
 
+        // Exact outcome: every pending row is either cancelled (row gone) or claimed (row remains Leased), never both, never lost.
+        const int total = rounds * replicas;
+        Assert.Equal(cancelled.Count, cancelled.Distinct(StringComparer.Ordinal).Count());
+        Assert.Equal(claimedMessageIds.Count, claimedMessageIds.Distinct(StringComparer.Ordinal).Count());
+        Assert.Empty(cancelled.Intersect(claimedMessageIds, StringComparer.Ordinal));
+        Assert.Equal(total, cancelled.Count + claimedMessageIds.Count);
+        Assert.Equal(total - cancelled.Count, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[OutboxMessages] WHERE MessageId LIKE N'multi-cancel-%';"));
+        Assert.Equal(claimedMessageIds.Count, await db.QueryScalarAsync<int>(
+            $"SELECT COUNT(*) FROM [messaging].[OutboxDeliveries] d JOIN [messaging].[OutboxMessages] m ON m.Id = d.OutboxMessageId WHERE m.MessageId LIKE N'multi-cancel-%' AND d.Status = {(byte)OutboxDeliveryStatus.Leased};"));
+
+        // Cleanup removed exactly the old published rows across replicas (no double counting).
+        Assert.Equal(total, Volatile.Read(ref cleanupDeleted));
         Assert.Equal(0, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[OutboxMessages] WHERE MessageId LIKE N'multi-pub-%';"));
     }
 

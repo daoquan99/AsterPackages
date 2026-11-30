@@ -57,7 +57,7 @@ public static class AsterMessagingHealthChecksBuilderExtensions
 
         var options = new AsterOutboxHealthCheckOptions();
         configure?.Invoke(options);
-        ValidateOutboxOptions(options);
+        ValidateOutboxOptions(options, nameof(configure));
 
         return builder.Add(new HealthCheckRegistration(
             name,
@@ -66,12 +66,12 @@ public static class AsterMessagingHealthChecksBuilderExtensions
             tags: tags));
     }
 
-    private static void ValidateOutboxOptions(AsterOutboxHealthCheckOptions options)
+    private static void ValidateOutboxOptions(AsterOutboxHealthCheckOptions options, string paramName)
     {
         if (options.DegradedPendingThreshold < 1)
         {
             throw new ArgumentOutOfRangeException(
-                nameof(options),
+                paramName,
                 options.DegradedPendingThreshold,
                 "AsterOutboxHealthCheckOptions.DegradedPendingThreshold must be at least 1.");
         }
@@ -79,7 +79,7 @@ public static class AsterMessagingHealthChecksBuilderExtensions
         if (options.DegradedOldestPendingAge <= TimeSpan.Zero)
         {
             throw new ArgumentOutOfRangeException(
-                nameof(options),
+                paramName,
                 options.DegradedOldestPendingAge,
                 "AsterOutboxHealthCheckOptions.DegradedOldestPendingAge must be greater than zero.");
         }
@@ -87,7 +87,7 @@ public static class AsterMessagingHealthChecksBuilderExtensions
         if (options.UnhealthyDeadLetteredThreshold < 1)
         {
             throw new ArgumentOutOfRangeException(
-                nameof(options),
+                paramName,
                 options.UnhealthyDeadLetteredThreshold,
                 "AsterOutboxHealthCheckOptions.UnhealthyDeadLetteredThreshold must be at least 1.");
         }
@@ -95,7 +95,7 @@ public static class AsterMessagingHealthChecksBuilderExtensions
         if (options.QueryTimeout <= TimeSpan.Zero)
         {
             throw new ArgumentOutOfRangeException(
-                nameof(options),
+                paramName,
                 options.QueryTimeout,
                 "AsterOutboxHealthCheckOptions.QueryTimeout must be greater than zero.");
         }

@@ -768,7 +768,7 @@ internal sealed class SqlServerOutboxStore : IOutboxStore, IOutboxAdmin
             {
                 if (attempt >= DeadlockBackoffs.Length)
                 {
-                    throw new MessagingException("The operation was chosen as a deadlock victim repeatedly.");
+                    throw CreateDeadlockRetryExhaustedException();
                 }
 
                 var baseDelay = DeadlockBackoffs[attempt];
@@ -779,6 +779,21 @@ internal sealed class SqlServerOutboxStore : IOutboxStore, IOutboxAdmin
             }
         }
     }
+
+    /// <summary>
+    /// Creates the exception thrown when SQL 1205 retries are exhausted. It carries an internal marker in
+    /// <see cref="Exception.Data"/> (key <see cref="DeadlockRetryExhaustedDataKey"/>) so the cleanup hosted service
+    /// can distinguish it from any other <see cref="MessagingException"/> without exposing a new public type.
+    /// </summary>
+    internal static MessagingException CreateDeadlockRetryExhaustedException()
+    {
+        var exception = new MessagingException("The operation was chosen as a deadlock victim repeatedly.");
+        exception.Data[DeadlockRetryExhaustedDataKey] = true;
+        return exception;
+    }
+
+    /// <summary>Must match <c>MessagingCleanupService.DeadlockRetryExhaustedDataKey</c> in the EF Core package.</summary>
+    internal const string DeadlockRetryExhaustedDataKey = "Aster.Messaging.Persistence.DeadlockRetryExhausted";
 
     internal static bool IsDeadlock1205(Exception exception)
     {
