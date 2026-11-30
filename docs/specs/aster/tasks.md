@@ -148,3 +148,19 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
 - **W1 hoàn tất.** `w1-mapping` (`3d03834`) có security [approved] và QA xanh (185×3, generator 36, parity 15×3), đã merge vào integration; frozen-diff rỗng.
   - **[ruling]** Benchmark inline (lần đo nhiễu cho thấy inline chậm hơn) chuyển sang lane W4.bench, đo khi máy rảnh. Nếu inline không nhanh hơn thì đổi mặc định `InlineNestedMaps=false` trước rc.1.
   - **Follow-up W4:** test stale-map bị `BuildMapper` từ chối khi enum đổi (QA-1); test inline-mode chặt hơn và gỡ static mutable `DefaultInlineNestedMaps` (QA cũ #4); CHANGELOG cho NIT-2 (fold chỉ ASCII); NIT-3 (diagnostic CS9035) để v1.1.
+- **Cổng W1 xanh (integration `a4cadf6`).** `dotnet build Aster.slnx -c Release` có 0 warning. Test theo TFM net8/net10/net11 (generator chỉ chạy net10):
+
+  | Bộ test | net8 | net10 | net11 |
+  |---|---|---|---|
+  | Messaging | 338 | 339 | 339 |
+  | Contract | 40 | 40 | 40 |
+  | Mediator | 71 + 1 skip | 72 | 71 + 1 skip |
+  | Mediator generator | — | 30 | — |
+  | Mapping | 185 | 185 | 185 |
+  | Mapping generator | — | 36 | — |
+  | Parity | 26 | 26 | 26 |
+  | Architecture | 105 | 105 | 105 |
+
+  **Package smoke (§R2 P2)** chạy bằng script tạm trong scratchpad; bản chính thức `eng/scripts/package-smoke.ps1` thuộc w4-release. Quy trình: pack 4 package vào feed thư mục, rồi consumer bật `TreatWarningsAsErrors` build và run.
+  - SDK 9.0.300 / net8.0: build 0 warning; run trả `pong:hi`, có generated module, DTO lồng đúng.
+  - SDK 11.0.100 / net10.0: kết quả y hệt.
