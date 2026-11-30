@@ -228,3 +228,10 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
   - **Đề xuất khi chạy lại:**
     - Dùng `-NewSession` cho vòng sửa, vì prompt sửa đã tự đủ ngữ cảnh.
     - Tối đa 2 lane agy song song.
+- **w2-rabbitmq đã merge** (`5c47d9d`).
+  - **Security** [approved] sau vòng sửa 1: P1-1 copy properties theo allow-list (có test với user thứ hai), P2-1..P2-3 đóng, P2-4 đóng một phần.
+  - **Test (agy báo):** integration 136 pass / 2 skip / 0 fail × 3 TFM, net10 chạy lại không flaky. Security chạy lại Phase6Admin: 17/17.
+  - **NIT để W5:**
+    - Gom test seam vào `RabbitMqTestHooks`.
+    - Pool 2 slot dùng chung.
+    - Ghi doc +1 delivery-limit cho trường hợp xoay vòng lỗi.
