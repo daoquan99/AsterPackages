@@ -310,7 +310,20 @@ public sealed partial class RabbitMqTransport
                     }
                     throw new MessagingException("Dead-letter inspect failed (unroutable or not confirmed).");
                 }
-                await channel.BasicAckAsync(original.DeliveryTag, multiple: false, ct).ConfigureAwait(false);
+                try
+                {
+                    await channel.BasicAckAsync(original.DeliveryTag, multiple: false, ct).ConfigureAwait(false);
+                }
+                catch (OperationInterruptedException ex)
+                {
+                    // The confirmed copy already exists; the unacknowledged original returns to the DLQ (at-least-once, A15).
+                    throw MapAdminBrokerException(ex, connection);
+                }
+                catch (Exception ex) when (ex is IOException or SocketException)
+                {
+                    if (IsStoppingOrStopped()) throw new InvalidOperationException("RabbitMqTransport is stopping or stopped.");
+                    throw new TransportUnavailableException($"RabbitMQ transport I/O failure ({ex.GetType().Name}).");
+                }
                 if (info is not null) metadata!.Add(info);
                 completed++;
             }

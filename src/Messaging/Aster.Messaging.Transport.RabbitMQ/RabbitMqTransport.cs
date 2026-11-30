@@ -809,7 +809,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                         arguments: null,
                         cancellationToken: cancellationToken).ConfigureAwait(false);
 
-                    // 2. Declare main endpoint queue as durable quorum queue with fixed DLX & overflow args (tech-design-p4-p5 Â§6.3).
+                    // 2. Declare main endpoint queue as durable quorum queue with fixed DLX & overflow args (tech-design-p4-p5 §6.3).
                     var queueArgs = new Dictionary<string, object?>
                     {
                         ["x-queue-type"] = "quorum",
