@@ -181,3 +181,12 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
     - **[ruling] C (`ArgumentOutOfRangeException` khi đăng ký):** không lệch contract.
   - **QA:** 1 BLOCKER (thiếu `ChannelLevelRefusal_OutboxDispatcher_DeadLettersAfterMaxAttempts`) và 2 P1 (test MultiReplica không có oracle deadlock; `IsDeadlock1205` chưa test với 1205 thật).
   - **Vòng sửa 1/3 (Claude):** BLOCKER, 2 P1, P2 sync point, 4 NIT của security (cleanup catch, timeout cho stats refresh, sanitize health description, khôi phục `Activity.Current`).
+- **w3-kafka (`6b74519`).**
+  - **Tiến độ:** Claude tiếp quản phần agy/codex làm dở và sửa 7 lỗi: mất message khi partition bị block, partition stall, phân loại N2, rebalance edge case, Dispose treo, crash librdkafka do dispose khi native call đang chạy, commit hook.
+  - **Spike R1.16:** broker restart trên cố định host port ổn định (stop ~1.2 s, restart ~9.8 s).
+  - **Test:** unit 169×3; integration 52 pass, 4 skip, 1 fail × 3 TFM × 2 lần.
+  - **`KafkaClientPorts.cs`:** do chính lane này tạo, không phải file của W0; `KafkaPorts.cs` của W0 không bị đụng.
+  - **[ruling] R3-K1:** `Provision_Idempotent_SameSet_NoDuplicateBindings` đưa vào whitelist skip của Kafka, kèm test thay thế bắt buộc `Kafka_Provision_Idempotent_SameSet_NoDuplicateBindings`.
+    - **Lý do:** sentinel nằm ở topic khác, mà Kafka không đảm bảo thứ tự giữa các topic.
+    - **Tiền lệ:** giống mục ConcurrencyLimit ở §3.8.
+    - **Ràng buộc:** test này không thuộc danh sách cấm skip. Meta-test phải assert có test thay thế.
