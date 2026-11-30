@@ -217,3 +217,14 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
     | Publish | 48 B | 440 B | 112 B | — | — |
     | Map nested | 928 B | — | — | 1976 B | 968 B |
   - **Vòng sửa `w4-bench-fix1` (agy):** fixture enum phải phân biệt được map theo tên và map theo giá trị; sửa câu chữ report; `-CopyTo` thêm dấu phân cách khi so tiền tố.
+- **Account agy mới hết AI credits (~03:10, 01/12)** sau khoảng 20 phút chạy 4 lane song song.
+  - **Mức tiêu thụ:** persistence-fix1 ~2,07M token (cache_read 44,9M), bench-fix1 ~0,96M, kafka-fix1 ~0,34M. Nguyên nhân là `ai-worker` nối tiếp **cùng session agy theo lane**, nên ngữ cảnh rất lớn.
+  - **Trạng thái:**
+    - persistence: commit dở `7ff2632`.
+    - kafka-fix1: chưa có thay đổi nào.
+    - bench-fix1: chưa có thay đổi nào.
+    - rabbitmq-fix1: vẫn đang chạy (6 file dirty).
+  - **Theo luật người dùng:** CHỜ agy hồi quota, không fallback.
+  - **Đề xuất khi chạy lại:**
+    - Dùng `-NewSession` cho vòng sửa, vì prompt sửa đã tự đủ ngữ cảnh.
+    - Tối đa 2 lane agy song song.
