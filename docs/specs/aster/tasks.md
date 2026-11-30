@@ -113,3 +113,15 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
   - Vòng 2: QA [approved]. Security xác nhận B1–B9 đã đóng nhưng nêu 2 P1 mới (N1 DLQ requeue nack, N2 Kafka DLQ classify).
   - **[ruling] §R2** nhận nguyên văn hướng sửa của security cho N1, N2. Plan được đóng băng (`bbf02f4`).
 - **W0** (`w0-p6-scaffold`, agy) trên `integration/aster-p6`: CPM, project mới, stub toàn bộ API, seam/IVT/Kafka port, checksum test Pha 3–5, baseline benchmark trước khi tối ưu.
+- **Quota (W0):** agy hết quota giữa `w0-p6-scaffold`, phần dở đã commit ở `77dbbe6` (56 file). Đã chạy lại trên agy bằng `w0-p6-scaffold2` với -NewSession, làm tiếp từ commit dở.
+- **Quota (W0, lần 2):** chạy lại agy (`w0-p6-scaffold2`) vẫn báo quota, 0 thay đổi. Đã báo người dùng và fallback sang codex (`w0-p6-scaffold3`), làm tiếp từ `77dbbe6`.
+- **Quota (W0, lần 3):** codex hết usage limit tới 10:38 AM. Trước khi dừng đã commit dở `e235f60` (4 file). Đã báo người dùng. Fallback sang agent Claude `backend-engineer` (`w0-p6-scaffold4`), làm tiếp trên cùng worktree.
+- **W0 [approved].** QA (haiku) và security (opus) đều 0 P0/P1. Agent Claude `backend-engineer` hoàn thành W0 ở `d9cc9c2`, sau khi agy và codex làm dở vì hết quota.
+  - **Kết quả kiểm:** build 0 warning; Messaging 175/176/176, Mediator 47, Mapping 138, Contract 40, Arch 105; SQL 60/64/64, RabbitMQ 84+2.
+  - **Baseline benchmark** tại `bbf02f4`: Send 41.1 ns / 248 B; Send+2 behavior 85.1 ns / 568 B; Publish 37.6 ns / 48 B; Map flat 19.6 ns / 104 B; nested 157.2 ns / 792 B.
+  - **Sửa P2 của security** (`1bb7f7b`): chỉ Roslyn component được `Remove`; `bench.ps1` validate Filter, giữ CopyTo trong repo, xoá đường dẫn tuyệt đối khỏi environment report; Kafka DisposeAsync là no-op.
+  - **Chuyển sang W4:** lỗ hổng phủ định trong DocLint (QA).
+  - **Ghi nhận:** manifest có thể tự cập nhật hash, nên Coordinator kiểm `git diff bbf02f4` trên các file đóng băng ở mỗi lần merge (lần này: 0 file thay đổi).
+  - **[ruling] cho 3 điểm lệch:** fixture không đóng băng (R1.16); HealthChecks được expose `HealthStatus` (§2.8); saga có 3 exception đúng theo spec.
+  - Đã merge vào `integration/aster-p6` (`79b7384`).
+- **W1 đã khởi chạy 3 lane trên agy (fallback codex):** `w1-runtime`, `w1-mediator-p6`, `w1-mapping-p6`.
