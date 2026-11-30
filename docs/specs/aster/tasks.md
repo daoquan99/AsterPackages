@@ -190,3 +190,4 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
     - **Lý do:** sentinel nằm ở topic khác, mà Kafka không đảm bảo thứ tự giữa các topic.
     - **Tiền lệ:** giống mục ConcurrencyLimit ở §3.8.
     - **Ràng buộc:** test này không thuộc danh sách cấm skip. Meta-test phải assert có test thay thế.
+- **Agy dùng account mới (02:50, 01/12).** Probe OK. Mở `w4-bench-p6` trên agy XHigh (fallback codex): implement và chỉ chạy `--job dry`; Coordinator sẽ tự chạy job default khi máy rảnh. Hai lane W3 (`runtime-adv`, `saga-store`) sẽ giao cho agy khi W2 merge xong.
