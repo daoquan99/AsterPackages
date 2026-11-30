@@ -171,3 +171,6 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
   - Vòng sửa `w2-inmemory-fix1` (agy): N1 (Requeue chốt theo số message lúc bắt đầu), N3, N4, N5, N8, cùng QA d#1, d#2 và test trùng.
 - **Agy hết AI credits (khoảng 23:55, 30/11)** sau ~1 giờ chạy trên `w3-kafka-p6` và `w2-inmemory-fix1`. Codex hết tới 03:58. Tiếp quản bằng agent Claude backend-engineer trên đúng worktree: Kafka làm tiếp từ `60ac9bf` (18 file), inmemory-fix làm tiếp từ `a315165` (mới có test). `w2-rabbitmq` và `w2-persistence` vẫn để chạy trên agy tới khi hết credit.
 - **w2-inmemory merged** (`4664768`): security [approved] sau vòng sửa (N1/N3/N4/N5/N8 đóng; N2/N6 chấp nhận vì là transport dev/test). Messaging 344/345/345, Contract 58×3, Arch 105×3. Frozen-diff rỗng.
+- **w2-rabbitmq review (`c20d9af`).** Security tìm **1 P1**: DLQ admin chép toàn bộ AMQP properties (gồm `user_id`). Khi message do user khác publish, bản copy bị 406 → kẹt đầu DLQ → DoS admin vĩnh viễn, rồi broker drop sau ~20 lần. Kèm 8 P2. QA xanh (net10 123/2/0, frozen OK).
+  - Giao **vòng sửa 1/3**: copy properties theo allow-list cùng test dùng user thứ hai; P2-1 (giới hạn số confirm channel), P2-2, P2-3, P2-4; các P2 test từ QA.
+  - P2-5/P2-6 (validate reply-to, start reply consumer) chuyển sang **w3-runtime-adv**; P2-7 đưa vào CHANGELOG.
