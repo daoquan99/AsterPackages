@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Runs an ASTER BenchmarkDotNet project and records a reproducible Environment section (tech-design-p6-p9 §R1.12, §6.7).
 
@@ -54,7 +54,13 @@ Push-Location $repoRoot
 try {
     $sha = (git rev-parse --short=7 HEAD).Trim()
     $fullSha = (git rev-parse HEAD).Trim()
-    $dirty = [bool](git status --porcelain --untracked-files=no -- src tests/Benchmarks)
+    $dirty = [bool](git status --porcelain -- src tests/Benchmarks eng/scripts/bench.ps1)
+
+    $globalJsonPath = Join-Path $repoRoot 'global.json'
+    if (-not (Test-Path $globalJsonPath)) {
+        throw "Expected global.json at repository root: $globalJsonPath"
+    }
+    $pinnedSdk = (Get-Content $globalJsonPath -Raw | ConvertFrom-Json).sdk.version
 
     $outDir = Join-Path $repoRoot (Join-Path 'artifacts' (Join-Path 'bench' "$Label-$sha"))
     if (Test-Path $outDir) {
@@ -72,7 +78,14 @@ try {
     # --- Environment (captured before the run so a failed run still documents the machine) ---
     $sdkVersion = (dotnet --version).Trim()
     # Scrub absolute paths (repo root, user profile) so committed reports never leak local usernames.
-    $dotnetInfo = ((dotnet --info) -join "`n").Replace($repoRoot, '.').Replace($HOME, '~')
+    $dotnetInfo = ((dotnet --info) -join "`n")
+    $dotnetInfo = [regex]::Replace($dotnetInfo, [regex]::Escape($repoRoot), '.', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    if ($HOME) {
+        $dotnetInfo = [regex]::Replace($dotnetInfo, [regex]::Escape($HOME), '~', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    }
+    if ($env:USERPROFILE -and $env:USERPROFILE -ne $HOME) {
+        $dotnetInfo = [regex]::Replace($dotnetInfo, [regex]::Escape($env:USERPROFILE), '~', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    }
     $os = [System.Runtime.InteropServices.RuntimeInformation]::OSDescription
     $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
     $cpu = 'unknown'
@@ -97,11 +110,17 @@ try {
     $finished = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
 
     # BenchmarkDotNet exits 0 even when a benchmark failed to build or run; treat that as a failed run.
-    if ($exitCode -eq 0 -and (Select-String -Path $log -Pattern '^Benchmarks with issues:|^// Build Error|has failed to build' -Quiet)) {
+    if ($exitCode -eq 0 -and (Select-String -Path $log -Pattern 'Benchmarks with issues:|// Build Error|has failed to build|Benchmark parity/fairness check failed|Unhandled exception' -Quiet)) {
         $exitCode = 2
     }
 
-    $bdnVersion = (Select-String -Path $log -Pattern 'BenchmarkDotNet v[0-9.]+' | Select-Object -First 1).Matches.Value
+    $fullJsonReports = @(Get-ChildItem -Path $outDir -Recurse -Filter '*-report-full.json')
+    if ($exitCode -eq 0 -and $fullJsonReports.Count -eq 0) {
+        $exitCode = 3
+    }
+
+    $bdnMatch = Select-String -Path $log -Pattern 'BenchmarkDotNet v[0-9.]+' | Select-Object -First 1
+    $bdnVersion = if ($bdnMatch) { $bdnMatch.Matches[0].Value } else { 'unknown' }
     $bdnEnv = @(Get-ChildItem -Path $outDir -Recurse -Filter '*-report-github.md' | ForEach-Object {
             # BenchmarkDotNet's own HostEnvironmentInfo block (the ``` fenced header of the GitHub report).
             $lines = Get-Content $_.FullName
@@ -126,8 +145,8 @@ try {
 | Project | ``tests/Benchmarks/$Project`` (net10.0, Release) |
 | Job | ``$Job`` ($bdnVersion) |
 | Filter | ``$Filter`` |
-| Commit | ``$fullSha``$(if ($dirty) { ' (working tree has uncommitted changes under src/ or tests/Benchmarks/)' } else { '' }) |
-| .NET SDK | $sdkVersion (pinned by global.json) |
+| Commit | ``$fullSha``$(if ($dirty) { ' (working tree has uncommitted changes under src/, tests/Benchmarks/, or eng/scripts/bench.ps1)' } else { '' }) |
+| .NET SDK | $sdkVersion (pinned by global.json: $pinnedSdk) |
 | OS | $os ($arch) |
 | CPU | $cpu |
 | RAM | $ram |
@@ -136,6 +155,7 @@ try {
 | Exit code | $exitCode |
 
 Machine idle note: run on a developer workstation; no other benchmark was running, background load not controlled.
+Reporting rule (§R1.12): only state a result is faster when the ``Mean +/- Error`` intervals do not overlap; otherwise report no meaningful difference.
 
 ## BenchmarkDotNet host environment
 
@@ -168,8 +188,14 @@ $dotnetInfo
     }
 
     if ($CopyTo) {
-        $target = [IO.Path]::GetFullPath((Join-Path $repoRoot ($CopyTo -replace '\{sha\}', $sha)))
-        if (-not $target.StartsWith([IO.Path]::GetFullPath($repoRoot), [StringComparison]::OrdinalIgnoreCase)) {
+        $expandedCopyTo = $CopyTo -replace '\{sha\}', $sha
+        if ([IO.Path]::IsPathRooted($expandedCopyTo)) {
+            throw "-CopyTo must be a repository-relative path."
+        }
+        $repoFull = [IO.Path]::GetFullPath($repoRoot).TrimEnd('\', '/')
+        $root = $repoFull + [IO.Path]::DirectorySeparatorChar
+        $target = [IO.Path]::GetFullPath((Join-Path $repoRoot $expandedCopyTo))
+        if (-not ($target.Equals($repoFull, [StringComparison]::OrdinalIgnoreCase) -or $target.StartsWith($root, [StringComparison]::OrdinalIgnoreCase))) {
             throw "-CopyTo must resolve inside the repository."
         }
         New-Item -ItemType Directory -Force -Path $target | Out-Null
