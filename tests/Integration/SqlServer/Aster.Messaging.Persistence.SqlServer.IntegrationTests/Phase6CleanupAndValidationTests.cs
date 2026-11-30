@@ -715,6 +715,31 @@ public sealed class Phase6CleanupAndValidationTests(SqlServerContainerFixture fi
         await cmd.ExecuteNonQueryAsync();
     }
 
+    private static async Task InsertSagaWithTimestampAsync(
+        string connectionString,
+        string sagaName,
+        string correlationId,
+        string state,
+        DateTime? completedAtUtc,
+        DateTime timestampUtc)
+    {
+        await using var conn = new SqlConnection(connectionString);
+        await conn.OpenAsync();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO [messaging].[SagaStates]
+                (SagaName, CorrelationId, TenantId, CurrentState, Data, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc)
+            VALUES
+                (@sagaName, @correlationId, NULL, @state, N'{}', @ts, @ts, @completedAt);
+            """;
+        cmd.Parameters.Add("@sagaName", SqlDbType.NVarChar, 200).Value = sagaName;
+        cmd.Parameters.Add("@correlationId", SqlDbType.NVarChar, 128).Value = correlationId;
+        cmd.Parameters.Add("@state", SqlDbType.NVarChar, 128).Value = state;
+        cmd.Parameters.Add("@ts", SqlDbType.DateTime2).Value = timestampUtc;
+        cmd.Parameters.Add("@completedAt", SqlDbType.DateTime2).Value = completedAtUtc.HasValue ? completedAtUtc.Value : DBNull.Value;
+        await cmd.ExecuteNonQueryAsync();
+    }
+
     private static async Task<List<string>> QueryStringsAsync(string connectionString, string sql)
     {
         var list = new List<string>();

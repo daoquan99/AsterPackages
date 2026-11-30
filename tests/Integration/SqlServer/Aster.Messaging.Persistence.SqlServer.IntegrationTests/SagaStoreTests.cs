@@ -282,8 +282,8 @@ public sealed class SagaStoreTests(SqlServerContainerFixture fixture)
         }
 
         var results = await Task.WhenAll(
-            RunWorkerWithRetryAsync(setFlagA: true),
-            RunWorkerWithRetryAsync(setFlagA: false));
+            Task.Run(() => RunWorkerWithRetryAsync(setFlagA: true)),
+            Task.Run(() => RunWorkerWithRetryAsync(setFlagA: false)));
 
         Assert.All(results, Assert.True);
         Assert.Equal(1, Volatile.Read(ref conflicts));
@@ -387,7 +387,7 @@ public sealed class SagaStoreTests(SqlServerContainerFixture fixture)
             }
         }
 
-        await Task.WhenAll(RaceInsertAsync(), RaceInsertAsync());
+        await Task.WhenAll(Task.Run(RaceInsertAsync), Task.Run(RaceInsertAsync));
 
         Assert.Equal(1, succeeded);
         Assert.Equal(1, conflicts);
@@ -575,12 +575,15 @@ public sealed class SagaStoreTests(SqlServerContainerFixture fixture)
         await db.EnsureBusinessTablesAsync();
 
         var failCommit = true;
+        var firstAttemptReachedBeforeCommit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstAttemptDeadLettered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var hooks = new InboxTestHooks
         {
             BeforeCommit = () =>
             {
                 if (failCommit)
                 {
+                    firstAttemptReachedBeforeCommit.TrySetResult();
                     throw new InvalidOperationException("Simulated failure before inbox commit");
                 }
 
@@ -593,11 +596,13 @@ public sealed class SagaStoreTests(SqlServerContainerFixture fixture)
             {
                 services.AddDbContext<SagaOrdersDbContext>(o => o.UseSqlServer(db.ConnectionString));
                 services.AddSingleton(hooks);
+                services.AddSingleton(new DeadLetterSignal(firstAttemptDeadLettered));
                 services.AddAsterMessaging(m =>
                 {
                     m.AddTransport<InMemoryTransport>("mem");
                     m.AddConsumer<TxSagaBridgeConsumer>();
                     m.ConfigureEndpoint<TxSagaBridgeConsumer>(e => e.Name = "tx-saga-bridge");
+                    m.AddDeadLetterObserver<TxSagaDeadLetterObserver>();
                 });
                 services.AddAsterOutbox<SagaOrdersDbContext>(o => o.DefaultTransport = "mem");
                 services.AddAsterInbox<SagaOrdersDbContext>(o => o.Consumers.Add(typeof(TxSagaBridgeConsumer)));
@@ -609,15 +614,19 @@ public sealed class SagaStoreTests(SqlServerContainerFixture fixture)
         await host.StartAsync();
         try
         {
-            var transport = host.Services;
             // First publish: BeforeCommit throws after SagaStore.Insert + Outbox.EnqueueAsync + Business insert.
             // Entire transaction (InboxMessages, OutboxMessages, OutboxDeliveries, OrderRecords, SagaStates) must roll back!
             await host.Services.GetRequiredService<IPublishEndpoint>()
                 .Publish(new OrderCreatedEvent(Guid.NewGuid(), "ORD-TX-1", 88m));
 
-            await WaitUntilAsync(async () =>
-                await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [orders].[OrderRecords];") == 0
-                && await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[SagaStates];") == 0);
+            await firstAttemptReachedBeforeCommit.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await firstAttemptDeadLettered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Equal(0, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [orders].[OrderRecords];"));
+            Assert.Equal(0, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[InboxMessages];"));
+            Assert.Equal(0, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[OutboxMessages];"));
+            Assert.Equal(0, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[OutboxDeliveries];"));
+            Assert.Equal(0, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[SagaStates];"));
 
             // Allow a second delivery to commit cleanly.
             failCommit = false;
@@ -832,6 +841,128 @@ public sealed class SagaStoreTests(SqlServerContainerFixture fixture)
         }
     }
 
+    [Fact]
+    public async Task DetachedUpdate_CrossScope_HonorsConcurrencyTokenTenantAndExistence()
+    {
+        await using var db = await fixture.CreateDatabaseAsync(migrateMessagingSchema: true);
+
+        var services = new ServiceCollection();
+        services.AddDbContext<SagaOrdersDbContext>(o => o.UseSqlServer(db.ConnectionString));
+        services.AddAsterSqlServerOutboxStore(db.ConnectionString);
+        services.AddAsterSagaStore<SagaOrdersDbContext>(o => o.Sagas.Add(typeof(OrderFulfillmentSaga)));
+
+        await using var sp = services.BuildServiceProvider();
+
+        await using (var seedScope = sp.CreateAsyncScope())
+        {
+            var store = seedScope.ServiceProvider.GetServices<ISagaStore>().Single();
+            await store.Insert(
+                new SagaInstance<OrderSagaData>(
+                    "order-fulfillment",
+                    "corr-detached",
+                    SagaStates.Initial,
+                    new OrderSagaData { OrderNumber = "ORD-DET", TotalSteps = 1 },
+                    null,
+                    null,
+                    tenantId: Sentinel),
+                CancellationToken.None);
+        }
+
+        SagaInstance<OrderSagaData>? staleSnapshot;
+        await using (var loadScope = sp.CreateAsyncScope())
+        {
+            var store = loadScope.ServiceProvider.GetServices<ISagaStore>().Single();
+            staleSnapshot = await store.Load<OrderSagaData>("order-fulfillment", "corr-detached", CancellationToken.None);
+            Assert.NotNull(staleSnapshot);
+        }
+
+        // Cross-scope detached update with matching tenant & valid token succeeds.
+        await using (var updateScope = sp.CreateAsyncScope())
+        {
+            var store = updateScope.ServiceProvider.GetServices<ISagaStore>().Single();
+            var updated = new SagaInstance<OrderSagaData>(
+                staleSnapshot.SagaName,
+                staleSnapshot.CorrelationId,
+                "step-2",
+                new OrderSagaData { OrderNumber = "ORD-DET", TotalSteps = 2 },
+                null,
+                staleSnapshot.ConcurrencyToken,
+                tenantId: Sentinel);
+            await store.Update(updated, CancellationToken.None);
+        }
+
+        // Detached update using the stale concurrency token must throw SagaConcurrencyException.
+        await using (var staleScope = sp.CreateAsyncScope())
+        {
+            var store = staleScope.ServiceProvider.GetServices<ISagaStore>().Single();
+            var staleAttempt = new SagaInstance<OrderSagaData>(
+                staleSnapshot.SagaName,
+                staleSnapshot.CorrelationId,
+                "step-3",
+                new OrderSagaData { OrderNumber = "ORD-DET", TotalSteps = 3 },
+                null,
+                staleSnapshot.ConcurrencyToken,
+                tenantId: Sentinel);
+            await Assert.ThrowsAsync<SagaConcurrencyException>(() => store.Update(staleAttempt, CancellationToken.None));
+        }
+
+        // Detached cross-tenant update must throw MessageRejectedException without leaking Sentinel.
+        await using (var tenantScope = sp.CreateAsyncScope())
+        {
+            var store = tenantScope.ServiceProvider.GetServices<ISagaStore>().Single();
+            var latest = await store.Load<OrderSagaData>("order-fulfillment", "corr-detached", CancellationToken.None);
+            Assert.NotNull(latest);
+
+            var crossTenant = new SagaInstance<OrderSagaData>(
+                latest.SagaName,
+                latest.CorrelationId,
+                "step-4",
+                latest.Data,
+                null,
+                latest.ConcurrencyToken,
+                tenantId: "other-tenant");
+            var ex = await Assert.ThrowsAsync<MessageRejectedException>(() => store.Update(crossTenant, CancellationToken.None));
+            Assert.DoesNotContain(Sentinel, ex.ToString(), StringComparison.Ordinal);
+        }
+
+        // Detached update for non-existent saga throws SagaConcurrencyException.
+        await using (var missingScope = sp.CreateAsyncScope())
+        {
+            var store = missingScope.ServiceProvider.GetServices<ISagaStore>().Single();
+            var missing = new SagaInstance<OrderSagaData>(
+                "order-fulfillment",
+                "corr-does-not-exist",
+                "step-1",
+                new OrderSagaData { OrderNumber = "ORD-NONE" },
+                null,
+                new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 });
+            await Assert.ThrowsAsync<SagaConcurrencyException>(() => store.Update(missing, CancellationToken.None));
+        }
+    }
+
+    [Fact]
+    public async Task CleanupCompletedSagas_NullRetention_RetainsCompletedSagas()
+    {
+        await using var db = await fixture.CreateDatabaseAsync(migrateMessagingSchema: true);
+        await InsertRawSagaAsync(db.ConnectionString, "s1", "done-very-old", SagaStates.Completed, completedHoursAgo: 720);
+
+        var store = new SqlServerMessagingCleanupStore(db.ConnectionString, "messaging");
+        var service = new MessagingCleanupService(
+            Microsoft.Extensions.Options.Options.Create(new MessagingCleanupOptions
+            {
+                Enabled = true,
+                CompletedSagaRetention = null,
+                BatchSize = 10,
+                MaxBatchesPerRun = 10,
+            }),
+            store,
+            store);
+
+        var deleted = await service.RunOnceAsync(CancellationToken.None);
+        Assert.Equal(0, deleted);
+        Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[SagaStates] WHERE CorrelationId = N'done-very-old';"));
+    }
+
     private static async Task InsertRawSagaAsync(
         string connectionString,
         string sagaName,
@@ -955,6 +1086,17 @@ public sealed class SagaStoreTests(SqlServerContainerFixture fixture)
     private sealed class OrderFulfillmentSaga;
 
     private sealed class OtherSaga;
+
+    private sealed record DeadLetterSignal(TaskCompletionSource Completed);
+
+    private sealed class TxSagaDeadLetterObserver(DeadLetterSignal signal) : IDeadLetterObserver
+    {
+        public Task OnDeadLettering(DeadLetterContext context, CancellationToken cancellationToken)
+        {
+            signal.Completed.TrySetResult();
+            return Task.CompletedTask;
+        }
+    }
 
     private sealed class TxSagaBridgeConsumer(
         SagaOrdersDbContext db,
