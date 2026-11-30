@@ -79,10 +79,16 @@ internal static class RabbitMqValidation
         ArgumentException.ThrowIfNullOrEmpty(endpoint.Name);
         ArgumentNullException.ThrowIfNull(endpoint.MessageTypes);
 
-        if (endpoint.Durable == false)
+        if (endpoint.Durable == false && !endpoint.Temporary)
         {
             throw new UnsupportedTransportCapabilityException(
                 $"Endpoint '{endpoint.Name}' specifies Durable=false, which is not supported by RabbitMQ transport (quorum queues are always durable).");
+        }
+
+        if (endpoint.Durable == true && endpoint.Temporary)
+        {
+            throw new UnsupportedTransportCapabilityException(
+                $"Endpoint '{endpoint.Name}' specifies Durable=true with Temporary=true, which is not supported (temporary reply endpoints are non-durable).");
         }
 
         if (endpoint.PrefetchCount is < 1 or > 65535)
@@ -219,7 +225,8 @@ internal static class RabbitMqValidation
                 throw new ArgumentException("Header keys and values cannot contain control characters.", nameof(envelope));
             }
 
-            if (kvp.Key.StartsWith(AsterReservedPrefix, StringComparison.OrdinalIgnoreCase)
+            if ((kvp.Key.StartsWith(AsterReservedPrefix, StringComparison.OrdinalIgnoreCase)
+                    && !(!validateExchangeName && kvp.Key is AsterHeaders.ReplyTo or AsterHeaders.InReplyTo))
                 || string.Equals(kvp.Key, TraceParentHeader, StringComparison.OrdinalIgnoreCase))
             {
                 throw new ArgumentException($"Header key '{kvp.Key}' uses a reserved prefix or name.", nameof(envelope));

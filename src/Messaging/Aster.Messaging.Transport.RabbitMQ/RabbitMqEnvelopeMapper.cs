@@ -130,6 +130,9 @@ internal static class RabbitMqEnvelopeMapper
         string? traceParent = null;
         string? tenantId = null;
         string? partitionKey = null;
+        string? replyTo = null;
+        string? inReplyTo = null;
+        var redeliveryCount = 0;
 
         var userHeaders = new Dictionary<string, string>(StringComparer.Ordinal);
 
@@ -140,6 +143,27 @@ internal static class RabbitMqEnvelopeMapper
                 var key = kvp.Key;
                 if (string.IsNullOrEmpty(key))
                 {
+                    continue;
+                }
+
+                if (string.Equals(key, AsterHeaders.RedeliveryCount, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!int.TryParse(DecodeStrictString(kvp.Value), NumberStyles.None, CultureInfo.InvariantCulture, out redeliveryCount)
+                        || redeliveryCount is < 0 or > 1000)
+                    {
+                        throw new MessageRejectedException("Incoming redelivery count is invalid.");
+                    }
+                    continue;
+                }
+
+                if (string.Equals(key, AsterHeaders.ReplyTo, StringComparison.OrdinalIgnoreCase))
+                {
+                    replyTo = DecodeStrictString(kvp.Value);
+                    continue;
+                }
+                if (string.Equals(key, AsterHeaders.InReplyTo, StringComparison.OrdinalIgnoreCase))
+                {
+                    inReplyTo = DecodeStrictString(kvp.Value);
                     continue;
                 }
 
@@ -235,7 +259,11 @@ internal static class RabbitMqEnvelopeMapper
             Headers: userHeaders,
             Body: bodyCopy);
 
-        return new TransportMessage(envelope, transportName, endpointName, deliveryCount);
+        return new TransportMessage(envelope, transportName, endpointName, deliveryCount, redeliveryCount)
+        {
+            ReplyTo = replyTo,
+            InReplyTo = inReplyTo,
+        };
     }
 
     public static BasicProperties CreateDeadLetterProperties(
