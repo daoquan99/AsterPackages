@@ -43,8 +43,19 @@ public sealed class IncrementalPipelineTests
         var (result, _, _) = GeneratorHarness.Run(edited, driver);
 
         var run = result.Results.Single();
-        AssertAllOutputs(run, AsterMediatorGenerator.GenerationModelStep, IncrementalStepRunReason.Cached, IncrementalStepRunReason.Unchanged);
-        AssertAllOutputs(run, AsterMediatorGenerator.HandlerCollectionStep, IncrementalStepRunReason.Cached, IncrementalStepRunReason.Unchanged);
+        var actual = string.Join("; ", AllSteps.Select(step => step + "=" + string.Join(",", Reasons(run, step))));
+
+        // Per-step expectations for an edit to a file without handler candidates (observed with Roslyn 4.14):
+        // - CompilationInfo: Select over CompilationProvider re-runs (new compilation), equal model => Unchanged;
+        // - HandlerCandidates: semantic transforms re-run for every candidate on any compilation change, and the
+        //   symbol-free models compare equal => Unchanged (this is what value equality of the models buys);
+        // - everything downstream sees only Unchanged/Cached inputs => Cached (no re-execution, no new source).
+        AssertReasons(run, AsterMediatorGenerator.CompilationInfoStep, actual, IncrementalStepRunReason.Unchanged);
+        AssertReasons(run, AsterMediatorGenerator.HandlerCandidatesStep, actual, IncrementalStepRunReason.Unchanged);
+        AssertReasons(run, AsterMediatorGenerator.HandlersStep, actual, IncrementalStepRunReason.Cached);
+        AssertReasons(run, AsterMediatorGenerator.HandlerCollectionStep, actual, IncrementalStepRunReason.Cached);
+        AssertReasons(run, AsterMediatorGenerator.GenerationInputStep, actual, IncrementalStepRunReason.Cached);
+        AssertReasons(run, AsterMediatorGenerator.GenerationModelStep, actual, IncrementalStepRunReason.Cached);
         Assert.All(
             run.TrackedOutputSteps.SelectMany(static s => s.Value).SelectMany(static s => s.Outputs),
             static o => Assert.True(o.Reason is IncrementalStepRunReason.Cached or IncrementalStepRunReason.Unchanged, o.Reason.ToString()));
@@ -147,6 +158,17 @@ public sealed class IncrementalPipelineTests
                 }
             }
         }
+    }
+
+    private static IEnumerable<IncrementalStepRunReason> Reasons(GeneratorRunResult run, string step) =>
+        run.TrackedSteps.TryGetValue(step, out var steps)
+            ? steps.SelectMany(static s => s.Outputs).Select(static o => o.Reason)
+            : [];
+
+    private static void AssertReasons(GeneratorRunResult run, string step, string actual, IncrementalStepRunReason expected)
+    {
+        var reasons = Reasons(run, step).ToArray();
+        Assert.True(reasons.Length > 0 && reasons.All(r => r == expected), $"Step '{step}' expected all {expected}; actual: {actual}");
     }
 
     private static void AssertAllOutputs(GeneratorRunResult run, string step, params IncrementalStepRunReason[] allowed)

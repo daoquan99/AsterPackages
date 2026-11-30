@@ -91,11 +91,6 @@ public sealed class AsterGeneratedMediatorRegistrar
                 var key = (entry.RequestType, entry.ResponseType);
                 if (requestHandlers.TryGetValue(key, out var existingHandler))
                 {
-                    if (existingHandler == handlerType)
-                    {
-                        continue;
-                    }
-
                     throw new InvalidOperationException(
                         $"Multiple request handlers registered for request '{key.RequestType.FullName ?? key.RequestType.Name}' (response '{key.ResponseType.FullName ?? key.ResponseType.Name}'): '{existingHandler.FullName ?? existingHandler.Name}' and '{handlerType.FullName ?? handlerType.Name}'.");
                 }

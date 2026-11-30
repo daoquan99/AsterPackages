@@ -30,16 +30,45 @@ public sealed class MediatorAllocationBudgetTests(ITestOutputHelper output)
         public Task<int> Handle(BudgetReq request, CancellationToken ct) => Task.FromResult(request.Value + 1);
     }
 
+    /// <summary>Positive control: proves the behaviors really ran, so the budget cannot pass by skipping them.</summary>
+    public static class BudgetInvocations
+    {
+        private static int _one;
+        private static int _two;
+
+        public static int One => Volatile.Read(ref _one);
+
+        public static int Two => Volatile.Read(ref _two);
+
+        public static void Reset()
+        {
+            Volatile.Write(ref _one, 0);
+            Volatile.Write(ref _two, 0);
+        }
+
+        public static void HitOne() => Interlocked.Increment(ref _one);
+
+        public static void HitTwo() => Interlocked.Increment(ref _two);
+    }
+
     public sealed class BudgetBehaviorOne<TRequest, TResponse> : IPipelineBehavior<TRequest, TResponse>
         where TRequest : IRequest<TResponse>
     {
-        public Task<TResponse> Handle(TRequest request, RequestHandlerDelegate<TResponse> next, CancellationToken ct) => next();
+        public Task<TResponse> Handle(TRequest request, RequestHandlerDelegate<TResponse> next, CancellationToken ct)
+        {
+            BudgetInvocations.HitOne();
+            return next();
+        }
     }
 
     public sealed class BudgetBehaviorTwo<TRequest, TResponse> : IPipelineBehavior<TRequest, TResponse>
         where TRequest : IRequest<TResponse>
     {
-        public Task<TResponse> Handle(TRequest request, RequestHandlerDelegate<TResponse> next, CancellationToken ct) => next();
+        public Task<TResponse> Handle(TRequest request, RequestHandlerDelegate<TResponse> next, CancellationToken ct)
+        {
+            BudgetInvocations.HitTwo();
+            return next();
+        }
     }
 
     [Net10X64Fact]
@@ -74,6 +103,7 @@ public sealed class MediatorAllocationBudgetTests(ITestOutputHelper output)
         using var scope = provider.CreateScope();
         var sender = scope.ServiceProvider.GetRequiredService<ISender>();
         var request = new BudgetReq(1_000);
+        BudgetInvocations.Reset();
 
         for (var i = 0; i < WarmupIterations; i++)
         {
@@ -87,6 +117,10 @@ public sealed class MediatorAllocationBudgetTests(ITestOutputHelper output)
         }
 
         var after = GC.GetAllocatedBytesForCurrentThread();
+
+        var expectedInvocations = withBehaviors ? WarmupIterations + MeasuredIterations : 0;
+        Assert.Equal(expectedInvocations, BudgetInvocations.One);
+        Assert.Equal(expectedInvocations, BudgetInvocations.Two);
         return (after - before) / (double)MeasuredIterations;
     }
 

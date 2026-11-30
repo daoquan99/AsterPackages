@@ -71,6 +71,33 @@ public sealed class MediatorGeneratorTests
     }
 
     [Fact]
+    public void ModuleSource_ByteIdentical_WhenSyntaxTreeOrderIsPermuted()
+    {
+        (string Path, string Source)[] files =
+        [
+            ("App/Comprehensive.cs", Fixtures.Comprehensive),
+            ("App/Extra.cs", Fixtures.ExtraHandler),
+            ("App/Unrelated.cs", Fixtures.Unrelated),
+            ("Lib/Open.cs", Fixtures.ClosedGenericOnly),
+        ];
+        int[][] permutations = [[0, 1, 2, 3], [3, 2, 1, 0], [2, 0, 3, 1], [1, 3, 0, 2]];
+
+        var outputs = permutations
+            .Select(order => GeneratorHarness.GeneratedSource(
+                GeneratorHarness.Run(GeneratorHarness.CreateCompilationFromFiles(order.Select(i => files[i]))).Result)!)
+            .ToArray();
+
+        Assert.All(outputs, static o => Assert.NotNull(o));
+        foreach (var output in outputs.Skip(1))
+        {
+            Assert.Equal(Encoding.UTF8.GetBytes(outputs[0]), Encoding.UTF8.GetBytes(output));
+        }
+
+        Assert.Contains("global::Fixture.Extra.ExtraHandler", outputs[0], StringComparison.Ordinal);
+        Assert.Contains("global::Fixture.Open.IntBoxHandler", outputs[0], StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void NoHandlers_NoModule_NoDiagnostics()
     {
         var (result, _, _) = GeneratorHarness.Run(GeneratorHarness.CreateCompilation([Fixtures.NoHandlers]));

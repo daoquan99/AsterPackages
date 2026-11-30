@@ -74,7 +74,7 @@ internal static class HandlerDiscovery
                     return null;
                 }
 
-                allTypeArgumentsAccessible &= IsAccessibleFromGeneratedCode(request) && IsAccessibleFromGeneratedCode(response);
+                allTypeArgumentsAccessible &= IsAccessibleFromGeneratedCode(request, compilation) && IsAccessibleFromGeneratedCode(response, compilation);
                 requests.Add(new RequestRegistration(
                     request.ToDisplayString(CodeFormat),
                     response.ToDisplayString(CodeFormat),
@@ -91,7 +91,7 @@ internal static class HandlerDiscovery
                     return null;
                 }
 
-                allTypeArgumentsAccessible &= IsAccessibleFromGeneratedCode(notification);
+                allTypeArgumentsAccessible &= IsAccessibleFromGeneratedCode(notification, compilation);
                 notifications.Add(notification.ToDisplayString(CodeFormat));
             }
         }
@@ -103,7 +103,7 @@ internal static class HandlerDiscovery
 
         var kind = IsOpenGeneric(symbol)
             ? HandlerKind.OpenGeneric
-            : !allTypeArgumentsAccessible || !IsAccessibleFromGeneratedCode(symbol)
+            : !allTypeArgumentsAccessible || !IsAccessibleFromGeneratedCode(symbol, compilation)
                 ? HandlerKind.Inaccessible
                 : HandlerKind.Registrable;
 
@@ -134,13 +134,18 @@ internal static class HandlerDiscovery
         return false;
     }
 
-    /// <summary>Whether a type can be named from a top-level internal class in the same assembly.</summary>
-    internal static bool IsAccessibleFromGeneratedCode(ITypeSymbol type)
+    /// <summary>
+    /// Whether a type can be named from a top-level internal class of the compilation's assembly. Uses Roslyn's
+    /// accessibility rules (<see cref="Compilation.IsSymbolAccessibleWithin"/>), so <c>internal</c> or
+    /// <c>protected internal</c> types of other assemblies without InternalsVisibleTo are rejected, and recurses into
+    /// generic arguments and array element types.
+    /// </summary>
+    internal static bool IsAccessibleFromGeneratedCode(ITypeSymbol type, Compilation compilation)
     {
         switch (type)
         {
             case IArrayTypeSymbol array:
-                return IsAccessibleFromGeneratedCode(array.ElementType);
+                return IsAccessibleFromGeneratedCode(array.ElementType, compilation);
             case ITypeParameterSymbol:
             case IPointerTypeSymbol:
             case IFunctionPointerTypeSymbol:
@@ -154,7 +159,8 @@ internal static class HandlerDiscovery
 
                 for (var current = named; current is not null; current = current.ContainingType)
                 {
-                    if (current.DeclaredAccessibility is not (Accessibility.Public or Accessibility.Internal or Accessibility.ProtectedOrInternal))
+                    if (current.DeclaredAccessibility is not (Accessibility.Public or Accessibility.Internal or Accessibility.ProtectedOrInternal)
+                        || !compilation.IsSymbolAccessibleWithin(current.OriginalDefinition, compilation.Assembly))
                     {
                         return false;
                     }
@@ -162,7 +168,7 @@ internal static class HandlerDiscovery
 
                 foreach (var argument in named.TypeArguments)
                 {
-                    if (!IsAccessibleFromGeneratedCode(argument))
+                    if (!IsAccessibleFromGeneratedCode(argument, compilation))
                     {
                         return false;
                     }

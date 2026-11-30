@@ -24,8 +24,22 @@ internal static partial class GeneratorHarness
         LanguageVersion languageVersion = LanguageVersion.CSharp12,
         bool referenceMediator = true)
     {
+        return CreateCompilationFromFiles(
+            sources.Select(static (s, i) => ($"Fixture{i}.cs", s)),
+            assemblyName,
+            languageVersion,
+            referenceMediator);
+    }
+
+    /// <summary>Creates a compilation whose syntax trees keep the given file paths, in the given order.</summary>
+    public static CSharpCompilation CreateCompilationFromFiles(
+        IEnumerable<(string Path, string Source)> files,
+        string assemblyName = FixtureAssemblyName,
+        LanguageVersion languageVersion = LanguageVersion.CSharp12,
+        bool referenceMediator = true)
+    {
         var parseOptions = new CSharpParseOptions(languageVersion);
-        var trees = sources.Select((s, i) => CSharpSyntaxTree.ParseText(s, parseOptions, path: $"Fixture{i}.cs")).ToArray();
+        var trees = files.Select(f => CSharpSyntaxTree.ParseText(f.Source, parseOptions, path: f.Path)).ToArray();
         var references = referenceMediator
             ? FrameworkReferences.Value.Add(MediatorReference).Add(DependencyInjectionAbstractionsReference)
             : FrameworkReferences.Value;
