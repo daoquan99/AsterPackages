@@ -165,3 +165,7 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
   - SDK 9.0.300 / net8.0: build 0 warning; run trả `pong:hi`, có generated module, DTO lồng đúng.
   - SDK 11.0.100 / net10.0: kết quả y hệt.
 - **Codex hết quota (23:3x, reset 03:58 ngày 01/12).** `w2-rabbitmq-p6`: codex dừng giữa chừng với 9 file chưa commit; ai-worker tự fallback sang agy XHigh và chạy tiếp trên cùng worktree. `run.json` đổi sang `builders=[agy]`. `w2-inmemory-p6` (agy) xong ở `296da1b` → review bằng security (opus) và QA (haiku). Đã mở `w2-persistence-p6` trên agy (lần chạy đầu thiếu khối luật chung trong prompt nên đã dừng và chạy lại).
+- **w2-inmemory review (`296da1b`, agy):** security [approved], 0 P0/P1, 8 NIT. QA xanh: Messaging 344/345/345, Contract 53×3, Arch 105×3, lặp 3 lần không flaky.
+  - **[ruling]** Purge không có trong hợp đồng §2.5 nên không yêu cầu. Lưu ý: prompt `w2-rabbitmq-p6` có nhắc nhầm "purge", review phải kiểm không thêm public API ngoài W0.
+  - **[ruling] N7:** transport được dùng explicit interface implementation khi W0 không khai báo member public. Không đổi API đã đóng băng của Kafka.
+  - Vòng sửa `w2-inmemory-fix1` (agy): N1 (Requeue chốt theo số message lúc bắt đầu), N3, N4, N5, N8, cùng QA d#1, d#2 và test trùng.
