@@ -3,6 +3,7 @@ using System.Text;
 using Aster.Messaging;
 using Aster.Messaging.Transport;
 using Aster.Messaging.Transport.InMemory;
+using Microsoft.Extensions.Logging;
 
 namespace Aster.Messaging.Transport.ContractTests;
 
@@ -354,6 +355,102 @@ public sealed class InMemoryTransportPhase6ContractTests
     }
 
     [Fact]
+    public async Task ScheduleRedelivery_TooLargeDelay_OrCreateTimerThrows_DoesNotLeakPendingEntry()
+    {
+        var logger = new EventCapturingLogger();
+        var throwingTime = new ThrowingTimerTimeProvider();
+        await using var transport = new InMemoryTransport(logger) { TimeProvider = throwingTime };
+        await transport.Start("default");
+
+        var contract = new MessageContractId("redeliver.timerfail", 1);
+        var ep = new EndpointDefinition("timerfail-ep", "default", [contract], null, 1, null);
+        await transport.Provisioner.Provision(ep);
+
+        var scheduler = Assert.IsAssignableFrom<ITransportRedeliveryScheduler>(transport);
+        var msg = new TransportMessage(CreateEnvelope(contract.Name, contract.Version), "default", "timerfail-ep", 1);
+
+        // Exceeds System.Threading.Timer maximum dueTime -> ArgumentOutOfRangeException before registration.
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => scheduler.ScheduleRedelivery(msg, TimeSpan.MaxValue, 1));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => scheduler.ScheduleRedelivery(msg, TimeSpan.FromMilliseconds((double)uint.MaxValue), 1));
+
+        // Custom TimeProvider throwing inside CreateTimer must also clean up any pending entry.
+        throwingTime.ThrowOnCreateTimer = true;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => scheduler.ScheduleRedelivery(msg, TimeSpan.FromSeconds(1), 1));
+
+        await transport.Stop();
+        Assert.DoesNotContain(logger.Entries, e => e.EventId.Id == 2601);
+    }
+
+    [Fact]
+    public async Task ScheduleRedelivery_WrongTransportName_OrTemporaryEndpoint_ThrowsArgumentException()
+    {
+        await using var transport = new InMemoryTransport();
+        await transport.Start("mem-a");
+
+        var contract = new MessageContractId("redeliver.mismatch", 1);
+        var ep = new EndpointDefinition("ep-a", "mem-a", [contract], null, 1, null);
+        var tempEp = new EndpointDefinition("aster.reply.0123456789abcdef0123456789abcdef", "mem-a", [contract], null, 1, false)
+        {
+            Temporary = true,
+        };
+        await transport.Provisioner.Provision(ep);
+        await transport.Provisioner.Provision(tempEp);
+
+        var scheduler = Assert.IsAssignableFrom<ITransportRedeliveryScheduler>(transport);
+
+        var wrongTransportMsg = new TransportMessage(CreateEnvelope(contract.Name, contract.Version), "mem-b", "ep-a", 1);
+        await Assert.ThrowsAsync<ArgumentException>(() => scheduler.ScheduleRedelivery(wrongTransportMsg, TimeSpan.FromSeconds(1), 1));
+
+        var tempMsg = new TransportMessage(CreateEnvelope(contract.Name, contract.Version), "mem-a", tempEp.Name, 1);
+        await Assert.ThrowsAsync<ArgumentException>(() => scheduler.ScheduleRedelivery(tempMsg, TimeSpan.FromSeconds(1), 1));
+
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task DisposeAsync_WithoutStop_CancelsPendingTimers_NoCallbackOrException()
+    {
+        var time = new ManualTimeProvider();
+        var transport = new InMemoryTransport { TimeProvider = time };
+        var armed = NewTcs();
+        transport.TestHooks = new InMemoryTestHooks
+        {
+            OnRedeliveryTimerArmed = _ => armed.TrySetResult(),
+        };
+
+        await transport.Start("default");
+
+        var contract = new MessageContractId("redeliver.dispose", 1);
+        var ep = new EndpointDefinition("dispose-timer-ep", "default", [contract], null, 1, null);
+        await transport.Provisioner.Provision(ep);
+
+        var scheduler = Assert.IsAssignableFrom<ITransportRedeliveryScheduler>(transport);
+        var callbackCount = 0;
+
+        var consumer = transport.CreateConsumer(ep, async (msg, ct) =>
+        {
+            if (Interlocked.Increment(ref callbackCount) == 1)
+            {
+                await scheduler.ScheduleRedelivery(msg, TimeSpan.FromSeconds(2), 1, ct);
+            }
+        });
+        await consumer.Start();
+
+        await transport.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: "disp-msg"), "dispose-timer-ep");
+        await armed.Task.WaitAsync(SafetyTimeout);
+        Assert.Equal(1, time.ActiveTimerCount);
+
+        // DisposeAsync directly without calling Stop() first.
+        await transport.DisposeAsync().AsTask().WaitAsync(SafetyTimeout);
+        Assert.Equal(0, time.ActiveTimerCount);
+        Assert.True(time.DisposedTimerCount >= 1);
+
+        // Advancing past the timer due time must never invoke the callback or throw.
+        time.Advance(TimeSpan.FromSeconds(10));
+        Assert.Equal(1, Volatile.Read(ref callbackCount));
+    }
+
+    [Fact]
     public async Task DeadLetterQueueAdmin_Inspect_And_Requeue_InMemory_Behavior()
     {
         var time = new ManualTimeProvider();
@@ -513,6 +610,148 @@ public sealed class InMemoryTransportPhase6ContractTests
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => requeueTask.WaitAsync(SafetyTimeout));
         Assert.Equal(["m1", "m2"], transport.GetDeadLetters("dlq-cancel-ep").Select(d => d.Message.Envelope.MessageId).ToArray());
+
+        releaseHold.TrySetResult();
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task DeadLetterQueueAdmin_Requeue_PoisonMessage_RunsHandlerOnce_ReturnsOne_AndRemainsInDlq()
+    {
+        await using var transport = new InMemoryTransport();
+        var admin = Assert.IsAssignableFrom<IDeadLetterQueueAdmin>(transport);
+        await transport.Start("default");
+
+        var contract = new MessageContractId("dlq.poison", 1);
+        var ep = new EndpointDefinition("dlq-poison-ep", "default", [contract], null, 1, null);
+        await transport.Provisioner.Provision(ep);
+
+        var poisonHandlerCalls = 0;
+        var initialSentinel = NewTcs();
+        var postRequeueSentinel = NewTcs();
+
+        await using var consumer = transport.CreateConsumer(ep, (m, _) =>
+        {
+            if (m.Envelope.MessageId == "sentinel-initial")
+            {
+                initialSentinel.TrySetResult();
+                return Task.CompletedTask;
+            }
+
+            if (m.Envelope.MessageId == "sentinel-after")
+            {
+                postRequeueSentinel.TrySetResult();
+                return Task.CompletedTask;
+            }
+
+            Interlocked.Increment(ref poisonHandlerCalls);
+            throw new InvalidOperationException("always-poison");
+        });
+        await consumer.Start();
+
+        await transport.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: "poison-1"), "dlq-poison-ep");
+        await transport.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: "sentinel-initial"), "dlq-poison-ep");
+        await initialSentinel.Task.WaitAsync(SafetyTimeout);
+
+        Assert.Equal(1, Volatile.Read(ref poisonHandlerCalls));
+        Assert.Single(transport.GetDeadLetters("dlq-poison-ep"));
+
+        // Reset counter, requeue with maxMessages = 10_000 while consumer keeps failing fast.
+        Volatile.Write(ref poisonHandlerCalls, 0);
+        var requeuedCount = await admin.Requeue("dlq-poison-ep", 10_000);
+        Assert.Equal(1, requeuedCount);
+
+        await transport.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: "sentinel-after"), "dlq-poison-ep");
+        await postRequeueSentinel.Task.WaitAsync(SafetyTimeout);
+
+        Assert.Equal(1, Volatile.Read(ref poisonHandlerCalls));
+        var remaining = Assert.Single(transport.GetDeadLetters("dlq-poison-ep"));
+        Assert.Equal("poison-1", remaining.Message.Envelope.MessageId);
+
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task DeadLetterQueueAdmin_Requeue_CancelledWhenDlqRefilledToCapacity_DropsOldestNotNewest()
+    {
+        using var cts = new CancellationTokenSource();
+        var logger = new EventCapturingLogger(onEntry: entry =>
+        {
+            if (entry.EventId.Id == 1002 && entry.Message.Contains("'m3'", StringComparison.Ordinal))
+            {
+                // Cancel Requeue synchronously the instant m3 is dead-lettered (DLQ has [m2, m3] at capacity 2)
+                // before worker 2 returns to read queue-blocker.
+                cts.Cancel();
+            }
+        });
+
+        await using var transport = new InMemoryTransport(logger)
+        {
+            QueueCapacity = 1,
+            DeadLetterCapacity = 2,
+        };
+        var admin = Assert.IsAssignableFrom<IDeadLetterQueueAdmin>(transport);
+        await transport.Start("default");
+
+        var contract = new MessageContractId("dlq.n4", 1);
+        var ep = new EndpointDefinition("dlq-n4-ep", "default", [contract], null, 2, null);
+        await transport.Provisioner.Provision(ep);
+
+        var m1Dlq = NewTcs();
+        var m2Dlq = NewTcs();
+        var holdEntered = NewTcs();
+        var releaseHold = NewTcs();
+        var m3Entered = NewTcs();
+        var releaseM3 = NewTcs();
+
+        await using var consumer = transport.CreateConsumer(ep, async (m, _) =>
+        {
+            switch (m.Envelope.MessageId)
+            {
+                case "m1":
+                    m1Dlq.TrySetResult();
+                    throw new InvalidOperationException("fail-1");
+                case "m2":
+                    m2Dlq.TrySetResult();
+                    throw new InvalidOperationException("fail-2");
+                case "hold-1":
+                    holdEntered.TrySetResult();
+                    await releaseHold.Task;
+                    return;
+                case "m3":
+                    m3Entered.TrySetResult();
+                    await releaseM3.Task;
+                    throw new InvalidOperationException("fail-3");
+            }
+        });
+        await consumer.Start();
+
+        await transport.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: "m1"), "dlq-n4-ep");
+        await m1Dlq.Task.WaitAsync(SafetyTimeout);
+        await transport.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: "m2"), "dlq-n4-ep");
+        await m2Dlq.Task.WaitAsync(SafetyTimeout);
+
+        // Wait until m2 is stored in DLQ by sending hold-1 on worker 1 after both m1/m2 are processed.
+        // Use a temporary sentinel before hold-1 to guarantee both m1 and m2 have reached DLQ.
+        await transport.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: "sentinel-before-hold"), "dlq-n4-ep");
+
+        // Now occupy both workers (limit=2) and fill the 1-slot bounded queue.
+        await transport.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: "hold-1"), "dlq-n4-ep");
+        await holdEntered.Task.WaitAsync(SafetyTimeout);
+        await transport.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: "m3"), "dlq-n4-ep");
+        await m3Entered.Task.WaitAsync(SafetyTimeout);
+        await transport.Publisher.Send(CreateEnvelope(contract.Name, contract.Version, messageId: "queue-blocker"), "dlq-n4-ep");
+
+        // Requeue pops m1 (DLQ=[m2]) and blocks on full queue.
+        var requeueTask = admin.Requeue("dlq-n4-ep", 1, cts.Token);
+        Assert.False(requeueTask.IsCompleted);
+
+        // Release m3 to fail into DLQ (DLQ=[m2, m3], count=2 == capacity), triggering cts.Cancel() synchronously.
+        releaseM3.TrySetResult();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => requeueTask.WaitAsync(SafetyTimeout));
+
+        // Dropping oldest must preserve newest entries [m2, m3] and drop oldest m1.
+        Assert.Equal(["m2", "m3"], transport.GetDeadLetters("dlq-n4-ep").Select(d => d.Message.Envelope.MessageId).ToArray());
 
         releaseHold.TrySetResult();
         await transport.Stop();
@@ -864,6 +1103,43 @@ public sealed class InMemoryTransportPhase6ContractTests
                 Dispose();
                 return ValueTask.CompletedTask;
             }
+        }
+    }
+
+    private sealed class ThrowingTimerTimeProvider : TimeProvider
+    {
+        public bool ThrowOnCreateTimer { get; set; }
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            if (ThrowOnCreateTimer)
+            {
+                throw new InvalidOperationException("simulated-create-timer-failure");
+            }
+
+            return System.CreateTimer(callback, state, dueTime, period);
+        }
+    }
+
+    private sealed class EventCapturingLogger(Action<(LogLevel Level, EventId EventId, string Message)>? onEntry = null)
+        : ILogger<InMemoryTransport>
+    {
+        public ConcurrentQueue<(LogLevel Level, EventId EventId, string Message)> Entries { get; } = new();
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            var entry = (logLevel, eventId, formatter(state, exception));
+            Entries.Enqueue(entry);
+            onEntry?.Invoke(entry);
         }
     }
 }

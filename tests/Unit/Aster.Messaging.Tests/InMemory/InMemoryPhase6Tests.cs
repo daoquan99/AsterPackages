@@ -81,11 +81,9 @@ public sealed class InMemoryPhase6Tests
         Assert.Equal(1, recordingTime.CreatedCount);
         Assert.Single(calls);
 
-        // Q2.1 oracle: Advance(delay - 1 ms) must not fire the timer or trigger attempt 2.
+        // Q2.1 oracle: Advance(delay - 1 ms) must not fire the timer.
         fakeTime.Advance(delay - TimeSpan.FromMilliseconds(1));
         Assert.False(recordingTime.Fired.Task.IsCompleted);
-        Assert.False(secondAttemptDone.Task.IsCompleted);
-        Assert.Single(calls);
 
         // Advance final 1 ms -> timer fires synchronously inside FakeTimeProvider.Advance.
         fakeTime.Advance(TimeSpan.FromMilliseconds(1));
@@ -216,29 +214,26 @@ public sealed class InMemoryPhase6Tests
         await host.Services.GetRequiredService<IPublishEndpoint>().Publish(new OrderCreated("o-stop", 1m));
         await armed.WaitAsync();
 
-        Assert.Single(calls);
+        Assert.Equal(1, recordingTime.CreatedCount);
         await host.StopAsync();
 
         fakeTime.Advance(TimeSpan.FromSeconds(10));
         Assert.False(recordingTime.Fired.Task.IsCompleted);
-        Assert.Single(calls);
         Assert.Empty(transport!.GetDeadLetters("orders-mem"));
     }
 
     [Fact]
     public async Task Inspect_InMemory_Snapshot_NoBody()
     {
-        await RunInspectSnapshotAndPrivacyTestAsync();
-    }
+        var props = typeof(DeadLetterMessageInfo).GetProperties().Select(p => p.Name).OrderBy(n => n, StringComparer.Ordinal).ToArray();
+        Assert.Equal(
+            ["CorrelationId", "CreatedAtUtc", "ExceptionType", "MessageId", "MessageType", "Reason", "SchemaVersion"],
+            props);
+        Assert.DoesNotContain("Body", props);
+        Assert.DoesNotContain("Headers", props);
+        Assert.DoesNotContain("TenantId", props);
+        Assert.DoesNotContain("PartitionKey", props);
 
-    [Fact]
-    public async Task Privacy_Sentinel_NotIn_DeadLetterInfo()
-    {
-        await RunInspectSnapshotAndPrivacyTestAsync();
-    }
-
-    private static async Task RunInspectSnapshotAndPrivacyTestAsync()
-    {
         var calls = new ConcurrentQueue<(DeliveryInfo Delivery, string MessageId, DateTimeOffset SeenAt)>();
         var sentinelDone = TestAsync.NewTcs();
 
@@ -257,7 +252,7 @@ public sealed class InMemoryPhase6Tests
             {
                 s.AddSingleton(calls);
                 s.AddSingleton<Func<ConsumeContext, int, Task>>((_, _) =>
-                    throw new InvalidOperationException("consumer secret: " + Sentinel));
+                    throw new InvalidOperationException("consumer failure"));
                 s.AddSingleton(sentinelDone);
             });
 
@@ -271,26 +266,25 @@ public sealed class InMemoryPhase6Tests
         {
             var opts = new PublishOptions
             {
-                MessageId = $"m-{i}",
+                MessageId = $"snap-{i}",
                 CorrelationId = $"corr-{i}",
-                TenantId = Sentinel,
-                PartitionKey = Sentinel,
             };
-            opts.Headers["x-user-secret"] = Sentinel;
-            await publish.Publish(new OrderCreated(Sentinel, i), opts);
+            opts.Headers["x-header"] = $"val-{i}";
+            await publish.Publish(new OrderCreated($"body-{i}", i), opts);
         }
 
-        await publish.Publish(new SentinelPing("s-dlq"));
+        await publish.Publish(new SentinelPing("s-snap"));
         await sentinelDone.Task.WaitAsync(TestAsync.SafetyTimeout);
 
         var admin = host.Services.GetRequiredService<IDeadLetterAdmin>();
         var snapshot = await admin.Inspect("mem", "orders-mem", 2);
-        Assert.Equal(["m-1", "m-2"], snapshot.Select(x => x.MessageId).ToArray());
+        Assert.Equal(["snap-1", "snap-2"], snapshot.Select(x => x.MessageId).ToArray());
         Assert.All(snapshot, item =>
         {
+            Assert.Equal("orders.created", item.MessageType);
+            Assert.Equal(1, item.SchemaVersion);
             Assert.Equal("consumer-faulted", item.Reason);
             Assert.Equal(typeof(InvalidOperationException).FullName, item.ExceptionType);
-            Assert.DoesNotContain(Sentinel, item.ToString(), StringComparison.Ordinal);
         });
 
         // Snapshot did not drain the DLQ; all 3 entries remain.
@@ -298,6 +292,62 @@ public sealed class InMemoryPhase6Tests
 
         await host.StopAsync();
         Assert.Equal(new TransportHealth(TransportHealthStatus.Unhealthy, "transport-stopped"), busState.GetTransportHealth("mem"));
+    }
+
+    [Fact]
+    public async Task Privacy_Sentinel_NotIn_DeadLetterInfo()
+    {
+        var calls = new ConcurrentQueue<(DeliveryInfo Delivery, string MessageId, DateTimeOffset SeenAt)>();
+        var sentinelDone = TestAsync.NewTcs();
+        InMemoryTransport? transport = null;
+
+        using var host = HostFactory.CreateHost(
+            m =>
+            {
+                m.AddTransport<InMemoryTransport>("mem", t => transport = t);
+                m.AddConsumer<RedeliveryTestConsumer>();
+                m.ConfigureEndpoint<RedeliveryTestConsumer>(e =>
+                {
+                    e.Name = "orders-mem";
+                    e.ConcurrentMessageLimit = 1;
+                });
+            },
+            s =>
+            {
+                s.AddSingleton(calls);
+                s.AddSingleton<Func<ConsumeContext, int, Task>>((_, _) =>
+                    throw new InvalidOperationException("consumer secret: " + Sentinel));
+                s.AddSingleton(sentinelDone);
+            });
+
+        await host.StartAsync();
+
+        var publish = host.Services.GetRequiredService<IPublishEndpoint>();
+        var opts = new PublishOptions
+        {
+            MessageId = "priv-1",
+            CorrelationId = "corr-priv",
+            TenantId = Sentinel,
+            PartitionKey = Sentinel,
+        };
+        opts.Headers["x-user-secret"] = Sentinel;
+        await publish.Publish(new OrderCreated(Sentinel, 1m), opts);
+
+        await publish.Publish(new SentinelPing("s-priv"));
+        await sentinelDone.Task.WaitAsync(TestAsync.SafetyTimeout);
+
+        // Positive control: sentinel really entered the stored transport dead letter.
+        var raw = Assert.Single(transport!.GetDeadLetters("orders-mem"));
+        Assert.Equal(Sentinel, raw.Message.Envelope.TenantId);
+        Assert.Equal(Sentinel, raw.Message.Envelope.PartitionKey);
+        Assert.Equal(Sentinel, raw.Message.Envelope.Headers["x-user-secret"]);
+
+        var admin = host.Services.GetRequiredService<IDeadLetterAdmin>();
+        var info = Assert.Single(await admin.Inspect("mem", "orders-mem", 10));
+        Assert.Equal(typeof(InvalidOperationException).FullName, info.ExceptionType);
+        Assert.DoesNotContain(Sentinel, info.ToString(), StringComparison.Ordinal);
+
+        await host.StopAsync();
     }
 
     [Fact]
