@@ -1,7 +1,7 @@
 # Benchmark report — Phase 6–9 (`<yyyy-mm-dd>`)
 
 > **Status: TEMPLATE (numbers pending Coordinator idle-machine `--job default` run).**
-> Dry-run smoke (`--job dry`) and `[GlobalSetup]` parity/fairness assertions were verified during `w4-bench`; default-job measurements must be filled by the Coordinator on an idle machine using the commands in [Reproduce](#reproduce).
+> Coordinator ran `--job dry` on 2026-12-01: 26 benchmarks ran and `[GlobalSetup]` parity/fairness assertions passed; dry-run numbers are not used for speed comparisons. Default-job measurements must be filled by the Coordinator on an idle machine using the commands in [Reproduce](#reproduce).
 
 ## Environment
 
@@ -42,12 +42,11 @@
   2. All handler, behavior, sender, and publisher DI descriptors have `ServiceLifetime.Transient`.
   3. All implementations return identical results (`43`), invoke the expected number of behaviors (`0` vs `2`) and notification handlers (`2`), and create distinct transient instances across calls.
 
-### Mapping scenarios (`MappingFlatComparisonBenchmarks`, `MappingNestedComparisonBenchmarks`, `MappingInlineBenchmarks`)
+### Mapping scenarios (`MappingFlatComparisonBenchmarks`, `MappingNestedComparisonBenchmarks`)
 - All mapper configurations and expression compilations (`MappingConfiguration.BuildMapper()`, `AutoMapper.MapperConfiguration.CompileMappings()`, `[GenerateMappings]`, `[Mapper]`) are executed in `[GlobalSetup]`, outside measured methods.
 - **Flat DTO (`MappingFlatComparisonBenchmarks`):** 10 properties including lossless `int -> long` numeric widening.
-- **Nested 3-level DTO + List (`MappingNestedComparisonBenchmarks`):** 3 object levels (`Order -> Customer -> Address`), enum-by-name (`OrderStatus -> OrderStatusDto` with distinct underlying values), and a 10-element `List<OrderLine>` collection. Includes `AsterRuntime` (`InlineNestedMaps = false`), `AsterInline` (`InlineNestedMaps = true`), `AsterGenerated` (`IMapper`), `AsterGeneratedDirect` (static partial call), `AutoMapper`, `Mapperly`, and `HandWritten` (baseline).
-- **Inline toggle (`Aster.Benchmarks` `MappingInlineBenchmarks`):** compares `InlineNestedMaps = true` vs `false` on the `MappingBenchmarks` nested DTO + 10-item list scenario.
-- `[GlobalSetup]` asserts JSON deep equality of every implementation against `HandWritten`.
+- **Nested 3-level DTO + List (`MappingNestedComparisonBenchmarks`):** 3 object levels (`Order -> Customer -> Address`), enum-by-name (`OrderStatus -> OrderStatusDto`, using fixture `Status = OrderStatus.Shipped` whose underlying values differ between source `2` and destination `0`; `Confirmed` shares `1` in both enums), and a 10-element `List<OrderLine>` collection. Within `Aster.Benchmarks.Comparison`, inline nested mapping on/off is compared by the `AsterRuntime` (`InlineNestedMaps = false`) and `AsterInline` (`InlineNestedMaps = true`) pair; the benchmark also includes `AsterGenerated` (`IMapper`), `AsterGeneratedDirect` (static partial call), `AutoMapper`, `Mapperly`, and `HandWritten` (baseline).
+- `[GlobalSetup]` asserts JSON deep equality of every implementation against `HandWritten` and verifies that the nested fixture's source and destination enum underlying values differ.
 
 ### Semantic Differences
 
@@ -121,7 +120,9 @@ Baseline captured at `bbf02f4c93164e1d42ea61ff8c84470cb9bd1af0` before Phase 6�
 | `Send_NoBehavior_Singleton` | — | — | — | `TBD` | `TBD` | `TBD` | `TBD` | AC-P1 baseline shape |
 | `Send_TwoBehaviors_Singleton` | — | — | — | `TBD` | `TBD` | `TBD` | `TBD` | AC-P1 (`N=2 - N=0 <= 184 B` + 10% = `202 B`) |
 
-### Mapping (`MappingBenchmarks` & `MappingInlineBenchmarks`)
+### Mapping (`MappingBenchmarks` & `MappingInlineBenchmarks` in `Aster.Benchmarks`)
+
+`MappingBenchmarks` and `MappingInlineBenchmarks` belong to `tests/Benchmarks/Aster.Benchmarks` (not `Aster.Benchmarks.Comparison`); `MappingInlineBenchmarks` toggles `InlineNestedMaps = true` vs `false` on the `MappingBenchmarks` nested DTO + 10-item list scenario.
 
 | Benchmark / Method | Baseline Mean | Baseline Error | Baseline Allocated | After Mean | After Error | After StdDev | After Allocated | Interpretation |
 |---|---:|---:|---:|---:|---:|---:|---:|---|

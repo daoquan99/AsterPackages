@@ -48,7 +48,8 @@ public class MappingNestedComparisonBenchmarks
         var expected = HandWritten();
         ParityAssertions.Require(expected.Lines.Count == 10, "Nested fixture must contain 10 order lines.");
         ParityAssertions.Require(expected.Customer.PrimaryAddress.City == "New York", "Nested 3-level address must be mapped.");
-        ParityAssertions.Require(expected.Status == OrderStatusDto.Confirmed, "Enum mapping by name must map Confirmed -> Confirmed.");
+        ParityAssertions.Require((int)_source.Status != (int)expected.Status, "Enum fixture must have distinct source and destination underlying values.");
+        ParityAssertions.Require(expected.Status == OrderStatusDto.Shipped, "Enum mapping by name must map Shipped -> Shipped.");
 
         ParityAssertions.AssertEqualJson(expected, AsterRuntime(), "Nested", nameof(AsterRuntime));
         ParityAssertions.AssertEqualJson(expected, AsterInline(), "Nested", nameof(AsterInline));

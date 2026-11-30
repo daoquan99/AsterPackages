@@ -142,7 +142,7 @@ internal static class MappingFixtureData
         {
             OrderId = 5001,
             CustomerName = "Grace Hopper",
-            Status = OrderStatus.Confirmed,
+            Status = OrderStatus.Shipped,
             Customer = new NestedCustomerSourceDto
             {
                 CustomerId = 9001,

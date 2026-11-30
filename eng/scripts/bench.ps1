@@ -188,8 +188,14 @@ $dotnetInfo
     }
 
     if ($CopyTo) {
-        $target = [IO.Path]::GetFullPath((Join-Path $repoRoot ($CopyTo -replace '\{sha\}', $sha)))
-        if (-not $target.StartsWith([IO.Path]::GetFullPath($repoRoot), [StringComparison]::OrdinalIgnoreCase)) {
+        $expandedCopyTo = $CopyTo -replace '\{sha\}', $sha
+        if ([IO.Path]::IsPathRooted($expandedCopyTo)) {
+            throw "-CopyTo must be a repository-relative path."
+        }
+        $repoFull = [IO.Path]::GetFullPath($repoRoot).TrimEnd('\', '/')
+        $root = $repoFull + [IO.Path]::DirectorySeparatorChar
+        $target = [IO.Path]::GetFullPath((Join-Path $repoRoot $expandedCopyTo))
+        if (-not ($target.Equals($repoFull, [StringComparison]::OrdinalIgnoreCase) -or $target.StartsWith($root, [StringComparison]::OrdinalIgnoreCase))) {
             throw "-CopyTo must resolve inside the repository."
         }
         New-Item -ItemType Directory -Force -Path $target | Out-Null
