@@ -169,3 +169,4 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
   - **[ruling]** Purge không có trong hợp đồng §2.5 nên không yêu cầu. Lưu ý: prompt `w2-rabbitmq-p6` có nhắc nhầm "purge", review phải kiểm không thêm public API ngoài W0.
   - **[ruling] N7:** transport được dùng explicit interface implementation khi W0 không khai báo member public. Không đổi API đã đóng băng của Kafka.
   - Vòng sửa `w2-inmemory-fix1` (agy): N1 (Requeue chốt theo số message lúc bắt đầu), N3, N4, N5, N8, cùng QA d#1, d#2 và test trùng.
+- **Agy hết AI credits (khoảng 23:55, 30/11)** sau ~1 giờ chạy trên `w3-kafka-p6` và `w2-inmemory-fix1`. Codex hết tới 03:58. Tiếp quản bằng agent Claude backend-engineer trên đúng worktree: Kafka làm tiếp từ `60ac9bf` (18 file), inmemory-fix làm tiếp từ `a315165` (mới có test). `w2-rabbitmq` và `w2-persistence` vẫn để chạy trên agy tới khi hết credit.
