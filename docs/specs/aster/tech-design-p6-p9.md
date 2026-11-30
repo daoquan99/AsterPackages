@@ -479,6 +479,7 @@ public sealed class KafkaSecurityOptions
 | `QueueCapacity_*`, `GetDeadLetters_*`, `Capabilities_InMemory_*` | API riêng của InMemory |
 | `ConcurrencyLimit_N_ReachesAndNeverExceedsN` | Concurrency theo partition; được thay bằng `Kafka_ConcurrencyLimit_KeyedAcrossPartitions` (bắt buộc) |
 | `Stop_QueuedNotStarted_Discarded` | Message chưa bắt đầu **được giao lại** (offset chưa commit), ngược với InMemory; thay bằng `Kafka_Stop_QueuedNotStarted_RedeliveredAfterRestart` (bắt buộc) |
+| `Provision_Idempotent_SameSet_NoDuplicateBindings` | Sentinel nằm ở topic khác, Kafka không đảm bảo thứ tự giữa các topic; thay bằng `Kafka_Provision_Idempotent_SameSet_NoDuplicateBindings` (bắt buộc). Thêm theo Coordinator ruling R3-K1 (01/12). |
 **Cấm skip:** `Send_UnknownEndpoint_RoutedFalse`, `PublishRacingStop_*`, `HandlerThrows_DeadLetteredOnce_NoHotLoop`, `Ack_Success_NotRedelivered`, `Ordering_Limit1_PreservesFifo` (chạy với topic 1 partition hoặc cùng key). Meta-test `ContractSuite_SkippedTests_MatchWhitelist` như RabbitMQ. Thêm skip ngoài bảng ⇒ `[challenge]` bắt buộc.
 
 ---
