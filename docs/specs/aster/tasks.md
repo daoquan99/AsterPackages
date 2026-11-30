@@ -262,3 +262,14 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
     - Respond đồng thời;
     - thông điệp lỗi saga và retry tối thiểu 5 lần;
     - các mục test do QA nêu.
+- **w3-runtime-adv đã merge** (`45509f1` → integration `0cdf3b0`). Security [approved] sau vòng sửa 1, đóng 9 mục; nổi bật nhất là MessageId do user đặt không còn làm khoá correlation (chặn rò response giữa các tenant).
+  - **Kiểm trên integration:** build 0 warning; frozen-diff rỗng.
+
+    | Bộ test | net8 | net10 | net11 |
+    |---|---|---|---|
+    | Architecture | 105 | 105 | 105 |
+    | Messaging | 411 | 412 | 412 |
+    | Contract | 58 | 58 | 58 |
+    | Kafka unit | 192 | 192 | 192 |
+
+  - **Ghi chú để W5:** fallback `SagaMinimumAttemptsRetryPolicy` chưa kiểm `MaxRetryBudget`.
