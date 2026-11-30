@@ -247,3 +247,4 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
   - **NIT để W5:**
     - `clearDlqState` cần kiểm epoch.
     - Dispose hoãn nên chạy qua ThreadPool.
+- **05:35, 01/12:** account agy cũ hết quota, người dùng đã đổi sang account mới (probe OK). `w3-runtime-adv` xong ở `c7a0891`; đã giao security (opus) và QA (haiku) review, kèm kiểm 2 file ngoài phạm vi là `AsterMessagingBuilder.cs` và `AsterMessagingServiceCollectionExtensions.cs`. `w3-saga-store` dừng giữa chừng ở `e891d26`, đã chạy tiếp bằng session mới.
