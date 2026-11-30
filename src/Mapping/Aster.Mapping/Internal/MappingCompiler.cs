@@ -44,14 +44,42 @@ internal sealed class MappingCompiler
     private static readonly MethodInfo BuildEnumByNameLookupMethod =
         typeof(MappingCompiler).GetMethod(nameof(BuildEnumByNameLookup), BindingFlags.NonPublic | BindingFlags.Static)!;
 
+    /// <summary>Maximum estimated expression nodes inlined into one root delegate (tech-design-p6-p9 §5.2).</summary>
+    internal const int InlineNodeBudget = 2000;
+
+    /// <summary>Maximum nesting of inlined child maps inside one root delegate (tech-design-p6-p9 §5.2).</summary>
+    internal const int MaxInlineDepth = 8;
+
     private readonly int _maxDepth;
     private readonly CompileCounter _compileCounter;
+    private readonly bool _inlineNestedMaps;
+    private readonly IReadOnlyList<GeneratedMapEntry> _generatedMaps;
     private readonly Dictionary<MapKey, object> _slots = [];
+    private readonly Dictionary<MapKey, MapPlan> _plansByKey = [];
+    private HashSet<MapKey> _recursiveKeys = [];
+
+    // Per-root inlining state (reset for every compiled root delegate).
+    private int _budgetRemaining;
+    private int _inlineLevel;
+    private int _prepaidLevels;
+    private int _inlinedCount;
+    private int _slotCount;
 
     public MappingCompiler(int maxDepth, CompileCounter compileCounter)
+        : this(maxDepth, compileCounter, inlineNestedMaps: true, generatedMaps: [])
+    {
+    }
+
+    public MappingCompiler(
+        int maxDepth,
+        CompileCounter compileCounter,
+        bool inlineNestedMaps,
+        IReadOnlyList<GeneratedMapEntry> generatedMaps)
     {
         _maxDepth = maxDepth;
         _compileCounter = compileCounter;
+        _inlineNestedMaps = inlineNestedMaps;
+        _generatedMaps = generatedMaps;
     }
 
     public CompiledMapper Compile(
@@ -63,11 +91,32 @@ internal sealed class MappingCompiler
         {
             var slotType = typeof(CompiledMapSlot<,>).MakeGenericType(plan.SourceType, plan.DestinationType);
             _slots[plan.Key] = Activator.CreateInstance(slotType)!;
+            _plansByKey[plan.Key] = plan;
         }
+
+        foreach (var generated in _generatedMaps)
+        {
+            var slotType = typeof(CompiledMapSlot<,>).MakeGenericType(generated.SourceType, generated.DestinationType);
+            _slots[generated.Key] = Activator.CreateInstance(slotType)!;
+        }
+
+        _recursiveKeys = FindRecursiveMaps(plans);
 
         var createMaps = new Dictionary<MapKey, Delegate>();
         var objectCreateMaps = new Dictionary<MapKey, Delegate>();
         var intoExistingMaps = new Dictionary<MapKey, Delegate>();
+
+        // Generated maps: no expression compilation; runtime MaxDepth is passed through (tech-design-p6-p9 §R1.8).
+        foreach (var generated in _generatedMaps)
+        {
+            var createDelegate = generated.CreateDelegate(_maxDepth);
+            var slot = _slots[generated.Key];
+            slot.GetType().GetField(nameof(CompiledMapSlot<object, object>.Delegate))!.SetValue(slot, createDelegate);
+
+            createMaps[generated.Key] = createDelegate;
+            objectCreateMaps[generated.Key] = generated.CreateObjectDelegate(createDelegate);
+            intoExistingMaps[generated.Key] = generated.CreateIntoDelegate(_maxDepth);
+        }
 
         // Compile configured maps.
         foreach (var plan in plans)
@@ -93,14 +142,39 @@ internal sealed class MappingCompiler
             createMaps.ToFrozenDictionary(),
             objectCreateMaps.ToFrozenDictionary(),
             intoExistingMaps.ToFrozenDictionary(),
-            _compileCounter);
+            _compileCounter)
+        {
+            InlinedNestedMapCount = _inlinedCount,
+            SlotNestedMapCount = _slotCount,
+        };
+    }
+
+    private void ResetInlineState()
+    {
+        _budgetRemaining = InlineNodeBudget;
+        _inlineLevel = 0;
+        _prepaidLevels = 0;
     }
 
     private Delegate CompileCreateDelegate(MapPlan plan)
     {
+        ResetInlineState();
         var srcParam = Expression.Parameter(plan.SourceType, "source");
         var depthParam = Expression.Parameter(typeof(int), "depth");
 
+        var body = BuildCreateBody(plan, srcParam, depthParam);
+        var funcType = typeof(Func<,,>).MakeGenericType(plan.SourceType, typeof(int), plan.DestinationType);
+        var lambda = Expression.Lambda(funcType, body, srcParam, depthParam);
+        _compileCounter.Increment();
+        return lambda.Compile();
+    }
+
+    /// <summary>
+    /// Builds the create-new body of <paramref name="plan"/>: depth check (when depth &gt; 0), constructor, member bindings.
+    /// Shared by root delegates and inlined child maps so both paths have identical semantics.
+    /// </summary>
+    private BlockExpression BuildCreateBody(MapPlan plan, ParameterExpression srcParam, ParameterExpression depthParam)
+    {
         var bodyExpressions = new List<Expression>
         {
             BuildDepthCheck(depthParam, plan.SourceType, plan.DestinationType),
@@ -153,15 +227,12 @@ internal sealed class MappingCompiler
             bodyExpressions.Add(Expression.MemberInit((NewExpression)EnsureNewExpression(newExpr, plan.DestinationType), bindings));
         }
 
-        var body = Expression.Block(plan.DestinationType, bodyExpressions);
-        var funcType = typeof(Func<,,>).MakeGenericType(plan.SourceType, typeof(int), plan.DestinationType);
-        var lambda = Expression.Lambda(funcType, body, srcParam, depthParam);
-        _compileCounter.Increment();
-        return lambda.Compile();
+        return Expression.Block(plan.DestinationType, bodyExpressions);
     }
 
     private Delegate CompileIntoExistingDelegate(MapPlan plan)
     {
+        ResetInlineState();
         var srcParam = Expression.Parameter(plan.SourceType, "source");
         var dstParam = Expression.Parameter(plan.DestinationType, "destination");
         var depthParam = Expression.Parameter(typeof(int), "depth");
@@ -425,7 +496,25 @@ internal sealed class MappingCompiler
         Type destinationType,
         ParameterExpression depthParam)
     {
-        var slot = _slots[new MapKey(sourceType, destinationType)];
+        var key = new MapKey(sourceType, destinationType);
+        if (TryEnterInline(key, out var childPlan, out var prepaid))
+        {
+            try
+            {
+                return BuildInlinedNestedMap(sourceExpr, childPlan, depthParam);
+            }
+            finally
+            {
+                _inlineLevel--;
+                if (prepaid)
+                {
+                    _prepaidLevels--;
+                }
+            }
+        }
+
+        _slotCount++;
+        var slot = _slots[key];
         var slotField = slot.GetType().GetField(nameof(CompiledMapSlot<object, object>.Delegate))!;
         var nextDepth = Expression.Add(depthParam, Expression.Constant(1));
 
@@ -455,6 +544,224 @@ internal sealed class MappingCompiler
             [tempVar],
             Expression.Assign(tempVar, sourceExpr),
             Expression.Condition(isNull, nullResult, mapCall));
+    }
+
+    private bool TryEnterInline(MapKey key, out MapPlan plan, out bool prepaid)
+    {
+        prepaid = false;
+        if (!_inlineNestedMaps
+            || _inlineLevel >= MaxInlineDepth
+            || _recursiveKeys.Contains(key)
+            || !_plansByKey.TryGetValue(key, out var candidate))
+        {
+            plan = null!;
+            return false;
+        }
+
+        // The outermost inlined child pays for its whole (estimated) subtree; descendants then inline without re-checking,
+        // which keeps build-time decisions identical to the estimate.
+        if (_prepaidLevels == 0)
+        {
+            var remaining = _budgetRemaining;
+            if (!TryEstimateInlinedSize(candidate, _inlineLevel + 1, ref remaining))
+            {
+                plan = null!;
+                return false;
+            }
+
+            _budgetRemaining = remaining;
+            prepaid = true;
+            _prepaidLevels++;
+        }
+
+        _inlineLevel++;
+        _inlinedCount++;
+        plan = candidate;
+        return true;
+    }
+
+    private BlockExpression BuildInlinedNestedMap(Expression sourceExpr, MapPlan childPlan, ParameterExpression depthParam)
+    {
+        var sourceType = childPlan.SourceType;
+        var destinationType = childPlan.DestinationType;
+        var childSrc = Expression.Variable(sourceType, "inlineSrc");
+        var childDepth = Expression.Variable(typeof(int), "inlineDepth");
+        var assignDepth = Expression.Assign(childDepth, Expression.Add(depthParam, Expression.Constant(1)));
+        var body = BuildCreateBody(childPlan, childSrc, childDepth);
+
+        if (sourceType.IsValueType && Nullable.GetUnderlyingType(sourceType) is null)
+        {
+            return Expression.Block(
+                destinationType,
+                [childSrc, childDepth],
+                Expression.Assign(childSrc, sourceExpr),
+                assignDepth,
+                body);
+        }
+
+        var isNull = Expression.ReferenceEqual(childSrc, Expression.Constant(null, sourceType));
+        Expression nullResult = destinationType.IsValueType && Nullable.GetUnderlyingType(destinationType) is null
+            ? Expression.Call(
+                ThrowNullToNonNullableMethod.MakeGenericMethod(destinationType),
+                Expression.Constant(TypeNameFormatter.Format(destinationType)))
+            : Expression.Default(destinationType);
+
+        return Expression.Block(
+            destinationType,
+            [childSrc, childDepth],
+            Expression.Assign(childSrc, sourceExpr),
+            Expression.Condition(isNull, nullResult, Expression.Block(destinationType, assignDepth, body)));
+    }
+
+    /// <summary>
+    /// Estimates the expression nodes an inlined <paramref name="plan"/> adds (including inlinable descendants), deducting
+    /// from <paramref name="remaining"/>; returns <see langword="false"/> as soon as the budget is exhausted.
+    /// </summary>
+    private bool TryEstimateInlinedSize(MapPlan plan, int level, ref int remaining)
+    {
+        remaining -= 6;
+        foreach (var arg in plan.CtorArgs)
+        {
+            remaining -= 2;
+            if (remaining < 0 || (arg.Conversion is not null && !TryEstimateConversion(arg.Conversion, level, ref remaining)))
+            {
+                return false;
+            }
+        }
+
+        foreach (var binding in plan.CreatePropertyBindings)
+        {
+            remaining -= 2;
+            if (remaining < 0 || !TryEstimateConversion(binding.Conversion, level, ref remaining))
+            {
+                return false;
+            }
+        }
+
+        return remaining >= 0;
+    }
+
+    private bool TryEstimateConversion(ConversionPlan conversion, int level, ref int remaining)
+    {
+        if (conversion.Kind == ConversionKind.NestedMap)
+        {
+            var key = new MapKey(conversion.SourceType, conversion.DestinationType);
+            if (level < MaxInlineDepth && !_recursiveKeys.Contains(key) && _plansByKey.TryGetValue(key, out var child))
+            {
+                remaining -= 8;
+                return remaining >= 0 && TryEstimateInlinedSize(child, level + 1, ref remaining);
+            }
+
+            remaining -= 6;
+            return remaining >= 0;
+        }
+
+        remaining -= 3;
+        if (remaining < 0)
+        {
+            return false;
+        }
+
+        return conversion.Inner is null || TryEstimateConversion(conversion.Inner, level, ref remaining);
+    }
+
+    /// <summary>
+    /// Returns the maps that belong to a cycle of the nested-map graph (Tarjan SCC: components with more than one map or a
+    /// self edge). Such maps are never inlined so recursion keeps going through the slot delegate.
+    /// </summary>
+    private HashSet<MapKey> FindRecursiveMaps(IReadOnlyList<MapPlan> plans)
+    {
+        var edges = new Dictionary<MapKey, List<MapKey>>();
+        foreach (var plan in plans)
+        {
+            var targets = new List<MapKey>();
+            foreach (var arg in plan.CtorArgs)
+            {
+                CollectNestedKeys(arg.Conversion, targets);
+            }
+
+            foreach (var binding in plan.CreatePropertyBindings)
+            {
+                CollectNestedKeys(binding.Conversion, targets);
+            }
+
+            foreach (var binding in plan.ExistingPropertyBindings)
+            {
+                CollectNestedKeys(binding.Conversion, targets);
+            }
+
+            edges[plan.Key] = targets.Where(_plansByKey.ContainsKey).Distinct().ToList();
+        }
+
+        var recursive = new HashSet<MapKey>();
+        var index = 0;
+        var indices = new Dictionary<MapKey, int>();
+        var lowLinks = new Dictionary<MapKey, int>();
+        var stack = new Stack<MapKey>();
+        var onStack = new HashSet<MapKey>();
+
+        void StrongConnect(MapKey node)
+        {
+            indices[node] = index;
+            lowLinks[node] = index;
+            index++;
+            stack.Push(node);
+            onStack.Add(node);
+
+            foreach (var next in edges[node])
+            {
+                if (!indices.TryGetValue(next, out var nextIndex))
+                {
+                    StrongConnect(next);
+                    lowLinks[node] = Math.Min(lowLinks[node], lowLinks[next]);
+                }
+                else if (onStack.Contains(next))
+                {
+                    lowLinks[node] = Math.Min(lowLinks[node], nextIndex);
+                }
+            }
+
+            if (lowLinks[node] != indices[node])
+            {
+                return;
+            }
+
+            var component = new List<MapKey>();
+            MapKey member;
+            do
+            {
+                member = stack.Pop();
+                onStack.Remove(member);
+                component.Add(member);
+            }
+            while (member != node);
+
+            if (component.Count > 1 || edges[node].Contains(node))
+            {
+                recursive.UnionWith(component);
+            }
+        }
+
+        foreach (var plan in plans)
+        {
+            if (!indices.ContainsKey(plan.Key))
+            {
+                StrongConnect(plan.Key);
+            }
+        }
+
+        return recursive;
+    }
+
+    private static void CollectNestedKeys(ConversionPlan? conversion, List<MapKey> targets)
+    {
+        for (var current = conversion; current is not null; current = current.Inner)
+        {
+            if (current.Kind == ConversionKind.NestedMap)
+            {
+                targets.Add(new MapKey(current.SourceType, current.DestinationType));
+            }
+        }
     }
 
     private Expression BuildCollectionExpression(
@@ -515,7 +822,7 @@ internal sealed class MappingCompiler
     private static FrozenDictionary<TEnum, string> BuildEnumToStringLookup<TEnum>()
         where TEnum : struct, Enum
     {
-        var fields = typeof(TEnum).GetFields(BindingFlags.Public | BindingFlags.Static);
+        var fields = GetEnumFieldsInMetadataOrder(typeof(TEnum));
         var dict = new Dictionary<TEnum, string>(fields.Length);
         foreach (var field in fields)
         {
@@ -530,7 +837,7 @@ internal sealed class MappingCompiler
         where TSourceEnum : struct, Enum
         where TDestEnum : struct, Enum
     {
-        var fields = typeof(TSourceEnum).GetFields(BindingFlags.Public | BindingFlags.Static);
+        var fields = GetEnumFieldsInMetadataOrder(typeof(TSourceEnum));
         var dict = new Dictionary<TSourceEnum, TDestEnum>(fields.Length);
         foreach (var field in fields)
         {
@@ -541,6 +848,15 @@ internal sealed class MappingCompiler
 
         return dict.ToFrozenDictionary();
     }
+
+    /// <summary>
+    /// Enum fields sorted by <see cref="MemberInfo.MetadataToken"/> (= declaration order), so for aliased values the first
+    /// declared name wins deterministically, matching the source generator (tech-design-p6-p9 §R1.8).
+    /// </summary>
+    internal static FieldInfo[] GetEnumFieldsInMetadataOrder(Type enumType) =>
+        enumType.GetFields(BindingFlags.Public | BindingFlags.Static)
+            .OrderBy(f => f.MetadataToken)
+            .ToArray();
 
     private sealed class ParameterReplacer(ParameterExpression oldParameter, Expression replacement) : ExpressionVisitor
     {

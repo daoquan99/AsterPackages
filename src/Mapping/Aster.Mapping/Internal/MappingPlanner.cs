@@ -14,10 +14,16 @@ internal sealed class MappingPlanner
     public MappingPlanner(
         IReadOnlyList<MapDefinition> maps,
         IReadOnlyDictionary<MapKey, ConverterEntry> converters,
-        IReadOnlyList<string> initialErrors)
+        IReadOnlyList<string> initialErrors,
+        IEnumerable<MapKey>? generatedMapKeys = null)
     {
         _maps = maps;
         _mapKeys = maps.Select(m => m.Key).ToHashSet();
+        if (generatedMapKeys is not null)
+        {
+            // Generated maps (AddGeneratedMap) count as configured maps when planning nested members (tech-design-p6-p9 §5.4).
+            _mapKeys.UnionWith(generatedMapKeys);
+        }
         _converters = converters;
         _initialErrors = initialErrors;
     }
@@ -720,7 +726,7 @@ internal sealed class MappingPlanner
         return false;
     }
 
-    private static PropertyInfo[] CollectPublicProperties(Type type)
+    internal static PropertyInfo[] CollectPublicProperties(Type type)
     {
         if (!type.IsInterface)
         {
@@ -780,7 +786,7 @@ internal sealed class MappingPlanner
             .Select(SelectMostDerived)
             .ToArray();
 
-    private static PropertyInfo SelectMostDerived(IGrouping<string, PropertyInfo> group)
+    internal static PropertyInfo SelectMostDerived(IGrouping<string, PropertyInfo> group)
     {
         PropertyInfo? best = null;
         foreach (var candidate in group)
@@ -824,16 +830,16 @@ internal sealed class MappingPlanner
             return exact;
         }
 
-        var ci = destWritableProps.Where(p => string.Equals(p.Name, paramName, StringComparison.OrdinalIgnoreCase)).ToArray();
+        var ci = destWritableProps.Where(p => AsciiNameComparer.EqualsIgnoreAsciiCase(p.Name, paramName)).ToArray();
         return ci.Length == 1 ? ci[0] : null;
     }
 
-    private static bool IsInitOnly(PropertyInfo property) =>
+    internal static bool IsInitOnly(PropertyInfo property) =>
         property.SetMethod?.ReturnParameter
             .GetRequiredCustomModifiers()
             .Contains(typeof(IsExternalInit)) == true;
 
-    private static bool IsRequired(PropertyInfo property) =>
+    internal static bool IsRequired(PropertyInfo property) =>
         property.IsDefined(typeof(RequiredMemberAttribute), inherit: false);
 
     private static SourceMatch MatchSourceProperty(string targetName, IReadOnlyList<PropertyInfo> sourceProps)
@@ -849,7 +855,7 @@ internal sealed class MappingPlanner
         List<PropertyInfo>? matches = null;
         for (var i = 0; i < sourceProps.Count; i++)
         {
-            if (string.Equals(sourceProps[i].Name, targetName, StringComparison.OrdinalIgnoreCase))
+            if (AsciiNameComparer.EqualsIgnoreAsciiCase(sourceProps[i].Name, targetName))
             {
                 matches ??= [];
                 matches.Add(sourceProps[i]);
@@ -879,7 +885,7 @@ internal sealed class MappingPlanner
         List<KeyValuePair<string, MemberRule>>? matches = null;
         foreach (var kvp in rules)
         {
-            if (string.Equals(kvp.Key, targetName, StringComparison.OrdinalIgnoreCase))
+            if (AsciiNameComparer.EqualsIgnoreAsciiCase(kvp.Key, targetName))
             {
                 matches ??= [];
                 matches.Add(kvp);

@@ -21,10 +21,17 @@ public sealed class MappingConfiguration
     private readonly HashSet<MapKey> _registeredMapKeys = [];
     private readonly Dictionary<MapKey, ConverterEntry> _converters = [];
     private readonly List<string> _configErrors = [];
+    private readonly List<GeneratedMapEntry> _generatedMaps = [];
     private int _maxDepth = 64;
     private bool _built;
 
-    internal bool InlineNestedMaps { get; set; } = true;
+    /// <summary>
+    /// Test-only process default for <see cref="InlineNestedMaps"/>, so the whole Phase 2 suite can be re-run
+    /// with inlining disabled (test-plan-p6-p9 §5.2). Never changed by library code.
+    /// </summary>
+    internal static bool DefaultInlineNestedMaps { get; set; } = true;
+
+    internal bool InlineNestedMaps { get; set; } = DefaultInlineNestedMaps;
 
     /// <summary>
     /// Gets or sets the maximum allowed nesting depth for nested object and collection mappings.
@@ -118,12 +125,37 @@ public sealed class MappingConfiguration
     /// <param name="mapInto">Optional generated map-into-existing-destination delegate.</param>
     /// <param name="fingerprint">The compile-time structural fingerprint verified during <see cref="BuildMapper"/>.</param>
     /// <returns>This <see cref="MappingConfiguration"/> instance for chaining.</returns>
+    /// <remarks>
+    /// The pair is treated like a <see cref="CreateMap{TSource, TDestination}"/> registration: a duplicate with another
+    /// <c>CreateMap</c> or <c>AddGeneratedMap</c> for the same pair is a configuration error reported by
+    /// <see cref="BuildMapper"/>, a converter for the same pair still wins for top-level calls, and runtime maps with a
+    /// member of this pair invoke the generated delegate with <c>depth + 1</c> and <see cref="MaxDepth"/>.
+    /// When <paramref name="mapInto"/> is <see langword="null"/>, mapping into an existing destination throws
+    /// <see cref="MappingException"/>.
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="map"/> or <paramref name="fingerprint"/> is <see langword="null"/>.</exception>
+    /// <exception cref="InvalidOperationException">Thrown when called after <see cref="BuildMapper"/>.</exception>
     [EditorBrowsable(EditorBrowsableState.Never)]
     public MappingConfiguration AddGeneratedMap<TSource, TDestination>(
         GeneratedMapFunc<TSource, TDestination> map,
         GeneratedMapIntoFunc<TSource, TDestination>? mapInto,
-        string fingerprint) =>
-        throw new NotImplementedException("Planned: w1-mapping");
+        string fingerprint)
+    {
+        ThrowIfBuilt();
+        ArgumentNullException.ThrowIfNull(map);
+        ArgumentNullException.ThrowIfNull(fingerprint);
+
+        var key = new MapKey(typeof(TSource), typeof(TDestination));
+        if (!_registeredMapKeys.Add(key))
+        {
+            _configErrors.Add(
+                $"Duplicate mapping registered for {TypeNameFormatter.Format(typeof(TSource))} -> {TypeNameFormatter.Format(typeof(TDestination))}.");
+            return this;
+        }
+
+        _generatedMaps.Add(new GeneratedMapEntry<TSource, TDestination>(map, mapInto, fingerprint));
+        return this;
+    }
 
     /// <summary>
     /// Validates all configured mappings and compiles immutable mapping delegates into an <see cref="IMapper"/>.
@@ -141,15 +173,27 @@ public sealed class MappingConfiguration
 
         _built = true;
 
-        var planner = new MappingPlanner(_maps, _converters, _configErrors);
+        var planner = new MappingPlanner(_maps, _converters, _configErrors, _generatedMaps.Select(g => g.Key));
         var plans = planner.ValidateAndPlan(out var errors);
+
+        // Generated maps were validated by the generator; only verify they still match the current type shapes (NIT15).
+        foreach (var generated in _generatedMaps)
+        {
+            var current = MappingFingerprint.Compute(generated.SourceType, generated.DestinationType);
+            if (!string.Equals(current, generated.Fingerprint, StringComparison.Ordinal))
+            {
+                errors.Add(
+                    $"Generated map for '{TypeNameFormatter.Format(generated.SourceType)} -> {TypeNameFormatter.Format(generated.DestinationType)}' is stale; rebuild the project that declares it.");
+            }
+        }
+
         if (errors.Count > 0)
         {
             throw new MappingConfigurationException(errors);
         }
 
         var compileCounter = new CompileCounter();
-        var compiler = new MappingCompiler(_maxDepth, compileCounter);
+        var compiler = new MappingCompiler(_maxDepth, compileCounter, InlineNestedMaps, _generatedMaps);
         return compiler.Compile(plans, _converters);
     }
 
