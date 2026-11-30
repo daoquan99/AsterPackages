@@ -236,3 +236,7 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
     - Pool 2 slot dùng chung.
     - Ghi doc +1 delivery-limit cho trường hợp xoay vòng lỗi.
 - **w4-bench đã merge** (`8307765`): vòng sửa P2 được Coordinator xác minh qua diff và dry run nested (7/7, parity đạt; enum fixture `Shipped` có giá trị khác nhau giữa hai enum). Số liệu job default sẽ chạy khi máy rảnh, trước W5.
+- **W2 hoàn tất (integration `c4d08cd`).** `w2-persistence` (`6d4c5b1`): security [approved].
+  - **BLOCKER refusal của QA:** chỉ đỏ trên nhánh lane vì nhánh tách trước bản sửa `IsChannelLevelRefusal` của RabbitMQ. Coordinator probe-merge xác nhận, rồi merge thật.
+  - **Kết quả trên integration:** build 0 warning; `ChannelLevelRefusal_OutboxDispatcher_DeadLettersAfterMaxAttempts` pass ở net8/net10/net11; SQL suite net10 109/109; frozen-diff rỗng.
+  - **Bước tiếp:** soạn `w3-saga-store-p6` (agy), xếp sau `w3-kafka-fix1` (giới hạn 2 lane agy).
