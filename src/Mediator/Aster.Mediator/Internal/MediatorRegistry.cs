@@ -175,7 +175,14 @@ internal sealed class BehaviorDescriptor
     }
 }
 
-internal readonly record struct NotificationHandlerRegistration(Type HandlerType, Type[] DeclaredNotificationTypes);
+/// <summary>
+/// A notification handler and its declared notification types (ordinal by <c>FullName</c>). When the registration comes
+/// from a generated module, <see cref="InvokerFactories"/> is parallel to <see cref="DeclaredNotificationTypes"/>.
+/// </summary>
+internal readonly record struct NotificationHandlerRegistration(
+    Type HandlerType,
+    Type[] DeclaredNotificationTypes,
+    Func<NotificationInvokerBase>[]? InvokerFactories = null);
 
 internal sealed class MediatorRegistry
 {
@@ -183,14 +190,17 @@ internal sealed class MediatorRegistry
     private readonly Dictionary<Type, List<Type>> _responseTypesByRequest;
     private readonly NotificationHandlerRegistration[] _notificationHandlers;
     private readonly BehaviorDescriptor[] _behaviors;
+    private readonly Dictionary<(Type RequestType, Type ResponseType), Func<Type[], RequestDispatcherBase>>? _requestDispatcherFactories;
 
     public MediatorRegistry(
         Dictionary<(Type RequestType, Type ResponseType), Type> requestHandlers,
         NotificationHandlerRegistration[] notificationHandlers,
         BehaviorDescriptor[] behaviors,
-        NotificationPublishStrategy notificationPublishStrategy)
+        NotificationPublishStrategy notificationPublishStrategy,
+        Dictionary<(Type RequestType, Type ResponseType), Func<Type[], RequestDispatcherBase>>? requestDispatcherFactories = null)
     {
         _requestHandlers = requestHandlers;
+        _requestDispatcherFactories = requestDispatcherFactories is { Count: > 0 } ? requestDispatcherFactories : null;
         _notificationHandlers = notificationHandlers;
         _behaviors = behaviors;
         NotificationPublishStrategy = notificationPublishStrategy;
@@ -211,6 +221,21 @@ internal sealed class MediatorRegistry
     public NotificationPublishStrategy NotificationPublishStrategy { get; }
 
     public ReadOnlySpan<NotificationHandlerRegistration> NotificationHandlers => _notificationHandlers;
+
+    public IReadOnlyDictionary<(Type RequestType, Type ResponseType), Type> RequestHandlers => _requestHandlers;
+
+    public bool TryGetRequestDispatcherFactory(
+        (Type RequestType, Type ResponseType) key,
+        [NotNullWhen(true)] out Func<Type[], RequestDispatcherBase>? factory)
+    {
+        if (_requestDispatcherFactories is null)
+        {
+            factory = null;
+            return false;
+        }
+
+        return _requestDispatcherFactories.TryGetValue(key, out factory);
+    }
 
     public bool TryGetRequestHandler((Type RequestType, Type ResponseType) key, [NotNullWhen(true)] out Type? handlerType) =>
         _requestHandlers.TryGetValue(key, out handlerType);

@@ -58,6 +58,11 @@ public sealed class AsterMediatorOptions
     /// Gets or sets a value indicating whether assembly scanning uses compile-time registration modules emitted by
     /// <c>Aster.Mediator.SourceGenerator</c> when available. Defaults to <see langword="true"/>.
     /// </summary>
+    /// <remarks>
+    /// An assembly without a usable module (no module attribute, or an unsupported contract version) is scanned with
+    /// reflection. Set this to <see langword="false"/> when some handlers are produced by another source generator,
+    /// because generated registration modules cannot see code emitted by other generators.
+    /// </remarks>
     public bool UseGeneratedRegistrations { get; set; } = true;
 
     internal int ReflectionScanCount { get; set; }

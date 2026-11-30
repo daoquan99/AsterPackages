@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using Aster.Mediator.Internal;
 
 namespace Aster.Mediator;
 
@@ -6,9 +7,17 @@ namespace Aster.Mediator;
 /// Receives compile-time handler registrations emitted by <c>Aster.Mediator.SourceGenerator</c>.
 /// Intended for generated code only.
 /// </summary>
+/// <remarks>
+/// Registrations are buffered and applied after the module's <c>Register</c> call returns. The runtime orders the
+/// handlers of one assembly by their real <see cref="Type.FullName"/> (ordinal), exactly like reflection scanning, so the
+/// order in which generated code calls these methods does not affect dispatch order.
+/// </remarks>
 [EditorBrowsable(EditorBrowsableState.Never)]
 public sealed class AsterGeneratedMediatorRegistrar
 {
+    private readonly List<RequestEntry> _requests = [];
+    private readonly List<NotificationEntry> _notifications = [];
+
     internal AsterGeneratedMediatorRegistrar()
     {
     }
@@ -22,7 +31,11 @@ public sealed class AsterGeneratedMediatorRegistrar
     public void AddRequestHandler<TRequest, TResponse, THandler>()
         where TRequest : IRequest<TResponse>
         where THandler : class, IRequestHandler<TRequest, TResponse> =>
-        throw new NotImplementedException("Planned: w1-mediator");
+        _requests.Add(new RequestEntry(
+            typeof(TRequest),
+            typeof(TResponse),
+            typeof(THandler),
+            static behaviorTypes => new RequestDispatcher<TRequest, TResponse>(typeof(THandler), behaviorTypes)));
 
     /// <summary>
     /// Registers a concrete notification handler discovered at compile time.
@@ -32,5 +45,113 @@ public sealed class AsterGeneratedMediatorRegistrar
     public void AddNotificationHandler<TNotification, THandler>()
         where TNotification : INotification
         where THandler : class, INotificationHandler<TNotification> =>
-        throw new NotImplementedException("Planned: w1-mediator");
+        _notifications.Add(new NotificationEntry(
+            typeof(TNotification),
+            typeof(THandler),
+            static () => new NotificationInvoker<TNotification>(typeof(THandler))));
+
+    /// <summary>
+    /// Writes the buffered registrations into the same structures the reflection scan fills, in the same order.
+    /// </summary>
+    internal void Apply(
+        Dictionary<(Type RequestType, Type ResponseType), Type> requestHandlers,
+        Dictionary<(Type RequestType, Type ResponseType), Func<Type[], RequestDispatcherBase>> requestDispatcherFactories,
+        List<NotificationHandlerRegistration> notificationHandlers,
+        HashSet<Type> handlerConcreteTypes)
+    {
+        var handlerTypes = new List<Type>();
+        var seenHandlers = new HashSet<Type>();
+        foreach (var entry in _requests)
+        {
+            if (seenHandlers.Add(entry.HandlerType))
+            {
+                handlerTypes.Add(entry.HandlerType);
+            }
+        }
+
+        foreach (var entry in _notifications)
+        {
+            if (seenHandlers.Add(entry.HandlerType))
+            {
+                handlerTypes.Add(entry.HandlerType);
+            }
+        }
+
+        handlerTypes.Sort(static (left, right) => StringComparer.Ordinal.Compare(left.FullName, right.FullName));
+
+        foreach (var handlerType in handlerTypes)
+        {
+            foreach (var entry in _requests)
+            {
+                if (entry.HandlerType != handlerType)
+                {
+                    continue;
+                }
+
+                var key = (entry.RequestType, entry.ResponseType);
+                if (requestHandlers.TryGetValue(key, out var existingHandler))
+                {
+                    if (existingHandler == handlerType)
+                    {
+                        continue;
+                    }
+
+                    throw new InvalidOperationException(
+                        $"Multiple request handlers registered for request '{key.RequestType.FullName ?? key.RequestType.Name}' (response '{key.ResponseType.FullName ?? key.ResponseType.Name}'): '{existingHandler.FullName ?? existingHandler.Name}' and '{handlerType.FullName ?? handlerType.Name}'.");
+                }
+
+                requestHandlers.Add(key, handlerType);
+                requestDispatcherFactories[key] = entry.DispatcherFactory;
+                handlerConcreteTypes.Add(handlerType);
+            }
+
+            List<NotificationEntry>? declared = null;
+            foreach (var entry in _notifications)
+            {
+                if (entry.HandlerType != handlerType)
+                {
+                    continue;
+                }
+
+                declared ??= [];
+                if (!declared.Exists(e => e.NotificationType == entry.NotificationType))
+                {
+                    declared.Add(entry);
+                }
+            }
+
+            if (declared is null)
+            {
+                continue;
+            }
+
+            handlerConcreteTypes.Add(handlerType);
+            if (declared.Count > 1)
+            {
+                declared.Sort(static (left, right) =>
+                    StringComparer.Ordinal.Compare(left.NotificationType.FullName, right.NotificationType.FullName));
+            }
+
+            var declaredTypes = new Type[declared.Count];
+            var factories = new Func<NotificationInvokerBase>[declared.Count];
+            for (var i = 0; i < declared.Count; i++)
+            {
+                declaredTypes[i] = declared[i].NotificationType;
+                factories[i] = declared[i].InvokerFactory;
+            }
+
+            notificationHandlers.Add(new NotificationHandlerRegistration(handlerType, declaredTypes, factories));
+        }
+    }
+
+    private readonly record struct RequestEntry(
+        Type RequestType,
+        Type ResponseType,
+        Type HandlerType,
+        Func<Type[], RequestDispatcherBase> DispatcherFactory);
+
+    private readonly record struct NotificationEntry(
+        Type NotificationType,
+        Type HandlerType,
+        Func<NotificationInvokerBase> InvokerFactory);
 }
