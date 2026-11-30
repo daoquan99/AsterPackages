@@ -237,6 +237,11 @@ public sealed class AsterMessagingBuilder
     /// <summary>
     /// Registers a typed singleton <see cref="IRequestClient{TRequest, TResponse}"/> targeting a configured endpoint.
     /// </summary>
+    /// <remarks>
+    /// Request/reply correlation always uses a runtime-generated <see cref="MessageEnvelope.MessageId"/> (GUID v7 on .NET 9+);
+    /// any caller-supplied <see cref="MessageOptions.MessageId"/> on <see cref="RequestOptions"/> is ignored for request correlation.
+    /// Timed-out requests do not roll back work performed by the remote consumer.
+    /// </remarks>
     /// <typeparam name="TRequest">The request message contract CLR type.</typeparam>
     /// <typeparam name="TResponse">The response message contract CLR type.</typeparam>
     /// <param name="configure">Callback to configure destination, transport, and default timeout.</param>

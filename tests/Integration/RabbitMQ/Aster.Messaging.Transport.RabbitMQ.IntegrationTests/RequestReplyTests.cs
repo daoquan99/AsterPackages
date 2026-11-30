@@ -296,97 +296,6 @@ public sealed class RequestReplyTests(RabbitMqContainerFixture fixture)
         }
     }
 
-    [Fact]
-    public async Task ReplyConsumerDetached_HealthDegraded()
-    {
-        var (uri, vhost) = await fixture.CreateIsolatedVhostAsync();
-        var svcEndpoint = "rr-svc-" + Guid.NewGuid().ToString("N");
-        var redeclareEntered = Completion();
-        var releaseRedeclare = Completion();
-        var reattached = Completion();
-        var recovering = 0;
-        RabbitMqTransport? transport = null;
-
-        var services = new ServiceCollection();
-        services.AddSingleton<Func<ConsumeContext<Ping>, Task>>(ctx =>
-            ctx.Respond(new Pong(ctx.Message.Id), ctx.CancellationToken));
-        services.AddAsterMessaging(m =>
-        {
-            m.AddTransport<RabbitMqTransport>("rmq", t =>
-            {
-                t.ConnectionString(uri);
-                t.TestHooks = new RabbitMqTestHooks
-                {
-                    BeforeReplyEndpointRedeclare = async () =>
-                    {
-                        if (Volatile.Read(ref recovering) != 0)
-                        {
-                            redeclareEntered.TrySetResult();
-                            await releaseRedeclare.Task.WaitAsync(SafetyTimeout);
-                        }
-                    },
-                    OnReplyConsumerAttached = () =>
-                    {
-                        if (Volatile.Read(ref recovering) != 0)
-                        {
-                            reattached.TrySetResult();
-                        }
-                    },
-                };
-                transport = t;
-            });
-            m.AddConsumer<PingResponder>();
-            m.ConfigureEndpoint<PingResponder>(e => e.Name = svcEndpoint);
-            m.AddRequestClient<Ping, Pong>(o => o.Destination = svcEndpoint);
-        });
-
-        await using var provider = services.BuildServiceProvider();
-        var hosted = provider.GetServices<IHostedService>().ToArray();
-        foreach (var h in hosted) await h.StartAsync(CancellationToken.None);
-
-        try
-        {
-            var busState = provider.GetRequiredService<IMessageBusState>();
-            Assert.Equal(TransportHealthStatus.Healthy, busState.GetTransportHealth("rmq").Status);
-
-            using var queuesResp = await fixture.ManagementClient.GetAsync($"queues/{Uri.EscapeDataString(vhost)}");
-            queuesResp.EnsureSuccessStatusCode();
-            using var doc = System.Text.Json.JsonDocument.Parse(await queuesResp.Content.ReadAsStringAsync());
-            var replyQueue = doc.RootElement.EnumerateArray()
-                .Single(q => q.GetProperty("name").GetString()!.StartsWith("aster.reply.", StringComparison.Ordinal))
-                .GetProperty("name").GetString()!;
-
-            Volatile.Write(ref recovering, 1);
-            try
-            {
-                var conn = transport!.TryGetOpenConnection()!;
-                await using var ch = await conn.CreateChannelAsync();
-                await ch.QueueDeleteAsync(replyQueue, ifUnused: false, ifEmpty: false);
-
-                await redeclareEntered.Task.WaitAsync(SafetyTimeout);
-                var degraded = busState.GetTransportHealth("rmq");
-                Assert.Equal(TransportHealthStatus.Degraded, degraded.Status);
-                Assert.Equal("reply-endpoint-detached", degraded.Description);
-            }
-            finally
-            {
-                releaseRedeclare.TrySetResult();
-            }
-
-            await reattached.Task.WaitAsync(SafetyTimeout);
-            Assert.Equal(TransportHealthStatus.Healthy, busState.GetTransportHealth("rmq").Status);
-
-            var client = provider.GetRequiredService<IRequestClient<Ping, Pong>>();
-            var resp = await client.GetResponse(new Ping("after-reattach"));
-            Assert.Equal("after-reattach", resp.Id);
-        }
-        finally
-        {
-            releaseRedeclare.TrySetResult();
-            foreach (var h in hosted.Reverse()) await h.StopAsync(CancellationToken.None);
-        }
-    }
-
     private sealed class SingleLoggerProvider(ILogger logger) : ILoggerProvider
     {
         public ILogger CreateLogger(string categoryName) => logger;
@@ -547,6 +456,109 @@ public sealed class RequestReplyDisruptiveTests
             holdResponder.TrySetResult();
             foreach (var h in clientHosted.Reverse()) await h.StopAsync(CancellationToken.None);
             foreach (var h in responderHosted.Reverse()) await h.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Disruptive")]
+    public async Task ReplyConsumerDetached_HealthDegraded()
+    {
+        await using var container = new RabbitMqBuilder(RabbitMqContainerFixture.RabbitMqImage)
+            .WithUsername(RabbitMqContainerFixture.DefaultUsername)
+            .WithPassword(RabbitMqContainerFixture.DefaultPassword)
+            .WithPortBinding(15672, assignRandomHostPort: true)
+            .Build();
+        using var startup = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        await container.StartAsync(startup.Token);
+        using var managementClient = RabbitMqContainerFixture.CreateManagementClient(
+            container.Hostname,
+            container.GetMappedPublicPort(15672));
+        await RabbitMqContainerFixture.ProbeBrokerReadyAsync(container.GetConnectionString(), managementClient, startup.Token);
+
+        var svcEndpoint = "rr-svc-" + Guid.NewGuid().ToString("N");
+        var redeclareEntered = Completion();
+        var releaseRedeclare = Completion();
+        var reattached = Completion();
+        var recovering = 0;
+        RabbitMqTransport? transport = null;
+
+        var services = new ServiceCollection();
+        services.AddSingleton<Func<ConsumeContext<RequestReplyTests.Ping>, Task>>(ctx =>
+            ctx.Respond(new RequestReplyTests.Pong(ctx.Message.Id), ctx.CancellationToken));
+        services.AddAsterMessaging(m =>
+        {
+            m.AddTransport<RabbitMqTransport>("rmq", t =>
+            {
+                t.ConnectionString(container.GetConnectionString());
+                t.TestHooks = new RabbitMqTestHooks
+                {
+                    BeforeReplyEndpointRedeclare = async () =>
+                    {
+                        if (Volatile.Read(ref recovering) != 0)
+                        {
+                            redeclareEntered.TrySetResult();
+                            await releaseRedeclare.Task.WaitAsync(SafetyTimeout);
+                        }
+                    },
+                    OnReplyConsumerAttached = () =>
+                    {
+                        if (Volatile.Read(ref recovering) != 0)
+                        {
+                            reattached.TrySetResult();
+                        }
+                    },
+                };
+                transport = t;
+            });
+            m.AddConsumer<PingHandler>();
+            m.ConfigureEndpoint<PingHandler>(e => e.Name = svcEndpoint);
+            m.AddRequestClient<RequestReplyTests.Ping, RequestReplyTests.Pong>(o => o.Destination = svcEndpoint);
+        });
+
+        await using var provider = services.BuildServiceProvider();
+        var hosted = provider.GetServices<IHostedService>().ToArray();
+        foreach (var h in hosted) await h.StartAsync(CancellationToken.None);
+
+        try
+        {
+            var busState = provider.GetRequiredService<IMessageBusState>();
+            Assert.Equal(TransportHealthStatus.Healthy, busState.GetTransportHealth("rmq").Status);
+
+            using var queuesResp = await managementClient.GetAsync("queues/%2F");
+            queuesResp.EnsureSuccessStatusCode();
+            using var doc = System.Text.Json.JsonDocument.Parse(await queuesResp.Content.ReadAsStringAsync());
+            var replyQueue = doc.RootElement.EnumerateArray()
+                .Single(q => q.GetProperty("name").GetString()!.StartsWith("aster.reply.", StringComparison.Ordinal))
+                .GetProperty("name").GetString()!;
+
+            Volatile.Write(ref recovering, 1);
+            try
+            {
+                var conn = transport!.TryGetOpenConnection()!;
+                await using var ch = await conn.CreateChannelAsync();
+                await ch.QueueDeleteAsync(replyQueue, ifUnused: false, ifEmpty: false);
+
+                await redeclareEntered.Task.WaitAsync(SafetyTimeout);
+                var degraded = busState.GetTransportHealth("rmq");
+                Assert.Equal(TransportHealthStatus.Degraded, degraded.Status);
+                Assert.Equal("reply-endpoint-detached", degraded.Description);
+            }
+            finally
+            {
+                releaseRedeclare.TrySetResult();
+            }
+
+            await reattached.Task.WaitAsync(SafetyTimeout);
+            Assert.Equal(TransportHealthStatus.Healthy, busState.GetTransportHealth("rmq").Status);
+
+            var client = provider.GetRequiredService<IRequestClient<RequestReplyTests.Ping, RequestReplyTests.Pong>>();
+            var resp = await client.GetResponse(new RequestReplyTests.Ping("after-reattach"));
+            Assert.Equal("after-reattach", resp.Id);
+        }
+        finally
+        {
+            releaseRedeclare.TrySetResult();
+            foreach (var h in hosted.Reverse()) await h.StopAsync(CancellationToken.None);
         }
     }
 

@@ -628,11 +628,58 @@ public static class AsterMessagingServiceCollectionExtensions
         }
         else if (builder.CustomRetryPolicy is { } customRetry)
         {
-            retryPolicy = customRetry;
-            attemptTimeout = (customRetry as ExponentialBackoffRetryPolicy)?.AttemptTimeout;
-            if (isSaga && customRetry is ExponentialBackoffRetryPolicy customBackoff && customBackoff.Options.MaxAttempts == 1)
+            if (isSaga)
             {
-                explicitSingleAttemptWarning = true;
+                if (customRetry is ExponentialBackoffRetryPolicy customBackoff)
+                {
+                    if (customBackoff.Options.MaxAttempts < 5)
+                    {
+                        var effectiveOptions = new RetryPolicyOptions
+                        {
+                            MaxAttempts = 5,
+                            InitialDelay = customBackoff.Options.InitialDelay,
+                            MaxDelay = customBackoff.Options.MaxDelay,
+                            BackoffFactor = customBackoff.Options.BackoffFactor,
+                            JitterFactor = customBackoff.Options.JitterFactor,
+                            AttemptTimeout = customBackoff.Options.AttemptTimeout,
+                        };
+                        if (IsBudgetInRange(builder.MaxRetryBudget))
+                        {
+                            ReliabilityValidation.ValidateRetryBudget(effectiveOptions, builder.MaxRetryBudget, $"{context} UseRetryPolicy (saga minimum 5 attempts)", errors);
+                        }
+
+                        var raisedPolicy = new ExponentialBackoffRetryPolicy(effectiveOptions)
+                        {
+                            JitterSource = customBackoff.JitterSource,
+                        };
+                        retryPolicy = raisedPolicy;
+                        attemptTimeout = raisedPolicy.AttemptTimeout;
+                    }
+                    else
+                    {
+                        retryPolicy = customBackoff;
+                        attemptTimeout = customBackoff.AttemptTimeout;
+                    }
+                }
+                else
+                {
+                    var fallbackOptions = defaultRetryValid
+                        ? new RetryPolicyOptions
+                        {
+                            MaxAttempts = Math.Max(builder.DefaultRetry.MaxAttempts, 5),
+                            InitialDelay = builder.DefaultRetry.InitialDelay,
+                            MaxDelay = builder.DefaultRetry.MaxDelay,
+                            BackoffFactor = builder.DefaultRetry.BackoffFactor,
+                            JitterFactor = builder.DefaultRetry.JitterFactor,
+                        }
+                        : new RetryPolicyOptions { MaxAttempts = 5 };
+                    retryPolicy = new SagaMinimumAttemptsRetryPolicy(customRetry, new ExponentialBackoffRetryPolicy(fallbackOptions));
+                }
+            }
+            else
+            {
+                retryPolicy = customRetry;
+                attemptTimeout = (customRetry as ExponentialBackoffRetryPolicy)?.AttemptTimeout;
             }
         }
         else if (defaultRetryValid)
@@ -718,6 +765,20 @@ public static class AsterMessagingServiceCollectionExtensions
         catch (ArgumentException)
         {
             return false;
+        }
+    }
+
+    private sealed class SagaMinimumAttemptsRetryPolicy(IRetryPolicy inner, IRetryPolicy fallback) : IRetryPolicy
+    {
+        public TimeSpan? GetRetryDelay(int failedAttempt, Exception exception)
+        {
+            var delay = inner.GetRetryDelay(failedAttempt, exception);
+            if (delay is null && failedAttempt < 5)
+            {
+                return fallback.GetRetryDelay(failedAttempt, exception);
+            }
+
+            return delay;
         }
     }
 

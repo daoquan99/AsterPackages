@@ -91,7 +91,7 @@ internal sealed class DefaultConsumeContext<TMessage> : ConsumeContext<TMessage>
 
     MessagingRuntime IRuntimeAttemptContext.Runtime => _runtime!;
 
-    AttemptResponseBuffer? IBufferedResponseContext.ResponseBuffer => _responseBuffer;
+    AttemptResponseBuffer? IBufferedResponseContext.ResponseBuffer => Volatile.Read(ref _responseBuffer);
 
     void IRuntimeAttemptContext.InitializeAttempt(MessagingRuntime runtime, TransportMessage transportMessage, IServiceProvider services)
     {
@@ -107,7 +107,16 @@ internal sealed class DefaultConsumeContext<TMessage> : ConsumeContext<TMessage>
             return base.Respond(response, cancellationToken);
         }
 
-        _responseBuffer = _runtime.PrepareBufferedResponse(_transportMessage, _responseBuffer, response, cancellationToken);
+        var prepared = _runtime.PrepareBufferedResponse(
+            _transportMessage,
+            Volatile.Read(ref _responseBuffer),
+            response,
+            cancellationToken);
+        if (Interlocked.CompareExchange(ref _responseBuffer, prepared, null) is not null)
+        {
+            throw new InvalidOperationException("A response has already been prepared for this consume attempt.");
+        }
+
         return Task.CompletedTask;
     }
 }
@@ -411,14 +420,19 @@ internal sealed class MessagingRuntime
             ? transport.Capabilities.MaxHeaderCount
             : null;
 
+    internal bool SupportsTemporaryEndpoints(string transportName) =>
+        _transportSnapshot.TryGetValue(transportName, out var transport)
+        && transport.Capabilities.TemporaryEndpoints;
+
     internal MessageEnvelope BuildInternalEnvelope(
         object message,
         MessageOptions? options,
         int? transportMaxHeaders,
         string internalHeaderKey,
-        string internalHeaderValue)
+        string internalHeaderValue,
+        bool forceGeneratedMessageId = false)
     {
-        var envelope = BuildOutgoingEnvelope(message, options, transportMaxHeaders);
+        var envelope = BuildOutgoingEnvelope(message, options, transportMaxHeaders, forceGeneratedMessageId);
         var effectiveMaxHeaders = transportMaxHeaders.HasValue
             ? Math.Min(EnvelopeValidation.MaxHeaderCount, transportMaxHeaders.Value)
             : EnvelopeValidation.MaxHeaderCount;
@@ -733,9 +747,9 @@ internal sealed class MessagingRuntime
             }
 
             ThrowIfStopRequestedDuringStart();
-            await _requestReply.ProvisionReplyEndpointsAsync(_transports, startToken).ConfigureAwait(false);
+            await _requestReply.ProvisionAndStartReplyConsumersAsync(_transports, _consumers, createdConsumers, _gate, startToken).ConfigureAwait(false);
 
-            // 4. Create and start all consumers (dispatch waits on _startedGate until runtime reaches Started).
+            // 4. Create and start all regular endpoint consumers (dispatch waits on _startedGate until runtime reaches Started).
             foreach (var binding in _config.EndpointBindings)
             {
                 ThrowIfStopRequestedDuringStart();
@@ -752,9 +766,6 @@ internal sealed class MessagingRuntime
                 createdConsumers.Add(consumer);
                 await consumer.Start(startToken).ConfigureAwait(false);
             }
-
-            ThrowIfStopRequestedDuringStart();
-            await _requestReply.StartReplyConsumersAsync(_transports, _consumers, createdConsumers, _gate, startToken).ConfigureAwait(false);
 
             lock (_gate)
             {
@@ -776,8 +787,9 @@ internal sealed class MessagingRuntime
             // (never ACK, never DLQ) before unblocking _startedGate. Stop on a consumer whose Start failed is tolerated.
             var abortToken = new CancellationToken(canceled: true);
             var consumerStopTasks = new List<Task>(createdConsumers.Count);
-            foreach (var consumer in createdConsumers)
+            for (var i = createdConsumers.Count - 1; i >= 0; i--)
             {
+                var consumer = createdConsumers[i];
                 bool shouldStop;
                 lock (_gate)
                 {
@@ -905,7 +917,7 @@ internal sealed class MessagingRuntime
             else
             {
                 _state = RuntimeState.Stopping;
-                consumersToStop = _consumers.Where(c => _stoppedConsumers.Add(c)).ToArray();
+                consumersToStop = _consumers.Where(c => _stoppedConsumers.Add(c)).Reverse().ToArray();
                 transportsToStop = _transports.Values.Where(t => _stoppedTransports.Add(t)).ToArray();
             }
         }
@@ -1013,11 +1025,12 @@ internal sealed class MessagingRuntime
 
             _state = RuntimeState.Disposed;
             startCtsToCancel = _startCts;
-            consumers = _consumers.ToArray();
+            consumers = _consumers.AsEnumerable().Reverse().ToArray();
             transports = _transports.ToArray();
         }
 
         TryCancelStart(startCtsToCancel);
+        _requestReply.OnStopping();
 
         // Every cleanup step runs even when an earlier one fails; failures are logged as Warning EventId 2003
         // (component + exception type only, never exception message or payload) and swallowed per .NET disposal
@@ -1388,7 +1401,11 @@ internal sealed class MessagingRuntime
         }
     }
 
-    private MessageEnvelope BuildOutgoingEnvelope(object message, MessageOptions? options, int? transportMaxHeaders)
+    private MessageEnvelope BuildOutgoingEnvelope(
+        object message,
+        MessageOptions? options,
+        int? transportMaxHeaders,
+        bool forceGeneratedMessageId = false)
     {
         var runtimeType = message.GetType();
         var contractId = GetContractId(runtimeType);
@@ -1409,7 +1426,9 @@ internal sealed class MessagingRuntime
 
         var body = _config.Serializer.Serialize(message, runtimeType);
         var nowUtc = _timeProvider.GetUtcNow();
-        var messageId = options?.MessageId ?? GenerateMessageId(nowUtc);
+        var messageId = forceGeneratedMessageId
+            ? GenerateMessageId(nowUtc)
+            : options?.MessageId ?? GenerateMessageId(nowUtc);
 
         var activity = Activity.Current;
         string? traceParent = null;

@@ -71,7 +71,7 @@ internal sealed class InMemorySagaStore : ISagaStore
         if (!_records.TryAdd(key, record))
         {
             throw new SagaConcurrencyException(
-                $"Saga '{instance.SagaName}' with correlation '{instance.CorrelationId}' already exists.");
+                $"Optimistic concurrency conflict inserting saga '{instance.SagaName}'.");
         }
 
         return Task.CompletedTask;

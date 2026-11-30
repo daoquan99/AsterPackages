@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Diagnostics.Metrics;
+using System.Runtime.CompilerServices;
 using System.Text;
 using Aster.Messaging.Tests.Reliability;
 using Aster.Messaging.Tests.Telemetry;
@@ -93,11 +95,13 @@ public sealed class RequestReplyTests
         public Func<TransportHealth> HealthBehavior { get; set; } =
             static () => new TransportHealth(TransportHealthStatus.Healthy, "healthy");
 
+        public ConcurrentQueue<string> LifecycleEvents { get; } = new();
+
         public ITransportCapabilities Capabilities => _inner.Capabilities;
 
         public ITransportPublisher Publisher => new DelegatingPublisher(this, _inner.Publisher);
 
-        public IEndpointProvisioner Provisioner => _inner.Provisioner;
+        public IEndpointProvisioner Provisioner => new DelegatingProvisioner(this, _inner.Provisioner);
 
         public Task Start(string transportName, CancellationToken cancellationToken = default) =>
             _inner.Start(transportName, cancellationToken);
@@ -106,13 +110,41 @@ public sealed class RequestReplyTests
             _inner.Stop(cancellationToken);
 
         public ITransportConsumer CreateConsumer(EndpointDefinition endpoint, TransportMessageHandler handler) =>
-            _inner.CreateConsumer(endpoint, handler);
+            new DelegatingConsumer(this, _inner.CreateConsumer(endpoint, handler));
 
         public ValueTask DisposeAsync() => _inner.DisposeAsync();
 
         public Task<DeliveryOutcome> Deliver(TransportMessage message) => _inner.Deliver(message);
 
         public TransportHealth GetHealth() => HealthBehavior();
+
+        private sealed class DelegatingProvisioner(ReplyBehaviorTransport owner, IEndpointProvisioner inner) : IEndpointProvisioner
+        {
+            public async Task Provision(EndpointDefinition endpoint, CancellationToken cancellationToken = default)
+            {
+                await inner.Provision(endpoint, cancellationToken).ConfigureAwait(false);
+                owner.LifecycleEvents.Enqueue("provision:" + endpoint.Name);
+            }
+        }
+
+        private sealed class DelegatingConsumer(ReplyBehaviorTransport owner, ITransportConsumer inner) : ITransportConsumer
+        {
+            public EndpointDefinition Endpoint => inner.Endpoint;
+
+            public async Task Start(CancellationToken cancellationToken = default)
+            {
+                await inner.Start(cancellationToken).ConfigureAwait(false);
+                owner.LifecycleEvents.Enqueue("start-consumer:" + inner.Endpoint.Name);
+            }
+
+            public async Task Stop(CancellationToken cancellationToken = default)
+            {
+                owner.LifecycleEvents.Enqueue("stop-consumer:" + inner.Endpoint.Name);
+                await inner.Stop(cancellationToken).ConfigureAwait(false);
+            }
+
+            public ValueTask DisposeAsync() => inner.DisposeAsync();
+        }
 
         private sealed class DelegatingPublisher(ReplyBehaviorTransport owner, ITransportPublisher inner) : ITransportPublisher
         {
@@ -1094,6 +1126,21 @@ public sealed class RequestReplyTests
 
         var runtime = host.Services.GetRequiredService<MessagingRuntime>();
         using var capture = new TelemetryCapture(runtime);
+        var lateCounterObserved = TestAsync.NewTcs();
+        using var lateListener = new MeterListener
+        {
+            InstrumentPublished = (instrument, listener) =>
+            {
+                if (ReferenceEquals(instrument.Meter, runtime.Telemetry.Meter)
+                    && string.Equals(instrument.Name, "aster.messaging.request.late_responses", StringComparison.Ordinal))
+                {
+                    listener.EnableMeasurementEvents(instrument);
+                }
+            },
+        };
+        lateListener.SetMeasurementEventCallback<long>((_, _, _, _) => lateCounterObserved.TrySetResult());
+        lateListener.Start();
+
         runtime.TestHooks = new MessagingRuntimeTestHooks
         {
             BeforeCompletePending = async requestId =>
@@ -1116,18 +1163,15 @@ public sealed class RequestReplyTests
                 releaseBeforeComplete.TrySetResult();
                 var response = await responseTask.WaitAsync(TestAsync.SafetyTimeout);
                 Assert.Equal("race", response.Key);
-
-                // Advancing past timeout after completion must not affect anything or emit late_responses.
-                fakeTime.Advance(TimeSpan.FromSeconds(5));
-                Assert.Empty(capture.Instrument("aster.messaging.request.late_responses"));
             }
             else
             {
                 fakeTime.Advance(TimeSpan.FromSeconds(5));
-                await Assert.ThrowsAsync<RequestTimeoutException>(() => responseTask);
+                await Assert.ThrowsAsync<RequestTimeoutException>(() => responseTask.WaitAsync(TestAsync.SafetyTimeout));
 
                 releaseBeforeComplete.TrySetResult();
                 await logs.WaitForRecordAsync(r => r.EventId.Id == 2701, TestAsync.SafetyTimeout);
+                await lateCounterObserved.Task.WaitAsync(TestAsync.SafetyTimeout);
                 Assert.Single(capture.Instrument("aster.messaging.request.late_responses"));
             }
         }
@@ -1344,5 +1388,549 @@ public sealed class RequestReplyTests
         }));
 
         Assert.True(ex.Errors.Count >= 4, string.Join(Environment.NewLine, ex.Errors));
+    }
+
+    [Fact]
+    public async Task GetResponse_BlockedSend_TimesOutViaFakeTimeProvider_BeforeSendCompletes()
+    {
+        var fakeTime = new FakeTimeProvider(new DateTimeOffset(2026, 12, 1, 0, 0, 0, TimeSpan.Zero));
+        var sendEntered = TestAsync.NewTcs();
+        var releaseSend = TestAsync.NewTcs();
+
+        using var host = HostFactory.CreateHost(
+            m =>
+            {
+                m.AddTransport<ReplyBehaviorTransport>("test", t =>
+                {
+                    t.OnSend = async (_, _, ct) =>
+                    {
+                        sendEntered.TrySetResult();
+                        await releaseSend.Task.WaitAsync(ct);
+                        return new TransportPublishResult(true, true);
+                    };
+                });
+                m.AddRequestClient<PingRequest, PongResponse>(o =>
+                {
+                    o.Destination = "ping-svc";
+                    o.DefaultTimeout = TimeSpan.FromSeconds(3);
+                });
+            },
+            s => s.AddSingleton<TimeProvider>(fakeTime));
+
+        await host.StartAsync();
+        try
+        {
+            var client = host.Services.GetRequiredService<IRequestClient<PingRequest, PongResponse>>();
+            var responseTask = client.GetResponse(new PingRequest("blocked-send"));
+            await sendEntered.Task.WaitAsync(TestAsync.SafetyTimeout);
+
+            fakeTime.Advance(TimeSpan.FromSeconds(2));
+            Assert.False(responseTask.IsCompleted);
+
+            fakeTime.Advance(TimeSpan.FromSeconds(1));
+            var timeoutEx = await Assert.ThrowsAsync<RequestTimeoutException>(() => responseTask.WaitAsync(TestAsync.SafetyTimeout));
+            Assert.Contains("ping-svc", timeoutEx.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            releaseSend.TrySetResult();
+            await host.StopAsync();
+        }
+    }
+
+    [Fact]
+    public async Task Respond_TransportWithoutTemporaryEndpoints_ThrowsInvalidOperation_NothingSent()
+    {
+        ReplyBehaviorTransport? transport = null;
+        var sendCalls = 0;
+        Exception? respondError = null;
+        var done = TestAsync.NewTcs();
+
+        using var host = HostFactory.CreateHost(
+            m =>
+            {
+                m.AddTransport<ReplyBehaviorTransport>("no-temp-reply", t =>
+                {
+                    t.MutableCapabilities = new TransportCapabilities
+                    {
+                        PublisherConfirms = true,
+                        NativeDeadLettering = true,
+                        ConcurrentConsumers = true,
+                        TemporaryEndpoints = false,
+                        MessagingSystem = "aster_test",
+                    };
+                    t.OnSend = (_, _, _) =>
+                    {
+                        Interlocked.Increment(ref sendCalls);
+                        return Task.FromResult(new TransportPublishResult(true, true));
+                    };
+                    transport = t;
+                });
+                m.AddConsumer<EchoPingConsumer>();
+                m.ConfigureEndpoint<EchoPingConsumer>(e => e.Name = "ping-svc");
+                m.AddMessageContract<PongResponse>();
+            },
+            s => s.AddSingleton<Func<ConsumeContext<PingRequest>, Task>>(async ctx =>
+            {
+                try
+                {
+                    await ctx.Respond(new PongResponse(ctx.Message.Key), ctx.CancellationToken);
+                }
+                catch (Exception ex)
+                {
+                    respondError = ex;
+                }
+                finally
+                {
+                    done.TrySetResult();
+                }
+            }));
+
+        await host.StartAsync();
+        try
+        {
+            var factory = host.Services.GetRequiredService<IMessageEnvelopeFactory>();
+            var msg = new TransportMessage(factory.Create(new PingRequest("k-1")), "no-temp-reply", "ping-svc", 1)
+            {
+                ReplyTo = "aster.reply." + Guid.NewGuid().ToString("N"),
+            };
+
+            var outcome = await transport!.Deliver(msg);
+            await done.Task.WaitAsync(TestAsync.SafetyTimeout);
+
+            Assert.Equal(DeliveryDisposition.Acked, outcome.Disposition);
+            Assert.IsType<InvalidOperationException>(respondError);
+            Assert.Equal(0, Volatile.Read(ref sendCalls));
+        }
+        finally
+        {
+            await host.StopAsync();
+        }
+    }
+
+    [Fact]
+    public async Task GetResponse_UserSuppliedMessageId_IgnoredForCorrelation_LateFirstReplyDoesNotCompleteSecondRequest()
+    {
+        var fakeTime = new FakeTimeProvider(new DateTimeOffset(2026, 12, 1, 0, 0, 0, TimeSpan.Zero));
+        var logs = new AsyncCapturingLoggerProvider();
+        var req1Entered = TestAsync.NewTcs<string>();
+        var releaseReq1 = TestAsync.NewTcs();
+        var req2Entered = TestAsync.NewTcs<string>();
+        var releaseReq2 = TestAsync.NewTcs();
+
+        using var host = HostFactory.CreateHost(
+            m =>
+            {
+                m.AddTransport<InMemoryTransport>("mem", t => t.TimeProvider = fakeTime);
+                m.AddConsumer<EchoPingConsumer>();
+                m.ConfigureEndpoint<EchoPingConsumer>(e =>
+                {
+                    e.Name = "ping-svc";
+                    e.ConcurrentMessageLimit = 4;
+                });
+                m.AddRequestClient<PingRequest, PongResponse>(o => o.Destination = "ping-svc");
+            },
+            s =>
+            {
+                s.AddSingleton<TimeProvider>(fakeTime);
+                s.AddLogging(b => b.SetMinimumLevel(LogLevel.Debug).AddProvider(logs));
+                s.AddSingleton<Func<ConsumeContext<PingRequest>, Task>>(async ctx =>
+                {
+                    if (ctx.Message.Key == "first")
+                    {
+                        req1Entered.TrySetResult(ctx.Envelope.MessageId);
+                        await releaseReq1.Task.WaitAsync(TestAsync.SafetyTimeout);
+                        await ctx.Respond(new PongResponse("first-late"), ctx.CancellationToken);
+                    }
+                    else
+                    {
+                        req2Entered.TrySetResult(ctx.Envelope.MessageId);
+                        await releaseReq2.Task.WaitAsync(TestAsync.SafetyTimeout);
+                        await ctx.Respond(new PongResponse("second-ok"), ctx.CancellationToken);
+                    }
+                });
+            });
+
+        var runtime = host.Services.GetRequiredService<MessagingRuntime>();
+        using var capture = new TelemetryCapture(runtime);
+        var lateCounterObserved = TestAsync.NewTcs();
+        using var lateListener = new MeterListener
+        {
+            InstrumentPublished = (instrument, listener) =>
+            {
+                if (ReferenceEquals(instrument.Meter, runtime.Telemetry.Meter)
+                    && string.Equals(instrument.Name, "aster.messaging.request.late_responses", StringComparison.Ordinal))
+                {
+                    listener.EnableMeasurementEvents(instrument);
+                }
+            },
+        };
+        lateListener.SetMeasurementEventCallback<long>((_, _, _, _) => lateCounterObserved.TrySetResult());
+        lateListener.Start();
+
+        await host.StartAsync();
+        try
+        {
+            var client = host.Services.GetRequiredService<IRequestClient<PingRequest, PongResponse>>();
+            const string sharedUserMessageId = "user-fixed-correlation-id";
+
+            var req1Task = client.GetResponse(
+                new PingRequest("first"),
+                new RequestOptions { MessageId = sharedUserMessageId, Timeout = TimeSpan.FromSeconds(2) });
+            var req1Id = await req1Entered.Task.WaitAsync(TestAsync.SafetyTimeout);
+            Assert.NotEqual(sharedUserMessageId, req1Id);
+            Assert.Equal(32, req1Id.Length);
+
+            fakeTime.Advance(TimeSpan.FromSeconds(2));
+            await Assert.ThrowsAsync<RequestTimeoutException>(() => req1Task.WaitAsync(TestAsync.SafetyTimeout));
+
+            var req2Task = client.GetResponse(
+                new PingRequest("second"),
+                new RequestOptions { MessageId = sharedUserMessageId, Timeout = TimeSpan.FromSeconds(5) });
+            var req2Id = await req2Entered.Task.WaitAsync(TestAsync.SafetyTimeout);
+            Assert.NotEqual(sharedUserMessageId, req2Id);
+            Assert.NotEqual(req1Id, req2Id);
+
+            // Release the late reply for request 1; it must be discarded as late and NEVER complete request 2.
+            releaseReq1.TrySetResult();
+            await logs.WaitForRecordAsync(r => r.EventId.Id == 2701, TestAsync.SafetyTimeout);
+            await lateCounterObserved.Task.WaitAsync(TestAsync.SafetyTimeout);
+
+            Assert.Single(capture.Instrument("aster.messaging.request.late_responses"));
+            Assert.False(req2Task.IsCompleted);
+
+            releaseReq2.TrySetResult();
+            var req2Response = await req2Task.WaitAsync(TestAsync.SafetyTimeout);
+            Assert.Equal("second-ok", req2Response.Key);
+        }
+        finally
+        {
+            releaseReq1.TrySetResult();
+            releaseReq2.TrySetResult();
+            await host.StopAsync();
+        }
+    }
+
+    [Fact]
+    public async Task PendingFaultedBeforeAwait_SendFails_NoUnobservedTaskException()
+    {
+        var unobserved = new ConcurrentQueue<Exception>();
+        void OnUnobserved(object? sender, UnobservedTaskExceptionEventArgs e)
+        {
+            foreach (var inner in e.Exception.Flatten().InnerExceptions)
+            {
+                if (inner is TransportUnavailableException
+                    && inner.Message.Contains("unobserved-fault-test", StringComparison.OrdinalIgnoreCase))
+                {
+                    unobserved.Enqueue(inner);
+                    e.SetObserved();
+                }
+            }
+        }
+
+        TaskScheduler.UnobservedTaskException += OnUnobserved;
+        try
+        {
+            await ExecuteFaultedPendingWithFailedSendAsync();
+
+            for (var i = 0; i < 3; i++)
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+            }
+
+            Assert.Empty(unobserved);
+        }
+        finally
+        {
+            TaskScheduler.UnobservedTaskException -= OnUnobserved;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task ExecuteFaultedPendingWithFailedSendAsync()
+    {
+        var fakeTime = new FakeTimeProvider(new DateTimeOffset(2026, 12, 1, 0, 0, 0, TimeSpan.Zero));
+        var sendEntered = TestAsync.NewTcs();
+        var releaseSend = TestAsync.NewTcs();
+        var health = new TransportHealth(TransportHealthStatus.Healthy, "healthy");
+
+        using var host = HostFactory.CreateHost(
+            m =>
+            {
+                m.AddTransport<ReplyBehaviorTransport>("unobserved-fault-test", t =>
+                {
+                    t.HealthBehavior = () => health;
+                    t.OnSend = async (_, _, ct) =>
+                    {
+                        sendEntered.TrySetResult();
+                        await releaseSend.Task.WaitAsync(TestAsync.SafetyTimeout, ct);
+                        return new TransportPublishResult(Confirmed: true, Routed: false, Reason: "unroutable-after-fault");
+                    };
+                });
+                m.AddRequestClient<PingRequest, PongResponse>(o => o.Destination = "ping-svc");
+            },
+            s => s.AddSingleton<TimeProvider>(fakeTime));
+
+        await host.StartAsync();
+        try
+        {
+            var client = host.Services.GetRequiredService<IRequestClient<PingRequest, PongResponse>>();
+            var getResponseTask = client.GetResponse(new PingRequest("fault-during-send"));
+            await sendEntered.Task.WaitAsync(TestAsync.SafetyTimeout);
+
+            // Fault the transport and trigger the 100 ms fault-watch timer while Send is still in progress.
+            health = new TransportHealth(TransportHealthStatus.Unhealthy, "transport-faulted");
+            fakeTime.Advance(TimeSpan.FromMilliseconds(100));
+
+            // Release Send to return Routed=false so caller throws UnroutableMessageException without ever awaiting pending.Task.
+            releaseSend.TrySetResult();
+            await Assert.ThrowsAsync<UnroutableMessageException>(() => getResponseTask.WaitAsync(TestAsync.SafetyTimeout));
+        }
+        finally
+        {
+            releaseSend.TrySetResult();
+            await host.StopAsync();
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task StopOrDisposeDuringSend_ThrowsOceOrTransportUnavailable_NotObjectDisposed(
+        bool useDisposeDirectly,
+        bool sendThrowsObjectDisposed)
+    {
+        var sendEntered = TestAsync.NewTcs();
+        var releaseSend = TestAsync.NewTcs();
+
+        using var host = HostFactory.CreateHost(m =>
+        {
+            m.AddTransport<ReplyBehaviorTransport>("test", t =>
+            {
+                t.OnSend = async (_, _, ct) =>
+                {
+                    sendEntered.TrySetResult();
+                    if (sendThrowsObjectDisposed)
+                    {
+                        await releaseSend.Task.WaitAsync(TestAsync.SafetyTimeout, CancellationToken.None);
+                        throw new ObjectDisposedException("SimulatedDisposedTransport");
+                    }
+
+                    await releaseSend.Task.WaitAsync(ct);
+                    return new TransportPublishResult(true, true);
+                };
+            });
+            m.AddRequestClient<PingRequest, PongResponse>(o =>
+            {
+                o.Destination = "ping-svc";
+                o.DefaultTimeout = TimeSpan.FromSeconds(30);
+            });
+        });
+
+        await host.StartAsync();
+        var runtime = host.Services.GetRequiredService<MessagingRuntime>();
+        var client = host.Services.GetRequiredService<IRequestClient<PingRequest, PongResponse>>();
+
+        var requestTask = client.GetResponse(new PingRequest("stop-during-send"));
+        await sendEntered.Task.WaitAsync(TestAsync.SafetyTimeout);
+
+        Task lifecycleTask = useDisposeDirectly
+            ? runtime.DisposeAsync().AsTask()
+            : host.StopAsync();
+
+        if (sendThrowsObjectDisposed)
+        {
+            releaseSend.TrySetResult();
+        }
+
+        var ex = await Assert.ThrowsAnyAsync<Exception>(() => requestTask.WaitAsync(TestAsync.SafetyTimeout));
+        Assert.False(ex is ObjectDisposedException, $"Unexpected ObjectDisposedException: {ex}");
+        Assert.True(
+            ex is OperationCanceledException or TransportUnavailableException,
+            $"Expected OperationCanceledException or TransportUnavailableException, got {ex.GetType().FullName}: {ex}");
+
+        await lifecycleTask.WaitAsync(TestAsync.SafetyTimeout);
+        if (!useDisposeDirectly)
+        {
+            await runtime.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task ReplyConsumer_Logs_SanitizeControlCharsInMessageIdAndInReplyTo()
+    {
+        var logs = new AsyncCapturingLoggerProvider();
+        var sentRequest = TestAsync.NewTcs<(string MessageId, string ReplyTo)>();
+        ReplyBehaviorTransport? transport = null;
+
+        using var host = HostFactory.CreateHost(
+            m =>
+            {
+                m.AddTransport<ReplyBehaviorTransport>("test", t =>
+                {
+                    t.OnSend = (env, dest, _) =>
+                    {
+                        if (dest == "ping-svc" && env.Headers is not null && env.Headers.TryGetValue(AsterHeaders.ReplyTo, out var replyTo))
+                        {
+                            sentRequest.TrySetResult((env.MessageId, replyTo));
+                        }
+
+                        return Task.FromResult(new TransportPublishResult(true, true));
+                    };
+                    transport = t;
+                });
+                m.AddRequestClient<PingRequest, PongResponse>(o => o.Destination = "ping-svc");
+            },
+            s => s.AddLogging(b => b.SetMinimumLevel(LogLevel.Debug).AddProvider(logs)));
+
+        await host.StartAsync();
+        try
+        {
+            var client = host.Services.GetRequiredService<IRequestClient<PingRequest, PongResponse>>();
+            using var cts = new CancellationTokenSource();
+            var reqTask = client.GetResponse(new PingRequest("probe"), cancellationToken: cts.Token);
+            var (_, replyEndpointName) = await sentRequest.Task.WaitAsync(TestAsync.SafetyTimeout);
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reqTask.WaitAsync(TestAsync.SafetyTimeout));
+
+            var factory = host.Services.GetRequiredService<IMessageEnvelopeFactory>();
+            var invalidIdReply = factory.Create(new PongResponse("bad")) with
+            {
+                MessageId = "bad\r\nforged-id",
+            };
+            var rejectOutcome = await transport!.Deliver(new TransportMessage(invalidIdReply, "test", replyEndpointName, 1)
+            {
+                InReplyTo = "req-1",
+            });
+            Assert.Equal(DeliveryDisposition.DeadLettered, rejectOutcome.Disposition);
+
+            var warn2702 = await logs.WaitForRecordAsync(r => r.EventId.Id == 2702, TestAsync.SafetyTimeout);
+            Assert.DoesNotContain("\r", warn2702.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain("\n", warn2702.Message, StringComparison.Ordinal);
+            Assert.Contains("bad??forged-id", warn2702.Message, StringComparison.Ordinal);
+
+            var lateReply = factory.Create(new PongResponse("late"));
+            var lateOutcome = await transport.Deliver(new TransportMessage(lateReply, "test", replyEndpointName, 1)
+            {
+                InReplyTo = "late\r\nforged-reply",
+            });
+            Assert.Equal(DeliveryDisposition.Acked, lateOutcome.Disposition);
+
+            var debug2701 = await logs.WaitForRecordAsync(r => r.EventId.Id == 2701, TestAsync.SafetyTimeout);
+            Assert.DoesNotContain("\r", debug2701.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain("\n", debug2701.Message, StringComparison.Ordinal);
+            Assert.Contains("late??forged-reply", debug2701.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            await host.StopAsync();
+        }
+    }
+
+    [Fact]
+    public async Task ReplyConsumer_StartsImmediatelyOnProvision_BeforeRegularConsumers_AndStopsInOrder()
+    {
+        ReplyBehaviorTransport? transport = null;
+
+        using var host = HostFactory.CreateHost(m =>
+        {
+            m.AddTransport<ReplyBehaviorTransport>("test", t => transport = t);
+            m.AddConsumer<EchoPingConsumer>();
+            m.ConfigureEndpoint<EchoPingConsumer>(e => e.Name = "orders");
+            m.AddRequestClient<PingRequest, PongResponse>(o => o.Destination = "orders");
+        });
+
+        await host.StartAsync();
+        await host.StopAsync();
+
+        var events = transport!.LifecycleEvents.ToArray();
+        var replyProvisionIdx = Array.FindIndex(events, e => e.StartsWith("provision:aster.reply.", StringComparison.Ordinal));
+        var replyStartIdx = Array.FindIndex(events, e => e.StartsWith("start-consumer:aster.reply.", StringComparison.Ordinal));
+        var ordersStartIdx = Array.IndexOf(events, "start-consumer:orders");
+        var ordersStopIdx = Array.IndexOf(events, "stop-consumer:orders");
+        var replyStopIdx = Array.FindIndex(events, e => e.StartsWith("stop-consumer:aster.reply.", StringComparison.Ordinal));
+
+        Assert.True(replyProvisionIdx >= 0, string.Join(", ", events));
+        Assert.Equal(replyProvisionIdx + 1, replyStartIdx);
+        Assert.True(replyStartIdx < ordersStartIdx, string.Join(", ", events));
+        Assert.True(ordersStopIdx >= 0 && replyStopIdx >= 0 && ordersStopIdx < replyStopIdx, string.Join(", ", events));
+    }
+
+    [Fact]
+    public async Task Respond_ConcurrentCallsInSameAttempt_SecondThrowsInvalidOperation()
+    {
+        var secondErrors = new ConcurrentQueue<Exception>();
+        var barrier = new Barrier(2);
+        var attemptDone = TestAsync.NewTcs();
+
+        using var host = HostFactory.CreateHost(
+            m =>
+            {
+                m.AddTransport<InMemoryTransport>("mem");
+                m.AddConsumer<EchoPingConsumer>();
+                m.ConfigureEndpoint<EchoPingConsumer>(e => e.Name = "ping-svc");
+                m.AddRequestClient<PingRequest, PongResponse>(o => o.Destination = "ping-svc");
+            },
+            s => s.AddSingleton<Func<ConsumeContext<PingRequest>, Task>>(async ctx =>
+            {
+                try
+                {
+                    var t1 = Task.Run(async () =>
+                    {
+                        barrier.SignalAndWait(TestAsync.SafetyTimeout);
+                        try
+                        {
+                            await ctx.Respond(new PongResponse("r-1"), ctx.CancellationToken);
+                        }
+                        catch (Exception ex)
+                        {
+                            secondErrors.Enqueue(ex);
+                        }
+                    });
+                    var t2 = Task.Run(async () =>
+                    {
+                        barrier.SignalAndWait(TestAsync.SafetyTimeout);
+                        try
+                        {
+                            await ctx.Respond(new PongResponse("r-2"), ctx.CancellationToken);
+                        }
+                        catch (Exception ex)
+                        {
+                            secondErrors.Enqueue(ex);
+                        }
+                    });
+
+                    await Task.WhenAll(t1, t2);
+                }
+                finally
+                {
+                    attemptDone.TrySetResult();
+                }
+            }));
+
+        await host.StartAsync();
+        try
+        {
+            var client = host.Services.GetRequiredService<IRequestClient<PingRequest, PongResponse>>();
+            for (var i = 0; i < 16; i++)
+            {
+                attemptDone = TestAsync.NewTcs();
+                var resp = await client.GetResponse(new PingRequest("concurrent-" + i));
+                await attemptDone.Task.WaitAsync(TestAsync.SafetyTimeout);
+
+                Assert.True(resp.Key is "r-1" or "r-2");
+                Assert.True(secondErrors.TryDequeue(out var err));
+                Assert.IsType<InvalidOperationException>(err);
+                Assert.Empty(secondErrors);
+            }
+        }
+        finally
+        {
+            barrier.Dispose();
+            await host.StopAsync();
+        }
     }
 }

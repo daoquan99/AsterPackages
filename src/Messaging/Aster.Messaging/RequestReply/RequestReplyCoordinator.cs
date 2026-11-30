@@ -40,12 +40,14 @@ internal sealed class RequestReplyCoordinator : IDisposable
     private readonly FrozenDictionary<string, TransportReplyState> _replyStates;
     private readonly ConcurrentDictionary<string, PendingRequest> _pending = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource _stopCts = new();
+    private readonly CancellationToken _stopToken;
     private readonly object _timerGate = new();
     private readonly Counter<long>? _lateResponsesCounter;
     private readonly Counter<long>? _replyFailuresCounter;
 
     private int _pendingCount;
     private ITimer? _faultWatchTimer;
+    private bool _stoppingOrDisposed;
     private bool _disposed;
 
     public RequestReplyCoordinator(
@@ -59,6 +61,7 @@ internal sealed class RequestReplyCoordinator : IDisposable
         _timeProvider = timeProvider;
         _logger = logger;
         _telemetry = telemetry;
+        _stopToken = _stopCts.Token;
 
         if (telemetry.Meter is { } meter)
         {
@@ -104,7 +107,7 @@ internal sealed class RequestReplyCoordinator : IDisposable
         _replyStates = states.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
     }
 
-    public CancellationToken StopToken => _stopCts.Token;
+    public CancellationToken StopToken => _stopToken;
 
     public void ValidateTransportCapability(string transportName, IMessageTransport transport)
     {
@@ -122,8 +125,11 @@ internal sealed class RequestReplyCoordinator : IDisposable
         state.SetTransport(transport);
     }
 
-    public async Task ProvisionReplyEndpointsAsync(
+    public async Task ProvisionAndStartReplyConsumersAsync(
         IReadOnlyDictionary<string, IMessageTransport> transports,
+        List<ITransportConsumer> runtimeConsumers,
+        List<ITransportConsumer> createdConsumers,
+        object gate,
         CancellationToken cancellationToken)
     {
         foreach (var state in _replyStates.Values)
@@ -143,21 +149,9 @@ internal sealed class RequestReplyCoordinator : IDisposable
 
             state.Definition = definition;
             await transport.Provisioner.Provision(definition, cancellationToken).ConfigureAwait(false);
-        }
-    }
 
-    public async Task StartReplyConsumersAsync(
-        IReadOnlyDictionary<string, IMessageTransport> transports,
-        List<ITransportConsumer> runtimeConsumers,
-        List<ITransportConsumer> createdConsumers,
-        object gate,
-        CancellationToken cancellationToken)
-    {
-        foreach (var state in _replyStates.Values)
-        {
+            // P2-6: Start each reply consumer immediately after provisioning its temporary endpoint and before regular consumers.
             cancellationToken.ThrowIfCancellationRequested();
-            var transport = transports[state.TransportName];
-            var definition = state.Definition!;
             var consumer = transport.CreateConsumer(
                 definition,
                 (msg, ct) => HandleReplyIncomingAsync(state, msg, ct));
@@ -177,7 +171,7 @@ internal sealed class RequestReplyCoordinator : IDisposable
         where TResponse : notnull
     {
         var state = _replyStates[registration.TransportName];
-        return new RequestClient<TRequest, TResponse>(this, _runtime, registration, state, _timeProvider, _telemetry);
+        return new RequestClient<TRequest, TResponse>(this, _runtime, registration, state, _telemetry);
     }
 
     public AttemptResponseBuffer PrepareBufferedResponse<TResponse>(
@@ -195,13 +189,19 @@ internal sealed class RequestReplyCoordinator : IDisposable
             throw new InvalidOperationException("A response has already been prepared for this consume attempt.");
         }
 
+        if (!_runtime.SupportsTemporaryEndpoints(requestMessage.TransportName))
+        {
+            throw new InvalidOperationException(
+                $"Transport '{requestMessage.TransportName}' does not support temporary endpoints required for request/reply responses.");
+        }
+
         if (!RequestReplyAddressValidator.IsValidTemporaryReplyAddress(requestMessage.ReplyTo))
         {
             SafeLog(() => RequestReplyLog.InvalidReplyAddress(
                 _logger,
                 requestMessage.TransportName,
                 requestMessage.EndpointName,
-                requestMessage.Envelope.MessageId));
+                RequestReplyLog.SanitizeForLog(requestMessage.Envelope.MessageId)));
             throw new InvalidOperationException("The message does not carry a valid reply address.");
         }
 
@@ -263,16 +263,17 @@ internal sealed class RequestReplyCoordinator : IDisposable
 
     public void OnStopping()
     {
-        try
-        {
-            _stopCts.Cancel();
-        }
-        catch (ObjectDisposedException)
-        {
-        }
-
         lock (_timerGate)
         {
+            _stoppingOrDisposed = true;
+            try
+            {
+                _stopCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
             try
             {
                 _faultWatchTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
@@ -299,11 +300,53 @@ internal sealed class RequestReplyCoordinator : IDisposable
             }
 
             _disposed = true;
+            _stoppingOrDisposed = true;
+            try
+            {
+                _stopCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
             _faultWatchTimer?.Dispose();
             _faultWatchTimer = null;
+            _stopCts.Dispose();
         }
 
-        _stopCts.Dispose();
+        foreach (var kvp in _pending)
+        {
+            kvp.Value.TryCancel();
+            RemovePending(kvp.Key, kvp.Value);
+        }
+    }
+
+    internal (CancellationTokenSource TimeoutCts, CancellationTokenSource LinkedCts)? TryCreateRequestCancellation(
+        TimeSpan timeout,
+        CancellationToken callerToken)
+    {
+        lock (_timerGate)
+        {
+            if (_disposed || _stoppingOrDisposed)
+            {
+                return null;
+            }
+
+            var timeoutCts = new CancellationTokenSource(timeout, _timeProvider);
+            try
+            {
+                var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
+                    callerToken,
+                    timeoutCts.Token,
+                    _stopToken);
+                return (timeoutCts, linkedCts);
+            }
+            catch
+            {
+                timeoutCts.Dispose();
+                throw;
+            }
+        }
     }
 
     internal bool TryAddPending(string requestId, PendingRequest pending)
@@ -339,6 +382,7 @@ internal sealed class RequestReplyCoordinator : IDisposable
     internal void RemovePending(string requestId, PendingRequest pending)
     {
         _pending.TryRemove(new KeyValuePair<string, PendingRequest>(requestId, pending));
+        pending.ObserveExceptionIfFaulted();
         if (pending.MarkSlotReleased())
         {
             var remaining = Interlocked.Decrement(ref _pendingCount);
@@ -526,15 +570,12 @@ internal sealed class RequestReplyCoordinator : IDisposable
 
     private void LogReplyRejected(string transportName, string? messageId, string reason)
     {
-        var safeId = messageId is { Length: > 0 and <= EnvelopeValidation.MaxMessageIdLength } id ? id : string.Empty;
+        var safeId = RequestReplyLog.SanitizeForLog(messageId);
         SafeLog(() => RequestReplyLog.ReplyRejected(_logger, transportName, safeId, reason));
     }
 
     private void RecordLateResponse(string transportName, MessageContractId contractId, string messageId, string? inReplyTo)
     {
-        var safeInReplyTo = inReplyTo is { Length: > 0 and <= EnvelopeValidation.MaxMessageIdLength } r ? r : string.Empty;
-        SafeLog(() => RequestReplyLog.LateResponseDiscarded(_logger, transportName, messageId, safeInReplyTo));
-
         if (_lateResponsesCounter is { } counter)
         {
             var tags = new TagList
@@ -550,17 +591,14 @@ internal sealed class RequestReplyCoordinator : IDisposable
 
             counter.Add(1, tags);
         }
+
+        var safeMessageId = RequestReplyLog.SanitizeForLog(messageId);
+        var safeInReplyTo = RequestReplyLog.SanitizeForLog(inReplyTo);
+        SafeLog(() => RequestReplyLog.LateResponseDiscarded(_logger, transportName, safeMessageId, safeInReplyTo));
     }
 
     private void RecordReplyFailure(TransportMessage requestMessage, string contractTag, string reasonCode, Exception? error)
     {
-        SafeLog(() => RequestReplyLog.BufferedReplyFailed(
-            _logger,
-            requestMessage.TransportName,
-            requestMessage.EndpointName,
-            requestMessage.Envelope.MessageId,
-            reasonCode));
-
         if (_replyFailuresCounter is { } counter)
         {
             var tags = new TagList
@@ -583,6 +621,13 @@ internal sealed class RequestReplyCoordinator : IDisposable
 
             counter.Add(1, tags);
         }
+
+        SafeLog(() => RequestReplyLog.BufferedReplyFailed(
+            _logger,
+            requestMessage.TransportName,
+            requestMessage.EndpointName,
+            RequestReplyLog.SanitizeForLog(requestMessage.Envelope.MessageId),
+            reasonCode));
     }
 
     private static void SafeLog(Action logAction)
@@ -624,6 +669,7 @@ internal sealed class RequestReplyCoordinator : IDisposable
     {
         private readonly TaskCompletionSource<object> _tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _slotReleased;
+        private int _callerFinished;
 
         public string TransportName { get; } = transportName;
 
@@ -637,11 +683,38 @@ internal sealed class RequestReplyCoordinator : IDisposable
 
         public bool TrySetResult(object value) => _tcs.TrySetResult(value);
 
-        public bool TrySetException(Exception ex) => _tcs.TrySetException(ex);
+        public bool TrySetException(Exception ex)
+        {
+            if (!_tcs.TrySetException(ex))
+            {
+                return false;
+            }
+
+            if (Volatile.Read(ref _callerFinished) != 0)
+            {
+                _ = _tcs.Task.Exception;
+            }
+
+            return true;
+        }
 
         public bool TryCancel() => _tcs.TrySetCanceled();
 
         public bool MarkSlotReleased() => Interlocked.Exchange(ref _slotReleased, 1) == 0;
+
+        public void ObserveExceptionIfFaulted()
+        {
+            if (_tcs.Task.IsFaulted)
+            {
+                _ = _tcs.Task.Exception;
+            }
+        }
+
+        public void MarkCallerFinished()
+        {
+            Volatile.Write(ref _callerFinished, 1);
+            ObserveExceptionIfFaulted();
+        }
     }
 
     private sealed class RequestClient<TRequest, TResponse>(
@@ -649,7 +722,6 @@ internal sealed class RequestReplyCoordinator : IDisposable
         MessagingRuntime runtime,
         RequestClientRegistration registration,
         TransportReplyState replyState,
-        TimeProvider timeProvider,
         MessagingTelemetry telemetry) : IRequestClient<TRequest, TResponse>
         where TRequest : notnull
         where TResponse : notnull
@@ -684,6 +756,7 @@ internal sealed class RequestReplyCoordinator : IDisposable
                 ? telemetry.DestinationTag(registration.Destination)
                 : MessagingTelemetry.OtherDestination;
             var system = transport.Capabilities.MessagingSystem;
+            var stopToken = coordinator.StopToken;
 
             using var requestActivity = StartRequestActivity(destinationTag, contractTag, system);
             MessageEnvelope envelope;
@@ -694,7 +767,8 @@ internal sealed class RequestReplyCoordinator : IDisposable
                     options,
                     transport.Capabilities.MaxHeaderCount,
                     AsterHeaders.ReplyTo,
-                    replyState.ReplyEndpointName);
+                    replyState.ReplyEndpointName,
+                    forceGeneratedMessageId: true);
                 MessagingTelemetry.EnrichProducer(requestActivity, envelope);
             }
             catch (Exception ex)
@@ -718,56 +792,72 @@ internal sealed class RequestReplyCoordinator : IDisposable
 
             try
             {
-                var sendResult = await runtime.SendInternalEnvelopeAsync(
-                    registration.TransportName,
-                    registration.Destination,
-                    registration.Destination,
-                    destinationTag,
-                    envelope,
-                    allowWhileStopping: false,
-                    cancellationToken).ConfigureAwait(false);
-
-                if (!sendResult.Routed)
+                if (coordinator.TryCreateRequestCancellation(effectiveTimeout, cancellationToken) is not var (timeoutCts, linkedCts))
                 {
-                    throw new UnroutableMessageException(
-                        sendResult.Reason ?? $"Request could not be routed to endpoint '{registration.Destination}'.");
+                    throw new OperationCanceledException("ASTER Messaging runtime is stopping or disposed.", stopToken);
                 }
 
-                if (!sendResult.Confirmed)
+                using (timeoutCts)
+                using (linkedCts)
+                using (linkedCts.Token.Register(static state => ((PendingRequest)state!).TryCancel(), pending))
                 {
-                    throw new MessagingException(
-                        sendResult.Reason ?? "Request message send was not confirmed by the transport.");
-                }
-
-                using var timeoutCts = new CancellationTokenSource(effectiveTimeout, timeProvider);
-                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
-                    cancellationToken,
-                    timeoutCts.Token,
-                    coordinator.StopToken);
-                using var cancelReg = linkedCts.Token.Register(
-                    static state => ((PendingRequest)state!).TryCancel(),
-                    pending);
-
-                object responseObj;
-                try
-                {
-                    responseObj = await pending.Task.ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-
-                    if (timeoutCts.IsCancellationRequested)
+                    try
                     {
-                        throw new RequestTimeoutException(
-                            $"Request to endpoint '{registration.Destination}' timed out after {effectiveTimeout}.");
+                        TransportPublishResult sendResult;
+                        try
+                        {
+                            sendResult = await runtime.SendInternalEnvelopeAsync(
+                                registration.TransportName,
+                                registration.Destination,
+                                registration.Destination,
+                                destinationTag,
+                                envelope,
+                                allowWhileStopping: false,
+                                linkedCts.Token).ConfigureAwait(false);
+                        }
+                        catch (InvalidOperationException ex)
+                        {
+                            if (stopToken.IsCancellationRequested)
+                            {
+                                throw new OperationCanceledException("ASTER Messaging runtime is stopping or disposed.", ex, stopToken);
+                            }
+
+                            throw new TransportUnavailableException(
+                                $"Transport '{registration.TransportName}' is not available to send requests.",
+                                ex);
+                        }
+
+                        linkedCts.Token.ThrowIfCancellationRequested();
+
+                        if (!sendResult.Routed)
+                        {
+                            throw new UnroutableMessageException(
+                                sendResult.Reason ?? $"Request could not be routed to endpoint '{registration.Destination}'.");
+                        }
+
+                        if (!sendResult.Confirmed)
+                        {
+                            throw new MessagingException(
+                                sendResult.Reason ?? "Request message send was not confirmed by the transport.");
+                        }
+
+                        var responseObj = await pending.Task.ConfigureAwait(false);
+                        return (TResponse)responseObj;
                     }
+                    catch (OperationCanceledException)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
 
-                    coordinator.StopToken.ThrowIfCancellationRequested();
-                    throw;
+                        if (timeoutCts.IsCancellationRequested)
+                        {
+                            throw new RequestTimeoutException(
+                                $"Request to endpoint '{registration.Destination}' timed out after {effectiveTimeout}.");
+                        }
+
+                        stopToken.ThrowIfCancellationRequested();
+                        throw;
+                    }
                 }
-
-                return (TResponse)responseObj;
             }
             catch (Exception ex)
             {
@@ -777,6 +867,7 @@ internal sealed class RequestReplyCoordinator : IDisposable
             finally
             {
                 coordinator.RemovePending(envelope.MessageId, pending);
+                pending.MarkCallerFinished();
             }
         }
 
@@ -850,4 +941,38 @@ internal static partial class RequestReplyLog
         string transportName,
         string endpointName,
         string requestMessageId);
+
+    private const int MaxLoggedValueLength = EnvelopeValidation.MaxMessageIdLength;
+
+    /// <summary>
+    /// Sanitizes an untrusted identifier for logging by truncating to 128 characters and replacing control characters.
+    /// </summary>
+    public static string SanitizeForLog(string? value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return string.Empty;
+        }
+
+        var length = Math.Min(value.Length, MaxLoggedValueLength);
+        var needsCopy = length < value.Length;
+        for (var i = 0; i < length && !needsCopy; i++)
+        {
+            needsCopy = char.IsControl(value[i]);
+        }
+
+        if (!needsCopy)
+        {
+            return value;
+        }
+
+        return string.Create(length, value, static (span, source) =>
+        {
+            for (var i = 0; i < span.Length; i++)
+            {
+                var ch = source[i];
+                span[i] = char.IsControl(ch) ? '?' : ch;
+            }
+        });
+    }
 }

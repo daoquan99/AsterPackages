@@ -1045,5 +1045,92 @@ public sealed class SagaTests
     }
 
     private sealed class MessageOptionsStub : MessageOptions;
+
+    private sealed class EarlyStoppingRetryPolicy(int maxRetriesBeforeNull) : IRetryPolicy
+    {
+        public TimeSpan? GetRetryDelay(int failedAttempt, Exception exception) =>
+            failedAttempt <= maxRetriesBeforeNull ? TimeSpan.Zero : null;
+    }
+
+    [Fact]
+    public async Task InMemorySagaStore_DuplicateInsert_ConcurrencyExceptionOmitsCorrelationId()
+    {
+        var store = new InMemorySagaStore([]);
+        var sensitiveCorrelationId = Sentinel + "-corr-secret";
+        var instance = new SagaInstance<OrderSagaData>(
+            "order-processing",
+            sensitiveCorrelationId,
+            SagaStates.Initial,
+            new OrderSagaData { Amount = 42m },
+            completedAtUtc: null,
+            concurrencyToken: null,
+            tenantId: null);
+
+        await store.Insert(instance, CancellationToken.None);
+
+        var ex = await Assert.ThrowsAsync<SagaConcurrencyException>(() =>
+            store.Insert(instance, CancellationToken.None));
+
+        Assert.DoesNotContain(Sentinel, ex.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(Sentinel, ex.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task SagaEndpoint_GlobalUseRetryPolicy_ExponentialLowMaxAttempts_RaisedTo5()
+    {
+        var (host, transport, script, _, logs) = await DualSagaTransportHost.StartScriptedAsync(
+            configure: m => m.UseRetryPolicy(new ExponentialBackoffRetryPolicy(new RetryPolicyOptions
+            {
+                MaxAttempts = 1,
+                InitialDelay = TimeSpan.Zero,
+                MaxDelay = TimeSpan.Zero,
+                JitterFactor = 0,
+            })));
+
+        try
+        {
+            script.OnSubmitted = _ => throw new TimeoutException("transient");
+            var factory = host.Services.GetRequiredService<IMessageEnvelopeFactory>();
+            var outcome = await transport.Deliver("order-processing-saga", factory.Create(new OrderSubmitted("ord-global-exp", 1m)));
+
+            Assert.Equal(DeliveryDisposition.DeadLettered, outcome.Disposition);
+            Assert.Equal(5, script.Calls.Count);
+            Assert.DoesNotContain(logs.Records, r => r.EventId.Id == 3402);
+        }
+        finally
+        {
+            await host.StopAsync();
+            host.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task SagaEndpoint_GlobalUseRetryPolicy_CustomPolicyStoppingEarly_RaisedTo5()
+    {
+        var (host, transport, script, _, logs) = await DualSagaTransportHost.StartScriptedAsync(
+            configure: m =>
+            {
+                m.DefaultRetry.InitialDelay = TimeSpan.Zero;
+                m.DefaultRetry.MaxDelay = TimeSpan.Zero;
+                m.DefaultRetry.JitterFactor = 0;
+                m.UseRetryPolicy(new EarlyStoppingRetryPolicy(maxRetriesBeforeNull: 1));
+            });
+
+        try
+        {
+            script.OnSubmitted = _ => throw new TimeoutException("transient");
+            var factory = host.Services.GetRequiredService<IMessageEnvelopeFactory>();
+            var outcome = await transport.Deliver("order-processing-saga", factory.Create(new OrderSubmitted("ord-global-custom", 1m)));
+
+            Assert.Equal(DeliveryDisposition.DeadLettered, outcome.Disposition);
+            Assert.Equal(5, script.Calls.Count);
+            Assert.DoesNotContain(logs.Records, r => r.EventId.Id == 3402);
+        }
+        finally
+        {
+            await host.StopAsync();
+            host.Dispose();
+        }
+    }
 }
 }
