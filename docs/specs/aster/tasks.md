@@ -164,3 +164,4 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
   **Package smoke (§R2 P2)** chạy bằng script tạm trong scratchpad; bản chính thức `eng/scripts/package-smoke.ps1` thuộc w4-release. Quy trình: pack 4 package vào feed thư mục, rồi consumer bật `TreatWarningsAsErrors` build và run.
   - SDK 9.0.300 / net8.0: build 0 warning; run trả `pong:hi`, có generated module, DTO lồng đúng.
   - SDK 11.0.100 / net10.0: kết quả y hệt.
+- **Codex hết quota (23:3x, reset 03:58 ngày 01/12).** `w2-rabbitmq-p6`: codex dừng giữa chừng với 9 file chưa commit; ai-worker tự fallback sang agy XHigh và chạy tiếp trên cùng worktree. `run.json` đổi sang `builders=[agy]`. `w2-inmemory-p6` (agy) xong ở `296da1b` → review bằng security (opus) và QA (haiku). Đã mở `w2-persistence-p6` trên agy (lần chạy đầu thiếu khối luật chung trong prompt nên đã dừng và chạy lại).
