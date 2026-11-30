@@ -240,3 +240,10 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
   - **BLOCKER refusal của QA:** chỉ đỏ trên nhánh lane vì nhánh tách trước bản sửa `IsChannelLevelRefusal` của RabbitMQ. Coordinator probe-merge xác nhận, rồi merge thật.
   - **Kết quả trên integration:** build 0 warning; `ChannelLevelRefusal_OutboxDispatcher_DeadLettersAfterMaxAttempts` pass ở net8/net10/net11; SQL suite net10 109/109; frozen-diff rỗng.
   - **Bước tiếp:** soạn `w3-saga-store-p6` (agy), xếp sau `w3-kafka-fix1` (giới hạn 2 lane agy).
+- **w3-kafka đã merge** (`3b74570` → integration `c345a35`).
+  - **Review:** security [approved] (3 P1 và 4 NIT đóng). QA xác nhận BLOCKER-1, P1, P2 đóng; unit 192×3.
+  - **BLOCKER-2** (`CrashBeforeCommit_Redelivered_InboxSuppresses`) xử lý theo **R3-K2**, chuyển sang suite E2E ở cổng W3.
+  - **Kiểm trên integration:** build 0 warning; Architecture, Kafka unit và Messaging unit pass trên 3 TFM; frozen-diff rỗng.
+  - **NIT để W5:**
+    - `clearDlqState` cần kiểm epoch.
+    - Dispose hoãn nên chạy qua ThreadPool.
