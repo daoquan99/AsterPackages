@@ -535,7 +535,7 @@ internal sealed class KafkaTransportConsumer : ITransportConsumer
             _transport.TransportName,
             Endpoint.Name,
             _handler,
-            _transport.GetProducerPort(),
+            _transport.GetProducerPort,
             _transport.GetAdminPort(),
             _concurrencyGate,
             _transport.CreateTopics,

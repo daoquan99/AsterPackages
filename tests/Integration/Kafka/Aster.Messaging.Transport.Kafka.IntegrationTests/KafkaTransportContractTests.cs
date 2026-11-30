@@ -14,8 +14,9 @@ using Xunit.Sdk;
 namespace Aster.Messaging.Transport.Kafka.IntegrationTests;
 
 /// <summary>
-/// Skips strictly the 4 whitelisted base contract tests that measure bounded in-process queues or unstarted-discard
-/// semantics not applicable to Apache Kafka, and records discovery coverage for assertion in meta-tests.
+/// Skips strictly the 5 whitelisted base contract tests (4 measuring bounded in-process queues/unstarted-discard/per-partition
+/// concurrency, plus <c>Provision_Idempotent_SameSet_NoDuplicateBindings</c> per Decision Log R3-K1) and records discovery
+/// coverage for assertion in meta-tests.
 /// </summary>
 public sealed class KafkaContractTestFramework(IMessageSink messageSink) : XunitTestFramework(messageSink)
 {
@@ -411,6 +412,7 @@ public sealed class KafkaTransportContractTests(KafkaSharedContainerFixture fixt
 
         var count = 0;
         var sentinelDone = NewTcs();
+        var secondSentinelDone = NewTcs();
         await using var consumer = transport.CreateConsumer(ep1, (m, _) =>
         {
             if (m.Envelope.MessageId == "target")
@@ -420,6 +422,10 @@ public sealed class KafkaTransportContractTests(KafkaSharedContainerFixture fixt
             else if (m.Envelope.MessageId == "sentinel")
             {
                 sentinelDone.TrySetResult();
+            }
+            else if (m.Envelope.MessageId == "sentinel-2")
+            {
+                secondSentinelDone.TrySetResult();
             }
 
             return Task.CompletedTask;
@@ -431,6 +437,12 @@ public sealed class KafkaTransportContractTests(KafkaSharedContainerFixture fixt
 
         await sentinelDone.Task.WaitAsync(KafkaSharedContainerFixture.SafetyTimeout);
         Assert.Equal(1, Volatile.Read(ref count));
+
+        // Second sentinel on the same partition (FIFO) ensures no trailing duplicate delivery arrived after the first sentinel.
+        await transport.Publisher.Publish(CreateEnvelope(c1.Name, c1.Version, messageId: "sentinel-2"));
+        await secondSentinelDone.Task.WaitAsync(KafkaSharedContainerFixture.SafetyTimeout);
+        Assert.Equal(1, Volatile.Read(ref count));
+
         await transport.Stop();
     }
 
@@ -513,44 +525,98 @@ public sealed class KafkaTransportContractTests(KafkaSharedContainerFixture fixt
         var groupPrefix = $"redeliv.{Guid.NewGuid():N}.";
         var ep = new EndpointDefinition("stop-redeliver", "kafka", [new MessageContractId("orders.created", 1)], null, 1, null);
 
-        await using (var t1 = fixture.CreateTransport(t => t.ConsumerGroupPrefix = groupPrefix, defaultPartitionCount: 1))
+        var firstEntered = NewTcs();
+        var releaseFirst = NewTcs();
+        var t1StartedIds = new ConcurrentQueue<string>();
+
+        await using (var t1 = fixture.CreateTransport(
+            t =>
+            {
+                t.ConsumerGroupPrefix = groupPrefix;
+                t.CommitInterval = TimeSpan.FromMilliseconds(200);
+            },
+            defaultPartitionCount: 1))
         {
             await t1.Start("kafka");
             await t1.Provisioner.Provision(ep);
 
-            var env = new MessageEnvelope(
-                "queued-1",
-                "orders.created",
-                1,
-                "application/json",
-                DateTimeOffset.UtcNow,
-                null,
-                null,
-                null,
-                null,
-                "pk",
-                new Dictionary<string, string>(),
-                "{\"ok\":true}"u8.ToArray());
+            await using var c1 = t1.CreateConsumer(ep, async (msg, _) =>
+            {
+                t1StartedIds.Enqueue(msg.Envelope.MessageId);
+                if (msg.Envelope.MessageId == "inflight-1")
+                {
+                    firstEntered.TrySetResult();
+                    await releaseFirst.Task;
+                }
+            });
+            await c1.Start();
 
-            var res = await t1.Publisher.Send(env, "stop-redeliver");
-            Assert.True(res.Confirmed);
-            await t1.Stop();
+            var firstRes = await t1.Publisher.Send(
+                CreateEnvelope("orders.created", 1, messageId: "inflight-1", partitionKey: "pk"),
+                "stop-redeliver");
+            Assert.True(firstRes.Confirmed);
+            await firstEntered.Task.WaitAsync(KafkaSharedContainerFixture.SafetyTimeout);
+
+            // Publish 3 additional messages to the same partition while inflight-1 blocks the worker.
+            for (var i = 1; i <= 3; i++)
+            {
+                var queuedRes = await t1.Publisher.Send(
+                    CreateEnvelope("orders.created", 1, messageId: $"queued-{i}", partitionKey: "pk"),
+                    "stop-redeliver");
+                Assert.True(queuedRes.Confirmed);
+            }
+
+            // Stop t1 while inflight-1 is still in flight; unstarted queued messages must not start on t1.
+            var stopTask = t1.Stop();
+            Assert.False(stopTask.IsCompleted);
+
+            releaseFirst.TrySetResult();
+            await stopTask.WaitAsync(KafkaSharedContainerFixture.SafetyTimeout);
+            Assert.Equal(["inflight-1"], t1StartedIds.ToArray());
         }
 
-        var received = new TaskCompletionSource<TransportMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
-        await using var t2 = fixture.CreateTransport(t => t.ConsumerGroupPrefix = groupPrefix, defaultPartitionCount: 1);
+        var t2ReceivedIds = new ConcurrentQueue<string>();
+        var threeQueuedReceived = NewTcs();
+        var sentinelReceived = NewTcs();
+        var queuedCount = 0;
+
+        await using var t2 = fixture.CreateTransport(
+            t =>
+            {
+                t.ConsumerGroupPrefix = groupPrefix;
+                t.CommitInterval = TimeSpan.FromMilliseconds(200);
+            },
+            defaultPartitionCount: 1);
         await t2.Start("kafka");
         await t2.Provisioner.Provision(ep);
 
         await using var c2 = t2.CreateConsumer(ep, (msg, _) =>
         {
-            received.TrySetResult(msg);
+            t2ReceivedIds.Enqueue(msg.Envelope.MessageId);
+            if (msg.Envelope.MessageId.StartsWith("queued-", StringComparison.Ordinal))
+            {
+                if (Interlocked.Increment(ref queuedCount) == 3)
+                {
+                    threeQueuedReceived.TrySetResult();
+                }
+            }
+            else if (msg.Envelope.MessageId == "sentinel-after")
+            {
+                sentinelReceived.TrySetResult();
+            }
+
             return Task.CompletedTask;
         });
         await c2.Start();
 
-        var delivered = await received.Task.WaitAsync(KafkaSharedContainerFixture.SafetyTimeout);
-        Assert.Equal("queued-1", delivered.Envelope.MessageId);
+        await threeQueuedReceived.Task.WaitAsync(KafkaSharedContainerFixture.SafetyTimeout);
+        await t2.Publisher.Send(
+            CreateEnvelope("orders.created", 1, messageId: "sentinel-after", partitionKey: "pk"),
+            "stop-redeliver");
+        await sentinelReceived.Task.WaitAsync(KafkaSharedContainerFixture.SafetyTimeout);
+
+        Assert.Equal(["queued-1", "queued-2", "queued-3", "sentinel-after"], t2ReceivedIds.ToArray());
+        Assert.Empty(GetDeadLetters(t2, "stop-redeliver"));
         await t2.Stop();
     }
 

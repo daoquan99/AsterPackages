@@ -124,7 +124,7 @@ public sealed class PartitionWorkerAndPortTests
                     throw new InvalidOperationException("trigger dlq");
                 }
             },
-            producer,
+            () => producer,
             admin,
             gate,
             createTopics: true,
@@ -208,7 +208,7 @@ public sealed class PartitionWorkerAndPortTests
                 entered.TrySetResult();
                 await release.Task;
             },
-            producer,
+            () => producer,
             admin,
             gate,
             createTopics: true,
@@ -275,7 +275,7 @@ public sealed class PartitionWorkerAndPortTests
             "kafka",
             "orders",
             (_, _) => throw new InvalidOperationException("boom"),
-            producer,
+            () => producer,
             admin,
             gate,
             createTopics: true,
@@ -343,7 +343,7 @@ public sealed class PartitionWorkerAndPortTests
             "kafka",
             "orders",
             (_, _) => throw new InvalidOperationException("boom"),
-            producer,
+            () => producer,
             admin,
             gate,
             createTopics: true,
@@ -435,20 +435,24 @@ public sealed class PartitionWorkerAndPortTests
         var logger = new CapturingLogger<KafkaTransport>();
 
         var produceCalls = 0;
-        producer.ProduceHandler = (_, _, _) =>
+        var produceEntered = NewTcs();
+        var releaseProduce = NewTcs();
+        producer.ProduceHandler = async (_, _, _) =>
         {
             Interlocked.Increment(ref produceCalls);
-            return Task.FromException<DeliveryResult<byte[]?, byte[]>>(
-                new ProduceException<byte[]?, byte[]>(new Error(purgeCode, "purged"), new DeliveryResult<byte[]?, byte[]>()));
+            produceEntered.TrySetResult();
+            await releaseProduce.Task;
+            throw new ProduceException<byte[]?, byte[]>(new Error(purgeCode, "purged"), new DeliveryResult<byte[]?, byte[]>());
         };
 
         var blockedChanged = false;
+        using var stopCts = new CancellationTokenSource();
         var worker = new PartitionWorker(
             tp,
             "kafka",
             "orders",
             (_, _) => throw new InvalidOperationException("boom"),
-            producer,
+            () => producer,
             admin,
             gate,
             createTopics: true,
@@ -458,16 +462,192 @@ public sealed class PartitionWorkerAndPortTests
             p => consumer.Resume([p]),
             tpo => consumer.Seek(tpo),
             (_, tpo) => consumer.StoreOffset(tpo),
-            b => { if (b) blockedChanged = true; });
+            b => { if (b) blockedChanged = true; },
+            transportStopToken: stopCts.Token);
 
         worker.OnAssigned();
         Assert.True(worker.TryAccept(CreateConsumeResult(offset: 11, messageId: "purged-msg")));
+        await produceEntered.Task.WaitAsync(SafetyTimeout);
+
+        // Truly stop while DLQ produce is in flight, then surface the purge error.
+        worker.BeginStopping();
+        stopCts.Cancel();
+        releaseProduce.TrySetResult();
         await worker.WaitForInFlightAsync(SafetyTimeout);
 
         Assert.Equal(1, produceCalls);
         Assert.Empty(consumer.StoredOffsets);
         Assert.Empty(producer.Produced);
         Assert.False(blockedChanged);
+        Assert.Contains(consumer.SeekedOffsets, s => s.TopicPartition == tp && s.Offset.Value == 11);
+    }
+
+    [Fact]
+    public async Task DeadLetter_OversizedUnknownAsterHeader_ReducedCopyFits_OffsetStored()
+    {
+        const int maxMessageBytes = 4_521_984;
+        var tp = new TopicPartition("orders", 0);
+        var producer = new FakeKafkaProducerPort();
+        var admin = new FakeKafkaAdminPort();
+        var consumer = new FakeKafkaConsumerPort();
+        var gate = new SemaphoreSlim(1, 1);
+        var logger = new CapturingLogger<KafkaTransport>();
+
+        var producedMessages = new List<(string Topic, Message<byte[]?, byte[]> Msg)>();
+        producer.ProduceHandler = (topic, msg, _) =>
+        {
+            long wireSize = msg.Value.Length + (msg.Key?.Length ?? 0);
+            if (msg.Headers is not null)
+            {
+                foreach (var h in msg.Headers)
+                {
+                    wireSize += Encoding.UTF8.GetByteCount(h.Key) + (h.GetValueBytes()?.Length ?? 0);
+                }
+            }
+
+            if (wireSize > maxMessageBytes)
+            {
+                return Task.FromException<DeliveryResult<byte[]?, byte[]>>(
+                    new ProduceException<byte[]?, byte[]>(new Error(ErrorCode.MsgSizeTooLarge, "too large"), new DeliveryResult<byte[]?, byte[]>()));
+            }
+
+            producedMessages.Add((topic, msg));
+            return Task.FromResult(new DeliveryResult<byte[]?, byte[]>
+            {
+                Topic = topic,
+                Partition = new Partition(0),
+                Offset = new Offset(0),
+                Status = PersistenceStatus.Persisted,
+                Message = msg,
+            });
+        };
+
+        var worker = new PartitionWorker(
+            tp,
+            "kafka",
+            "orders",
+            (_, _) => throw new InvalidOperationException("boom"),
+            () => producer,
+            admin,
+            gate,
+            createTopics: true,
+            TimeProvider.System,
+            logger,
+            p => consumer.Pause([p]),
+            p => consumer.Resume([p]),
+            tpo => consumer.Seek(tpo),
+            (_, tpo) => consumer.StoreOffset(tpo),
+            _ => { },
+            maxMessageBytes: maxMessageBytes);
+
+        var poisonRecord = CreateConsumeResult(offset: 6, messageId: "poison-hdr", body: new byte[1024]);
+        var largeUnknownHeader = new byte[maxMessageBytes - 300];
+        Array.Fill(largeUnknownHeader, (byte)'x');
+        poisonRecord.Message!.Headers.Add("aster-x", largeUnknownHeader);
+        poisonRecord.Message.Headers.Add(KafkaEnvelopeMapper.HeaderTraceState, "trace-extra"u8.ToArray());
+
+        worker.OnAssigned();
+        Assert.True(worker.TryAccept(poisonRecord));
+        await worker.WaitForInFlightAsync(SafetyTimeout);
+
+        var reduced = Assert.Single(producedMessages);
+        Assert.Equal("orders.dead-letter", reduced.Topic);
+        Assert.Empty(reduced.Msg.Value);
+        Assert.False(reduced.Msg.Headers.TryGetLastBytes("aster-x", out _));
+        Assert.False(reduced.Msg.Headers.TryGetLastBytes(KafkaEnvelopeMapper.HeaderTraceState, out _));
+        Assert.True(reduced.Msg.Headers.TryGetLastBytes(AsterHeaders.DeadLetterBodyDropped, out _));
+        Assert.Equal(PartitionWorkerState.Idle, worker.State);
+        Assert.False(worker.IsBlocked);
+
+        var stored = Assert.Single(consumer.StoredOffsets);
+        Assert.Equal(7L, stored.Offset.Value);
+    }
+
+    [Fact]
+    public async Task Requeue_SkipsBodyDroppedRecord_KeepsInDlq_RequeuesNormalRecords()
+    {
+        var ports = new FakeKafkaPortFactory();
+        var dlqTp = new TopicPartition("orders.dead-letter", 0);
+        ports.DefaultAdmin.ExistingTopics["orders"] = FakeKafkaAdminPort.CreateHealthyDescription("orders", 1);
+        ports.DefaultAdmin.ExistingTopics["orders.dead-letter"] = FakeKafkaAdminPort.CreateHealthyDescription("orders.dead-letter", 1);
+        ports.DefaultAdmin.ExistingTopics["aster.orders.created.v1"] = FakeKafkaAdminPort.CreateHealthyDescription("aster.orders.created.v1", 1);
+
+        static ConsumeResult<byte[]?, byte[]> MakeDlqRecord(long offset, string messageId, byte[] body, bool bodyDropped)
+        {
+            var cr = CreateConsumeResult(topic: "orders.dead-letter", offset: offset, messageId: messageId, body: body);
+            cr.Message!.Headers.Add(AsterHeaders.DeadLetterReason, "consumer-faulted"u8.ToArray());
+            if (bodyDropped)
+            {
+                cr.Message.Headers.Add(AsterHeaders.DeadLetterBodyDropped, "true"u8.ToArray());
+            }
+
+            return cr;
+        }
+
+        var adminConsumersCreated = 0;
+        var requeueAdminConsumer = new FakeKafkaConsumerPort
+        {
+            WatermarkHandler = (_, _) => new WatermarkOffsets(new Offset(0), new Offset(3)),
+        };
+        requeueAdminConsumer.Enqueue(MakeDlqRecord(0, "ok-1", "{\"n\":1}"u8.ToArray(), bodyDropped: false));
+        requeueAdminConsumer.Enqueue(MakeDlqRecord(1, "dropped-1", [], bodyDropped: true));
+        requeueAdminConsumer.Enqueue(MakeDlqRecord(2, "ok-2", "{\"n\":2}"u8.ToArray(), bodyDropped: false));
+
+        var droppedOnlyRequeueConsumer = new FakeKafkaConsumerPort
+        {
+            WatermarkHandler = (_, _) => new WatermarkOffsets(new Offset(0), new Offset(1)),
+        };
+        droppedOnlyRequeueConsumer.Enqueue(MakeDlqRecord(0, "dropped-only", [], bodyDropped: true));
+
+        var inspectConsumer = new FakeKafkaConsumerPort
+        {
+            WatermarkHandler = (_, _) => new WatermarkOffsets(new Offset(0), new Offset(1)),
+        };
+        inspectConsumer.Enqueue(MakeDlqRecord(0, "dropped-only", [], bodyDropped: true));
+
+        ports.ConsumerFactory = (_, _, _, _, _, _, _) =>
+        {
+            var idx = Interlocked.Increment(ref adminConsumersCreated);
+            return idx switch
+            {
+                1 => requeueAdminConsumer,
+                2 => droppedOnlyRequeueConsumer,
+                _ => inspectConsumer,
+            };
+        };
+
+        await using var transport = new KafkaTransport().BootstrapServers("127.0.0.1:9092");
+        transport.PortFactory = ports;
+        transport.ConsumerGroupPrefix = "svc.";
+        await transport.Start("kafka");
+        await transport.Provisioner.Provision(new EndpointDefinition("orders", "kafka", [new MessageContractId("orders.created", 1)], null, 1, null));
+
+        // Mixed DLQ: skips body-dropped offset 1, requeues ok-1 and ok-2.
+        var requeuedCount = await transport.Requeue("orders", 10);
+        Assert.Equal(2, requeuedCount);
+
+        var producedIds = ports.DefaultProducer.Produced
+            .Select(p =>
+            {
+                Assert.Equal("orders", p.Topic);
+                p.Message.Headers.TryGetLastBytes(KafkaEnvelopeMapper.HeaderMessageId, out var idBytes);
+                return Encoding.UTF8.GetString(idBytes);
+            })
+            .ToArray();
+        Assert.Equal(["ok-1", "ok-2"], producedIds);
+
+        // Body-dropped-only DLQ: skips it without pushing empty message, returns 0, does not commit past it, Inspect still sees it.
+        var count2 = await transport.Requeue("orders", 10);
+        Assert.Equal(0, count2);
+        Assert.Equal(2, ports.DefaultProducer.Produced.Count);
+        Assert.Empty(droppedOnlyRequeueConsumer.CommittedOffsetsList);
+
+        var inspected = await transport.Inspect("orders", 10);
+        var kept = Assert.Single(inspected);
+        Assert.Equal("dropped-only", kept.MessageId);
+
+        _ = dlqTp;
+        await transport.Stop();
     }
 
     [Fact]

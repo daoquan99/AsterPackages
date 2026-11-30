@@ -927,6 +927,7 @@ public sealed class KafkaTransportTests(KafkaSharedContainerFixture fixture) : I
             }
         }
 
+        Assert.NotEmpty(logger.Entries);
         foreach (var entry in logger.Entries)
         {
             Assert.DoesNotContain(Sentinel, entry.Message, StringComparison.Ordinal);

@@ -227,14 +227,112 @@ public sealed class KafkaEnvelopeMapperAndErrorTests
     [InlineData(ErrorCode.RecordListTooLarge, true, nameof(DeadLetterProduceDisposition.ReducedCopy))]
     [InlineData(ErrorCode.InvalidRecord, true, nameof(DeadLetterProduceDisposition.ReducedCopy))]
     [InlineData(ErrorCode.InvalidMsg, true, nameof(DeadLetterProduceDisposition.ReducedCopy))]
-    [InlineData(ErrorCode.Local_PurgeQueue, true, nameof(DeadLetterProduceDisposition.Abandon))]
-    [InlineData(ErrorCode.Local_PurgeInflight, true, nameof(DeadLetterProduceDisposition.Abandon))]
-    [InlineData(ErrorCode.Local_Destroy, true, nameof(DeadLetterProduceDisposition.Abandon))]
+    [InlineData(ErrorCode.Local_PurgeQueue, true, nameof(DeadLetterProduceDisposition.Transient))]
+    [InlineData(ErrorCode.Local_PurgeInflight, true, nameof(DeadLetterProduceDisposition.Transient))]
+    [InlineData(ErrorCode.Local_Destroy, true, nameof(DeadLetterProduceDisposition.Transient))]
+    [InlineData(ErrorCode.Local_DestroyBroker, true, nameof(DeadLetterProduceDisposition.Transient))]
     public void ClassifyDeadLetterProduce_Table(ErrorCode code, bool createTopics, string expectedName)
     {
         var expected = Enum.Parse<DeadLetterProduceDisposition>(expectedName);
         var actual = KafkaErrorMapper.ClassifyDeadLetterProduce(new Error(code), createTopics, stopRequested: false);
         Assert.Equal(expected, actual);
+    }
+
+    [Theory]
+    [InlineData(ErrorCode.Local_PurgeQueue, false, nameof(DeadLetterProduceDisposition.Transient))]
+    [InlineData(ErrorCode.Local_PurgeInflight, false, nameof(DeadLetterProduceDisposition.Transient))]
+    [InlineData(ErrorCode.Local_Destroy, false, nameof(DeadLetterProduceDisposition.Transient))]
+    [InlineData(ErrorCode.Local_DestroyBroker, false, nameof(DeadLetterProduceDisposition.Transient))]
+    [InlineData(ErrorCode.Local_PurgeQueue, true, nameof(DeadLetterProduceDisposition.Abandon))]
+    [InlineData(ErrorCode.Local_PurgeInflight, true, nameof(DeadLetterProduceDisposition.Abandon))]
+    [InlineData(ErrorCode.Local_Destroy, true, nameof(DeadLetterProduceDisposition.Abandon))]
+    public void ClassifyDeadLetterProduce_PurgeOrDestroy_AbandonsOnlyOnStop(ErrorCode code, bool stopRequested, string expectedName)
+    {
+        var expected = Enum.Parse<DeadLetterProduceDisposition>(expectedName);
+        var actual = KafkaErrorMapper.ClassifyDeadLetterProduce(new Error(code), createTopics: true, stopRequested: stopRequested);
+        Assert.Equal(expected, actual);
+    }
+
+    [Fact]
+    public void CreateReducedDeadLetterMessage_AllowListOnly_DropsUnknownAsterAndTraceState_TruncatesTo256()
+    {
+        var longValue = new string('v', 400);
+        var oversizedAsterX = new byte[4_521_984 - 300];
+        Array.Fill(oversizedAsterX, (byte)'x');
+
+        var headers = new Headers
+        {
+            { KafkaEnvelopeMapper.HeaderMessageId, Encoding.UTF8.GetBytes(longValue) },
+            { KafkaEnvelopeMapper.HeaderMessageType, Encoding.UTF8.GetBytes(longValue) },
+            { KafkaEnvelopeMapper.HeaderSchemaVersion, Encoding.UTF8.GetBytes("1") },
+            { KafkaEnvelopeMapper.HeaderContentType, Encoding.UTF8.GetBytes(longValue) },
+            { KafkaEnvelopeMapper.HeaderCreatedAt, Encoding.UTF8.GetBytes("2026-11-30T12:00:00.0000000+00:00") },
+            { KafkaEnvelopeMapper.HeaderCorrelationId, Encoding.UTF8.GetBytes(longValue) },
+            { KafkaEnvelopeMapper.HeaderCausationId, Encoding.UTF8.GetBytes(longValue) },
+            { KafkaEnvelopeMapper.HeaderTenantId, Encoding.UTF8.GetBytes(longValue) },
+            { KafkaEnvelopeMapper.HeaderPartitionKey, Encoding.UTF8.GetBytes(longValue) },
+            { KafkaEnvelopeMapper.HeaderTraceParent, Encoding.UTF8.GetBytes(longValue) },
+            { KafkaEnvelopeMapper.HeaderTraceState, Encoding.UTF8.GetBytes("vendor=secret-large") },
+            { "aster-x", oversizedAsterX },
+            { "aster-reply-to", Encoding.UTF8.GetBytes("aster.reply.0123456789abcdef0123456789abcdef") },
+            { "x-user-header", Encoding.UTF8.GetBytes("user-val") },
+        };
+
+        var source = new ConsumeResult<byte[]?, byte[]>
+        {
+            Topic = "orders",
+            Partition = new Partition(2),
+            Offset = new Offset(42),
+            Message = new Message<byte[]?, byte[]>
+            {
+                Key = "pk"u8.ToArray(),
+                Value = new byte[1024],
+                Headers = headers,
+            },
+        };
+
+        var reduced = KafkaEnvelopeMapper.CreateReducedDeadLetterMessage(source, "orders", "rejected", new string('E', 400));
+
+        Assert.Null(reduced.Key);
+        Assert.Empty(reduced.Value);
+
+        Assert.False(reduced.Headers.TryGetLastBytes("aster-x", out _));
+        Assert.False(reduced.Headers.TryGetLastBytes("aster-reply-to", out _));
+        Assert.False(reduced.Headers.TryGetLastBytes(KafkaEnvelopeMapper.HeaderTraceState, out _));
+        Assert.False(reduced.Headers.TryGetLastBytes("x-user-header", out _));
+
+        string[] expectedAllowList =
+        [
+            KafkaEnvelopeMapper.HeaderMessageId,
+            KafkaEnvelopeMapper.HeaderMessageType,
+            KafkaEnvelopeMapper.HeaderSchemaVersion,
+            KafkaEnvelopeMapper.HeaderContentType,
+            KafkaEnvelopeMapper.HeaderCreatedAt,
+            KafkaEnvelopeMapper.HeaderCorrelationId,
+            KafkaEnvelopeMapper.HeaderCausationId,
+            KafkaEnvelopeMapper.HeaderTenantId,
+            KafkaEnvelopeMapper.HeaderPartitionKey,
+            KafkaEnvelopeMapper.HeaderTraceParent,
+            AsterHeaders.DeadLetterReason,
+            AsterHeaders.ExceptionType,
+            AsterHeaders.OriginalEndpoint,
+            KafkaEnvelopeMapper.HeaderOriginalTopic,
+            KafkaEnvelopeMapper.HeaderOriginalPartition,
+            KafkaEnvelopeMapper.HeaderOriginalOffset,
+            AsterHeaders.DeadLetterBodyDropped,
+        ];
+
+        foreach (var key in expectedAllowList)
+        {
+            Assert.True(reduced.Headers.TryGetLastBytes(key, out var val), $"Missing expected header '{key}'.");
+            var str = Encoding.UTF8.GetString(val);
+            Assert.True(str.Length <= 256, $"Header '{key}' exceeded 256 chars (actual: {str.Length}).");
+        }
+
+        Assert.True(reduced.Headers.TryGetLastBytes(KafkaEnvelopeMapper.HeaderMessageId, out var idBytes));
+        Assert.Equal(256, Encoding.UTF8.GetString(idBytes).Length);
+        Assert.True(reduced.Headers.TryGetLastBytes(AsterHeaders.ExceptionType, out var exBytes));
+        Assert.Equal(256, Encoding.UTF8.GetString(exBytes).Length);
     }
 
     [Theory]

@@ -56,6 +56,7 @@ internal static partial class KafkaValidation
         "plugin.library.paths",
         "allow.auto.create.topics",
         "auto.offset.reset",
+        "ssl.engine.location",
     }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
     [GeneratedRegex(@"^[a-z0-9]+([.-][a-z0-9]+)*\.?$", RegexOptions.CultureInvariant)]

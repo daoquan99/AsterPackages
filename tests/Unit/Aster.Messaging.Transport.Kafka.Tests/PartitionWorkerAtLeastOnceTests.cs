@@ -104,7 +104,7 @@ public sealed class PartitionWorkerAtLeastOnceTests
                 "kafka",
                 "orders",
                 handler,
-                Producer,
+                () => Producer,
                 new FakeKafkaAdminPort(),
                 new SemaphoreSlim(1, 1),
                 createTopics: true,
@@ -370,7 +370,7 @@ public sealed class PartitionWorkerAtLeastOnceTests
                         break;
                 }
             },
-            h.Producer,
+            () => h.Producer,
             new FakeKafkaAdminPort(),
             new SemaphoreSlim(2, 2),
             createTopics: true,
@@ -399,5 +399,326 @@ public sealed class PartitionWorkerAtLeastOnceTests
         await worker.WaitForInFlightAsync(SafetyTimeout);
 
         Assert.Equal([1L, 2L], h.Consumer.StoredOffsets.Select(o => o.Offset.Value).ToArray());
+    }
+
+    [Theory]
+    [InlineData(ErrorCode.Local_PurgeQueue)]
+    [InlineData(ErrorCode.Local_PurgeInflight)]
+    [InlineData(ErrorCode.Local_Destroy)]
+    [InlineData(ErrorCode.Local_DestroyBroker)]
+    public async Task DeadLetterProduce_PurgeWithoutStop_TransientRetry_FullCopy_StoresOffset(ErrorCode purgeCode)
+    {
+        var fakeTime = new FakeTimeProvider();
+        var time = new TimerObservingTimeProvider(fakeTime);
+        var h = new Harness();
+        var attempts = 0;
+        var produced = new ConcurrentQueue<Message<byte[]?, byte[]>>();
+
+        h.Producer.ProduceHandler = (topic, msg, _) =>
+        {
+            if (Interlocked.Increment(ref attempts) == 1)
+            {
+                return Fail(purgeCode);
+            }
+
+            produced.Enqueue(msg);
+            return Persisted(topic, msg);
+        };
+
+        var worker = h.Create((_, _) => throw new InvalidOperationException("boom"), time, stopToken: CancellationToken.None);
+        worker.OnAssigned();
+
+        var firstBackoff = time.WaitForNextTimerAsync();
+        var payload = "{\"keep\":\"full\"}"u8.ToArray();
+        Assert.True(worker.TryAccept(Record(5, "purge-not-stop", payload)));
+
+        Assert.Equal(TimeSpan.FromSeconds(1), await firstBackoff);
+        Assert.Empty(h.Consumer.StoredOffsets);
+        Assert.Empty(h.Consumer.SeekedOffsets);
+        Assert.Contains(Tp, h.Consumer.CurrentlyPaused);
+        Assert.Empty(h.BlockedChanges);
+
+        fakeTime.Advance(TimeSpan.FromSeconds(1));
+        await worker.WaitForInFlightAsync(SafetyTimeout);
+
+        Assert.Equal(2, attempts);
+        var dlq = Assert.Single(produced);
+        Assert.Equal(payload, dlq.Value);
+        Assert.False(dlq.Headers.TryGetLastBytes(AsterHeaders.DeadLetterBodyDropped, out _));
+        Assert.Equal([6L], h.Consumer.StoredOffsets.Select(o => o.Offset.Value).ToArray());
+        Assert.Equal(PartitionWorkerState.Idle, worker.State);
+    }
+
+    [Fact]
+    public async Task DeadLetterProduce_AbandonOnStop_SeeksInFlightAndQueued_ClearsPausedForDlq_NeverStoresHigherOffset()
+    {
+        var fakeTime = new FakeTimeProvider();
+        var time = new TimerObservingTimeProvider(fakeTime);
+        var h = new Harness();
+        var m0Entered = NewTcs();
+        var releaseM0 = NewTcs();
+        var produceAttempt2Entered = NewTcs();
+        var releaseAttempt2 = NewTcs();
+        var produceAttempt = 0;
+
+        h.Producer.ProduceHandler = async (_, _, _) =>
+        {
+            if (Interlocked.Increment(ref produceAttempt) == 1)
+            {
+                throw new ProduceException<byte[]?, byte[]>(new Error(ErrorCode.Local_Transport, "temp"), new DeliveryResult<byte[]?, byte[]>());
+            }
+
+            produceAttempt2Entered.TrySetResult();
+            await releaseAttempt2.Task;
+            throw new ProduceException<byte[]?, byte[]>(new Error(ErrorCode.Local_PurgeQueue, "purged-on-stop"), new DeliveryResult<byte[]?, byte[]>());
+        };
+
+        using var stopCts = new CancellationTokenSource();
+        var worker = h.Create(
+            async (m, _) =>
+            {
+                if (m.Envelope.MessageId == "ok-9")
+                {
+                    return;
+                }
+
+                if (m.Envelope.MessageId == "fail-10")
+                {
+                    m0Entered.TrySetResult();
+                    await releaseM0.Task;
+                    throw new InvalidOperationException("boom");
+                }
+            },
+            time,
+            stopToken: stopCts.Token);
+        worker.OnAssigned();
+
+        // Offset 9 succeeds and stores 10.
+        Assert.True(worker.TryAccept(Record(9, "ok-9")));
+        await worker.WaitForInFlightAsync(SafetyTimeout);
+        Assert.Equal([10L], h.Consumer.StoredOffsets.Select(o => o.Offset.Value).ToArray());
+
+        // Offset 10 enters handler; offset 11 is buffered as queued read-ahead.
+        Assert.True(worker.TryAccept(Record(10, "fail-10")));
+        await m0Entered.Task.WaitAsync(SafetyTimeout);
+        Assert.True(worker.TryAccept(Record(11, "queued-11")));
+
+        // Release offset 10 -> fails -> attempt 1 DLQ transient pause (_pausedForDlq = true) -> arms 1s backoff.
+        var backoff = time.WaitForNextTimerAsync();
+        releaseM0.TrySetResult();
+        await backoff;
+
+        // Advance to attempt 2; hold inside ProduceAsync, then stop and fail with Local_PurgeQueue.
+        fakeTime.Advance(TimeSpan.FromSeconds(1));
+        await produceAttempt2Entered.Task.WaitAsync(SafetyTimeout);
+
+        worker.BeginStopping();
+        stopCts.Cancel();
+        releaseAttempt2.TrySetResult();
+        await worker.WaitForInFlightAsync(SafetyTimeout);
+
+        // Must never store any offset > 10 (neither 11 nor 12).
+        Assert.Equal([10L], h.Consumer.StoredOffsets.Select(o => o.Offset.Value).ToArray());
+        // Both queued (11) and in-flight (10) were seeked, with in-flight (10) last so position rewinds to 10.
+        var seeks = h.Consumer.SeekedOffsets.Select(s => s.Offset.Value).ToArray();
+        Assert.Contains(10L, seeks);
+        Assert.Contains(11L, seeks);
+        Assert.Equal(10L, seeks[^1]);
+        Assert.False(worker.IsPausedForDlq);
+        Assert.Equal(PartitionWorkerState.Idle, worker.State);
+    }
+
+    [Fact]
+    public async Task OnRevokedAsync_TimeoutWhileBlocked_ClearsIsBlockedAndSetsIdle()
+    {
+        var fakeTime = new FakeTimeProvider();
+        var time = new TimerObservingTimeProvider(fakeTime);
+        var h = new Harness();
+        var attempt = 0;
+        var secondAttemptHeld = NewTcs();
+        var releaseSecondAttempt = NewTcs();
+
+        h.Producer.ProduceHandler = async (_, _, _) =>
+        {
+            if (Interlocked.Increment(ref attempt) == 1)
+            {
+                throw new ProduceException<byte[]?, byte[]>(new Error(ErrorCode.TopicAuthorizationFailed, "acl"), new DeliveryResult<byte[]?, byte[]>());
+            }
+
+            secondAttemptHeld.TrySetResult();
+            await releaseSecondAttempt.Task;
+            throw new ProduceException<byte[]?, byte[]>(new Error(ErrorCode.TopicAuthorizationFailed, "acl"), new DeliveryResult<byte[]?, byte[]>());
+        };
+
+        var worker = h.Create((_, _) => throw new InvalidOperationException("boom"), time);
+        worker.OnAssigned();
+
+        var firstBackoff = time.WaitForNextTimerAsync();
+        Assert.True(worker.TryAccept(Record(0, "blocked-msg")));
+        await h.Blocked.Task.WaitAsync(SafetyTimeout);
+        await firstBackoff;
+        Assert.True(worker.IsBlocked);
+        Assert.Equal(PartitionWorkerState.Blocked, worker.State);
+
+        fakeTime.Advance(TimeSpan.FromSeconds(1));
+        await secondAttemptHeld.Task.WaitAsync(SafetyTimeout);
+
+        var revokeTimer = time.WaitForNextTimerAsync();
+        var revokeTask = worker.OnRevokedAsync(TimeSpan.FromSeconds(30));
+        await revokeTimer; // revoke drain timeout timer
+        fakeTime.Advance(TimeSpan.FromSeconds(30));
+        var drained = await revokeTask.WaitAsync(SafetyTimeout);
+
+        Assert.False(drained);
+        Assert.False(worker.IsBlocked);
+        Assert.Equal(PartitionWorkerState.Idle, worker.State);
+        Assert.Equal([true, false], h.BlockedChanges.ToArray());
+
+        releaseSecondAttempt.TrySetResult();
+        await worker.WaitForInFlightAsync(SafetyTimeout);
+        Assert.False(worker.IsBlocked);
+        Assert.Empty(h.Consumer.StoredOffsets);
+    }
+
+    [Fact]
+    public async Task DeadLetter_ProducerRecoveryDuringDlqRetry_UsesNewProducer_StoresOffsetAfterAck()
+    {
+        var fakeTime = new FakeTimeProvider();
+        var time = new TimerObservingTimeProvider(fakeTime);
+        var ports = new FakeKafkaPortFactory();
+        var producer1 = new FakeKafkaProducerPort();
+        var producer2 = new FakeKafkaProducerPort();
+        var producerCreations = 0;
+
+        var produce1Entered = NewTcs();
+        var releaseProduce1 = NewTcs();
+        producer1.ProduceHandler = async (_, _, _) =>
+        {
+            produce1Entered.TrySetResult();
+            await releaseProduce1.Task;
+            throw new ProduceException<byte[]?, byte[]>(new Error(ErrorCode.Local_Transport, "faulted producer"), new DeliveryResult<byte[]?, byte[]>());
+        };
+
+        var producer2Acked = NewTcs();
+        producer2.ProduceHandler = (topic, msg, _) =>
+        {
+            producer2.Produced.Enqueue((topic, msg));
+            producer2Acked.TrySetResult();
+            return Persisted(topic, msg);
+        };
+
+        ports.ProducerFactory = (_, _, _) =>
+        {
+            var idx = Interlocked.Increment(ref producerCreations);
+            return idx == 1 ? producer1 : producer2;
+        };
+
+        await using var transport = new KafkaTransport().BootstrapServers("127.0.0.1:9092");
+        transport.PortFactory = ports;
+        transport.TimeProvider = time;
+        transport.ConsumerGroupPrefix = "svc.";
+        await transport.Start("kafka");
+
+        var ep = new EndpointDefinition("orders", "kafka", [new MessageContractId("orders.created", 1)], null, 1, null);
+        await transport.Provisioner.Provision(ep);
+
+        await using var consumer = transport.CreateConsumer(ep, (_, _) => throw new InvalidOperationException("trigger dlq"));
+        await consumer.Start();
+
+        ports.DefaultConsumer.TriggerAssigned(Tp);
+        ports.DefaultConsumer.Enqueue(Record(0, "dlq-recover-1"));
+
+        try
+        {
+            // 1. DLQ attempt 1 is in flight on producer1.
+            await produce1Entered.Task.WaitAsync(SafetyTimeout);
+
+            // 2. Fatal error triggers producer recovery -> arms 1s recovery timer.
+            var recoveryTimer = time.WaitForNextTimerAsync();
+            ports.LastProducerErrorHandler!(new Error(ErrorCode.Local_Fatal, "fatal", isFatal: true));
+            Assert.Equal(TimeSpan.FromSeconds(1), await recoveryTimer);
+
+            // 3. Recovery runs, creates producer2, swaps transport producer, and MUST wait for producer1's in-flight produce before disposing producer1.
+            fakeTime.Advance(TimeSpan.FromSeconds(1));
+            await KafkaIntegrationWaitHelper.WaitUntilAsync(() => ports.ProducerConfigs.Count >= 2, SafetyTimeout);
+            Assert.False(producer1.Disposed);
+            Assert.Empty(ports.DefaultConsumer.StoredOffsets);
+
+            // 4. In-flight produce1 finishes with transient error -> producer1 gets disposed, DLQ arms 1s backoff timer.
+            var dlqRetryTimer = time.WaitForNextTimerAsync();
+            releaseProduce1.TrySetResult();
+            await KafkaIntegrationWaitHelper.WaitUntilAsync(() => producer1.Disposed, SafetyTimeout);
+            Assert.Equal(TimeSpan.FromSeconds(1), await dlqRetryTimer);
+            Assert.Empty(ports.DefaultConsumer.StoredOffsets);
+
+            // 5. Advance DLQ backoff -> attempt 2 must acquire producer2 (not disposed producer1), write to DLQ, then store offset 1.
+            fakeTime.Advance(TimeSpan.FromSeconds(1));
+            await producer2Acked.Task.WaitAsync(SafetyTimeout);
+            await ports.DefaultConsumer.WaitForStoredOffsetAsync(SafetyTimeout);
+
+            Assert.Empty(producer1.Produced);
+            var dlqItem = Assert.Single(producer2.Produced);
+            Assert.Equal("orders.dead-letter", dlqItem.Topic);
+            Assert.Equal([1L], ports.DefaultConsumer.StoredOffsets.Select(o => o.Offset.Value).ToArray());
+            Assert.False(producer2.Disposed);
+            Assert.Equal(TransportHealthStatus.Healthy, transport.GetHealth().Status);
+        }
+        finally
+        {
+            releaseProduce1.TrySetResult();
+        }
+
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task Stop_WhileQueuedRecordPending_InFlightCompletes_QueuedRecordSeekedBack()
+    {
+        var h = new Harness();
+        var m0Entered = NewTcs();
+        var releaseM0 = NewTcs();
+        var handled = new ConcurrentQueue<string>();
+
+        var worker = h.Create(
+            async (m, _) =>
+            {
+                handled.Enqueue(m.Envelope.MessageId);
+                if (m.Envelope.MessageId == "m0")
+                {
+                    m0Entered.TrySetResult();
+                    await releaseM0.Task;
+                }
+            },
+            TimeProvider.System);
+        worker.OnAssigned();
+
+        Assert.True(worker.TryAccept(Record(0, "m0")));
+        await m0Entered.Task.WaitAsync(SafetyTimeout);
+        Assert.True(worker.TryAccept(Record(1, "m1"))); // queued read-ahead
+
+        worker.BeginStopping();
+        releaseM0.TrySetResult();
+        await worker.WaitForInFlightAsync(SafetyTimeout);
+
+        Assert.Equal(["m0"], handled.ToArray());
+        Assert.Equal([1L], h.Consumer.StoredOffsets.Select(o => o.Offset.Value).ToArray());
+        Assert.Contains(h.Consumer.SeekedOffsets, s => s.TopicPartition == Tp && s.Offset.Value == 1);
+    }
+
+    private static class KafkaIntegrationWaitHelper
+    {
+        public static async Task WaitUntilAsync(Func<bool> predicate, TimeSpan timeout)
+        {
+            var deadline = DateTime.UtcNow + timeout;
+            while (!predicate())
+            {
+                if (DateTime.UtcNow >= deadline)
+                {
+                    throw new TimeoutException("Condition was not satisfied within timeout.");
+                }
+
+                await Task.Yield();
+            }
+        }
     }
 }

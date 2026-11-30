@@ -529,10 +529,7 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
                 using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, loopCts.Token);
                 await WaitForInitialMetadataAsync(admin, retryDelay, linkedCts.Token).ConfigureAwait(false);
 
-                var producer = PortFactory.CreateProducer(
-                    producerCfg,
-                    err => RecordClientError("producer", err),
-                    HandleClientLog);
+                var producer = CreateTrackedProducer(producerCfg);
 
                 lock (_gate)
                 {
@@ -552,10 +549,7 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
             }
             else
             {
-                var producer = PortFactory.CreateProducer(
-                    producerCfg,
-                    err => RecordClientError("producer", err),
-                    HandleClientLog);
+                var producer = CreateTrackedProducer(producerCfg);
 
                 lock (_gate)
                 {
@@ -892,13 +886,13 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        EnsureProvisionedAndReadyForAdmin(endpointName, out var admin, out var consumerCfgTemplate, out var prefix, out var producer);
+        EnsureProvisionedAndReadyForAdmin(endpointName, out var admin, out var consumerCfgTemplate, out var prefix, out _);
 
         var gate = _adminLocks.GetOrAdd(endpointName, static _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            EnsureProvisionedAndReadyForAdmin(endpointName, out admin, out consumerCfgTemplate, out prefix, out producer);
+            EnsureProvisionedAndReadyForAdmin(endpointName, out admin, out consumerCfgTemplate, out prefix, out _);
 
             var dlqTopic = KafkaValidation.FormatDeadLetterTopicName(endpointName);
             var descriptions = await DescribeTopicsSafeAsync(admin, [dlqTopic], MetadataRequestTimeout, cancellationToken).ConfigureAwait(false);
@@ -994,7 +988,18 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
                         continue;
                     }
 
+                    if (KafkaEnvelopeMapper.IsDeadLetterBodyDropped(record))
+                    {
+                        if (record.Offset.Value + 1 >= targetHigh)
+                        {
+                            remaining.Remove(record.TopicPartition);
+                        }
+
+                        continue;
+                    }
+
                     var requeueMessage = KafkaEnvelopeMapper.CreateRequeueMessage(record);
+                    var producer = GetProducerPort();
                     using var produceTimeoutCts = new CancellationTokenSource(_publishTimeout, TimeProvider);
                     using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, produceTimeoutCts.Token);
 
@@ -1078,6 +1083,25 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
             return _producerPort ?? throw new InvalidOperationException("Kafka transport producer is not initialized.");
         }
     }
+
+    private IKafkaProducerPort? TryGetCurrentProducerPortExcluding(IKafkaProducerPort current)
+    {
+        lock (_gate)
+        {
+            if (_state != TransportState.Started || _producerPort is null || ReferenceEquals(_producerPort, current))
+            {
+                return null;
+            }
+
+            return _producerPort;
+        }
+    }
+
+    private TrackedProducerPort CreateTrackedProducer(ProducerConfig producerCfg) =>
+        new(this, PortFactory.CreateProducer(
+            producerCfg,
+            err => RecordClientError("producer", err),
+            HandleClientLog));
 
     internal IKafkaAdminPort GetAdminPort()
     {
@@ -1812,7 +1836,6 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
                 await Task.Delay(backoff, TimeProvider, cancellationToken).ConfigureAwait(false);
 
                 ProducerConfig? cfg;
-                IKafkaProducerPort? oldProducer = null;
                 lock (_gate)
                 {
                     if (_state != TransportState.Started || _producerConfig is null)
@@ -1823,12 +1846,10 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
                     cfg = _producerConfig;
                 }
 
+                IKafkaProducerPort? oldProducer = null;
                 try
                 {
-                    var newProducer = PortFactory.CreateProducer(
-                        cfg,
-                        err => RecordClientError("producer", err),
-                        HandleClientLog);
+                    var newProducer = CreateTrackedProducer(cfg);
 
                     lock (_gate)
                     {
@@ -1842,6 +1863,11 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
                         _producerPort = newProducer;
                     }
 
+                    if (oldProducer is TrackedProducerPort trackedOld)
+                    {
+                        await trackedOld.DrainAsync(LeaderWaitTimeout, TimeProvider, cancellationToken).ConfigureAwait(false);
+                    }
+
                     try
                     {
                         oldProducer?.Flush(TimeSpan.FromSeconds(2));
@@ -1852,6 +1878,7 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
                     }
 
                     DisposePortSafe(oldProducer);
+                    oldProducer = null;
                     Volatile.Write(ref _fatalErrorActive, false);
                     RecordHealthyTraffic();
                     KafkaTransportLog.ProducerRecovered(_logger, TransportName);
@@ -1859,10 +1886,12 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
                 }
                 catch (OperationCanceledException)
                 {
+                    DisposePortSafe(oldProducer);
                     return;
                 }
                 catch
                 {
+                    DisposePortSafe(oldProducer);
                     backoff = NextBackoff(backoff, MaxRetryBackoff);
                 }
             }
@@ -1880,8 +1909,6 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
         Task? healthTask;
         Task? recoveryTask;
         KafkaTransportConsumer[] consumers;
-        IKafkaProducerPort? producer;
-        IKafkaAdminPort? admin;
 
         lock (_gate)
         {
@@ -1890,8 +1917,12 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
             healthTask = _healthTask;
             recoveryTask = _producerRecoveryTask;
             consumers = [.. _consumers];
-            producer = _producerPort;
-            admin = _adminPort;
+        }
+
+        // Notify consumers synchronously before yielding on background loops so queued items are not started after Stop begins.
+        foreach (var consumer in consumers)
+        {
+            consumer.BeginStopping();
         }
 
         CancelSafe(loopCts);
@@ -1901,15 +1932,25 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
 
         foreach (var consumer in consumers)
         {
-            consumer.BeginStopping();
-        }
-
-        foreach (var consumer in consumers)
-        {
             await consumer.Stop(cancellationToken).ConfigureAwait(false);
         }
 
         await WaitForInFlightPublishesAsync(cancellationToken).ConfigureAwait(false);
+
+        IKafkaProducerPort? producer;
+        IKafkaAdminPort? admin;
+        lock (_gate)
+        {
+            producer = _producerPort;
+            _producerPort = null;
+            admin = _adminPort;
+            _adminPort = null;
+        }
+
+        if (producer is TrackedProducerPort tracked)
+        {
+            await tracked.DrainAsync(ProducerFlushTimeout, TimeProvider.System, cancellationToken).ConfigureAwait(false);
+        }
 
         if (producer is not null)
         {
@@ -1930,8 +1971,6 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
 
         lock (_gate)
         {
-            _producerPort = null;
-            _adminPort = null;
             if (_state != TransportState.Disposed)
             {
                 _state = TransportState.Stopped;
@@ -2546,6 +2585,115 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
             {
                 return [.. _inner];
             }
+        }
+    }
+
+    /// <summary>
+    /// Tracks active <see cref="ProduceAsync"/> calls per producer instance so recovery drains in-flight calls before
+    /// flushing and disposing the superseded producer, and forwards late calls from a retiring instance to its replacement.
+    /// </summary>
+    private sealed class TrackedProducerPort(KafkaTransport owner, IKafkaProducerPort inner) : IKafkaProducerPort
+    {
+        private readonly object _gate = new();
+        private int _activeProduces;
+        private bool _retiring;
+        private bool _disposed;
+        private TaskCompletionSource? _drainedTcs;
+
+        public Task<DeliveryResult<byte[]?, byte[]>> ProduceAsync(
+            string topic,
+            Message<byte[]?, byte[]> message,
+            CancellationToken cancellationToken = default)
+        {
+            lock (_gate)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                if (_retiring)
+                {
+                    var replacement = owner.TryGetCurrentProducerPortExcluding(this);
+                    if (replacement is not null)
+                    {
+                        return replacement.ProduceAsync(topic, message, cancellationToken);
+                    }
+
+                    throw new ObjectDisposedException(nameof(KafkaTransport), "Kafka producer is retiring.");
+                }
+
+                _activeProduces++;
+            }
+
+            return ProduceTrackedAsync(topic, message, cancellationToken);
+        }
+
+        private async Task<DeliveryResult<byte[]?, byte[]>> ProduceTrackedAsync(
+            string topic,
+            Message<byte[]?, byte[]> message,
+            CancellationToken cancellationToken)
+        {
+            try
+            {
+                return await inner.ProduceAsync(topic, message, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                TaskCompletionSource? tcs = null;
+                lock (_gate)
+                {
+                    _activeProduces--;
+                    if (_activeProduces == 0)
+                    {
+                        tcs = _drainedTcs;
+                    }
+                }
+
+                tcs?.TrySetResult();
+            }
+        }
+
+        public int Flush(TimeSpan timeout) => inner.Flush(timeout);
+
+        public async Task DrainAsync(TimeSpan timeout, TimeProvider timeProvider, CancellationToken cancellationToken)
+        {
+            TaskCompletionSource? tcs = null;
+            lock (_gate)
+            {
+                _retiring = true;
+                if (_activeProduces > 0)
+                {
+                    _drainedTcs ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    tcs = _drainedTcs;
+                }
+            }
+
+            if (tcs is null)
+            {
+                return;
+            }
+
+            try
+            {
+                await tcs.Task.WaitAsync(timeout, timeProvider, cancellationToken).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                // Underlying ConfluentKafkaProducerPort.NativeCallGuard defers handle disposal until native calls return.
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (_gate)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _retiring = true;
+                _disposed = true;
+            }
+
+            inner.Dispose();
         }
     }
 }

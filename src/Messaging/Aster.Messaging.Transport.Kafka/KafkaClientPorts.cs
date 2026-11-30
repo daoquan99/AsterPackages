@@ -83,57 +83,136 @@ internal sealed class DefaultKafkaPortFactory : IKafkaPortFactory
 }
 
 /// <summary>
-/// Tracks blocking native calls so <c>Dispose</c> never frees a librdkafka handle while another thread is still inside it
-/// (callers may abandon a blocking call via <c>WaitAsync(ct)</c>; disposing the handle underneath it is an access violation).
+/// Tracks blocking and asynchronous native calls so <c>Dispose</c> never frees a librdkafka handle while another thread
+/// or pending task is still using it. If calls do not drain within the wait bound, disposal is deferred until the final
+/// active call finishes.
 /// </summary>
-internal sealed class NativeCallGuard
+internal sealed class NativeCallGuard(TimeSpan maxDisposeWait)
 {
-    private static readonly TimeSpan MaxDisposeWait = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan DefaultMaxDisposeWait = TimeSpan.FromSeconds(30);
 
     private readonly object _gate = new();
+    private readonly TimeSpan _maxDisposeWait = maxDisposeWait;
     private int _active;
     private bool _disposed;
+    private Action? _deferredDispose;
+
+    public NativeCallGuard()
+        : this(DefaultMaxDisposeWait)
+    {
+    }
 
     public T Run<T>(Func<T> call)
     {
-        lock (_gate)
-        {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            _active++;
-        }
-
+        Enter();
         try
         {
             return call();
         }
         finally
         {
-            lock (_gate)
+            Exit();
+        }
+    }
+
+    public async Task RunAsync(Func<Task> call)
+    {
+        Enter();
+        try
+        {
+            await call().ConfigureAwait(false);
+        }
+        finally
+        {
+            Exit();
+        }
+    }
+
+    public async Task<T> RunAsync<T>(Func<Task<T>> call)
+    {
+        Enter();
+        try
+        {
+            return await call().ConfigureAwait(false);
+        }
+        finally
+        {
+            Exit();
+        }
+    }
+
+    private void Enter()
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _active++;
+        }
+    }
+
+    private void Exit()
+    {
+        Action? deferred = null;
+        lock (_gate)
+        {
+            _active--;
+            Monitor.PulseAll(_gate);
+            if (_active == 0 && _disposed && _deferredDispose is not null)
             {
-                _active--;
-                Monitor.PulseAll(_gate);
+                deferred = _deferredDispose;
+                _deferredDispose = null;
+            }
+        }
+
+        if (deferred is not null)
+        {
+            try
+            {
+                deferred();
+            }
+            catch
+            {
+                // Best-effort deferred disposal once all native calls have completed.
             }
         }
     }
 
-    /// <summary>Marks the guard disposed and waits (bounded) for in-flight calls; returns false if they did not drain.</summary>
-    public bool BeginDispose()
+    /// <summary>
+    /// Marks the guard disposed and waits (bounded) for in-flight calls; returns <see langword="false"/> if calls are
+    /// still active after the wait bound and defers <paramref name="onDrained"/> until the last call finishes.
+    /// </summary>
+    public bool BeginDispose(Action? onDrained = null)
     {
+        Action? immediate = null;
         lock (_gate)
         {
+            if (_disposed)
+            {
+                return _active == 0;
+            }
+
             _disposed = true;
-            var deadline = Environment.TickCount64 + (long)MaxDisposeWait.TotalMilliseconds;
+            var deadline = Environment.TickCount64 + (long)_maxDisposeWait.TotalMilliseconds;
             while (_active > 0)
             {
                 var remaining = deadline - Environment.TickCount64;
                 if (remaining <= 0 || !Monitor.Wait(_gate, TimeSpan.FromMilliseconds(remaining)))
                 {
-                    return _active == 0;
+                    if (_active > 0)
+                    {
+                        _deferredDispose = onDrained;
+                        return false;
+                    }
+
+                    break;
                 }
             }
 
-            return true;
+            immediate = onDrained;
         }
+
+        immediate?.Invoke();
+        return true;
     }
 }
 
@@ -146,25 +225,18 @@ internal sealed class ConfluentKafkaAdminPort(IAdminClient inner) : IKafkaAdminP
     public Metadata GetMetadata(string topic, TimeSpan timeout) => _guard.Run(() => inner.GetMetadata(topic, timeout));
 
     public Task<DescribeTopicsResult> DescribeTopicsAsync(TopicCollection topicCollection, DescribeTopicsOptions? options = null) =>
-        inner.DescribeTopicsAsync(topicCollection, options);
+        _guard.RunAsync(() => inner.DescribeTopicsAsync(topicCollection, options));
 
     public Task CreateTopicsAsync(IEnumerable<TopicSpecification> topics, CreateTopicsOptions? options = null) =>
-        inner.CreateTopicsAsync(topics, options);
+        _guard.RunAsync(() => inner.CreateTopicsAsync(topics, options));
 
     public Task DeleteTopicsAsync(IEnumerable<string> topics, DeleteTopicsOptions? options = null) =>
-        inner.DeleteTopicsAsync(topics, options);
+        _guard.RunAsync(() => inner.DeleteTopicsAsync(topics, options));
 
     public Task<List<DescribeConfigsResult>> DescribeConfigsAsync(IEnumerable<ConfigResource> resources, DescribeConfigsOptions? options = null) =>
-        inner.DescribeConfigsAsync(resources, options);
+        _guard.RunAsync(() => inner.DescribeConfigsAsync(resources, options));
 
-    public void Dispose()
-    {
-        // If a blocking call is still stuck past the bound, leak the handle rather than free it under the native thread.
-        if (_guard.BeginDispose())
-        {
-            inner.Dispose();
-        }
-    }
+    public void Dispose() => _guard.BeginDispose(inner.Dispose);
 }
 
 internal sealed class ConfluentKafkaProducerPort(IProducer<byte[]?, byte[]> inner) : IKafkaProducerPort
@@ -175,17 +247,11 @@ internal sealed class ConfluentKafkaProducerPort(IProducer<byte[]?, byte[]> inne
         string topic,
         Message<byte[]?, byte[]> message,
         CancellationToken cancellationToken = default) =>
-        inner.ProduceAsync(topic, message, cancellationToken);
+        _guard.RunAsync(() => inner.ProduceAsync(topic, message, cancellationToken));
 
     public int Flush(TimeSpan timeout) => _guard.Run(() => inner.Flush(timeout));
 
-    public void Dispose()
-    {
-        if (_guard.BeginDispose())
-        {
-            inner.Dispose();
-        }
-    }
+    public void Dispose() => _guard.BeginDispose(inner.Dispose);
 }
 
 internal sealed class ConfluentKafkaConsumerPort(IConsumer<byte[]?, byte[]> inner) : IKafkaConsumerPort
@@ -221,11 +287,5 @@ internal sealed class ConfluentKafkaConsumerPort(IConsumer<byte[]?, byte[]> inne
 
     public void Close() => _guard.Run(() => { inner.Close(); return 0; });
 
-    public void Dispose()
-    {
-        if (_guard.BeginDispose())
-        {
-            inner.Dispose();
-        }
-    }
+    public void Dispose() => _guard.BeginDispose(inner.Dispose);
 }

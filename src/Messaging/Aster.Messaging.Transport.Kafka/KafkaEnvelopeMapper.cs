@@ -21,7 +21,23 @@ internal static class KafkaEnvelopeMapper
     public const string HeaderOriginalPartition = "aster-original-partition";
     public const string HeaderOriginalOffset = "aster-original-offset";
 
+    private const int MaxReducedHeaderLength = 256;
+
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
+    private static readonly HashSet<string> ReducedCopyAllowedHeaders = new(StringComparer.OrdinalIgnoreCase)
+    {
+        HeaderMessageId,
+        HeaderMessageType,
+        HeaderSchemaVersion,
+        HeaderContentType,
+        HeaderCreatedAt,
+        HeaderCorrelationId,
+        HeaderCausationId,
+        HeaderTenantId,
+        HeaderPartitionKey,
+        HeaderTraceParent,
+    };
 
     public static Message<byte[]?, byte[]> ToKafkaMessage(MessageEnvelope envelope)
     {
@@ -349,23 +365,17 @@ internal static class KafkaEnvelopeMapper
         var originalHeaders = source.Message?.Headers;
         if (originalHeaders is not null)
         {
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var h in originalHeaders)
             {
-                if (IsDeadLetterMetadataHeader(h.Key) || string.Equals(h.Key, AsterHeaders.DeadLetterBodyDropped, StringComparison.OrdinalIgnoreCase))
+                if (ReducedCopyAllowedHeaders.Contains(h.Key) && seen.Add(h.Key))
                 {
-                    continue;
-                }
-
-                if (h.Key.StartsWith(KafkaValidation.AsterReservedPrefix, StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(h.Key, HeaderTraceParent, StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(h.Key, HeaderTraceState, StringComparison.OrdinalIgnoreCase))
-                {
-                    headers.Add(h.Key, h.GetValueBytes());
+                    headers.Add(h.Key, TruncateHeaderValueBytes(h.GetValueBytes(), MaxReducedHeaderLength));
                 }
             }
         }
 
-        AppendDeadLetterMetadataHeaders(headers, source, endpointName, reason, exceptionType);
+        AppendDeadLetterMetadataHeaders(headers, source, endpointName, reason, exceptionType, MaxReducedHeaderLength);
         headers.Add(AsterHeaders.DeadLetterBodyDropped, StrictUtf8.GetBytes("true"));
 
         return new Message<byte[]?, byte[]>
@@ -375,6 +385,12 @@ internal static class KafkaEnvelopeMapper
             Timestamp = source.Message?.Timestamp ?? Timestamp.Default,
             Headers = headers,
         };
+    }
+
+    public static bool IsDeadLetterBodyDropped(ConsumeResult<byte[]?, byte[]> dlqRecord)
+    {
+        var value = TryReadUtf8Header(dlqRecord.Message?.Headers, AsterHeaders.DeadLetterBodyDropped);
+        return value is not null && !string.Equals(value, "false", StringComparison.OrdinalIgnoreCase);
     }
 
     public static Message<byte[]?, byte[]> CreateRequeueMessage(ConsumeResult<byte[]?, byte[]> dlqRecord)
@@ -445,14 +461,44 @@ internal static class KafkaEnvelopeMapper
         ConsumeResult<byte[]?, byte[]> source,
         string endpointName,
         string reason,
-        string? exceptionType)
+        string? exceptionType,
+        int maxValueLength = int.MaxValue)
     {
-        headers.Add(AsterHeaders.DeadLetterReason, StrictUtf8.GetBytes(reason));
-        headers.Add(AsterHeaders.ExceptionType, StrictUtf8.GetBytes(exceptionType ?? string.Empty));
-        headers.Add(AsterHeaders.OriginalEndpoint, StrictUtf8.GetBytes(endpointName));
-        headers.Add(HeaderOriginalTopic, StrictUtf8.GetBytes(source.Topic));
+        headers.Add(AsterHeaders.DeadLetterReason, StrictUtf8.GetBytes(TruncateString(reason, maxValueLength)));
+        headers.Add(AsterHeaders.ExceptionType, StrictUtf8.GetBytes(TruncateString(exceptionType ?? string.Empty, maxValueLength)));
+        headers.Add(AsterHeaders.OriginalEndpoint, StrictUtf8.GetBytes(TruncateString(endpointName, maxValueLength)));
+        headers.Add(HeaderOriginalTopic, StrictUtf8.GetBytes(TruncateString(source.Topic, maxValueLength)));
         headers.Add(HeaderOriginalPartition, StrictUtf8.GetBytes(source.Partition.Value.ToString(CultureInfo.InvariantCulture)));
         headers.Add(HeaderOriginalOffset, StrictUtf8.GetBytes(source.Offset.Value.ToString(CultureInfo.InvariantCulture)));
+    }
+
+    private static byte[] TruncateHeaderValueBytes(byte[]? raw, int maxChars)
+    {
+        if (raw is null || raw.Length == 0)
+        {
+            return [];
+        }
+
+        // Bound decoding to at most 4 * maxChars + 4 bytes so arbitrarily huge poison headers are handled in O(1).
+        var sliceLength = Math.Min(raw.Length, (maxChars * 4) + 4);
+        var decoded = Encoding.UTF8.GetString(raw, 0, sliceLength);
+        return StrictUtf8.GetBytes(TruncateString(decoded, maxChars));
+    }
+
+    private static string TruncateString(string value, int maxChars)
+    {
+        if (value.Length <= maxChars)
+        {
+            return value;
+        }
+
+        var len = maxChars;
+        if (char.IsHighSurrogate(value[len - 1]))
+        {
+            len--;
+        }
+
+        return value[..len];
     }
 
     private static bool IsDeadLetterMetadataHeader(string key) =>

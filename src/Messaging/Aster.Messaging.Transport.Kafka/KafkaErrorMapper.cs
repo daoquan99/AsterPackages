@@ -91,11 +91,6 @@ internal static class KafkaErrorMapper
 
         return error.Code switch
         {
-            ErrorCode.Local_PurgeQueue
-            or ErrorCode.Local_PurgeInflight
-            or ErrorCode.Local_Destroy
-            or ErrorCode.Local_DestroyBroker => DeadLetterProduceDisposition.Abandon,
-
             ErrorCode.MsgSizeTooLarge
             or ErrorCode.RecordListTooLarge
             or ErrorCode.InvalidRecord

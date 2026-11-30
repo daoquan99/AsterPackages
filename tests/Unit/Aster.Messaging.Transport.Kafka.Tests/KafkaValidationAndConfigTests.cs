@@ -183,6 +183,7 @@ public sealed class KafkaValidationAndConfigTests
     [InlineData("plugin.library.paths")]
     [InlineData("allow.auto.create.topics")]
     [InlineData("auto.offset.reset")]
+    [InlineData("ssl.engine.location")]
     public async Task ClientProperties_ForbiddenKey_ConfigError_AndValueNeverInException(string forbiddenKey)
     {
         await using var transport = new KafkaTransport().BootstrapServers("127.0.0.1:9092");
