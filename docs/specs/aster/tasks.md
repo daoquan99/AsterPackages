@@ -248,3 +248,17 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
     - `clearDlqState` cần kiểm epoch.
     - Dispose hoãn nên chạy qua ThreadPool.
 - **05:35, 01/12:** account agy cũ hết quota, người dùng đã đổi sang account mới (probe OK). `w3-runtime-adv` xong ở `c7a0891`; đã giao security (opus) và QA (haiku) review, kèm kiểm 2 file ngoài phạm vi là `AsterMessagingBuilder.cs` và `AsterMessagingServiceCollectionExtensions.cs`. `w3-saga-store` dừng giữa chừng ở `e891d26`, đã chạy tiếp bằng session mới.
+- **w3-runtime-adv review (`c7a0891`, agy).**
+  - **Kết quả:** security 0 P0/P1, 7 P2. QA chạy test thật đều xanh (unit 398/399/399 ×3, contract 58×3, arch 105×3, RabbitMQ request/reply 6/6).
+  - **[ruling] R3-A1:** chấp nhận sửa `AsterMessagingBuilder.cs` / `AsterMessagingServiceCollectionExtensions.cs` (stub W0 thuộc lane này) và phần lifecycle trong `MessagingRuntime.cs` (no-op khi không cấu hình; API công khai không đổi).
+  - **[ruling] R3-A2:** các test SQL saga (B8 SQL, Q2.5 SQL, NIT13 store) thuộc `w3-saga-store`. B2 với SQL inbox chuyển sang suite E2E ở cổng W3.
+  - **Vòng sửa `w3-runtime-adv-fix1` (agy):**
+    - timeout bắt đầu trước Send;
+    - Respond trên transport không có temporary endpoint;
+    - MessageId do user đặt không còn làm khoá correlation;
+    - exception không được observe;
+    - sanitize log;
+    - start reply consumer sớm;
+    - Respond đồng thời;
+    - thông điệp lỗi saga và retry tối thiểu 5 lần;
+    - các mục test do QA nêu.
