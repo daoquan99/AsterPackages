@@ -125,3 +125,10 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
   - **[ruling] cho 3 điểm lệch:** fixture không đóng băng (R1.16); HealthChecks được expose `HealthStatus` (§2.8); saga có 3 exception đúng theo spec.
   - Đã merge vào `integration/aster-p6` (`79b7384`).
 - **W1 đã khởi chạy 3 lane trên agy (fallback codex):** `w1-runtime`, `w1-mediator-p6`, `w1-mapping-p6`.
+- **Quota (W1, 15:27):** cả 3 lane, agy hết quota (429) rồi codex cũng hết quota (reset 17:51), không làm được gì. Đã báo người dùng. Fallback: 3 agent Claude `backend-engineer` chạy song song trong 3 worktree `w1-runtime`, `w1-mediator-p6`, `w1-mapping-p6`.
+- **W1 review.**
+  - **runtime:** security 0 P0/P1 → polish gồm 5 P2 (overflow, cap 30s cho custom policy, budget tĩnh khi truyền instance, exception type trên đường redelivery, abandon khi stop) và NIT-3 (root span). QA xanh (326/327/327); bổ sung oracle tất định cho `Retry_DelayHonoured` và đối chứng dương cho privacy.
+    - **[ruling]** `Redelivery_StopCancelsPendingTimers` và `Redelivery_AfterInterval…` thuộc **w2-inmemory**, vì transport sở hữu timer.
+    - **[ruling]** Nhận diện `SimulatedCrashException` theo assembly + FullName được chấp nhận; security chứng minh không khai thác được.
+  - **mediator:** hiệu năng Send 41.1→28.7 ns, 248→168 B. Allocation budget đạt đúng 184 B. QA [approved]. Security tìm 1 P1 (generator gặp kiểu internal khác assembly thì build fail, đã repro) → vòng sửa 1/3, kèm 3 P2 của QA.
+  - **mapping:** đang code.
