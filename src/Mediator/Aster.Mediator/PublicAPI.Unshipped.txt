@@ -44,3 +44,14 @@ static Aster.Mediator.Unit.operator ==(Aster.Mediator.Unit left, Aster.Mediator.
 static readonly Aster.Mediator.Unit.Value -> Aster.Mediator.Unit
 Microsoft.Extensions.DependencyInjection.AsterMediatorServiceCollectionExtensions
 static Microsoft.Extensions.DependencyInjection.AsterMediatorServiceCollectionExtensions.AddAsterMediator(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services, System.Action<Aster.Mediator.AsterMediatorOptions!>! configure) -> Microsoft.Extensions.DependencyInjection.IServiceCollection!
+Aster.Mediator.AsterGeneratedMediatorModuleAttribute
+Aster.Mediator.AsterGeneratedMediatorModuleAttribute.AsterGeneratedMediatorModuleAttribute(System.Type! moduleType) -> void
+Aster.Mediator.AsterGeneratedMediatorModuleAttribute.ModuleType.get -> System.Type!
+Aster.Mediator.AsterGeneratedMediatorRegistrar
+Aster.Mediator.AsterGeneratedMediatorRegistrar.AddNotificationHandler<TNotification, THandler>() -> void
+Aster.Mediator.AsterGeneratedMediatorRegistrar.AddRequestHandler<TRequest, TResponse, THandler>() -> void
+Aster.Mediator.AsterMediatorOptions.UseGeneratedRegistrations.get -> bool
+Aster.Mediator.AsterMediatorOptions.UseGeneratedRegistrations.set -> void
+Aster.Mediator.IAsterGeneratedMediatorModule
+Aster.Mediator.IAsterGeneratedMediatorModule.ContractVersion.get -> int
+Aster.Mediator.IAsterGeneratedMediatorModule.Register(Aster.Mediator.AsterGeneratedMediatorRegistrar! registrar) -> void

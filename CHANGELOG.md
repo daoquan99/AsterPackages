@@ -27,8 +27,15 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
   shared by multiple module DbContexts, per-destination deliveries, lease-based atomic claim, dispatcher with backoff,
   circuit and poison handling, transactional inbox middleware, cleanup store, messaging-schema migrations.
 - `samples/Mediator.Sample`, `samples/Mapping.Sample`, `samples/ModularMonolith.Sample` (two modules, outbox → broker → inbox).
+- Phases 6–9 scaffolding (Wave 0, not functional yet): projects `Aster.Messaging.Transport.Kafka`,
+  `Aster.Messaging.OpenTelemetry`, `Aster.Messaging.HealthChecks`, `Aster.Mediator.SourceGenerator`,
+  `Aster.Mapping.SourceGenerator` with their test projects; public API declared as stubs
+  (`NotImplementedException("Planned: <lane>")`) except `DefaultErrorClassifier`. Local tools pinned in
+  `.config/dotnet-tools.json`: `microsoft.sbom.dotnettool` 4.1.13, `docfx` 2.81.0.
 
 ### Changed (behavior)
+- `ITransportCapabilities` gains `DelayedRedelivery`, `TemporaryEndpoints` and `MessagingSystem` (source-breaking for
+  external implementers; no API has shipped yet). Built-in transports report `false`/`null` until their Phase 6 lanes land.
 - Reserved headers: `aster-*` (case-insensitive), `traceparent` and `tracestate` are rejected in `MessageOptions.Headers`
   on every transport (`ArgumentException`); `tracestate` is propagated from `Activity.Current`.
 - On transport stop, messages that were queued but not yet started are not processed (in-memory: discarded; durable

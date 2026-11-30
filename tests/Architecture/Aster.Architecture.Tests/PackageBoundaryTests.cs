@@ -7,7 +7,11 @@ namespace Aster.Architecture.Tests;
 /// </summary>
 public sealed class PackageBoundaryTests
 {
-    private static readonly string[] ForbiddenEverywhere = ["RabbitMQ", "Microsoft.EntityFrameworkCore", "Microsoft.Data.SqlClient", "Autofac"];
+    private static readonly string[] ForbiddenEverywhere =
+    [
+        "RabbitMQ", "Microsoft.EntityFrameworkCore", "Microsoft.Data.SqlClient", "Autofac",
+        "Confluent", "OpenTelemetry", "Microsoft.Extensions.Diagnostics.HealthChecks", "Microsoft.CodeAnalysis",
+    ];
 
     /// <summary>Allowed Aster.* references per assembly: derived from the single source of truth in <see cref="ProjectDependencyTests.Allowed"/>.</summary>
     private static readonly Dictionary<string, string[]> AllowedAsterReferences =
@@ -20,6 +24,12 @@ public sealed class PackageBoundaryTests
         ["Aster.Messaging.Transport.RabbitMQ"] = (["RabbitMQ"], []),
         ["Aster.Messaging.Persistence.EFCore"] = (["Microsoft.EntityFrameworkCore"], ["Microsoft.EntityFrameworkCore"]),
         ["Aster.Messaging.Persistence.SqlServer"] = (["Microsoft.EntityFrameworkCore", "Microsoft.Data.SqlClient"], ["Microsoft.EntityFrameworkCore"]),
+
+        // Phases 6-9 (tech-design-p6-p9 §0.5 rule 3): Kafka must not expose Confluent types; OTel and HealthChecks expose
+        // only the builder types checked precisely by the dedicated tests below.
+        ["Aster.Messaging.Transport.Kafka"] = (["Confluent"], []),
+        ["Aster.Messaging.OpenTelemetry"] = (["OpenTelemetry"], ["OpenTelemetry"]),
+        ["Aster.Messaging.HealthChecks"] = (["Microsoft.Extensions.Diagnostics.HealthChecks"], ["Microsoft.Extensions.Diagnostics.HealthChecks"]),
     };
 
     private static string[] ForbiddenReferencesFor(string assembly) =>
@@ -31,7 +41,7 @@ public sealed class PackageBoundaryTests
     public static TheoryData<string> AsterAssemblies()
     {
         var data = new TheoryData<string>();
-        foreach (var name in ProjectDependencyTests.Allowed.Keys)
+        foreach (var name in ProjectDependencyTests.RuntimeLibraries())
         {
             data.Add(name);
         }
@@ -102,7 +112,7 @@ public sealed class PackageBoundaryTests
     /// Every type reachable from the externally visible surface (public + protected members, fields, events,
     /// generic arguments/constraints, array/by-ref element types), recursively.
     /// </summary>
-    private static IEnumerable<Type> PublicSignatureTypes(Type type)
+    internal static IEnumerable<Type> PublicSignatureTypes(Type type)
     {
         var roots = new List<Type>();
         if (type.BaseType is not null)

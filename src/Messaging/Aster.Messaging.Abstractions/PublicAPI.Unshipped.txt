@@ -139,3 +139,103 @@ static Aster.Messaging.MessageContractId.operator !=(Aster.Messaging.MessageCont
 static Aster.Messaging.MessageContractId.operator ==(Aster.Messaging.MessageContractId left, Aster.Messaging.MessageContractId right) -> bool
 static Aster.Messaging.MessageEnvelope.operator !=(Aster.Messaging.MessageEnvelope? left, Aster.Messaging.MessageEnvelope? right) -> bool
 static Aster.Messaging.MessageEnvelope.operator ==(Aster.Messaging.MessageEnvelope? left, Aster.Messaging.MessageEnvelope? right) -> bool
+Aster.Messaging.AsterHeaders
+Aster.Messaging.DeadLetterContext
+Aster.Messaging.DeadLetterContext.<Clone>$() -> Aster.Messaging.DeadLetterContext!
+Aster.Messaging.DeadLetterContext.Attempts.get -> int
+Aster.Messaging.DeadLetterContext.Attempts.init -> void
+Aster.Messaging.DeadLetterContext.Contract.get -> Aster.Messaging.MessageContractId
+Aster.Messaging.DeadLetterContext.Contract.init -> void
+Aster.Messaging.DeadLetterContext.DeadLetterContext(string! TransportName, string! EndpointName, string! MessageId, Aster.Messaging.MessageContractId Contract, Aster.Messaging.DeadLetterReason Reason, string? ExceptionType, int Attempts, int RedeliveryCount) -> void
+Aster.Messaging.DeadLetterContext.Deconstruct(out string! TransportName, out string! EndpointName, out string! MessageId, out Aster.Messaging.MessageContractId Contract, out Aster.Messaging.DeadLetterReason Reason, out string? ExceptionType, out int Attempts, out int RedeliveryCount) -> void
+Aster.Messaging.DeadLetterContext.EndpointName.get -> string!
+Aster.Messaging.DeadLetterContext.EndpointName.init -> void
+Aster.Messaging.DeadLetterContext.Equals(Aster.Messaging.DeadLetterContext? other) -> bool
+Aster.Messaging.DeadLetterContext.ExceptionType.get -> string?
+Aster.Messaging.DeadLetterContext.ExceptionType.init -> void
+Aster.Messaging.DeadLetterContext.MessageId.get -> string!
+Aster.Messaging.DeadLetterContext.MessageId.init -> void
+Aster.Messaging.DeadLetterContext.Reason.get -> Aster.Messaging.DeadLetterReason
+Aster.Messaging.DeadLetterContext.Reason.init -> void
+Aster.Messaging.DeadLetterContext.RedeliveryCount.get -> int
+Aster.Messaging.DeadLetterContext.RedeliveryCount.init -> void
+Aster.Messaging.DeadLetterContext.TransportName.get -> string!
+Aster.Messaging.DeadLetterContext.TransportName.init -> void
+Aster.Messaging.DeadLetterOptions
+Aster.Messaging.DeadLetterOptions.DeadLetterOptions() -> void
+Aster.Messaging.DeadLetterOptions.RecordExceptionType.get -> bool
+Aster.Messaging.DeadLetterOptions.RecordExceptionType.set -> void
+Aster.Messaging.DeadLetterReason
+Aster.Messaging.DeadLetterReason.PermanentFailure = 1 -> Aster.Messaging.DeadLetterReason
+Aster.Messaging.DeadLetterReason.RedeliveryFailed = 3 -> Aster.Messaging.DeadLetterReason
+Aster.Messaging.DeadLetterReason.Rejected = 0 -> Aster.Messaging.DeadLetterReason
+Aster.Messaging.DeadLetterReason.RetriesExhausted = 2 -> Aster.Messaging.DeadLetterReason
+Aster.Messaging.DeliveryInfo
+Aster.Messaging.DeliveryInfo.Attempt.get -> int
+Aster.Messaging.DeliveryInfo.Attempt.init -> void
+Aster.Messaging.DeliveryInfo.Deconstruct(out int DeliveryCount, out int RedeliveryCount, out int Attempt) -> void
+Aster.Messaging.DeliveryInfo.DeliveryCount.get -> int
+Aster.Messaging.DeliveryInfo.DeliveryCount.init -> void
+Aster.Messaging.DeliveryInfo.DeliveryInfo() -> void
+Aster.Messaging.DeliveryInfo.DeliveryInfo(int DeliveryCount, int RedeliveryCount, int Attempt) -> void
+Aster.Messaging.DeliveryInfo.Equals(Aster.Messaging.DeliveryInfo other) -> bool
+Aster.Messaging.DeliveryInfo.RedeliveryCount.get -> int
+Aster.Messaging.DeliveryInfo.RedeliveryCount.init -> void
+Aster.Messaging.ErrorDisposition
+Aster.Messaging.ErrorDisposition.Permanent = 1 -> Aster.Messaging.ErrorDisposition
+Aster.Messaging.ErrorDisposition.Transient = 0 -> Aster.Messaging.ErrorDisposition
+Aster.Messaging.IDeadLetterObserver
+Aster.Messaging.IDeadLetterObserver.OnDeadLettering(Aster.Messaging.DeadLetterContext! context, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task!
+Aster.Messaging.IErrorClassifier
+Aster.Messaging.IErrorClassifier.Classify(System.Exception! exception) -> Aster.Messaging.ErrorDisposition
+Aster.Messaging.IRedeliveryPolicy
+Aster.Messaging.IRedeliveryPolicy.GetRedeliveryDelay(int redeliveryCount, System.Exception! exception) -> System.TimeSpan?
+Aster.Messaging.IRedeliveryPolicy.Intervals.get -> System.Collections.Generic.IReadOnlyList<System.TimeSpan>!
+Aster.Messaging.IRequestClient<TRequest, TResponse>
+Aster.Messaging.IRequestClient<TRequest, TResponse>.GetResponse(TRequest request, Aster.Messaging.RequestOptions? options = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<TResponse>!
+Aster.Messaging.IRetryPolicy
+Aster.Messaging.IRetryPolicy.GetRetryDelay(int failedAttempt, System.Exception! exception) -> System.TimeSpan?
+Aster.Messaging.RedeliveryPolicyOptions
+Aster.Messaging.RedeliveryPolicyOptions.Intervals.get -> System.Collections.Generic.IList<System.TimeSpan>!
+Aster.Messaging.RedeliveryPolicyOptions.RedeliveryPolicyOptions() -> void
+Aster.Messaging.RequestOptions
+Aster.Messaging.RequestOptions.RequestOptions() -> void
+Aster.Messaging.RequestOptions.Timeout.get -> System.TimeSpan?
+Aster.Messaging.RequestOptions.Timeout.set -> void
+Aster.Messaging.RequestTimeoutException
+Aster.Messaging.RequestTimeoutException.RequestTimeoutException() -> void
+Aster.Messaging.RequestTimeoutException.RequestTimeoutException(string? message) -> void
+Aster.Messaging.RequestTimeoutException.RequestTimeoutException(string? message, System.Exception? innerException) -> void
+Aster.Messaging.RetryPolicyOptions
+Aster.Messaging.RetryPolicyOptions.AttemptTimeout.get -> System.TimeSpan?
+Aster.Messaging.RetryPolicyOptions.AttemptTimeout.set -> void
+Aster.Messaging.RetryPolicyOptions.BackoffFactor.get -> double
+Aster.Messaging.RetryPolicyOptions.BackoffFactor.set -> void
+Aster.Messaging.RetryPolicyOptions.InitialDelay.get -> System.TimeSpan
+Aster.Messaging.RetryPolicyOptions.InitialDelay.set -> void
+Aster.Messaging.RetryPolicyOptions.JitterFactor.get -> double
+Aster.Messaging.RetryPolicyOptions.JitterFactor.set -> void
+Aster.Messaging.RetryPolicyOptions.MaxAttempts.get -> int
+Aster.Messaging.RetryPolicyOptions.MaxAttempts.set -> void
+Aster.Messaging.RetryPolicyOptions.MaxDelay.get -> System.TimeSpan
+Aster.Messaging.RetryPolicyOptions.MaxDelay.set -> void
+Aster.Messaging.RetryPolicyOptions.RetryPolicyOptions() -> void
+const Aster.Messaging.AsterHeaders.DeadLetterBodyDropped = "aster-dlq-body-dropped" -> string!
+const Aster.Messaging.AsterHeaders.DeadLetterReason = "aster-dead-letter-reason" -> string!
+const Aster.Messaging.AsterHeaders.ExceptionType = "aster-exception-type" -> string!
+const Aster.Messaging.AsterHeaders.InReplyTo = "aster-in-reply-to" -> string!
+const Aster.Messaging.AsterHeaders.OriginalEndpoint = "aster-original-endpoint" -> string!
+const Aster.Messaging.AsterHeaders.RedeliveryCount = "aster-redelivery-count" -> string!
+const Aster.Messaging.AsterHeaders.ReplyTo = "aster-reply-to" -> string!
+override Aster.Messaging.DeadLetterContext.Equals(object? obj) -> bool
+override Aster.Messaging.DeadLetterContext.GetHashCode() -> int
+override Aster.Messaging.DeadLetterContext.ToString() -> string!
+override Aster.Messaging.DeliveryInfo.GetHashCode() -> int
+static Aster.Messaging.DeadLetterContext.operator !=(Aster.Messaging.DeadLetterContext? left, Aster.Messaging.DeadLetterContext? right) -> bool
+static Aster.Messaging.DeadLetterContext.operator ==(Aster.Messaging.DeadLetterContext? left, Aster.Messaging.DeadLetterContext? right) -> bool
+static Aster.Messaging.DeliveryInfo.operator !=(Aster.Messaging.DeliveryInfo left, Aster.Messaging.DeliveryInfo right) -> bool
+static Aster.Messaging.DeliveryInfo.operator ==(Aster.Messaging.DeliveryInfo left, Aster.Messaging.DeliveryInfo right) -> bool
+virtual Aster.Messaging.ConsumeContext.Delivery.get -> Aster.Messaging.DeliveryInfo
+virtual Aster.Messaging.ConsumeContext.Respond<TResponse>(TResponse response, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+~override Aster.Messaging.DeliveryInfo.Equals(object obj) -> bool
+~override Aster.Messaging.DeliveryInfo.ToString() -> string

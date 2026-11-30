@@ -119,3 +119,55 @@ Microsoft.Extensions.DependencyInjection.AsterOutboxServiceCollectionExtensions
 static Microsoft.Extensions.DependencyInjection.AsterOutboxServiceCollectionExtensions.AddAsterInbox<TDbContext>(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services, System.Action<Aster.Messaging.Persistence.EntityFrameworkCore.AsterInboxOptions!>! configure) -> Microsoft.Extensions.DependencyInjection.IServiceCollection!
 static Microsoft.Extensions.DependencyInjection.AsterOutboxServiceCollectionExtensions.AddAsterOutbox<TDbContext>(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services, System.Action<Aster.Messaging.Persistence.EntityFrameworkCore.AsterOutboxOptions!>? configure = null) -> Microsoft.Extensions.DependencyInjection.IServiceCollection!
 static Microsoft.Extensions.DependencyInjection.AsterOutboxServiceCollectionExtensions.AddAsterOutboxDispatcher(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services, System.Action<Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions!>? configure = null) -> Microsoft.Extensions.DependencyInjection.IServiceCollection!
+Aster.Messaging.Persistence.EntityFrameworkCore.AsterSagaStoreOptions
+Aster.Messaging.Persistence.EntityFrameworkCore.AsterSagaStoreOptions.AsterSagaStoreOptions() -> void
+Aster.Messaging.Persistence.EntityFrameworkCore.AsterSagaStoreOptions.Sagas.get -> System.Collections.Generic.ISet<System.Type!>!
+Aster.Messaging.Persistence.EntityFrameworkCore.AsterSagaStoreOptions.Schema.get -> string!
+Aster.Messaging.Persistence.EntityFrameworkCore.AsterSagaStoreOptions.Schema.set -> void
+Aster.Messaging.Persistence.EntityFrameworkCore.MessagingCleanupOptions
+Aster.Messaging.Persistence.EntityFrameworkCore.MessagingCleanupOptions.BatchSize.get -> int
+Aster.Messaging.Persistence.EntityFrameworkCore.MessagingCleanupOptions.BatchSize.set -> void
+Aster.Messaging.Persistence.EntityFrameworkCore.MessagingCleanupOptions.CompletedSagaRetention.get -> System.TimeSpan?
+Aster.Messaging.Persistence.EntityFrameworkCore.MessagingCleanupOptions.CompletedSagaRetention.set -> void
+Aster.Messaging.Persistence.EntityFrameworkCore.MessagingCleanupOptions.Enabled.get -> bool
+Aster.Messaging.Persistence.EntityFrameworkCore.MessagingCleanupOptions.Enabled.set -> void
+Aster.Messaging.Persistence.EntityFrameworkCore.MessagingCleanupOptions.Interval.get -> System.TimeSpan
+Aster.Messaging.Persistence.EntityFrameworkCore.MessagingCleanupOptions.Interval.set -> void
+Aster.Messaging.Persistence.EntityFrameworkCore.MessagingCleanupOptions.MaxBatchesPerRun.get -> int
+Aster.Messaging.Persistence.EntityFrameworkCore.MessagingCleanupOptions.MaxBatchesPerRun.set -> void
+Aster.Messaging.Persistence.EntityFrameworkCore.MessagingCleanupOptions.MessagingCleanupOptions() -> void
+Aster.Messaging.Persistence.EntityFrameworkCore.MessagingCleanupOptions.ProcessedInboxRetention.get -> System.TimeSpan
+Aster.Messaging.Persistence.EntityFrameworkCore.MessagingCleanupOptions.ProcessedInboxRetention.set -> void
+Aster.Messaging.Persistence.EntityFrameworkCore.MessagingCleanupOptions.PublishedOutboxRetention.get -> System.TimeSpan
+Aster.Messaging.Persistence.EntityFrameworkCore.MessagingCleanupOptions.PublishedOutboxRetention.set -> void
+Aster.Messaging.Persistence.EntityFrameworkCore.MessagingCleanupOptions.ReplayHorizon.get -> System.TimeSpan
+Aster.Messaging.Persistence.EntityFrameworkCore.MessagingCleanupOptions.ReplayHorizon.set -> void
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.StatisticsInterval.get -> System.TimeSpan
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.StatisticsInterval.set -> void
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxPublishOptions.NotBefore.get -> System.DateTimeOffset?
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxPublishOptions.NotBefore.set -> void
+Aster.Messaging.Persistence.EntityFrameworkCore.SagaStateEntity
+Aster.Messaging.Persistence.EntityFrameworkCore.SagaStateEntity.CompletedAtUtc.get -> System.DateTime?
+Aster.Messaging.Persistence.EntityFrameworkCore.SagaStateEntity.CompletedAtUtc.set -> void
+Aster.Messaging.Persistence.EntityFrameworkCore.SagaStateEntity.CorrelationId.get -> string!
+Aster.Messaging.Persistence.EntityFrameworkCore.SagaStateEntity.CorrelationId.set -> void
+Aster.Messaging.Persistence.EntityFrameworkCore.SagaStateEntity.CreatedAtUtc.get -> System.DateTime
+Aster.Messaging.Persistence.EntityFrameworkCore.SagaStateEntity.CreatedAtUtc.set -> void
+Aster.Messaging.Persistence.EntityFrameworkCore.SagaStateEntity.CurrentState.get -> string!
+Aster.Messaging.Persistence.EntityFrameworkCore.SagaStateEntity.CurrentState.set -> void
+Aster.Messaging.Persistence.EntityFrameworkCore.SagaStateEntity.Data.get -> string!
+Aster.Messaging.Persistence.EntityFrameworkCore.SagaStateEntity.Data.set -> void
+Aster.Messaging.Persistence.EntityFrameworkCore.SagaStateEntity.SagaName.get -> string!
+Aster.Messaging.Persistence.EntityFrameworkCore.SagaStateEntity.SagaName.set -> void
+Aster.Messaging.Persistence.EntityFrameworkCore.SagaStateEntity.SagaStateEntity() -> void
+Aster.Messaging.Persistence.EntityFrameworkCore.SagaStateEntity.TenantId.get -> string?
+Aster.Messaging.Persistence.EntityFrameworkCore.SagaStateEntity.TenantId.set -> void
+Aster.Messaging.Persistence.EntityFrameworkCore.SagaStateEntity.UpdatedAtUtc.get -> System.DateTime
+Aster.Messaging.Persistence.EntityFrameworkCore.SagaStateEntity.UpdatedAtUtc.set -> void
+Aster.Messaging.Persistence.EntityFrameworkCore.SagaStateEntity.Version.get -> byte[]!
+Aster.Messaging.Persistence.EntityFrameworkCore.SagaStateEntity.Version.set -> void
+Microsoft.Extensions.DependencyInjection.AsterMessagingCleanupServiceCollectionExtensions
+Microsoft.Extensions.DependencyInjection.AsterSagaStoreServiceCollectionExtensions
+static Aster.Messaging.Persistence.EntityFrameworkCore.AsterMessagingModelBuilderExtensions.ConfigureAsterSagaEntities(this Microsoft.EntityFrameworkCore.ModelBuilder! modelBuilder, string! schema = "messaging", bool excludeFromMigrations = true) -> Microsoft.EntityFrameworkCore.ModelBuilder!
+static Microsoft.Extensions.DependencyInjection.AsterMessagingCleanupServiceCollectionExtensions.AddAsterMessagingCleanup(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services, System.Action<Aster.Messaging.Persistence.EntityFrameworkCore.MessagingCleanupOptions!>! configure) -> Microsoft.Extensions.DependencyInjection.IServiceCollection!
+static Microsoft.Extensions.DependencyInjection.AsterSagaStoreServiceCollectionExtensions.AddAsterSagaStore<TDbContext>(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services, System.Action<Aster.Messaging.Persistence.EntityFrameworkCore.AsterSagaStoreOptions!>! configure) -> Microsoft.Extensions.DependencyInjection.IServiceCollection!

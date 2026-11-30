@@ -1,7 +1,11 @@
 <Project Sdk="Microsoft.NET.Sdk">
+  <!-- Comparison benchmarks (tech-design-p6-p9 §0.2/§5.5). The only project allowed to reference MediatR, AutoMapper,
+       Mediator (martinothamar) and Riok.Mapperly (architecture test ComparisonPackages_AppearOnlyInComparisonBenchmark). -->
   <ItemGroup>
-    <!-- AutoMapper 14 is pinned by the comparison design: trusted benchmark input only,
-         never shipped. Keep NuGetAudit enabled and suppress only these advisory URLs. -->
+    <!-- NuGetAudit stays enabled. AutoMapper 14.0.0 is pinned by the comparison design (§0.3) and reports three high
+         severity advisories (NU1903, verified by the W0 spike with these suppressions removed). It is used only as
+         trusted, in-process benchmark input on fixed fixtures, is never packed or shipped, and no untrusted object
+         graph reaches it. Suppress exactly these advisory URLs here (never repo-wide, A13); re-check on version bumps. -->
     <NuGetAuditSuppress Include="https://github.com/advisories/GHSA-6vhm-j9h7-f9gh" />
     <NuGetAuditSuppress Include="https://github.com/advisories/GHSA-gpwp-5797-mjff" />
     <NuGetAuditSuppress Include="https://github.com/advisories/GHSA-rvv3-g6hj-g44x" />
