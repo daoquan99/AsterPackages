@@ -73,8 +73,9 @@ internal static class KafkaErrorMapper
     /// Classifies a dead-letter produce failure according to §R2 N2:
     /// stop/purge/destroy => Abandon; explicit size/corrupt allow-list => ReducedCopy;
     /// authorization/missing-topic-without-auto-create => BlockedUnhealthy; all other codes (including unknown) => Transient.
-    /// Note: Confluent.Kafka 2.16.0 maps wire CORRUPT_MESSAGE (2) to <see cref="ErrorCode.InvalidMsg"/> and
-    /// client/broker invalid message sizes to <see cref="ErrorCode.InvalidMsgSize"/> / <see cref="ErrorCode.MsgSizeTooLarge"/>.
+    /// Note: Confluent.Kafka 2.16.0 maps wire CORRUPT_MESSAGE (2) to <see cref="ErrorCode.InvalidMsg"/>, and librdkafka reports
+    /// a locally oversized record (the spec's <c>Local_MsgSizeTooLarge</c>) with <see cref="ErrorCode.MsgSizeTooLarge"/>.
+    /// <see cref="ErrorCode.InvalidMsgSize"/> (wire code 4) is not on the allow-list and therefore stays transient.
     /// </summary>
     public static DeadLetterProduceDisposition ClassifyDeadLetterProduce(
         Error error,
@@ -96,7 +97,6 @@ internal static class KafkaErrorMapper
             or ErrorCode.Local_DestroyBroker => DeadLetterProduceDisposition.Abandon,
 
             ErrorCode.MsgSizeTooLarge
-            or ErrorCode.InvalidMsgSize
             or ErrorCode.RecordListTooLarge
             or ErrorCode.InvalidRecord
             or ErrorCode.InvalidMsg => DeadLetterProduceDisposition.ReducedCopy,

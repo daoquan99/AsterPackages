@@ -153,14 +153,18 @@ internal sealed class PartitionWorker : IDisposable
             _assigned = true;
             _revoking = false;
             _queuedItem = null;
+
+            // A handler abandoned by a revoke drain timeout may still be unwinding under the previous epoch; it no longer
+            // owns the slot (its StoreOffset/Seek are epoch-guarded), so the new assignment starts from a clean state.
+            _inFlightItem = null;
+            _inFlightTask = null;
             _pausedForQueue = false;
             _pausedForConcurrency = false;
             _pausedForDlq = false;
-            if (_state != PartitionWorkerState.Blocked)
-            {
-                _state = PartitionWorkerState.Idle;
-            }
+            _state = PartitionWorkerState.Idle;
         }
+
+        SetBlocked(false);
     }
 
     public bool TryAccept(ConsumeResult<byte[]?, byte[]> result)
@@ -173,8 +177,23 @@ internal sealed class PartitionWorker : IDisposable
 
         lock (_gate)
         {
-            if (!_assigned || _revoking || _stopRequested || _state == PartitionWorkerState.Blocked)
+            if (!_assigned || _revoking || _stopRequested)
             {
+                return false;
+            }
+
+            if (_state == PartitionWorkerState.Blocked)
+            {
+                // A record fetched before the pause took effect must not be skipped: rewind the fetch position to it so
+                // it is re-consumed after the dead-letter block clears (at-least-once, §3.5 / §R2 N2).
+                shouldPause = !_pausedForDlq && !_pausedForQueue;
+                _pausedForDlq = true;
+                _seekAction(new TopicPartitionOffset(result.TopicPartition, result.Offset));
+                if (shouldPause)
+                {
+                    _pauseAction(_topicPartition);
+                }
+
                 return false;
             }
 
@@ -420,7 +439,13 @@ internal sealed class PartitionWorker : IDisposable
                 var shouldResumeForQueue = false;
                 lock (_gate)
                 {
-                    if (!shouldContinue || !_assigned || _epoch != assignedEpoch || _revoking || _stopRequested || _state == PartitionWorkerState.Blocked)
+                    if (_epoch != assignedEpoch)
+                    {
+                        // Stale loop: a newer assignment owns the slot/queue state; do not touch it.
+                        break;
+                    }
+
+                    if (!shouldContinue ||!_assigned || _epoch != assignedEpoch || _revoking || _stopRequested || _state == PartitionWorkerState.Blocked)
                     {
                         _inFlightItem = null;
                         _queuedItem = null;
@@ -476,7 +501,10 @@ internal sealed class PartitionWorker : IDisposable
         {
             lock (_gate)
             {
-                _inFlightTask = null;
+                if (_epoch == assignedEpoch || !_assigned)
+                {
+                    _inFlightTask = null;
+                }
             }
         }
     }
@@ -733,7 +761,10 @@ internal sealed class PartitionWorker : IDisposable
                     continue;
                 }
 
-                if (useReducedCopy || disposition == DeadLetterProduceDisposition.BlockedUnhealthy)
+                // Blocked: authorization/configuration errors, or the reduced copy itself failed with a non-retryable
+                // (allow-listed size/format) error. A transient failure of the reduced copy keeps retrying it below.
+                if (disposition == DeadLetterProduceDisposition.BlockedUnhealthy
+                    || (useReducedCopy && disposition == DeadLetterProduceDisposition.ReducedCopy))
                 {
                     EnterDlqBlocked(assignedEpoch, error.Code);
                     try
@@ -750,7 +781,8 @@ internal sealed class PartitionWorker : IDisposable
                     continue;
                 }
 
-                // Transient error: pause partition, optionally recreate missing DLQ topic, backoff 1s -> 30s, retry full copy.
+                // Transient error: pause partition, optionally recreate missing DLQ topic, backoff 1s -> 30s, retry the same copy
+                // (the full copy unless an allow-listed error already switched to the reduced copy).
                 EnterDlqTransientPause(assignedEpoch);
                 KafkaTransportLog.DeadLetterTransientRetry(
                     _logger,
@@ -883,6 +915,13 @@ internal sealed class PartitionWorker : IDisposable
             {
                 _isBlocked = false;
                 clearedBlocked = true;
+            }
+
+            // The in-flight record has now been dead-lettered, so the partition is no longer blocked even when another
+            // pause reason (queued read-ahead) keeps it paused; leaving Blocked here would strand the queued record.
+            if (_state == PartitionWorkerState.Blocked)
+            {
+                _state = PartitionWorkerState.Processing;
             }
 
             if (_pausedForDlq)

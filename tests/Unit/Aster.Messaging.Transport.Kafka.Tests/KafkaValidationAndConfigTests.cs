@@ -419,6 +419,54 @@ public sealed class KafkaValidationAndConfigTests
         await transport.Stop();
     }
 
+    // test-plan-p6-p9 §3 canonical names. Provision runs during bus start, so an Unsupported here fails the start.
+    [Fact]
+    public async Task Capabilities_RedeliveryConfigured_FailsAtStart()
+    {
+        await using var transport = CreateStartedFakeTransport();
+        var ep = new EndpointDefinition("cap-redelivery", "kafka", [new MessageContractId("orders.created", 1)], null, 1, null)
+        {
+            RedeliveryIntervals = [TimeSpan.FromSeconds(1)],
+        };
+
+        await Assert.ThrowsAsync<UnsupportedTransportCapabilityException>(() => transport.Provisioner.Provision(ep));
+        Assert.False(transport.Capabilities.DelayedRedelivery);
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task Capabilities_PrefetchSet_Unsupported()
+    {
+        await using var transport = CreateStartedFakeTransport();
+        var ep = new EndpointDefinition("cap-prefetch", "kafka", [new MessageContractId("orders.created", 1)], PrefetchCount: 1, 1, null);
+
+        await Assert.ThrowsAsync<UnsupportedTransportCapabilityException>(() => transport.Provisioner.Provision(ep));
+        Assert.False(transport.Capabilities.Prefetch);
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task Capabilities_DurableFalse_Unsupported()
+    {
+        await using var transport = CreateStartedFakeTransport();
+        var ep = new EndpointDefinition("cap-durable", "kafka", [new MessageContractId("orders.created", 1)], null, 1, Durable: false);
+
+        await Assert.ThrowsAsync<UnsupportedTransportCapabilityException>(() => transport.Provisioner.Provision(ep));
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task Capabilities_RequestClient_Unsupported()
+    {
+        // Request/reply needs a temporary reply endpoint; Kafka declares TemporaryEndpoints=false and refuses one.
+        await using var transport = CreateStartedFakeTransport();
+        var ep = new EndpointDefinition("cap-reply", "kafka", [new MessageContractId("orders.created", 1)], null, 1, null) { Temporary = true };
+
+        await Assert.ThrowsAsync<UnsupportedTransportCapabilityException>(() => transport.Provisioner.Provision(ep));
+        Assert.False(transport.Capabilities.TemporaryEndpoints);
+        await transport.Stop();
+    }
+
     [Theory]
     [InlineData("aster.orders")]
     [InlineData("ASTER.ORDERS")]

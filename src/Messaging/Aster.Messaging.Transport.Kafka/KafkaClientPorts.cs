@@ -82,11 +82,68 @@ internal sealed class DefaultKafkaPortFactory : IKafkaPortFactory
     }
 }
 
+/// <summary>
+/// Tracks blocking native calls so <c>Dispose</c> never frees a librdkafka handle while another thread is still inside it
+/// (callers may abandon a blocking call via <c>WaitAsync(ct)</c>; disposing the handle underneath it is an access violation).
+/// </summary>
+internal sealed class NativeCallGuard
+{
+    private static readonly TimeSpan MaxDisposeWait = TimeSpan.FromSeconds(30);
+
+    private readonly object _gate = new();
+    private int _active;
+    private bool _disposed;
+
+    public T Run<T>(Func<T> call)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _active++;
+        }
+
+        try
+        {
+            return call();
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                _active--;
+                Monitor.PulseAll(_gate);
+            }
+        }
+    }
+
+    /// <summary>Marks the guard disposed and waits (bounded) for in-flight calls; returns false if they did not drain.</summary>
+    public bool BeginDispose()
+    {
+        lock (_gate)
+        {
+            _disposed = true;
+            var deadline = Environment.TickCount64 + (long)MaxDisposeWait.TotalMilliseconds;
+            while (_active > 0)
+            {
+                var remaining = deadline - Environment.TickCount64;
+                if (remaining <= 0 || !Monitor.Wait(_gate, TimeSpan.FromMilliseconds(remaining)))
+                {
+                    return _active == 0;
+                }
+            }
+
+            return true;
+        }
+    }
+}
+
 internal sealed class ConfluentKafkaAdminPort(IAdminClient inner) : IKafkaAdminPort
 {
-    public Metadata GetMetadata(TimeSpan timeout) => inner.GetMetadata(timeout);
+    private readonly NativeCallGuard _guard = new();
 
-    public Metadata GetMetadata(string topic, TimeSpan timeout) => inner.GetMetadata(topic, timeout);
+    public Metadata GetMetadata(TimeSpan timeout) => _guard.Run(() => inner.GetMetadata(timeout));
+
+    public Metadata GetMetadata(string topic, TimeSpan timeout) => _guard.Run(() => inner.GetMetadata(topic, timeout));
 
     public Task<DescribeTopicsResult> DescribeTopicsAsync(TopicCollection topicCollection, DescribeTopicsOptions? options = null) =>
         inner.DescribeTopicsAsync(topicCollection, options);
@@ -100,52 +157,75 @@ internal sealed class ConfluentKafkaAdminPort(IAdminClient inner) : IKafkaAdminP
     public Task<List<DescribeConfigsResult>> DescribeConfigsAsync(IEnumerable<ConfigResource> resources, DescribeConfigsOptions? options = null) =>
         inner.DescribeConfigsAsync(resources, options);
 
-    public void Dispose() => inner.Dispose();
+    public void Dispose()
+    {
+        // If a blocking call is still stuck past the bound, leak the handle rather than free it under the native thread.
+        if (_guard.BeginDispose())
+        {
+            inner.Dispose();
+        }
+    }
 }
 
 internal sealed class ConfluentKafkaProducerPort(IProducer<byte[]?, byte[]> inner) : IKafkaProducerPort
 {
+    private readonly NativeCallGuard _guard = new();
+
     public Task<DeliveryResult<byte[]?, byte[]>> ProduceAsync(
         string topic,
         Message<byte[]?, byte[]> message,
         CancellationToken cancellationToken = default) =>
         inner.ProduceAsync(topic, message, cancellationToken);
 
-    public int Flush(TimeSpan timeout) => inner.Flush(timeout);
+    public int Flush(TimeSpan timeout) => _guard.Run(() => inner.Flush(timeout));
 
-    public void Dispose() => inner.Dispose();
+    public void Dispose()
+    {
+        if (_guard.BeginDispose())
+        {
+            inner.Dispose();
+        }
+    }
 }
 
 internal sealed class ConfluentKafkaConsumerPort(IConsumer<byte[]?, byte[]> inner) : IKafkaConsumerPort
 {
-    public IReadOnlyList<TopicPartition> Assignment => inner.Assignment;
+    private readonly NativeCallGuard _guard = new();
 
-    public void Subscribe(IEnumerable<string> topics) => inner.Subscribe(topics);
+    public IReadOnlyList<TopicPartition> Assignment => _guard.Run(() => inner.Assignment);
 
-    public void Assign(IEnumerable<TopicPartitionOffset> partitions) => inner.Assign(partitions);
+    public void Subscribe(IEnumerable<string> topics) => _guard.Run(() => { inner.Subscribe(topics); return 0; });
 
-    public void Assign(IEnumerable<TopicPartition> partitions) => inner.Assign(partitions);
+    public void Assign(IEnumerable<TopicPartitionOffset> partitions) => _guard.Run(() => { inner.Assign(partitions); return 0; });
 
-    public ConsumeResult<byte[]?, byte[]>? Consume(CancellationToken cancellationToken) => inner.Consume(cancellationToken);
+    public void Assign(IEnumerable<TopicPartition> partitions) => _guard.Run(() => { inner.Assign(partitions); return 0; });
 
-    public ConsumeResult<byte[]?, byte[]>? Consume(TimeSpan timeout) => inner.Consume(timeout);
+    public ConsumeResult<byte[]?, byte[]>? Consume(CancellationToken cancellationToken) => _guard.Run(() => inner.Consume(cancellationToken));
 
-    public void StoreOffset(TopicPartitionOffset offset) => inner.StoreOffset(offset);
+    public ConsumeResult<byte[]?, byte[]>? Consume(TimeSpan timeout) => _guard.Run(() => inner.Consume(timeout));
 
-    public List<TopicPartitionOffset> Commit() => inner.Commit();
+    public void StoreOffset(TopicPartitionOffset offset) => _guard.Run(() => { inner.StoreOffset(offset); return 0; });
 
-    public void Commit(IEnumerable<TopicPartitionOffset> offsets) => inner.Commit(offsets);
+    public List<TopicPartitionOffset> Commit() => _guard.Run(inner.Commit);
 
-    public void Pause(IEnumerable<TopicPartition> partitions) => inner.Pause(partitions);
+    public void Commit(IEnumerable<TopicPartitionOffset> offsets) => _guard.Run(() => { inner.Commit(offsets); return 0; });
 
-    public void Resume(IEnumerable<TopicPartition> partitions) => inner.Resume(partitions);
+    public void Pause(IEnumerable<TopicPartition> partitions) => _guard.Run(() => { inner.Pause(partitions); return 0; });
 
-    public void Seek(TopicPartitionOffset tpo) => inner.Seek(tpo);
+    public void Resume(IEnumerable<TopicPartition> partitions) => _guard.Run(() => { inner.Resume(partitions); return 0; });
+
+    public void Seek(TopicPartitionOffset tpo) => _guard.Run(() => { inner.Seek(tpo); return 0; });
 
     public WatermarkOffsets QueryWatermarkOffsets(TopicPartition topicPartition, TimeSpan timeout) =>
-        inner.QueryWatermarkOffsets(topicPartition, timeout);
+        _guard.Run(() => inner.QueryWatermarkOffsets(topicPartition, timeout));
 
-    public void Close() => inner.Close();
+    public void Close() => _guard.Run(() => { inner.Close(); return 0; });
 
-    public void Dispose() => inner.Dispose();
+    public void Dispose()
+    {
+        if (_guard.BeginDispose())
+        {
+            inner.Dispose();
+        }
+    }
 }

@@ -203,8 +203,9 @@ public sealed class KafkaDisruptiveTests
         }
     }
 
+    // test-plan §3 Secrets_NotInLogsOrExceptions: SASL_PLAINTEXT broker in its own container, password = sentinel.
     [Fact]
-    public async Task SaslPlaintextClient_SaslBroker_Authenticates_And_SecretsNotInLogs()
+    public async Task Secrets_NotInLogsOrExceptions()
     {
         var port = KafkaSharedContainerFixture.FindUnusedTcpPort();
         var jaas = $"org.apache.kafka.common.security.plain.PlainLoginModule required username=\"aster\" password=\"{Sentinel}\" user_aster=\"{Sentinel}\";";

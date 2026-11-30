@@ -135,6 +135,19 @@ internal sealed class KafkaTransportConsumer : ITransportConsumer
         CancelSafe(_pollCts);
     }
 
+    /// <summary>
+    /// Cancels the token of every in-flight handler (transport dispose path); the handlers are abandoned, so their
+    /// offsets are never stored and the records are redelivered after restart.
+    /// </summary>
+    internal void AbortInFlight()
+    {
+        CancelSafe(_inFlightCts);
+        foreach (var worker in _workers.Values)
+        {
+            worker.AbortInFlight();
+        }
+    }
+
     internal Task CommitNowAsync()
     {
         IKafkaConsumerPort? port;
@@ -153,11 +166,13 @@ internal sealed class KafkaTransportConsumer : ITransportConsumer
         {
             try
             {
+                List<TopicPartitionOffset> committed;
                 lock (_commitGate)
                 {
-                    c.Commit();
+                    committed = c.Commit();
                 }
 
+                NotifySyncCommitted(committed);
                 tcs.TrySetResult();
             }
             catch (KafkaException ex) when (ex.Error.Code == ErrorCode.Local_NoOffset)
@@ -177,7 +192,7 @@ internal sealed class KafkaTransportConsumer : ITransportConsumer
             {
                 try
                 {
-                    port.Commit();
+                    NotifySyncCommitted(port.Commit());
                 }
                 catch (KafkaException ex) when (ex.Error.Code == ErrorCode.Local_NoOffset)
                 {
@@ -740,6 +755,28 @@ internal sealed class KafkaTransportConsumer : ITransportConsumer
         }
     }
 
+    /// <summary>
+    /// librdkafka raises the offset-commit callback only for automatic/async commits; a synchronous <c>Commit()</c>
+    /// returns the committed offsets instead, so the test hook is raised here for those.
+    /// </summary>
+    private void NotifySyncCommitted(List<TopicPartitionOffset>? committed)
+    {
+        if (_transport.TestHooks?.OnOffsetsCommitted is not { } hook || committed is null || committed.Count == 0)
+        {
+            return;
+        }
+
+        var list = committed
+            .Where(static o => o.Offset.Value >= 0)
+            .Select(static o => (o.Topic, o.Partition.Value, o.Offset.Value))
+            .ToArray();
+
+        if (list.Length > 0)
+        {
+            hook(list);
+        }
+    }
+
     private void HandleConsumerError(Error error)
     {
         _transport.RecordClientError("consumer:" + Endpoint.Name, error);
@@ -803,7 +840,7 @@ internal sealed class KafkaTransportConsumer : ITransportConsumer
             try
             {
                 var commitTask = Task.Run(() => port.Commit(), CancellationToken.None);
-                commitTask.WaitAsync(CommitStopTimeout).GetAwaiter().GetResult();
+                NotifySyncCommitted(commitTask.WaitAsync(CommitStopTimeout).GetAwaiter().GetResult());
             }
             catch (KafkaException ex) when (ex.Error.Code == ErrorCode.Local_NoOffset)
             {

@@ -171,7 +171,8 @@ public sealed class KafkaTransportContractTests(KafkaSharedContainerFixture fixt
         {
             try
             {
-                await t.DisposeAsync();
+                // Bounded so a failed test that left a handler blocked cannot hang the whole collection.
+                await t.DisposeAsync().AsTask().WaitAsync(KafkaSharedContainerFixture.SafetyTimeout);
             }
             catch
             {
@@ -342,6 +343,50 @@ public sealed class KafkaTransportContractTests(KafkaSharedContainerFixture fixt
             Assert.False(ContractSkipWhitelist.ContainsKey(methodName), $"Contract test '{methodName}' must not be in skip whitelist.");
             Assert.False(SkippedContractMethods.ContainsKey(methodName), $"Contract test '{methodName}' was skipped unexpectedly.");
         }
+    }
+
+    /// <summary>
+    /// Kafka form of <c>Provision_Idempotent_SameSet_NoDuplicateBindings</c>. The base test uses a sentinel on a second
+    /// contract topic, but Kafka gives no ordering across topics, so that sentinel can overtake the target. Here the sentinel
+    /// follows the target on the same single-partition contract topic (FIFO), which proves "delivered exactly once after a
+    /// repeated Provision" deterministically. Proposed whitelist replacement: see handoff [challenge].
+    /// </summary>
+    [Fact]
+    public async Task Kafka_Provision_Idempotent_SameSet_NoDuplicateBindings()
+    {
+        var transport = CreateTransport();
+        await transport.Start("default");
+
+        var c1 = new MessageContractId("idem.a", 1);
+        var c2 = new MessageContractId("idem.b", 1);
+        var ep1 = new EndpointDefinition("idem-ep", "default", [c1, c2], null, 1, null);
+        var ep2 = new EndpointDefinition("idem-ep", "default", [c2, c1], null, 1, null);
+        await transport.Provisioner.Provision(ep1);
+        await transport.Provisioner.Provision(ep2);
+
+        var count = 0;
+        var sentinelDone = NewTcs();
+        await using var consumer = transport.CreateConsumer(ep1, (m, _) =>
+        {
+            if (m.Envelope.MessageId == "target")
+            {
+                Interlocked.Increment(ref count);
+            }
+            else if (m.Envelope.MessageId == "sentinel")
+            {
+                sentinelDone.TrySetResult();
+            }
+
+            return Task.CompletedTask;
+        });
+        await consumer.Start();
+
+        await transport.Publisher.Publish(CreateEnvelope(c1.Name, c1.Version, messageId: "target"));
+        await transport.Publisher.Publish(CreateEnvelope(c1.Name, c1.Version, messageId: "sentinel"));
+
+        await sentinelDone.Task.WaitAsync(KafkaSharedContainerFixture.SafetyTimeout);
+        Assert.Equal(1, Volatile.Read(ref count));
+        await transport.Stop();
     }
 
     [Fact]

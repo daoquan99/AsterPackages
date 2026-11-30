@@ -191,6 +191,22 @@ public sealed class KafkaEnvelopeMapperAndErrorTests
     }
 
     [Theory]
+    [InlineData(ErrorCode.Local_Transport)]
+    [InlineData(ErrorCode.TopicAuthorizationFailed)]
+    [InlineData(ErrorCode.SaslAuthenticationFailed)]
+    [InlineData((ErrorCode)9999)]
+    public void KafkaErrorMapper_ToException_NoReasonText(ErrorCode code)
+    {
+        const string reason = "broker-reason-text kafka-01.internal:9093 sasl.password=" + Sentinel;
+        var mapped = KafkaErrorMapper.ToException(new Error(code, reason));
+
+        Assert.DoesNotContain("broker-reason-text", mapped.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("kafka-01.internal", mapped.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain(Sentinel, mapped.ToString(), StringComparison.Ordinal);
+        Assert.Null(mapped.InnerException);
+    }
+
+    [Theory]
     [InlineData(ErrorCode.Local_Transport, true, nameof(DeadLetterProduceDisposition.Transient))]
     [InlineData(ErrorCode.Local_AllBrokersDown, true, nameof(DeadLetterProduceDisposition.Transient))]
     [InlineData(ErrorCode.Local_MsgTimedOut, true, nameof(DeadLetterProduceDisposition.Transient))]
@@ -207,7 +223,7 @@ public sealed class KafkaEnvelopeMapperAndErrorTests
     [InlineData(ErrorCode.ClusterAuthorizationFailed, true, nameof(DeadLetterProduceDisposition.BlockedUnhealthy))]
     [InlineData(ErrorCode.GroupAuthorizationFailed, true, nameof(DeadLetterProduceDisposition.BlockedUnhealthy))]
     [InlineData(ErrorCode.MsgSizeTooLarge, true, nameof(DeadLetterProduceDisposition.ReducedCopy))]
-    [InlineData(ErrorCode.InvalidMsgSize, true, nameof(DeadLetterProduceDisposition.ReducedCopy))]
+    [InlineData(ErrorCode.InvalidMsgSize, true, nameof(DeadLetterProduceDisposition.Transient))]
     [InlineData(ErrorCode.RecordListTooLarge, true, nameof(DeadLetterProduceDisposition.ReducedCopy))]
     [InlineData(ErrorCode.InvalidRecord, true, nameof(DeadLetterProduceDisposition.ReducedCopy))]
     [InlineData(ErrorCode.InvalidMsg, true, nameof(DeadLetterProduceDisposition.ReducedCopy))]
@@ -234,7 +250,7 @@ public sealed class KafkaEnvelopeMapperAndErrorTests
 
     [Theory]
     [InlineData(ErrorCode.MsgSizeTooLarge, true)]
-    [InlineData(ErrorCode.InvalidMsgSize, true)]
+    [InlineData(ErrorCode.InvalidMsgSize, false)]
     [InlineData(ErrorCode.RecordListTooLarge, true)]
     [InlineData(ErrorCode.InvalidRecord, true)]
     [InlineData(ErrorCode.InvalidMsg, true)]

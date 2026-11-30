@@ -205,13 +205,15 @@ public sealed class KafkaTransportTests(KafkaSharedContainerFixture fixture) : I
         var logger = new CapturingLogger<KafkaTransport>();
         var hooks = new KafkaTestHooks();
         var beforeDlqCalled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseDlq = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var committedObserved = new TaskCompletionSource<IReadOnlyList<(string Topic, int Partition, long Offset)>>(
             TaskCreationOptions.RunContinuationsAsynchronously);
 
-        hooks.BeforeDeadLetterProduce = () =>
+        // The hook blocks the dead-letter produce so the "before DLQ ack" window can be inspected on the broker.
+        hooks.BeforeDeadLetterProduce = async () =>
         {
             beforeDlqCalled.TrySetResult();
-            return Task.CompletedTask;
+            await releaseDlq.Task.WaitAsync(KafkaSharedContainerFixture.SafetyTimeout);
         };
         hooks.OnOffsetsCommitted = committed =>
         {
@@ -242,8 +244,13 @@ public sealed class KafkaTransportTests(KafkaSharedContainerFixture fixture) : I
         await transport.Publisher.Send(CreateEnvelope("dlq-msg-1", "dlq.evt", 1), epName);
 
         await beforeDlqCalled.Task.WaitAsync(KafkaSharedContainerFixture.SafetyTimeout);
-        // Before DLQ ack completes (or right before CommitNow), committed offset on broker must not include offset 1.
+
+        // DLQ produce is held: an explicit commit now must not move the group's committed offset past the failed record.
+        await transport.CommitNow();
         Assert.False(committedObserved.Task.IsCompleted);
+        Assert.True(await ReadCommittedOffsetAsync($"{transport.ConsumerGroupPrefix}{epName}", epName, 0) < 1);
+
+        releaseDlq.TrySetResult();
 
         // Wait deterministically until DLQ record appears on dlqTopic, then commit stored offset.
         ConsumeResult<byte[]?, byte[]>? dlqRecord = null;
@@ -255,6 +262,7 @@ public sealed class KafkaTransportTests(KafkaSharedContainerFixture fixture) : I
         await transport.CommitNow();
         var committed = await committedObserved.Task.WaitAsync(KafkaSharedContainerFixture.SafetyTimeout);
         Assert.Contains(committed, c => c.Topic == epName && c.Partition == 0 && c.Offset == 1);
+        Assert.Equal(1, await ReadCommittedOffsetAsync($"{transport.ConsumerGroupPrefix}{epName}", epName, 0));
 
         var headers = dlqRecord!.Message!.Headers;
         Assert.Equal("consumer-faulted", ReadHeader(headers, AsterHeaders.DeadLetterReason));
@@ -361,55 +369,36 @@ public sealed class KafkaTransportTests(KafkaSharedContainerFixture fixture) : I
     [Fact]
     public async Task DeadLetterProduceFails_NoHandlerReinvocation_NoOffsetCommit()
     {
-        var epName = "dlq-retry-ep";
-        var dlqTopic = $"{epName}.dead-letter";
-        using (var admin = fixture.CreateAdminClient())
-        {
-            await admin.CreateTopicsAsync(
-            [
-                new TopicSpecification
-                {
-                    Name = epName,
-                    NumPartitions = 1,
-                    ReplicationFactor = 1,
-                    Configs = new Dictionary<string, string> { ["min.insync.replicas"] = "1" },
-                },
-                new TopicSpecification
-                {
-                    Name = dlqTopic,
-                    NumPartitions = 1,
-                    ReplicationFactor = 1,
-                    // Single-broker cluster + acks=all fails with NotEnoughReplicas (transient).
-                    Configs = new Dictionary<string, string> { ["min.insync.replicas"] = "2" },
-                },
-                new TopicSpecification
-                {
-                    Name = "aster.dlqf.evt.v1",
-                    NumPartitions = 1,
-                    ReplicationFactor = 1,
-                },
-            ]);
-        }
-
+        // A real single broker cannot be made to reject acks=all reliably (cp-kafka 7.9 persists even with
+        // min.insync.replicas > RF), so the transient DLQ produce error is injected deterministically through the hook:
+        // attempts 1-2 fail with NotEnoughReplicas (transient per §R2 N2), attempt 3 proceeds to the real broker.
+        var epName = $"dlq-retry-{Guid.NewGuid():N}";
         var dlqAttempts = 0;
         var secondAttemptObserved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var committedNonEmpty = false;
+        var releaseThirdAttempt = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var committedOne = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var hooks = new KafkaTestHooks
         {
-            BeforeDeadLetterProduce = () =>
+            BeforeDeadLetterProduce = async () =>
             {
-                if (Interlocked.Increment(ref dlqAttempts) >= 2)
+                var attempt = Interlocked.Increment(ref dlqAttempts);
+                if (attempt == 2)
                 {
                     secondAttemptObserved.TrySetResult();
                 }
 
-                return Task.CompletedTask;
+                if (attempt <= 2)
+                {
+                    throw new KafkaException(new Error(ErrorCode.NotEnoughReplicas, "injected"));
+                }
+
+                await releaseThirdAttempt.Task.WaitAsync(KafkaSharedContainerFixture.SafetyTimeout);
             },
             OnOffsetsCommitted = items =>
             {
-                if (items.Count > 0)
+                if (items.Any(i => i.Topic == epName && i.Offset == 1))
                 {
-                    committedNonEmpty = true;
+                    committedOne.TrySetResult();
                 }
             },
         };
@@ -438,11 +427,21 @@ public sealed class KafkaTransportTests(KafkaSharedContainerFixture fixture) : I
 
         await transport.Publisher.Send(CreateEnvelope("dlq-transient-1", "dlqf.evt", 1), epName);
 
-        // Wait for at least 2 DLQ produce attempts (1s transient backoff) and prove handler was invoked only once.
+        // Two failed DLQ attempts (1 s transient backoff between them): handler ran once, no offset committed.
         await secondAttemptObserved.Task.WaitAsync(KafkaSharedContainerFixture.SafetyTimeout);
         Assert.Equal(1, Volatile.Read(ref handlerCalls));
-        Assert.False(committedNonEmpty);
+        await transport.CommitNow();
+        Assert.True(await ReadCommittedOffsetAsync($"{transport.ConsumerGroupPrefix}{epName}", epName, 0) < 1);
+        Assert.Empty(TryReadAllRecords($"{epName}.dead-letter"));
         Assert.Contains(logger.Entries, e => e.EventId.Id == 2408 && e.Level == LogLevel.Warning);
+
+        // Third attempt reaches the broker: full copy persisted, then (and only then) offset 1 is committed.
+        releaseThirdAttempt.TrySetResult();
+        await committedOne.Task.WaitAsync(KafkaSharedContainerFixture.SafetyTimeout);
+        var dlq = Assert.Single(TryReadAllRecords($"{epName}.dead-letter"));
+        Assert.Equal("consumer-faulted", ReadHeader(dlq.Message!.Headers, AsterHeaders.DeadLetterReason));
+        Assert.Equal(1, Volatile.Read(ref handlerCalls));
+        Assert.Equal(3, Volatile.Read(ref dlqAttempts));
 
         await transport.Stop();
     }
@@ -479,9 +478,9 @@ public sealed class KafkaTransportTests(KafkaSharedContainerFixture fixture) : I
                         bothAssigned.TrySetResult();
                     }
                 }
-                else if (evt.Kind == "revoked" && evt.Partitions.Count > 0)
+                else if (evt.Kind == "revoked" && evt.Partitions.Any(p => p.Topic == epName))
                 {
-                    revokedTcs.TrySetResult(evt.Partitions[0].Partition);
+                    revokedTcs.TrySetResult(evt.Partitions.First(p => p.Topic == epName).Partition);
                 }
             },
             OnOffsetsCommitted = items =>
@@ -501,7 +500,9 @@ public sealed class KafkaTransportTests(KafkaSharedContainerFixture fixture) : I
         }, defaultPartitionCount: 2);
         await t1.Start("kafka");
 
-        var ep = new EndpointDefinition(epName, "kafka", [new MessageContractId("reb.evt", 1)], null, ConcurrentMessageLimit: 2, null);
+        // No contracts: the group subscribes to the endpoint topic only, so the cooperative-sticky rebalance must move
+        // exactly one of its two partitions (a contract-topic partition could otherwise be the one revoked).
+        var ep = new EndpointDefinition(epName, "kafka", [], null, ConcurrentMessageLimit: 2, null);
         await t1.Provisioner.Provision(ep);
 
         var p0Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -946,6 +947,82 @@ public sealed class KafkaTransportTests(KafkaSharedContainerFixture fixture) : I
         Assert.DoesNotContain(Sentinel, info.ToString(), StringComparison.Ordinal);
 
         await runtime.StopAsync(CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task Publish_NoSubscriber_Succeeds()
+    {
+        await using var transport = fixture.CreateTransport(defaultPartitionCount: 1);
+        await transport.Start("kafka");
+
+        var contractName = $"nosub{Guid.NewGuid():N}.evt";
+        var result = await transport.Publisher.Publish(CreateEnvelope("nosub-1", contractName, 1));
+
+        Assert.True(result.Confirmed);
+        Assert.True(result.Routed);
+
+        // The contract topic was created on demand (CreateTopics=true) and holds exactly the one event.
+        var topic = $"aster.{contractName}.v1";
+        var record = Assert.Single(TryReadAllRecords(topic));
+        Assert.Equal("nosub-1", ReadHeader(record.Message!.Headers, KafkaEnvelopeMapper.HeaderMessageId));
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task Provision_WaitsForPartitionLeaders()
+    {
+        await using var transport = fixture.CreateTransport(defaultPartitionCount: 6);
+        await transport.Start("kafka");
+
+        var epName = $"leaders-{Guid.NewGuid():N}";
+        var ep = new EndpointDefinition(epName, "kafka", [new MessageContractId("leaders.evt", 1)], null, 1, null);
+        await transport.Provisioner.Provision(ep);
+
+        // Provision returned => every partition of every provisioned topic already has a leader (no retry needed).
+        using var admin = fixture.CreateAdminClient();
+        var described = await admin.DescribeTopicsAsync(
+            TopicCollection.OfTopicNames([epName, $"{epName}.dead-letter", "aster.leaders.evt.v1"]),
+            new DescribeTopicsOptions { RequestTimeout = TimeSpan.FromSeconds(10) });
+
+        Assert.Equal(3, described.TopicDescriptions.Count);
+        foreach (var topic in described.TopicDescriptions)
+        {
+            Assert.Equal(ErrorCode.NoError, topic.Error.Code);
+            Assert.Equal(6, topic.Partitions.Count);
+            Assert.All(topic.Partitions, p => Assert.NotNull(p.Leader));
+        }
+
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task KafkaFixture_Teardown_DeletesTopics()
+    {
+        var topic = $"teardown-{Guid.NewGuid():N}";
+        using (var admin = fixture.CreateAdminClient())
+        {
+            await admin.CreateTopicsAsync([new TopicSpecification { Name = topic, NumPartitions = 1, ReplicationFactor = 1 }]);
+            Assert.Contains(admin.GetMetadata(TimeSpan.FromSeconds(10)).Topics, t => t.Topic == topic);
+        }
+
+        await fixture.DeleteAllNonInternalTopicsAsync();
+
+        using (var admin = fixture.CreateAdminClient())
+        {
+            var meta = admin.GetMetadata(TimeSpan.FromSeconds(10));
+            Assert.DoesNotContain(meta.Topics, t => t.Topic == topic && t.Error.Code == ErrorCode.NoError);
+        }
+    }
+
+    private async Task<long> ReadCommittedOffsetAsync(string groupId, string topic, int partition)
+    {
+        using var admin = fixture.CreateAdminClient();
+        var results = await admin.ListConsumerGroupOffsetsAsync(
+            [new ConsumerGroupTopicPartitions(groupId, [new TopicPartition(topic, partition)])],
+            new ListConsumerGroupOffsetsOptions { RequestTimeout = TimeSpan.FromSeconds(10) });
+
+        var entry = Assert.Single(Assert.Single(results).Partitions);
+        return entry.Offset.Value; // Offset.Unset (-1001) when the group has never committed this partition.
     }
 
     private ConsumeResult<byte[]?, byte[]>? TryReadSingleRecord(string topic) =>

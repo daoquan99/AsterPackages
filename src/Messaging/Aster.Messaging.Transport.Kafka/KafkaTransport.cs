@@ -638,6 +638,7 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
     public async ValueTask DisposeAsync()
     {
         bool needsStop;
+        KafkaTransportConsumer[] consumersToAbort;
         lock (_gate)
         {
             if (_state == TransportState.Disposed)
@@ -646,10 +647,18 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
             }
 
             needsStop = _state is TransportState.Starting or TransportState.Started or TransportState.Stopping;
+            consumersToAbort = [.. _consumers];
         }
 
         if (needsStop)
         {
+            // Dispose (unlike Stop) aborts in-flight handlers: their token is cancelled first, then the stop below waits for
+            // their async cleanup to finish (Pha 3 §8.3). Abandoned records keep their offset uncommitted (at-least-once).
+            foreach (var consumer in consumersToAbort)
+            {
+                consumer.AbortInFlight();
+            }
+
             try
             {
                 await Stop(CancellationToken.None).ConfigureAwait(false);
