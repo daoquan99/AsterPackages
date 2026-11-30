@@ -9,9 +9,9 @@ namespace Aster.Messaging.Transport.InMemory;
 /// <summary>
 /// Deterministic, in-process messaging transport intended for automated testing and local development.
 /// <para>
-/// <b>Non-durable:</b> All queued messages and dead letters live exclusively in process memory and are lost on shutdown or crash.
+/// <b>Non-durable:</b> All queued messages, pending delayed redeliveries, and dead letters live exclusively in process memory and are lost on shutdown or crash.
 /// This transport does NOT guarantee at-least-once delivery across stop, crash, or faults: queued messages that have not started
-/// processing when <see cref="Stop"/> is called and in-flight messages cancelled during shutdown are discarded without dead-lettering.
+/// processing when <see cref="Stop"/> is called, pending delayed redelivery timers, and in-flight messages cancelled during shutdown are discarded without dead-lettering.
 /// </para>
 /// <para>
 /// <b>Publish fan-out and ordering:</b> Fan-out <see cref="ITransportPublisher.Publish"/> across multiple bound endpoints is not atomic
@@ -19,10 +19,17 @@ namespace Aster.Messaging.Transport.InMemory;
 /// <see langword="false"/> across the transport; FIFO ordering per endpoint is only preserved when <c>ConcurrentMessageLimit</c> is 1.
 /// </para>
 /// </summary>
-public sealed class InMemoryTransport : IMessageTransport
+public sealed class InMemoryTransport
+    : IMessageTransport, ITransportRedeliveryScheduler, IDeadLetterQueueAdmin, ITransportHealthProbe
 {
     private const int MaxConcurrentMessageLimit = 1_024;
     private const int MaxLogTokenLength = 128;
+    private const int MaxAdminMessages = 10_000;
+    private const int MaxTransportRedeliveryCount = 1_000;
+
+    // Largest dueTime accepted by System.Threading.Timer (0xFFFFFFFE ms); validated up front so that no
+    // pending redelivery entry is registered for a delay the timer infrastructure would reject.
+    private static readonly TimeSpan MaxRedeliveryDelay = TimeSpan.FromMilliseconds(uint.MaxValue - 1d);
     internal const int DefaultWorkerDisposeTimeoutSeconds = 30;
 
     private enum TransportState
@@ -47,13 +54,19 @@ public sealed class InMemoryTransport : IMessageTransport
         ConcurrentConsumers = true,
         MaxPayloadBytes = null,
         MaxHeaderCount = null,
+        DelayedRedelivery = true,
+        TemporaryEndpoints = true,
+        MessagingSystem = "aster_inmemory",
     };
 
     private readonly ILogger<InMemoryTransport> _logger;
     private readonly object _gate = new();
+    private readonly CancellationTokenSource _shutdownCts = new();
     private readonly Dictionary<string, EndpointQueue> _endpoints = new(StringComparer.Ordinal);
     private readonly Dictionary<MessageContractId, EndpointQueue[]> _bindings = new();
     private readonly List<InMemoryTransportConsumer> _consumers = [];
+    private readonly HashSet<PendingRedelivery> _pendingRedeliveries = [];
+    private readonly HashSet<Task> _pendingBackpressureWrites = [];
 
     private TransportState _state = TransportState.Created;
     private string _transportName = string.Empty;
@@ -69,6 +82,17 @@ public sealed class InMemoryTransport : IMessageTransport
     }
 
     internal InMemoryTestHooks? TestHooks { get; set; }
+
+    /// <summary>
+    /// Gets a snapshot of the in-flight backpressure redelivery write tasks (test diagnostics only).
+    /// </summary>
+    internal Task[] GetPendingBackpressureWritesSnapshot()
+    {
+        lock (_gate)
+        {
+            return _pendingBackpressureWrites.ToArray();
+        }
+    }
 
     /// <summary>
     /// Gets or sets the <see cref="System.TimeProvider"/> used for scheduling delayed redelivery timers.
@@ -199,6 +223,278 @@ public sealed class InMemoryTransport : IMessageTransport
         return queue is null ? Array.Empty<DeadLetteredMessage>() : queue.GetDeadLettersSnapshot();
     }
 
+    internal bool HasEndpoint(string endpointName)
+    {
+        lock (_gate)
+        {
+            return _endpoints.ContainsKey(endpointName);
+        }
+    }
+
+    /// <inheritdoc />
+    TransportHealth ITransportHealthProbe.GetHealth()
+    {
+        lock (_gate)
+        {
+            return _state switch
+            {
+                TransportState.Created => new TransportHealth(TransportHealthStatus.Unhealthy, "transport-not-started"),
+                TransportState.Started => new TransportHealth(TransportHealthStatus.Healthy, "healthy"),
+                _ => new TransportHealth(TransportHealthStatus.Unhealthy, "transport-stopped"),
+            };
+        }
+    }
+
+    /// <inheritdoc />
+    Task ITransportRedeliveryScheduler.ScheduleRedelivery(
+        TransportMessage message,
+        TimeSpan delay,
+        int redeliveryCount,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(message);
+        if (delay < TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(delay), delay, "Delayed redelivery interval cannot be negative.");
+        }
+
+        if (delay > MaxRedeliveryDelay)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(delay),
+                delay,
+                $"Delayed redelivery interval cannot exceed {MaxRedeliveryDelay}.");
+        }
+
+        if (redeliveryCount is < 0 or > MaxTransportRedeliveryCount)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(redeliveryCount),
+                redeliveryCount,
+                $"Redelivery count must be between 0 and {MaxTransportRedeliveryCount}.");
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var cloned = CloneAndExtractReplyHeaders(message.Envelope, out var extractedReplyTo, out var extractedInReplyTo);
+        var replyTo = message.ReplyTo ?? extractedReplyTo;
+        var inReplyTo = message.InReplyTo ?? extractedInReplyTo;
+
+        EndpointQueue? queue;
+        PendingRedelivery entry;
+        CancellationToken shutdownToken;
+        lock (_gate)
+        {
+            EnsureStartedLocked();
+            if (!string.Equals(message.TransportName, _transportName, StringComparison.Ordinal))
+            {
+                throw new ArgumentException(
+                    $"Message belongs to transport '{SanitizeForLog(message.TransportName)}' and cannot be redelivered by transport '{_transportName}'.",
+                    nameof(message));
+            }
+
+            if (!_endpoints.TryGetValue(message.EndpointName, out queue))
+            {
+                throw new InvalidOperationException($"Endpoint '{message.EndpointName}' has not been provisioned on transport '{_transportName}'.");
+            }
+
+            if (queue.IsTemporary)
+            {
+                throw new ArgumentException(
+                    $"Endpoint '{queue.Name}' is temporary and does not support delayed redelivery.",
+                    nameof(message));
+            }
+
+            var redeliveryMessage = new TransportMessage(
+                cloned,
+                _transportName,
+                queue.Name,
+                deliveryCount: 1,
+                redeliveryCount: redeliveryCount)
+            {
+                ReplyTo = replyTo,
+                InReplyTo = inReplyTo,
+            };
+
+            shutdownToken = _shutdownCts.Token;
+            entry = new PendingRedelivery(this, queue, redeliveryMessage, shutdownToken);
+            _pendingRedeliveries.Add(entry);
+        }
+
+        ITimer timer;
+        try
+        {
+            timer = _timeProvider.CreateTimer(
+                static state => ((PendingRedelivery)state!).OnTimerFired(),
+                entry,
+                delay,
+                Timeout.InfiniteTimeSpan);
+        }
+        catch
+        {
+            // Never leak the registered entry when the time provider rejects the timer.
+            entry.Cancel();
+            lock (_gate)
+            {
+                _pendingRedeliveries.Remove(entry);
+            }
+
+            throw;
+        }
+
+        entry.AttachTimer(timer);
+
+        TestHooks?.OnRedeliveryTimerArmed?.Invoke(delay);
+        return Task.CompletedTask;
+    }
+
+    /// <inheritdoc />
+    async Task<IReadOnlyList<DeadLetterMessageInfo>> IDeadLetterQueueAdmin.Inspect(
+        string endpointName,
+        int maxMessages,
+        CancellationToken cancellationToken)
+    {
+        var queue = ResolveAdminQueue(endpointName, maxMessages, cancellationToken);
+        await queue.AdminGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            lock (_gate)
+            {
+                EnsureStartedLocked();
+            }
+
+            return queue.InspectDeadLetters(maxMessages);
+        }
+        finally
+        {
+            queue.AdminGate.Release();
+        }
+    }
+
+    /// <inheritdoc />
+    async Task<int> IDeadLetterQueueAdmin.Requeue(
+        string endpointName,
+        int maxMessages,
+        CancellationToken cancellationToken)
+    {
+        var queue = ResolveAdminQueue(endpointName, maxMessages, cancellationToken);
+        await queue.AdminGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            string transportName;
+            CancellationToken shutdownToken;
+            lock (_gate)
+            {
+                EnsureStartedLocked();
+                transportName = _transportName;
+                shutdownToken = _shutdownCts.Token;
+            }
+
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, shutdownToken);
+            var requeued = 0;
+
+            // Bound the pass by the DLQ size observed at start: a fast-failing (poison) message that is
+            // dead-lettered again while this call runs must not be picked up again in the same call.
+            var limit = Math.Min(maxMessages, queue.DeadLetterCount);
+
+            for (var i = 0; i < limit; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                lock (_gate)
+                {
+                    if (_state != TransportState.Started)
+                    {
+                        if (requeued == 0)
+                        {
+                            throw new InvalidOperationException($"InMemoryTransport is in state '{_state}' and is not accepting operations.");
+                        }
+
+                        break;
+                    }
+                }
+
+                if (!queue.TryDequeueOldestDeadLetter(out var deadLetter))
+                {
+                    break;
+                }
+
+                var requeueMessage = new TransportMessage(
+                    CloneEnvelope(deadLetter.Message.Envelope),
+                    transportName,
+                    queue.Name,
+                    deliveryCount: 1,
+                    redeliveryCount: 0)
+                {
+                    ReplyTo = deadLetter.Message.ReplyTo,
+                    InReplyTo = deadLetter.Message.InReplyTo,
+                };
+
+                try
+                {
+                    await queue.Channel.Writer.WriteAsync(requeueMessage, linkedCts.Token).ConfigureAwait(false);
+                    requeued++;
+                }
+                catch (OperationCanceledException)
+                {
+                    queue.RestoreFrontDeadLetter(deadLetter);
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    if (requeued == 0)
+                    {
+                        throw new InvalidOperationException($"InMemoryTransport stopped while requeuing dead letters for endpoint '{endpointName}'.");
+                    }
+
+                    break;
+                }
+                catch (ChannelClosedException)
+                {
+                    queue.RestoreFrontDeadLetter(deadLetter);
+                    if (requeued == 0)
+                    {
+                        throw new InvalidOperationException($"InMemoryTransport stopped while requeuing dead letters for endpoint '{endpointName}'.");
+                    }
+
+                    break;
+                }
+            }
+
+            return requeued;
+        }
+        finally
+        {
+            queue.AdminGate.Release();
+        }
+    }
+
+    private EndpointQueue ResolveAdminQueue(string endpointName, int maxMessages, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(endpointName))
+        {
+            throw new ArgumentException("Endpoint name cannot be null, empty, or whitespace.", nameof(endpointName));
+        }
+
+        if (maxMessages is < 1 or > MaxAdminMessages)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxMessages), maxMessages, $"maxMessages must be between 1 and {MaxAdminMessages}.");
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        lock (_gate)
+        {
+            EnsureStartedLocked();
+            if (!_endpoints.TryGetValue(endpointName, out var queue) || queue.IsTemporary)
+            {
+                throw new ArgumentException(
+                    $"Endpoint '{endpointName}' is not a provisioned non-temporary endpoint on transport '{_transportName}'.",
+                    nameof(endpointName));
+            }
+
+            return queue;
+        }
+    }
+
     /// <inheritdoc />
     public Task Start(string transportName, CancellationToken cancellationToken = default)
     {
@@ -224,6 +520,8 @@ public sealed class InMemoryTransport : IMessageTransport
     {
         EndpointQueue[] queues;
         InMemoryTransportConsumer[] consumers;
+        PendingRedelivery[] pendingRedeliveries;
+        Task[] backpressureWrites;
         string transportName;
 
         lock (_gate)
@@ -243,9 +541,19 @@ public sealed class InMemoryTransport : IMessageTransport
             transportName = _transportName;
             queues = _endpoints.Values.ToArray();
             consumers = _consumers.ToArray();
+            pendingRedeliveries = _pendingRedeliveries.ToArray();
+            _pendingRedeliveries.Clear();
+            backpressureWrites = _pendingBackpressureWrites.ToArray();
         }
 
-        // Phase 1: Stop reading and complete all channel writers immediately across every endpoint/consumer.
+        // Phase 1: Cancel pending delayed redelivery timers, unblock backpressure writers, and complete all channel writers.
+        CancelShutdownToken();
+        var cancelledTimers = CancelPendingRedeliveries(pendingRedeliveries);
+        if (cancelledTimers > 0)
+        {
+            SafeLog(() => InMemoryTransportLog.RedeliveryTimersCancelled(_logger, transportName, cancelledTimers));
+        }
+
         foreach (var queue in queues)
         {
             queue.CompleteWriter();
@@ -256,7 +564,7 @@ public sealed class InMemoryTransport : IMessageTransport
             consumer.BeginStopping();
         }
 
-        // Phase 2: Wait for in-flight handlers across all consumers concurrently.
+        // Phase 2: Wait for in-flight handlers and any cancelled backpressure writes to drain concurrently.
         if (consumers.Length > 0)
         {
             var stopTasks = new Task[consumers.Length];
@@ -266,6 +574,18 @@ public sealed class InMemoryTransport : IMessageTransport
             }
 
             await Task.WhenAll(stopTasks).ConfigureAwait(false);
+        }
+
+        if (backpressureWrites.Length > 0)
+        {
+            try
+            {
+                await Task.WhenAll(backpressureWrites).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Backpressure writes are cancelled on Stop and non-durable messages are discarded.
+            }
         }
 
         // Discard any remaining unread messages across all queues and log count (no payload, no DLQ).
@@ -280,6 +600,14 @@ public sealed class InMemoryTransport : IMessageTransport
 
         lock (_gate)
         {
+            foreach (var queue in queues)
+            {
+                if (queue.IsTemporary)
+                {
+                    _endpoints.Remove(queue.Name);
+                }
+            }
+
             if (_state == TransportState.Stopping)
             {
                 _state = TransportState.Stopped;
@@ -310,6 +638,11 @@ public sealed class InMemoryTransport : IMessageTransport
                 throw new InvalidOperationException($"Endpoint '{endpoint.Name}' has not been provisioned on transport '{_transportName}'.");
             }
 
+            if (queue.IsTemporary && !queue.TryClaimExclusiveConsumer())
+            {
+                throw new InvalidOperationException($"Temporary endpoint '{endpoint.Name}' is exclusive and already has a consumer.");
+            }
+
             var consumer = new InMemoryTransportConsumer(endpoint, _transportName, queue, handler, _logger, _workerDisposeTimeout);
             _consumers.Add(consumer);
             return consumer;
@@ -321,6 +654,8 @@ public sealed class InMemoryTransport : IMessageTransport
     {
         EndpointQueue[] queues;
         InMemoryTransportConsumer[] consumers;
+        PendingRedelivery[] pendingRedeliveries;
+        Task[] backpressureWrites;
 
         lock (_gate)
         {
@@ -333,9 +668,23 @@ public sealed class InMemoryTransport : IMessageTransport
             _state = TransportState.Disposed;
             queues = wasRunning ? _endpoints.Values.ToArray() : [];
             consumers = _consumers.ToArray();
+            pendingRedeliveries = _pendingRedeliveries.ToArray();
+            _pendingRedeliveries.Clear();
+            backpressureWrites = _pendingBackpressureWrites.ToArray();
+
+            foreach (var queue in _endpoints.Values)
+            {
+                if (queue.IsTemporary)
+                {
+                    _endpoints.Remove(queue.Name);
+                }
+            }
         }
 
-        // Phase 1: Unblock writers and cancel all consumer read/in-flight tokens before awaiting cleanup.
+        // Phase 1: Cancel redelivery timers, unblock writers, and cancel all consumer read/in-flight tokens before awaiting cleanup.
+        CancelShutdownToken();
+        _ = CancelPendingRedeliveries(pendingRedeliveries);
+
         foreach (var queue in queues)
         {
             queue.CompleteWriter();
@@ -346,7 +695,7 @@ public sealed class InMemoryTransport : IMessageTransport
             consumer.BeginDispose();
         }
 
-        // Phase 2: Wait for all consumers' workers and async cleanup to finish.
+        // Phase 2: Wait for all consumers' workers and backpressure writes to finish.
         if (consumers.Length > 0)
         {
             var disposeTasks = new Task[consumers.Length];
@@ -357,6 +706,20 @@ public sealed class InMemoryTransport : IMessageTransport
 
             await Task.WhenAll(disposeTasks).ConfigureAwait(false);
         }
+
+        if (backpressureWrites.Length > 0)
+        {
+            try
+            {
+                await Task.WhenAll(backpressureWrites).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Ignore cancelled backpressure writes during DisposeAsync.
+            }
+        }
+
+        _shutdownCts.Dispose();
     }
 
     private void EnsureStartedLocked()
@@ -382,6 +745,11 @@ public sealed class InMemoryTransport : IMessageTransport
         ArgumentNullException.ThrowIfNull(endpoint.MessageTypes);
         cancellationToken.ThrowIfCancellationRequested();
 
+        if (endpoint.Temporary && endpoint.Durable == true)
+        {
+            throw new InvalidOperationException($"Temporary endpoint '{endpoint.Name}' cannot be durable.");
+        }
+
         var newContractSet = new HashSet<MessageContractId>(endpoint.MessageTypes);
 
         lock (_gate)
@@ -390,30 +758,34 @@ public sealed class InMemoryTransport : IMessageTransport
 
             if (_endpoints.TryGetValue(endpoint.Name, out var existing))
             {
-                if (existing.MessageTypes.SetEquals(newContractSet))
+                if (existing.IsTemporary == endpoint.Temporary && existing.MessageTypes.SetEquals(newContractSet))
                 {
                     return Task.CompletedTask;
                 }
 
                 throw new InvalidOperationException(
-                    $"Endpoint '{endpoint.Name}' is already provisioned with a different set of message contracts.");
+                    $"Endpoint '{endpoint.Name}' is already provisioned with a different configuration or set of message contracts.");
             }
 
-            var queue = new EndpointQueue(endpoint.Name, newContractSet, _queueCapacity, _deadLetterCapacity);
+            var queue = new EndpointQueue(endpoint.Name, newContractSet, _queueCapacity, _deadLetterCapacity, endpoint.Temporary);
             _endpoints.Add(endpoint.Name, queue);
 
-            foreach (var contractId in newContractSet)
+            // Temporary reply endpoints are exclusive point-to-point Send targets and never bind contract fan-out.
+            if (!endpoint.Temporary)
             {
-                if (_bindings.TryGetValue(contractId, out var existingBindings))
+                foreach (var contractId in newContractSet)
                 {
-                    var updated = new EndpointQueue[existingBindings.Length + 1];
-                    existingBindings.CopyTo(updated, 0);
-                    updated[^1] = queue;
-                    _bindings[contractId] = updated;
-                }
-                else
-                {
-                    _bindings[contractId] = [queue];
+                    if (_bindings.TryGetValue(contractId, out var existingBindings))
+                    {
+                        var updated = new EndpointQueue[existingBindings.Length + 1];
+                        existingBindings.CopyTo(updated, 0);
+                        updated[^1] = queue;
+                        _bindings[contractId] = updated;
+                    }
+                    else
+                    {
+                        _bindings[contractId] = [queue];
+                    }
                 }
             }
         }
@@ -446,8 +818,7 @@ public sealed class InMemoryTransport : IMessageTransport
 
         foreach (var target in targets)
         {
-            var cloned = CloneEnvelope(envelope);
-            var transportMessage = new TransportMessage(cloned, transportName, target.Name, deliveryCount: 1);
+            var transportMessage = CreateDeliveredMessage(envelope, transportName, target.Name);
             try
             {
                 await target.Channel.Writer.WriteAsync(transportMessage, cancellationToken).ConfigureAwait(false);
@@ -490,8 +861,7 @@ public sealed class InMemoryTransport : IMessageTransport
             return new TransportPublishResult(Confirmed: true, Routed: false, Reason: "Destination endpoint not found.");
         }
 
-        var cloned = CloneEnvelope(envelope);
-        var transportMessage = new TransportMessage(cloned, transportName, target.Name, deliveryCount: 1);
+        var transportMessage = CreateDeliveredMessage(envelope, transportName, target.Name);
         try
         {
             await target.Channel.Writer.WriteAsync(transportMessage, cancellationToken).ConfigureAwait(false);
@@ -519,9 +889,26 @@ public sealed class InMemoryTransport : IMessageTransport
 
         foreach (var kvp in envelope.Headers)
         {
-            if (kvp.Key is not null
-                && (kvp.Key.StartsWith("aster-", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(kvp.Key, "traceparent", StringComparison.OrdinalIgnoreCase)))
+            if (kvp.Key is null)
+            {
+                continue;
+            }
+
+            if (string.Equals(kvp.Key, AsterHeaders.ReplyTo, StringComparison.Ordinal)
+                || string.Equals(kvp.Key, AsterHeaders.InReplyTo, StringComparison.Ordinal))
+            {
+                if (kvp.Value is null || ContainsControlChar(kvp.Value))
+                {
+                    throw new ArgumentException(
+                        $"Header '{kvp.Key}' must have a non-null value without control characters.",
+                        nameof(envelope));
+                }
+
+                continue;
+            }
+
+            if (kvp.Key.StartsWith("aster-", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(kvp.Key, "traceparent", StringComparison.OrdinalIgnoreCase))
             {
                 throw new ArgumentException(
                     $"Header key '{kvp.Key}' is reserved and cannot be used in message headers.",
@@ -530,10 +917,84 @@ public sealed class InMemoryTransport : IMessageTransport
         }
     }
 
+    private static bool ContainsControlChar(string value)
+    {
+        for (var i = 0; i < value.Length; i++)
+        {
+            if (char.IsControl(value[i]))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static TransportMessage CreateDeliveredMessage(MessageEnvelope source, string transportName, string endpointName)
+    {
+        var cloned = CloneAndExtractReplyHeaders(source, out var replyTo, out var inReplyTo);
+        return new TransportMessage(cloned, transportName, endpointName, deliveryCount: 1)
+        {
+            ReplyTo = replyTo,
+            InReplyTo = inReplyTo,
+        };
+    }
+
+    private static MessageEnvelope CloneAndExtractReplyHeaders(
+        MessageEnvelope source,
+        out string? replyTo,
+        out string? inReplyTo)
+    {
+        replyTo = null;
+        inReplyTo = null;
+
+        var bodyCopy = source.Body.ToArray();
+        if (source.Headers is null || source.Headers.Count == 0)
+        {
+            return source with
+            {
+                Headers = new Dictionary<string, string>(StringComparer.Ordinal),
+                Body = bodyCopy,
+            };
+        }
+
+        var headersCopy = new Dictionary<string, string>(source.Headers.Count, StringComparer.Ordinal);
+        foreach (var kvp in source.Headers)
+        {
+            if (string.Equals(kvp.Key, AsterHeaders.ReplyTo, StringComparison.Ordinal))
+            {
+                if (!string.IsNullOrEmpty(kvp.Value))
+                {
+                    replyTo = kvp.Value;
+                }
+
+                continue;
+            }
+
+            if (string.Equals(kvp.Key, AsterHeaders.InReplyTo, StringComparison.Ordinal))
+            {
+                if (!string.IsNullOrEmpty(kvp.Value))
+                {
+                    inReplyTo = kvp.Value;
+                }
+
+                continue;
+            }
+
+            headersCopy[kvp.Key] = kvp.Value;
+        }
+
+        return source with
+        {
+            Headers = headersCopy,
+            Body = bodyCopy,
+        };
+    }
+
     private static MessageEnvelope CloneEnvelope(MessageEnvelope source)
     {
         var bodyCopy = source.Body.ToArray();
-        var headersCopy = source.Headers.Count == 0
+        var headersCopy = source.Headers is null || source.Headers.Count == 0
             ? (IReadOnlyDictionary<string, string>)new Dictionary<string, string>(StringComparer.Ordinal)
             : new Dictionary<string, string>(source.Headers, StringComparer.Ordinal);
 
@@ -542,6 +1003,80 @@ public sealed class InMemoryTransport : IMessageTransport
             Headers = headersCopy,
             Body = bodyCopy,
         };
+    }
+
+    private void CancelShutdownToken()
+    {
+        try
+        {
+            _shutdownCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private static int CancelPendingRedeliveries(PendingRedelivery[] pending)
+    {
+        var cancelled = 0;
+        foreach (var entry in pending)
+        {
+            if (entry.Cancel())
+            {
+                cancelled++;
+            }
+        }
+
+        return cancelled;
+    }
+
+    private void EnqueueBackpressureRedelivery(EndpointQueue queue, TransportMessage message, CancellationToken shutdownToken)
+    {
+        lock (_gate)
+        {
+            if (_state != TransportState.Started || shutdownToken.IsCancellationRequested)
+            {
+                return;
+            }
+
+            var writeTask = Task.Run(
+                () => WriteRedeliveryWithBackpressureAsync(queue, message, shutdownToken),
+                CancellationToken.None);
+            _pendingBackpressureWrites.Add(writeTask);
+            _ = writeTask.ContinueWith(
+                static (completed, state) => ((InMemoryTransport)state!).RemoveBackpressureWrite(completed),
+                this,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+    }
+
+    private void RemoveBackpressureWrite(Task completedTask)
+    {
+        lock (_gate)
+        {
+            _pendingBackpressureWrites.Remove(completedTask);
+        }
+    }
+
+    private static async Task WriteRedeliveryWithBackpressureAsync(
+        EndpointQueue queue,
+        TransportMessage message,
+        CancellationToken shutdownToken)
+    {
+        try
+        {
+            await queue.Channel.Writer.WriteAsync(message, shutdownToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (shutdownToken.IsCancellationRequested)
+        {
+            // Transport stopping or disposed: discard redelivery on non-durable transport.
+        }
+        catch (ChannelClosedException)
+        {
+            // Channel writer completed during shutdown: discard redelivery.
+        }
     }
 
     private static void SafeLog(Action logAction)
@@ -607,20 +1142,115 @@ public sealed class InMemoryTransport : IMessageTransport
             owner.ProvisionCore(endpoint, cancellationToken);
     }
 
+    private sealed class PendingRedelivery(
+        InMemoryTransport owner,
+        EndpointQueue queue,
+        TransportMessage message,
+        CancellationToken shutdownToken)
+    {
+        private readonly object _entryLock = new();
+        private ITimer? _timer;
+        private bool _fired;
+        private bool _cancelled;
+
+        public void AttachTimer(ITimer timer)
+        {
+            var shouldDispose = false;
+            lock (_entryLock)
+            {
+                if (_fired || _cancelled)
+                {
+                    shouldDispose = true;
+                }
+                else
+                {
+                    _timer = timer;
+                }
+            }
+
+            if (shouldDispose)
+            {
+                timer.Dispose();
+            }
+        }
+
+        public bool Cancel()
+        {
+            ITimer? timer;
+            lock (_entryLock)
+            {
+                if (_fired || _cancelled)
+                {
+                    return false;
+                }
+
+                _cancelled = true;
+                timer = _timer;
+                _timer = null;
+            }
+
+            timer?.Dispose();
+            return true;
+        }
+
+        public void OnTimerFired()
+        {
+            ITimer? timer;
+            lock (_entryLock)
+            {
+                if (_fired || _cancelled)
+                {
+                    return;
+                }
+
+                _fired = true;
+                timer = _timer;
+                _timer = null;
+            }
+
+            timer?.Dispose();
+
+            lock (owner._gate)
+            {
+                owner._pendingRedeliveries.Remove(this);
+                if (owner._state != TransportState.Started || shutdownToken.IsCancellationRequested)
+                {
+                    return;
+                }
+            }
+
+            if (queue.Channel.Writer.TryWrite(message))
+            {
+                return;
+            }
+
+            if (!shutdownToken.IsCancellationRequested)
+            {
+                owner.EnqueueBackpressureRedelivery(queue, message, shutdownToken);
+            }
+        }
+    }
+
     private sealed class EndpointQueue
     {
         private readonly object _dlqGate = new();
-        private readonly Queue<DeadLetteredMessage> _deadLetters;
+        private readonly LinkedList<DeadLetteredMessage> _deadLetters = new();
         private readonly ConcurrentQueue<TransportMessage> _overflowRedeliveries = new();
         private readonly int _deadLetterCapacity;
         private int _discardedWhileStopping;
+        private int _exclusiveConsumerClaimed;
 
-        public EndpointQueue(string name, HashSet<MessageContractId> messageTypes, int queueCapacity, int deadLetterCapacity)
+        public EndpointQueue(
+            string name,
+            HashSet<MessageContractId> messageTypes,
+            int queueCapacity,
+            int deadLetterCapacity,
+            bool isTemporary)
         {
             Name = name;
             MessageTypes = messageTypes;
             _deadLetterCapacity = deadLetterCapacity;
-            _deadLetters = new Queue<DeadLetteredMessage>(Math.Min(deadLetterCapacity, 64));
+            IsTemporary = isTemporary;
             Channel = System.Threading.Channels.Channel.CreateBounded<TransportMessage>(
                 new BoundedChannelOptions(queueCapacity)
                 {
@@ -635,7 +1265,14 @@ public sealed class InMemoryTransport : IMessageTransport
 
         public HashSet<MessageContractId> MessageTypes { get; }
 
+        public bool IsTemporary { get; }
+
+        public SemaphoreSlim AdminGate { get; } = new(1, 1);
+
         public Channel<TransportMessage> Channel { get; }
+
+        public bool TryClaimExclusiveConsumer() =>
+            Interlocked.CompareExchange(ref _exclusiveConsumerClaimed, 1, 0) == 0;
 
         public void CompleteWriter() => Channel.Writer.TryComplete();
 
@@ -669,10 +1306,10 @@ public sealed class InMemoryTransport : IMessageTransport
             {
                 if (_deadLetters.Count >= _deadLetterCapacity)
                 {
-                    _deadLetters.Dequeue();
+                    _deadLetters.RemoveFirst();
                 }
 
-                _deadLetters.Enqueue(deadLetter);
+                _deadLetters.AddLast(deadLetter);
             }
         }
 
@@ -683,6 +1320,78 @@ public sealed class InMemoryTransport : IMessageTransport
                 return _deadLetters.Count == 0
                     ? Array.Empty<DeadLetteredMessage>()
                     : _deadLetters.ToArray();
+            }
+        }
+
+        public DeadLetterMessageInfo[] InspectDeadLetters(int maxMessages)
+        {
+            lock (_dlqGate)
+            {
+                if (_deadLetters.Count == 0)
+                {
+                    return Array.Empty<DeadLetterMessageInfo>();
+                }
+
+                var take = Math.Min(maxMessages, _deadLetters.Count);
+                var result = new DeadLetterMessageInfo[take];
+                var node = _deadLetters.First;
+                for (var i = 0; i < take && node is not null; i++, node = node.Next)
+                {
+                    var dl = node.Value;
+                    var env = dl.Message.Envelope;
+                    result[i] = new DeadLetterMessageInfo(
+                        MessageId: env.MessageId,
+                        MessageType: env.MessageType,
+                        SchemaVersion: env.SchemaVersion,
+                        Reason: dl.Reason,
+                        ExceptionType: dl.ExceptionType,
+                        CreatedAtUtc: env.CreatedAtUtc,
+                        CorrelationId: env.CorrelationId);
+                }
+
+                return result;
+            }
+        }
+
+        public bool TryDequeueOldestDeadLetter(out DeadLetteredMessage item)
+        {
+            lock (_dlqGate)
+            {
+                if (_deadLetters.First is { } first)
+                {
+                    item = first.Value;
+                    _deadLetters.RemoveFirst();
+                    return true;
+                }
+
+                item = null!;
+                return false;
+            }
+        }
+
+        public int DeadLetterCount
+        {
+            get
+            {
+                lock (_dlqGate)
+                {
+                    return _deadLetters.Count;
+                }
+            }
+        }
+
+        public void RestoreFrontDeadLetter(DeadLetteredMessage item)
+        {
+            lock (_dlqGate)
+            {
+                // The restored item is older than every retained entry. When the DLQ was refilled to capacity
+                // meanwhile, honour the documented "drop oldest" policy by discarding the restored item itself.
+                if (_deadLetters.Count >= _deadLetterCapacity)
+                {
+                    return;
+                }
+
+                _deadLetters.AddFirst(item);
             }
         }
     }
@@ -1007,7 +1716,12 @@ public sealed class InMemoryTransport : IMessageTransport
                         CloneEnvelope(message.Envelope),
                         message.TransportName,
                         message.EndpointName,
-                        checked(message.DeliveryCount + 1));
+                        checked(message.DeliveryCount + 1),
+                        message.RedeliveryCount)
+                    {
+                        ReplyTo = message.ReplyTo,
+                        InReplyTo = message.InReplyTo,
+                    };
 
                     if (!_queue.Channel.Writer.TryWrite(redelivery) && !_stopReading && !_inFlightToken.IsCancellationRequested)
                     {
@@ -1018,6 +1732,17 @@ public sealed class InMemoryTransport : IMessageTransport
             catch (MessageRejectedException ex)
             {
                 var exType = ex.GetType().FullName;
+                if (_queue.IsTemporary)
+                {
+                    SafeLog(() => InMemoryTransportLog.TemporaryMessageDiscarded(
+                        _logger,
+                        message.TransportName,
+                        message.EndpointName,
+                        "rejected",
+                        exType));
+                    return;
+                }
+
                 _queue.AddDeadLetter(new DeadLetteredMessage(message, "rejected", exType));
                 SafeLog(() => InMemoryTransportLog.MessageRejectedDeadLettered(
                     _logger,
@@ -1029,6 +1754,17 @@ public sealed class InMemoryTransport : IMessageTransport
             catch (Exception ex)
             {
                 var exType = ex.GetType().FullName;
+                if (_queue.IsTemporary)
+                {
+                    SafeLog(() => InMemoryTransportLog.TemporaryMessageDiscarded(
+                        _logger,
+                        message.TransportName,
+                        message.EndpointName,
+                        "consumer-faulted",
+                        exType));
+                    return;
+                }
+
                 _queue.AddDeadLetter(new DeadLetteredMessage(message, "consumer-faulted", exType));
                 var safeId = SanitizeForLog(message.Envelope.MessageId);
                 SafeLog(() => InMemoryTransportLog.MessageFaultedDeadLettered(
@@ -1096,4 +1832,24 @@ internal static partial class InMemoryTransportLog
         string transportName,
         string endpointName,
         int timeoutSeconds);
+
+    [LoggerMessage(
+        EventId = 2601,
+        Level = LogLevel.Information,
+        Message = "Cancelled {TimerCount} pending delayed redelivery timer(s) on non-durable transport '{TransportName}' during shutdown.")]
+    public static partial void RedeliveryTimersCancelled(
+        ILogger logger,
+        string transportName,
+        int timerCount);
+
+    [LoggerMessage(
+        EventId = 2602,
+        Level = LogLevel.Warning,
+        Message = "Message on temporary endpoint '{EndpointName}' of transport '{TransportName}' was discarded without dead-lettering (reason='{Reason}', exceptionType='{ExceptionType}').")]
+    public static partial void TemporaryMessageDiscarded(
+        ILogger logger,
+        string transportName,
+        string endpointName,
+        string reason,
+        string? exceptionType);
 }
