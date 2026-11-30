@@ -191,3 +191,14 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
     - **Tiền lệ:** giống mục ConcurrencyLimit ở §3.8.
     - **Ràng buộc:** test này không thuộc danh sách cấm skip. Meta-test phải assert có test thay thế.
 - **Agy dùng account mới (02:50, 01/12).** Probe OK. Mở `w4-bench-p6` trên agy XHigh (fallback codex): implement và chỉ chạy `--job dry`; Coordinator sẽ tự chạy job default khi máy rảnh. Hai lane W3 (`runtime-adv`, `saga-store`) sẽ giao cho agy khi W2 merge xong.
+- **Luật worker mới của người dùng (03:00, 01/12):**
+  - Chỉ **agy** được code; **Claude** chỉ review, verify và điều phối.
+  - Agy hết quota thì **chờ**, không fallback.
+  - Đã dừng 2 agent Claude đang code dở. Thay đổi chưa commit được giữ trong worktree. Giao cho agy: `w2-rabbitmq-fix1` (P1 user_id cùng các P2) và `w2-persistence-fix1` (BLOCKER, 2 P1, các NIT).
+  - `run.json`: `builders=[agy]`, `reviewers=[claude]`, `security=[claude]`.
+- **w3-kafka review (`b14764e`), security: 3 P1.**
+  - **P1-1:** `PartitionWorker` giữ producer cũ. Sau khi producer recovery, DLQ produce chạy trên producer đã dispose → partition kẹt hoặc mất message. Hướng sửa: lấy producer mới mỗi lần thử, chờ refcount trước khi dispose.
+  - **P1-2:** Abandon khi không stop vẫn không seek lại → mất offset hoặc partition bị pause vĩnh viễn. `Local_DestroyBroker` không có trong danh sách abandon của N2.
+  - **P1-3:** bản DLQ rút gọn giữ mọi header `aster-*` và `tracestate` → một record độc chặn partition vĩnh viễn. Hướng sửa: chỉ giữ header theo allow-list, mỗi giá trị cắt 256 ký tự.
+  - Có thêm 7 NIT.
+  - Chờ QA xong rồi giao vòng sửa 1/3 cho agy.
