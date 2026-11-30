@@ -15,6 +15,10 @@ public sealed partial class RabbitMqTransport
     private int _temporaryEndpointCount;
     private int _attachedReplyConsumerCount;
 
+    internal Func<Task>? BeforeAdminGetForTesting { get; set; }
+    internal Func<Task>? BeforeAdminConfirmedCopyForTesting { get; set; }
+    internal Func<IChannel, Task>? BeforeAdminAckForTesting { get; set; }
+
     internal void ReplyConsumerAttachmentChanged(int delta) => Interlocked.Add(ref _attachedReplyConsumerCount, delta);
 
     TransportHealth ITransportHealthProbe.GetHealth()
@@ -223,6 +227,15 @@ public sealed partial class RabbitMqTransport
             {
                 throw MapAdminBrokerException(ex, connection);
             }
+            catch (ChannelAllocationException)
+            {
+                if (IsStoppingOrStopped()) throw new InvalidOperationException("RabbitMqTransport is stopping or stopped.");
+                throw new TransportUnavailableException("RabbitMQ channel could not be allocated.");
+            }
+            catch (ObjectDisposedException) when (IsStoppingOrStopped())
+            {
+                throw new InvalidOperationException("RabbitMqTransport is stopping or stopped.");
+            }
             catch (Exception ex) when (ex is IOException or SocketException or BrokerUnreachableException or ConnectFailureException)
             {
                 if (IsStoppingOrStopped()) throw new InvalidOperationException("RabbitMqTransport is stopping or stopped.");
@@ -251,9 +264,20 @@ public sealed partial class RabbitMqTransport
             for (var i = 0; i < limit; i++)
             {
                 ct.ThrowIfCancellationRequested();
+                if (IsStoppingOrStopped())
+                {
+                    if (completed == 0) throw new InvalidOperationException("RabbitMqTransport is stopping or stopped.");
+                    break;
+                }
+
                 BasicGetResult? original;
                 try
                 {
+                    if (BeforeAdminGetForTesting is { } beforeGet)
+                    {
+                        await beforeGet().ConfigureAwait(false);
+                    }
+
                     original = await channel.BasicGetAsync(queue, autoAck: false, ct).ConfigureAwait(false);
                 }
                 catch (OperationInterruptedException ex)
@@ -267,63 +291,48 @@ public sealed partial class RabbitMqTransport
                 }
 
                 if (original is null) break;
-                var properties = CopyBasicProperties(original.BasicProperties);
-                DeadLetterMessageInfo? info = null;
+
+                // Once a message is held unacknowledged, the copy/ack sequence finishes with CancellationToken.None,
+                // bounded by PublishTimeout: caller cancellation must not close the channel mid-rotation.
+                var info = metadata is not null ? ReadDeadLetterInfo(original.BasicProperties) : null;
+                var properties = CopyBasicProperties(original.BasicProperties, stripDeadLetterHeaders: metadata is null);
                 try
+                {
+                    if (BeforeAdminConfirmedCopyForTesting is { } beforeCopy)
+                    {
+                        await beforeCopy().ConfigureAwait(false);
+                    }
+
+                    await PublishConfirmedCopyAsync("", metadata is null ? endpointName : queue, properties, original.Body, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (MessagingException ex) when (ex is not TransportUnavailableException)
                 {
                     if (metadata is not null)
                     {
-                        info = ReadDeadLetterInfo(original.BasicProperties);
+                        // Inspect republishes to the DLQ itself: no second rotation. The get channel is closed on disposal
+                        // and the broker returns the original (never BasicNack(requeue:true), §R2 N1).
+                        throw new MessagingException("Dead-letter inspect failed (unroutable or not confirmed).");
                     }
-                    else if (properties.Headers is not null)
+
+                    // RabbitMQ 4.x quorum delivery-limit defaults to 20. Never nack/requeue a DLQ message (§R2 N1):
+                    // rotate a confirmed copy to the DLQ tail, so repeated administrative failures do not consume that limit.
+                    try
                     {
-                        foreach (var key in properties.Headers.Keys.Where(IsDeadLetterHeader).ToArray()) properties.Headers.Remove(key);
+                        await PublishConfirmedCopyAsync("", queue, CopyBasicProperties(original.BasicProperties, stripDeadLetterHeaders: false),
+                            original.Body, CancellationToken.None).ConfigureAwait(false);
                     }
-                    await PublishConfirmedCopyAsync("", metadata is null ? endpointName : queue, properties, original.Body, ct).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception)
-                {
-                    // RabbitMQ 4.x quorum delivery-limit defaults to 20. Never nack/requeue a DLQ message:
-                    // rotate a confirmed copy instead, so repeated administrative failures do not consume that limit.
-                    if (metadata is null)
+                    catch (MessagingException rotEx) when (rotEx is not TransportUnavailableException)
                     {
-                        try
-                        {
-                            await PublishConfirmedCopyAsync("", queue, CopyBasicProperties(original.BasicProperties), original.Body, ct).ConfigureAwait(false);
-                            await channel.BasicAckAsync(original.DeliveryTag, multiple: false, ct).ConfigureAwait(false);
-                        }
-                        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                        {
-                            throw;
-                        }
-                        catch (Exception)
-                        {
-                            // Disposal closes the get channel, leaving the original unacknowledged. No retry loop.
-                            throw new MessagingException("Dead-letter copy could not be preserved.");
-                        }
-                        if (completed != 0) return completed;
-                        throw new MessagingException("Requeue failed (unroutable or not confirmed).");
+                        // The get channel is closed on disposal, leaving the original unacknowledged. No retry loop.
+                        throw new MessagingException("Requeue failed and the dead-letter message could not be rotated; it was left for the broker to return to the dead-letter queue.");
                     }
-                    throw new MessagingException("Dead-letter inspect failed (unroutable or not confirmed).");
+
+                    await AckAdminOriginalAsync(channel, original.DeliveryTag).ConfigureAwait(false);
+                    if (completed != 0) return completed;
+                    throw new MessagingException("Requeue failed (unroutable or not confirmed).");
                 }
-                try
-                {
-                    await channel.BasicAckAsync(original.DeliveryTag, multiple: false, ct).ConfigureAwait(false);
-                }
-                catch (OperationInterruptedException ex)
-                {
-                    // The confirmed copy already exists; the unacknowledged original returns to the DLQ (at-least-once, A15).
-                    throw MapAdminBrokerException(ex, connection);
-                }
-                catch (Exception ex) when (ex is IOException or SocketException)
-                {
-                    if (IsStoppingOrStopped()) throw new InvalidOperationException("RabbitMqTransport is stopping or stopped.");
-                    throw new TransportUnavailableException($"RabbitMQ transport I/O failure ({ex.GetType().Name}).");
-                }
+
+                await AckAdminOriginalAsync(channel, original.DeliveryTag).ConfigureAwait(false);
                 if (info is not null) metadata!.Add(info);
                 completed++;
             }
@@ -344,10 +353,67 @@ public sealed partial class RabbitMqTransport
         return new TransportUnavailableException("RabbitMQ channel or connection is closed.");
     }
 
-    private static BasicProperties CopyBasicProperties(IReadOnlyBasicProperties source) => new(source)
+    private async Task AckAdminOriginalAsync(IChannel channel, ulong deliveryTag)
     {
-        Headers = source.Headers is null ? null : new Dictionary<string, object?>(source.Headers, StringComparer.Ordinal),
-    };
+        using var timeout = new CancellationTokenSource(_publishTimeout);
+        try
+        {
+            if (BeforeAdminAckForTesting is { } beforeAck)
+            {
+                await beforeAck(channel).ConfigureAwait(false);
+            }
+
+            await channel.BasicAckAsync(deliveryTag, multiple: false, timeout.Token).ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException) when (IsStoppingOrStopped())
+        {
+            throw new InvalidOperationException("RabbitMqTransport is stopping or stopped.");
+        }
+        catch (Exception ex) when (ex is OperationInterruptedException or IOException or SocketException or OperationCanceledException)
+        {
+            // The confirmed copy already exists; the unacknowledged original returns to the DLQ when the channel closes,
+            // so the message may now exist twice (at-least-once, A15).
+            if (IsStoppingOrStopped()) throw new InvalidOperationException("RabbitMqTransport is stopping or stopped.");
+            throw new TransportUnavailableException(
+                "A confirmed copy was published but the original dead-letter message could not be acknowledged; it may be duplicated.");
+        }
+    }
+
+    /// <summary>
+    /// Allow-list copy (as <see cref="RabbitMqEnvelopeMapper.CreateDeadLetterProperties"/>): never carries broker-validated
+    /// or behavioural properties of the original publisher (user-id, expiration, app-id, priority, reply-to, ...).
+    /// </summary>
+    private static BasicProperties CopyBasicProperties(IReadOnlyBasicProperties source, bool stripDeadLetterHeaders)
+    {
+        Dictionary<string, object?>? headers = null;
+        if (source.Headers is not null)
+        {
+            headers = new Dictionary<string, object?>(source.Headers.Count, StringComparer.Ordinal);
+            foreach (var kvp in source.Headers)
+            {
+                if (!string.IsNullOrEmpty(kvp.Key) && (!stripDeadLetterHeaders || !IsDeadLetterHeader(kvp.Key)))
+                {
+                    headers[kvp.Key] = kvp.Value;
+                }
+            }
+        }
+
+        var copy = new BasicProperties
+        {
+            MessageId = source.MessageId,
+            CorrelationId = source.CorrelationId,
+            ContentType = source.ContentType,
+            Type = source.Type,
+            DeliveryMode = DeliveryModes.Persistent,
+            Headers = headers,
+        };
+        if (source.IsTimestampPresent())
+        {
+            copy.Timestamp = source.Timestamp;
+        }
+
+        return copy;
+    }
 
     private static bool IsDeadLetterHeader(string key) => key.StartsWith("x-", StringComparison.OrdinalIgnoreCase)
         || key.StartsWith("aster-dead-letter-", StringComparison.OrdinalIgnoreCase)
@@ -385,50 +451,123 @@ public sealed partial class RabbitMqTransport
         connection is { IsOpen: true } && exception.ShutdownReason is
         { Initiator: ShutdownInitiator.Peer, ReplyCode: 403 or 404 or 406 };
 
+    /// <summary>
+    /// Mandatory + confirmed publish on the bounded dead-letter channel pool (<see cref="DeadLetterChannelCount"/> slots),
+    /// shared by consumer dead-lettering, delayed redelivery and DLQ admin. One channel-reset retry (§2.9 #1).
+    /// </summary>
     private async Task PublishConfirmedCopyAsync(string exchange, string destination, BasicProperties properties, ReadOnlyMemory<byte> body, CancellationToken ct)
     {
+        PublisherChannelSlot[] slots;
+        lock (_gate)
+        {
+            slots = _deadLetterSlots;
+        }
+
+        var slot = SelectIdleFirstSlot(slots, ref _nextDeadLetterSlot, "dead-letter");
+        properties.DeliveryMode = DeliveryModes.Persistent;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(_publishTimeout);
         var token = timeout.Token;
+        var acquired = false;
         try
         {
-            for (var attempt = 0; attempt < 2; attempt++)
+            await slot.Gate.WaitAsync(token).ConfigureAwait(false);
+            acquired = true;
+            for (var attempt = 0; ; attempt++)
             {
-                var connection = TryGetOpenConnection() ?? throw new TransportUnavailableException("RabbitMQ transport is not connected.");
                 try
                 {
-                    var channel = await connection.CreateChannelAsync(new CreateChannelOptions(true, true), token).ConfigureAwait(false);
-                    await using var channelLifetime = channel.ConfigureAwait(false);
-                    properties.DeliveryMode = DeliveryModes.Persistent;
+                    using var guard = slot.Guard.Enter();
+                    var channel = await slot.GetOrCreateChannelAsync(this, token).ConfigureAwait(false);
                     await channel.BasicPublishAsync(exchange, destination, mandatory: true, properties, body, token).ConfigureAwait(false);
                     return;
                 }
-                catch (OperationInterruptedException ex) when (attempt == 0 && !IsStoppingOrStopped()
-                    && (ex is AlreadyClosedException || IsChannelLevelRefusal(ex, connection))) { }
-                catch (OperationInterruptedException ex) when (IsStoppingOrStopped())
+                catch (OperationInterruptedException ex)
                 {
-                    _ = ex;
-                    throw new InvalidOperationException("RabbitMqTransport is stopping or stopped.");
-                }
-                catch (OperationInterruptedException ex) when (IsChannelLevelRefusal(ex, connection))
-                {
-                    throw new MessagingException($"RabbitMQ refused the operation (replyCode={ex.ShutdownReason?.ReplyCode ?? 0}).");
-                }
-                catch (OperationInterruptedException)
-                {
+                    var connection = TryGetOpenConnection();
+                    await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
+                    if (IsStoppingOrStopped())
+                    {
+                        throw new InvalidOperationException("RabbitMqTransport is stopping or stopped.");
+                    }
+
+                    var refusal = IsChannelLevelRefusal(ex, connection);
+                    if (attempt == 0 && (ex is AlreadyClosedException || refusal))
+                    {
+                        continue;
+                    }
+
+                    if (refusal)
+                    {
+                        throw new MessagingException($"RabbitMQ refused the operation (replyCode={ex.ShutdownReason?.ReplyCode ?? 0}).");
+                    }
+
                     throw new TransportUnavailableException("RabbitMQ channel or connection is closed.");
                 }
             }
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
+            if (acquired)
+            {
+                // An abandoned confirm leaves the channel state unknown: never reuse it.
+                await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+
             throw new MessagingException("RabbitMQ publish confirm timed out.");
         }
-        catch (PublishException) { throw new MessagingException("RabbitMQ message copy was unroutable or not confirmed."); }
+        catch (OperationCanceledException)
+        {
+            if (acquired)
+            {
+                await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+
+            throw;
+        }
+        catch (PublishException)
+        {
+            throw new MessagingException("RabbitMQ message copy was unroutable or not confirmed.");
+        }
+        catch (ChannelAllocationException)
+        {
+            if (IsStoppingOrStopped())
+            {
+                throw new InvalidOperationException("RabbitMqTransport is stopping or stopped.");
+            }
+
+            throw new TransportUnavailableException("RabbitMQ channel could not be allocated.");
+        }
+        catch (ObjectDisposedException) when (IsStoppingOrStopped())
+        {
+            throw new InvalidOperationException("RabbitMqTransport is stopping or stopped.");
+        }
         catch (Exception ex) when (ex is IOException or SocketException or BrokerUnreachableException or ConnectFailureException)
         {
-            if (IsStoppingOrStopped()) throw new InvalidOperationException("RabbitMqTransport is stopping or stopped.");
+            if (acquired)
+            {
+                await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+
+            if (IsStoppingOrStopped())
+            {
+                throw new InvalidOperationException("RabbitMqTransport is stopping or stopped.");
+            }
+
             throw new TransportUnavailableException($"RabbitMQ transport failure ({ex.GetType().Name}).");
+        }
+        finally
+        {
+            if (acquired)
+            {
+                try
+                {
+                    slot.Gate.Release();
+                }
+                catch (ObjectDisposedException) when (IsStoppingOrStopped())
+                {
+                }
+            }
         }
     }
 }

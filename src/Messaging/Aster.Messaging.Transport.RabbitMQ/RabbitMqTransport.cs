@@ -87,6 +87,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
     private PublisherChannelSlot[] _publisherSlots = [];
     private PublisherChannelSlot[] _deadLetterSlots = [];
     private int _nextPublisherSlot = -1;
+    private int _nextDeadLetterSlot = -1;
     private int _inFlightPublishes;
     private long _connectionEpoch;
     private TaskCompletionSource? _inFlightPublishesDrainedTcs;
@@ -370,6 +371,62 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
             return count;
         }
     }
+
+    internal int DeadLetterSlotCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _deadLetterSlots.Length;
+            }
+        }
+    }
+
+    internal int UsedDeadLetterChannelCount
+    {
+        get
+        {
+            PublisherChannelSlot[] slots;
+            lock (_gate)
+            {
+                slots = _deadLetterSlots;
+            }
+
+            var count = 0;
+            foreach (var slot in slots)
+            {
+                if (slot.Guard.TotalUses > 0)
+                {
+                    count++;
+                }
+            }
+
+            return count;
+        }
+    }
+
+    internal long TotalDeadLetterPublishUses
+    {
+        get
+        {
+            PublisherChannelSlot[] slots;
+            lock (_gate)
+            {
+                slots = _deadLetterSlots;
+            }
+
+            long total = 0;
+            foreach (var slot in slots)
+            {
+                total += slot.Guard.TotalUses;
+            }
+
+            return total;
+        }
+    }
+
+    internal ushort? RequestedChannelMaxForTesting { get; set; }
 
     internal int MaxObservedConcurrentChannelUsage
     {
@@ -925,6 +982,11 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                 ? $"aster-{transportName}"
                 : _clientProvidedName,
         };
+
+        if (RequestedChannelMaxForTesting is { } channelMax)
+        {
+            factory.RequestedChannelMax = channelMax;
+        }
 
         var useTls = string.Equals(validatedUri.Scheme, "amqps", StringComparison.OrdinalIgnoreCase);
 

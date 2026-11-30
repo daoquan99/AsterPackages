@@ -143,6 +143,7 @@ public sealed class RabbitMqPhase6AdminFailureTests(RabbitMqContainerFixture fix
         Assert.Equal(envelope.MessageId, survivor.BasicProperties.MessageId);
         Assert.Equal(envelope.Body.ToArray(), survivor.Body.ToArray());
         Assert.Equal(0u, (await channel.QueueDeclarePassiveAsync(endpoint.Name + ".dead-letter")).MessageCount);
+        Assert.Equal(0u, (await channel.QueueDeclarePassiveAsync(endpoint.Name)).MessageCount);
     }
 
     [Fact]
@@ -188,6 +189,7 @@ public sealed class RabbitMqPhase6AdminFailureTests(RabbitMqContainerFixture fix
         Assert.Equal(envelope.MessageId, survivor.BasicProperties.MessageId);
         Assert.Equal(envelope.Body.ToArray(), survivor.Body.ToArray());
         Assert.Equal(0u, (await channel.QueueDeclarePassiveAsync(endpoint.Name + ".dead-letter")).MessageCount);
+        Assert.Equal(0u, (await channel.QueueDeclarePassiveAsync(endpoint.Name)).MessageCount);
     }
 
     [Fact]

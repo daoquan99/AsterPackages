@@ -248,11 +248,26 @@ public sealed class RabbitMqPhase6Tests(RabbitMqContainerFixture fixture)
         await using var connection = await Connect(uri);
         await using var channel = await connection.CreateChannelAsync();
         await channel.QueueDeleteAsync(endpoint.Name + ".retry.1000", false, false);
-        await using var consumer = transport.CreateConsumer(endpoint,
-            (message, ct) => Scheduler(transport).ScheduleRedelivery(message, endpoint.RedeliveryIntervals[0], 1, ct));
+        // Retry queue deleted => the ScheduleRedelivery publish is returned (unroutable); the hook additionally fails the
+        // transport DLQ republish, so the message can only reach the DLQ through the broker DLX (BasicReject requeue:false).
+        var scheduleFailure = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var consumer = transport.CreateConsumer(endpoint, async (message, ct) =>
+        {
+            try
+            {
+                await Scheduler(transport).ScheduleRedelivery(message, endpoint.RedeliveryIntervals[0], 1, ct);
+            }
+            catch (Exception ex)
+            {
+                scheduleFailure.TrySetResult(ex);
+                throw;
+            }
+        });
         await consumer.Start();
         var envelope = Envelope();
         await transport.Publisher.Send(envelope, endpoint.Name);
+        var failure = await scheduleFailure.Task.WaitAsync(SafetyTimeout);
+        Assert.IsType<MessagingException>(failure);
         var rejected = await GetEventually(channel, endpoint.Name + ".dead-letter");
         Assert.Equal(envelope.MessageId, rejected.BasicProperties.MessageId);
         Assert.Equal(envelope.Body.ToArray(), rejected.Body.ToArray());
@@ -873,7 +888,14 @@ public sealed class RabbitMqPhase6Tests(RabbitMqContainerFixture fixture)
             var producer = Assert.Single(stopped, a => a.Kind == ActivityKind.Producer && a.TraceId == process.TraceId);
             Assert.Equal(producer.SpanId, process.ParentSpanId);
             Assert.Equal("rabbitmq", process.GetTagItem("messaging.system"));
-            Assert.DoesNotContain("trace-body-sentinel", string.Join(" ", stopped.SelectMany(a => a.TagObjects).Select(t => t.Value)));
+            // Privacy scan covers display names, status descriptions, tags, events and event (exception) tags.
+            var surface = string.Join(" ", stopped.SelectMany(a =>
+                new object?[] { a.DisplayName, a.OperationName, a.StatusDescription }
+                    .Concat(a.TagObjects.Select(t => (object?)(t.Key + "=" + t.Value)))
+                    .Concat(a.Events.Select(e => (object?)e.Name))
+                    .Concat(a.Events.SelectMany(e => e.Tags).Select(t => (object?)(t.Key + "=" + t.Value)))
+                    .Concat(a.Baggage.Select(b => (object?)(b.Key + "=" + b.Value)))));
+            Assert.DoesNotContain("trace-body-sentinel", surface, StringComparison.Ordinal);
         }
         finally
         {
