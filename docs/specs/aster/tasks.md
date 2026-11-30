@@ -174,3 +174,10 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
 - **w2-rabbitmq review (`c20d9af`).** Security tìm **1 P1**: DLQ admin chép toàn bộ AMQP properties (gồm `user_id`). Khi message do user khác publish, bản copy bị 406 → kẹt đầu DLQ → DoS admin vĩnh viễn, rồi broker drop sau ~20 lần. Kèm 8 P2. QA xanh (net10 123/2/0, frozen OK).
   - Giao **vòng sửa 1/3**: copy properties theo allow-list cùng test dùng user thứ hai; P2-1 (giới hạn số confirm channel), P2-2, P2-3, P2-4; các P2 test từ QA.
   - P2-5/P2-6 (validate reply-to, start reply consumer) chuyển sang **w3-runtime-adv**; P2-7 đưa vào CHANGELOG.
+- **w2-persistence review (`8a14ee9`, agy).**
+  - **Security:** 0 P0/P1.
+    - **[ruling] A (reflection đọc runtime config):** chấp nhận tạm, đã có 2 test canh fail-open; ghi known limitation; W5 thay bằng IVT `Aster.Messaging` → `Persistence.EFCore`.
+    - **[ruling] B (keyed DI snapshot):** chấp nhận.
+    - **[ruling] C (`ArgumentOutOfRangeException` khi đăng ký):** không lệch contract.
+  - **QA:** 1 BLOCKER (thiếu `ChannelLevelRefusal_OutboxDispatcher_DeadLettersAfterMaxAttempts`) và 2 P1 (test MultiReplica không có oracle deadlock; `IsDeadlock1205` chưa test với 1205 thật).
+  - **Vòng sửa 1/3 (Claude):** BLOCKER, 2 P1, P2 sync point, 4 NIT của security (cleanup catch, timeout cho stats refresh, sanitize health description, khôi phục `Activity.Current`).
