@@ -26,6 +26,10 @@ public sealed class InMemoryTransport
     private const int MaxLogTokenLength = 128;
     private const int MaxAdminMessages = 10_000;
     private const int MaxTransportRedeliveryCount = 1_000;
+
+    // Largest dueTime accepted by System.Threading.Timer (0xFFFFFFFE ms); validated up front so that no
+    // pending redelivery entry is registered for a delay the timer infrastructure would reject.
+    private static readonly TimeSpan MaxRedeliveryDelay = TimeSpan.FromMilliseconds(uint.MaxValue - 1d);
     internal const int DefaultWorkerDisposeTimeoutSeconds = 30;
 
     private enum TransportState
@@ -78,6 +82,17 @@ public sealed class InMemoryTransport
     }
 
     internal InMemoryTestHooks? TestHooks { get; set; }
+
+    /// <summary>
+    /// Gets a snapshot of the in-flight backpressure redelivery write tasks (test diagnostics only).
+    /// </summary>
+    internal Task[] GetPendingBackpressureWritesSnapshot()
+    {
+        lock (_gate)
+        {
+            return _pendingBackpressureWrites.ToArray();
+        }
+    }
 
     /// <summary>
     /// Gets or sets the <see cref="System.TimeProvider"/> used for scheduling delayed redelivery timers.
@@ -243,6 +258,14 @@ public sealed class InMemoryTransport
             throw new ArgumentOutOfRangeException(nameof(delay), delay, "Delayed redelivery interval cannot be negative.");
         }
 
+        if (delay > MaxRedeliveryDelay)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(delay),
+                delay,
+                $"Delayed redelivery interval cannot exceed {MaxRedeliveryDelay}.");
+        }
+
         if (redeliveryCount is < 0 or > MaxTransportRedeliveryCount)
         {
             throw new ArgumentOutOfRangeException(
@@ -263,9 +286,23 @@ public sealed class InMemoryTransport
         lock (_gate)
         {
             EnsureStartedLocked();
+            if (!string.Equals(message.TransportName, _transportName, StringComparison.Ordinal))
+            {
+                throw new ArgumentException(
+                    $"Message belongs to transport '{SanitizeForLog(message.TransportName)}' and cannot be redelivered by transport '{_transportName}'.",
+                    nameof(message));
+            }
+
             if (!_endpoints.TryGetValue(message.EndpointName, out queue))
             {
                 throw new InvalidOperationException($"Endpoint '{message.EndpointName}' has not been provisioned on transport '{_transportName}'.");
+            }
+
+            if (queue.IsTemporary)
+            {
+                throw new ArgumentException(
+                    $"Endpoint '{queue.Name}' is temporary and does not support delayed redelivery.",
+                    nameof(message));
             }
 
             var redeliveryMessage = new TransportMessage(
@@ -284,11 +321,27 @@ public sealed class InMemoryTransport
             _pendingRedeliveries.Add(entry);
         }
 
-        var timer = _timeProvider.CreateTimer(
-            static state => ((PendingRedelivery)state!).OnTimerFired(),
-            entry,
-            delay,
-            Timeout.InfiniteTimeSpan);
+        ITimer timer;
+        try
+        {
+            timer = _timeProvider.CreateTimer(
+                static state => ((PendingRedelivery)state!).OnTimerFired(),
+                entry,
+                delay,
+                Timeout.InfiniteTimeSpan);
+        }
+        catch
+        {
+            // Never leak the registered entry when the time provider rejects the timer.
+            entry.Cancel();
+            lock (_gate)
+            {
+                _pendingRedeliveries.Remove(entry);
+            }
+
+            throw;
+        }
+
         entry.AttachTimer(timer);
 
         TestHooks?.OnRedeliveryTimerArmed?.Invoke(delay);
@@ -340,7 +393,11 @@ public sealed class InMemoryTransport
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, shutdownToken);
             var requeued = 0;
 
-            for (var i = 0; i < maxMessages; i++)
+            // Bound the pass by the DLQ size observed at start: a fast-failing (poison) message that is
+            // dead-lettered again while this call runs must not be picked up again in the same call.
+            var limit = Math.Min(maxMessages, queue.DeadLetterCount);
+
+            for (var i = 0; i < limit; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
@@ -1312,13 +1369,26 @@ public sealed class InMemoryTransport
             }
         }
 
+        public int DeadLetterCount
+        {
+            get
+            {
+                lock (_dlqGate)
+                {
+                    return _deadLetters.Count;
+                }
+            }
+        }
+
         public void RestoreFrontDeadLetter(DeadLetteredMessage item)
         {
             lock (_dlqGate)
             {
+                // The restored item is older than every retained entry. When the DLQ was refilled to capacity
+                // meanwhile, honour the documented "drop oldest" policy by discarding the restored item itself.
                 if (_deadLetters.Count >= _deadLetterCapacity)
                 {
-                    _deadLetters.RemoveLast();
+                    return;
                 }
 
                 _deadLetters.AddFirst(item);

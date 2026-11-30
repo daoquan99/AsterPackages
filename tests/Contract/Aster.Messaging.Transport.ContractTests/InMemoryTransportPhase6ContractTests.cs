@@ -297,7 +297,8 @@ public sealed class InMemoryTransportPhase6ContractTests
 
         // Case 2: full queue when timer fires is cancelled cleanly by Stop without hanging or dead-lettering.
         var time2 = new ManualTimeProvider();
-        await using (var transport = new InMemoryTransport { QueueCapacity = 1, TimeProvider = time2 })
+        var logger2 = new EventCapturingLogger();
+        await using (var transport = new InMemoryTransport(logger2) { QueueCapacity = 1, TimeProvider = time2 })
         {
             await transport.Start("default");
             var contract = new MessageContractId("bp.redeliver.stop", 1);
@@ -317,8 +318,21 @@ public sealed class InMemoryTransportPhase6ContractTests
                 1);
             await scheduler.ScheduleRedelivery(targetMsg, TimeSpan.FromSeconds(2), 1);
 
+            Assert.Empty(transport.GetPendingBackpressureWritesSnapshot());
+
+            // Timer fires synchronously inside Advance; TryWrite fails on the full queue, so exactly one
+            // backpressure write task must be registered and still pending (no reader drains the queue).
             time2.Advance(TimeSpan.FromSeconds(2));
+            var backpressureWrite = Assert.Single(transport.GetPendingBackpressureWritesSnapshot());
+            Assert.False(backpressureWrite.IsCompleted);
+
             await transport.Stop().WaitAsync(SafetyTimeout);
+
+            // Stop awaited the cancelled write: it completed without faulting and never wrote the redelivery,
+            // so only the original filler is discarded from the queue.
+            Assert.True(backpressureWrite.IsCompletedSuccessfully);
+            var discarded = Assert.Single(logger2.Entries, e => e.EventId.Id == 1004);
+            Assert.Contains("Discarded 1 queued message(s)", discarded.Message, StringComparison.Ordinal);
             Assert.Empty(transport.GetDeadLetters("bp-redel-stop-ep"));
         }
     }
