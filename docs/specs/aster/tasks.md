@@ -206,3 +206,14 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
   - **[ruling] R3-K2:** `CrashBeforeCommit_Redelivered_InboxSuppresses` chuyển sang suite E2E ở cổng W3, chạy sau khi kafka và persistence đã merge. Coordinator áp thay đổi csproj; agy viết test.
   - §3.8 đã cập nhật R3-K1 trên integration.
   - Vòng sửa **w3-kafka-fix1** (agy) gồm 3 P1 security, BLOCKER-1, P1 QA và 4 NIT.
+- **w4-bench (`4c360cd`, agy).**
+  - **Review:** security [approved] (viết độc lập; `bench.ps1` chặt hơn W0). QA không có BLOCKER, chỉ kiểm tĩnh vì vai QA cấm `dotnet run`.
+  - **Dry run (Coordinator chạy):** 26 benchmark chạy hết, parity ở GlobalSetup đạt.
+  - **Allocation:**
+    | Kịch bản | Aster | MediatR | Mediator | AutoMapper | Mapperly |
+    |---|---|---|---|---|---|
+    | Send | 168 B | 264 B | 88 B | — | — |
+    | Send + 2 behavior | 400 B | 648 B | 368 B | — | — |
+    | Publish | 48 B | 440 B | 112 B | — | — |
+    | Map nested | 928 B | — | — | 1976 B | 968 B |
+  - **Vòng sửa `w4-bench-fix1` (agy):** fixture enum phải phân biệt được map theo tên và map theo giá trị; sửa câu chữ report; `-CopyTo` thêm dấu phân cách khi so tiền tố.
