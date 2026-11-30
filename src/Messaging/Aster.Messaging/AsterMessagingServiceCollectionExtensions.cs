@@ -58,7 +58,13 @@ public static class AsterMessagingServiceCollectionExtensions
             services.TryAddScoped(middlewareType);
         }
 
+        foreach (var observerType in config.DeadLetterObserverTypes)
+        {
+            services.TryAddSingleton(observerType);
+        }
+
         services.AddSingleton<MessagingRuntime>();
+        services.AddSingleton<IDeadLetterAdmin>(sp => new DeadLetterAdmin(sp.GetRequiredService<MessagingRuntime>()));
         services.AddSingleton<IMessageBusProvider>(sp => sp.GetRequiredService<MessagingRuntime>());
         services.AddSingleton<ITransportEnvelopePublisher>(sp => sp.GetRequiredService<MessagingRuntime>());
         services.AddSingleton<IMessageEnvelopeFactory>(sp => sp.GetRequiredService<MessagingRuntime>());
@@ -119,6 +125,44 @@ public static class AsterMessagingServiceCollectionExtensions
         if (builder.MaxMessageBodyBytes <= 0)
         {
             errors.Add($"MaxMessageBodyBytes must be greater than zero (actual: {builder.MaxMessageBodyBytes}).");
+        }
+
+        // 0. Validate reliability defaults (tech-design-p6-p9 §2.1, §R1.4).
+        var budgetValid = builder.MaxRetryBudget >= ReliabilityValidation.MinRetryBudget
+            && builder.MaxRetryBudget <= ReliabilityValidation.MaxRetryBudget;
+        if (!budgetValid)
+        {
+            errors.Add($"MaxRetryBudget must be between 1 minute and 25 minutes (actual: {builder.MaxRetryBudget}).");
+        }
+
+        var defaultRetryErrorCount = errors.Count;
+        ReliabilityValidation.ValidateRetryOptions(builder.DefaultRetry, "DefaultRetry", errors);
+        var defaultRetryValid = errors.Count == defaultRetryErrorCount;
+        if (defaultRetryValid && budgetValid)
+        {
+            ReliabilityValidation.ValidateRetryBudget(builder.DefaultRetry, builder.MaxRetryBudget, "DefaultRetry", errors);
+        }
+
+        if (budgetValid && builder.CustomRetryPolicy is ExponentialBackoffRetryPolicy customBackoff)
+        {
+            ReliabilityValidation.ValidateRetryBudget(customBackoff.Options, builder.MaxRetryBudget, "UseRetryPolicy", errors);
+        }
+
+        var defaultRedeliveryErrorCount = errors.Count;
+        ReliabilityValidation.ValidateRedeliveryIntervals(builder.DefaultRedelivery.Intervals, "DefaultRedelivery", errors);
+        IRedeliveryPolicy? defaultRedelivery = null;
+        if (builder.CustomRedeliveryPolicy is { } customRedelivery)
+        {
+            var customErrorCount = errors.Count;
+            ReliabilityValidation.ValidateRedeliveryIntervals(customRedelivery.Intervals, "UseRedeliveryPolicy", errors);
+            if (errors.Count == customErrorCount)
+            {
+                defaultRedelivery = customRedelivery;
+            }
+        }
+        else if (errors.Count == defaultRedeliveryErrorCount)
+        {
+            defaultRedelivery = new IntervalRedeliveryPolicy(builder.DefaultRedelivery);
         }
 
         // 1. Validate transports.
@@ -361,13 +405,18 @@ public static class AsterMessagingServiceCollectionExtensions
                 }
             }
 
+            var reliability = ResolveEndpointReliability(builder, cfg, endpointName, defaultRetryValid, defaultRedelivery, errors);
+
             var definition = new EndpointDefinition(
                 Name: endpointName,
                 TransportName: resolvedTransport,
                 MessageTypes: boundContracts.ToArray(),
                 PrefetchCount: cfg?.PrefetchCount,
                 ConcurrentMessageLimit: cfg?.ConcurrentMessageLimit,
-                Durable: cfg?.Durable);
+                Durable: cfg?.Durable)
+            {
+                RedeliveryIntervals = reliability.Intervals,
+            };
 
             endpoints.Add(definition);
             endpointConsumers[endpointKey] = consumerType;
@@ -375,7 +424,32 @@ public static class AsterMessagingServiceCollectionExtensions
                 definition,
                 consumerType,
                 boundContracts.ToFrozenSet(),
-                invokers.ToFrozenDictionary()));
+                invokers.ToFrozenDictionary())
+            {
+                RetryPolicy = reliability.RetryPolicy,
+                AttemptTimeout = reliability.AttemptTimeout,
+                RedeliveryPolicy = reliability.Intervals.Count > 0 ? reliability.RedeliveryPolicy : null,
+            });
+        }
+
+        // 5b. Validate dead-letter observers.
+        var observerTypes = new List<Type>(builder.DeadLetterObservers.Count);
+        var seenObservers = new HashSet<Type>();
+        foreach (var observerType in builder.DeadLetterObservers)
+        {
+            if (!seenObservers.Add(observerType))
+            {
+                errors.Add($"Dead-letter observer '{observerType.FullName}' is registered more than once.");
+                continue;
+            }
+
+            if (observerType.IsAbstract || observerType.IsGenericTypeDefinition || observerType.ContainsGenericParameters)
+            {
+                errors.Add($"Dead-letter observer '{observerType.FullName}' must be a concrete closed class implementing {nameof(IDeadLetterObserver)}.");
+                continue;
+            }
+
+            observerTypes.Add(observerType);
         }
 
         // 6. Validate and order consume middlewares (Outer in registration order, then Innermost in registration order).
@@ -429,8 +503,108 @@ public static class AsterMessagingServiceCollectionExtensions
             builder.MaxMessageBodyBytes,
             endpointBindings.ToArray(),
             outerMiddlewares.ToArray(),
-            innermostMiddlewares.ToArray());
+            innermostMiddlewares.ToArray())
+        {
+            ErrorClassifier = builder.ErrorClassifier,
+            DeadLetterObserverTypes = observerTypes.ToArray(),
+            RecordExceptionType = builder.DeadLetter.RecordExceptionType,
+            MaxRetryBudget = builder.MaxRetryBudget,
+            TelemetryEnabled = builder.Telemetry.Enabled,
+        };
     }
+
+    private static EndpointReliability ResolveEndpointReliability(
+        AsterMessagingBuilder builder,
+        EndpointConfigurator? cfg,
+        string endpointName,
+        bool defaultRetryValid,
+        IRedeliveryPolicy? defaultRedelivery,
+        List<string> errors)
+    {
+        var context = $"Endpoint '{endpointName}'";
+
+        // Immediate retry: RetryPolicy > Retry > UseRetryPolicy > DefaultRetry.
+        IRetryPolicy retryPolicy = ReliabilityDefaults.NoRetry;
+        TimeSpan? attemptTimeout = null;
+        if (cfg?.Retry is not null && cfg.RetryPolicy is not null)
+        {
+            errors.Add($"{context}: Retry and RetryPolicy cannot both be set.");
+        }
+        else if (cfg?.RetryPolicy is { } endpointPolicy)
+        {
+            if (endpointPolicy is ExponentialBackoffRetryPolicy endpointBackoff && IsBudgetInRange(builder.MaxRetryBudget))
+            {
+                ReliabilityValidation.ValidateRetryBudget(endpointBackoff.Options, builder.MaxRetryBudget, $"{context} RetryPolicy", errors);
+            }
+
+            retryPolicy = endpointPolicy;
+            attemptTimeout = (endpointPolicy as ExponentialBackoffRetryPolicy)?.AttemptTimeout;
+        }
+        else if (cfg?.Retry is { } endpointRetry)
+        {
+            var before = errors.Count;
+            ReliabilityValidation.ValidateRetryOptions(endpointRetry, $"{context} Retry", errors);
+            if (errors.Count == before)
+            {
+                ReliabilityValidation.ValidateRetryBudget(endpointRetry, builder.MaxRetryBudget, $"{context} Retry", errors);
+                var policy = new ExponentialBackoffRetryPolicy(endpointRetry);
+                retryPolicy = policy;
+                attemptTimeout = policy.AttemptTimeout;
+            }
+        }
+        else if (builder.CustomRetryPolicy is { } customRetry)
+        {
+            retryPolicy = customRetry;
+            attemptTimeout = (customRetry as ExponentialBackoffRetryPolicy)?.AttemptTimeout;
+        }
+        else if (defaultRetryValid)
+        {
+            var policy = new ExponentialBackoffRetryPolicy(builder.DefaultRetry);
+            retryPolicy = policy;
+            attemptTimeout = policy.AttemptTimeout;
+        }
+
+        // Delayed redelivery: RedeliveryPolicy > Redelivery > UseRedeliveryPolicy > DefaultRedelivery.
+        IRedeliveryPolicy? redeliveryPolicy = null;
+        if (cfg?.Redelivery is not null && cfg.RedeliveryPolicy is not null)
+        {
+            errors.Add($"{context}: Redelivery and RedeliveryPolicy cannot both be set.");
+        }
+        else if (cfg?.RedeliveryPolicy is { } endpointRedeliveryPolicy)
+        {
+            var before = errors.Count;
+            ReliabilityValidation.ValidateRedeliveryIntervals(endpointRedeliveryPolicy.Intervals, $"{context} RedeliveryPolicy", errors);
+            if (errors.Count == before)
+            {
+                redeliveryPolicy = endpointRedeliveryPolicy;
+            }
+        }
+        else if (cfg?.Redelivery is { } endpointRedelivery)
+        {
+            var before = errors.Count;
+            ReliabilityValidation.ValidateRedeliveryIntervals(endpointRedelivery.Intervals, $"{context} Redelivery", errors);
+            if (errors.Count == before)
+            {
+                redeliveryPolicy = new IntervalRedeliveryPolicy(endpointRedelivery);
+            }
+        }
+        else
+        {
+            redeliveryPolicy = defaultRedelivery;
+        }
+
+        IReadOnlyList<TimeSpan> intervals = redeliveryPolicy is null ? [] : redeliveryPolicy.Intervals.ToArray();
+        return new EndpointReliability(retryPolicy, attemptTimeout, redeliveryPolicy, intervals);
+    }
+
+    private static bool IsBudgetInRange(TimeSpan budget) =>
+        budget >= ReliabilityValidation.MinRetryBudget && budget <= ReliabilityValidation.MaxRetryBudget;
+
+    private sealed record EndpointReliability(
+        IRetryPolicy RetryPolicy,
+        TimeSpan? AttemptTimeout,
+        IRedeliveryPolicy? RedeliveryPolicy,
+        IReadOnlyList<TimeSpan> Intervals);
 
     private static bool IsValidEndpointName(string? name)
     {

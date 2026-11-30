@@ -18,6 +18,10 @@ public sealed class AsterMessagingBuilder
     internal string? DefaultTransportName { get; private set; }
     internal bool DefaultTransportExplicitlySet { get; private set; }
     internal IMessageSerializer? Serializer { get; private set; }
+    internal IErrorClassifier ErrorClassifier { get; private set; } = DefaultErrorClassifier.Instance;
+    internal IRetryPolicy? CustomRetryPolicy { get; private set; }
+    internal IRedeliveryPolicy? CustomRedeliveryPolicy { get; private set; }
+    internal List<Type> DeadLetterObservers { get; } = [];
 
     internal AsterMessagingBuilder()
     {
@@ -171,36 +175,61 @@ public sealed class AsterMessagingBuilder
 
     /// <summary>
     /// Replaces the default error classifier used to distinguish transient from permanent consumption failures.
+    /// To extend the default behavior, delegate to <see cref="DefaultErrorClassifier.Instance"/> from the custom classifier.
+    /// A classifier that throws is treated as returning <see cref="ErrorDisposition.Permanent"/>.
     /// </summary>
     /// <param name="classifier">The custom error classifier.</param>
     /// <returns>This builder instance for chaining.</returns>
-    public AsterMessagingBuilder UseErrorClassifier(IErrorClassifier classifier) =>
-        throw new NotImplementedException("Planned: w1-runtime");
+    /// <exception cref="ArgumentNullException"><paramref name="classifier"/> is <see langword="null"/>.</exception>
+    public AsterMessagingBuilder UseErrorClassifier(IErrorClassifier classifier)
+    {
+        ArgumentNullException.ThrowIfNull(classifier);
+        ErrorClassifier = classifier;
+        return this;
+    }
 
     /// <summary>
     /// Replaces the default immediate retry policy derived from <see cref="DefaultRetry"/>.
+    /// Endpoints that set <see cref="EndpointConfigurator.Retry"/> or <see cref="EndpointConfigurator.RetryPolicy"/> keep their own setting.
+    /// The runtime still enforces <see cref="MaxRetryBudget"/> and a hard limit of 10 attempts per delivery.
     /// </summary>
     /// <param name="policy">The custom immediate retry policy.</param>
     /// <returns>This builder instance for chaining.</returns>
-    public AsterMessagingBuilder UseRetryPolicy(IRetryPolicy policy) =>
-        throw new NotImplementedException("Planned: w1-runtime");
+    /// <exception cref="ArgumentNullException"><paramref name="policy"/> is <see langword="null"/>.</exception>
+    public AsterMessagingBuilder UseRetryPolicy(IRetryPolicy policy)
+    {
+        ArgumentNullException.ThrowIfNull(policy);
+        CustomRetryPolicy = policy;
+        return this;
+    }
 
     /// <summary>
     /// Replaces the default delayed redelivery policy derived from <see cref="DefaultRedelivery"/>.
+    /// Endpoints that set <see cref="EndpointConfigurator.Redelivery"/> or <see cref="EndpointConfigurator.RedeliveryPolicy"/> keep their own setting.
+    /// The policy's <see cref="IRedeliveryPolicy.Intervals"/> are validated like <see cref="RedeliveryPolicyOptions.Intervals"/>.
     /// </summary>
     /// <param name="policy">The custom delayed redelivery policy.</param>
     /// <returns>This builder instance for chaining.</returns>
-    public AsterMessagingBuilder UseRedeliveryPolicy(IRedeliveryPolicy policy) =>
-        throw new NotImplementedException("Planned: w1-runtime");
+    /// <exception cref="ArgumentNullException"><paramref name="policy"/> is <see langword="null"/>.</exception>
+    public AsterMessagingBuilder UseRedeliveryPolicy(IRedeliveryPolicy policy)
+    {
+        ArgumentNullException.ThrowIfNull(policy);
+        CustomRedeliveryPolicy = policy;
+        return this;
+    }
 
     /// <summary>
     /// Registers a singleton <see cref="IDeadLetterObserver"/> invoked before messages are dead-lettered.
+    /// Observers run sequentially in registration order with a 5 second timeout each; their failures are logged and swallowed.
     /// </summary>
     /// <typeparam name="TObserver">The concrete observer type.</typeparam>
     /// <returns>This builder instance for chaining.</returns>
     public AsterMessagingBuilder AddDeadLetterObserver<TObserver>()
-        where TObserver : class, IDeadLetterObserver =>
-        throw new NotImplementedException("Planned: w1-runtime");
+        where TObserver : class, IDeadLetterObserver
+    {
+        DeadLetterObservers.Add(typeof(TObserver));
+        return this;
+    }
 
     /// <summary>
     /// Registers a typed singleton <see cref="IRequestClient{TRequest, TResponse}"/> targeting a configured endpoint.
