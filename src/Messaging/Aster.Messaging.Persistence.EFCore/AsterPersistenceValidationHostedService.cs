@@ -1,6 +1,8 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Aster.Messaging.Persistence.EntityFrameworkCore;
 
@@ -14,17 +16,20 @@ internal sealed class AsterPersistenceValidationHostedService : IHostedService
     private readonly IEnumerable<OutboxRegistrationDescriptor> _outboxRegistrations;
     private readonly IEnumerable<InboxRegistrationDescriptor> _inboxRegistrations;
     private readonly IMessagingTopology? _topology;
+    private readonly ILogger<AsterPersistenceValidationHostedService> _logger;
 
     public AsterPersistenceValidationHostedService(
         IServiceScopeFactory scopeFactory,
         IEnumerable<OutboxRegistrationDescriptor> outboxRegistrations,
         IEnumerable<InboxRegistrationDescriptor> inboxRegistrations,
-        IMessagingTopology? topology = null)
+        IMessagingTopology? topology = null,
+        ILogger<AsterPersistenceValidationHostedService>? logger = null)
     {
         _scopeFactory = scopeFactory;
         _outboxRegistrations = outboxRegistrations;
         _inboxRegistrations = inboxRegistrations;
         _topology = topology;
+        _logger = logger ?? NullLogger<AsterPersistenceValidationHostedService>.Instance;
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
@@ -116,7 +121,46 @@ internal sealed class AsterPersistenceValidationHostedService : IHostedService
             throw new MessagingConfigurationException(errors);
         }
 
+        WarnIfInboxUsesRetryingStrategyWithRetries(scope.ServiceProvider);
+
         return Task.CompletedTask;
+    }
+
+    private void WarnIfInboxUsesRetryingStrategyWithRetries(IServiceProvider scopedServices)
+    {
+        IReadOnlyDictionary<Type, (string EndpointName, int? MaxAttempts, bool RetriesEnabled)>? retryInfo = null;
+
+        foreach (var reg in _inboxRegistrations)
+        {
+            if (reg.Consumers.Count == 0)
+            {
+                continue;
+            }
+
+            if (scopedServices.GetService(reg.DbContextType) is not DbContext db)
+            {
+                continue;
+            }
+
+            if (!db.Database.CreateExecutionStrategy().RetriesOnFailure)
+            {
+                continue;
+            }
+
+            retryInfo ??= RuntimeConfigurationInspector.GetConsumerRetryInfo(scopedServices);
+            foreach (var consumer in reg.Consumers)
+            {
+                if (retryInfo.TryGetValue(consumer, out var info) && info.RetriesEnabled)
+                {
+                    PersistenceLog.InboxRetryingExecutionStrategyConflict(
+                        _logger,
+                        reg.DbContextType.Name,
+                        consumer.FullName,
+                        info.EndpointName,
+                        info.MaxAttempts?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? ">1");
+                }
+            }
+        }
     }
 
     public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;

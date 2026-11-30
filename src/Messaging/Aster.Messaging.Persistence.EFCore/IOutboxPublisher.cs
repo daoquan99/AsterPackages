@@ -75,18 +75,21 @@ internal sealed class OutboxPublisher<TDbContext> : IOutboxPublisher<TDbContext>
     private readonly IMessageEnvelopeFactory _envelopeFactory;
     private readonly IMessagingTopology _topology;
     private readonly AsterOutboxOptions _options;
+    private readonly TimeProvider _timeProvider;
     private readonly Dictionary<string, string> _canonicalTransports;
 
     public OutboxPublisher(
         IServiceProvider serviceProvider,
         IMessageEnvelopeFactory envelopeFactory,
         IMessagingTopology topology,
-        OutboxOptionsHolder<TDbContext> optionsHolder)
+        OutboxOptionsHolder<TDbContext> optionsHolder,
+        TimeProvider? timeProvider = null)
     {
         _serviceProvider = serviceProvider;
         _envelopeFactory = envelopeFactory;
         _topology = topology;
         _options = optionsHolder.Options;
+        _timeProvider = timeProvider ?? TimeProvider.System;
         _canonicalTransports = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var transport in topology.Transports)
         {
@@ -131,6 +134,25 @@ internal sealed class OutboxPublisher<TDbContext> : IOutboxPublisher<TDbContext>
         if (options?.SendTo is not null)
         {
             validatedSendTo = new EndpointAddress(options.SendTo).Name;
+        }
+
+        DateTime? scheduledNextAttemptAtUtc = null;
+        if (options?.NotBefore is { } notBefore)
+        {
+            var nowUtc = _timeProvider.GetUtcNow();
+            var notBeforeUtc = notBefore.ToUniversalTime();
+            if (notBeforeUtc > nowUtc.AddDays(365))
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(options),
+                    notBefore,
+                    "OutboxPublishOptions.NotBefore cannot be more than 365 days in the future.");
+            }
+
+            if (notBeforeUtc > nowUtc)
+            {
+                scheduledNextAttemptAtUtc = notBeforeUtc.UtcDateTime;
+            }
         }
 
         var envelope = _envelopeFactory.Create(message, options);
@@ -179,8 +201,9 @@ internal sealed class OutboxPublisher<TDbContext> : IOutboxPublisher<TDbContext>
                 RoutingKey = null,
                 Status = OutboxDeliveryStatus.Pending,
                 AttemptCount = 0,
-                // NextAttemptAtUtc and CreatedAtUtc intentionally remain default(DateTime)
-                // so SQL Server DEFAULT SYSUTCDATETIME() populates them from the DB clock.
+                // Leave NextAttemptAtUtc at default(DateTime) for immediate delivery so SQL Server
+                // DEFAULT SYSUTCDATETIME() populates it from the DB clock; future NotBefore overrides it.
+                NextAttemptAtUtc = scheduledNextAttemptAtUtc ?? default,
             });
         }
 

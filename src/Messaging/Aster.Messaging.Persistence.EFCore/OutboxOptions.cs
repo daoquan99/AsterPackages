@@ -22,6 +22,11 @@ public sealed class OutboxPublishOptions : MessageOptions
     /// Gets or sets an optional UTC eligibility timestamp before which the outbox dispatcher must not claim this message.
     /// Values more than 365 days in the future throw <see cref="ArgumentOutOfRangeException"/>.
     /// </summary>
+    /// <remarks>
+    /// Values less than or equal to the application's <see cref="TimeProvider"/> UTC clock enqueue for immediate delivery
+    /// using the database clock (<c>SYSUTCDATETIME()</c>). Future values are written to <see cref="OutboxDelivery.NextAttemptAtUtc"/>
+    /// in UTC; clock skew between the application clock and database server clock affects scheduled delivery accuracy.
+    /// </remarks>
     public DateTimeOffset? NotBefore { get; set; }
 }
 

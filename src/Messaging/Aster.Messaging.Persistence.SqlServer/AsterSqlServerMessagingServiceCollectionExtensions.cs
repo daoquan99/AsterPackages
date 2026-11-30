@@ -12,15 +12,15 @@ namespace Aster.Messaging.Persistence.SqlServer;
 public static class AsterSqlServerMessagingServiceCollectionExtensions
 {
     /// <summary>
-    /// Registers SQL Server implementations of <see cref="IOutboxStore"/>, <see cref="IMessagingCleanupStore"/>,
-    /// and <see cref="IDbUniqueViolationClassifier"/>.
+    /// Registers SQL Server implementations of <see cref="IOutboxStore"/>, <see cref="IOutboxAdmin"/>,
+    /// <see cref="IMessagingCleanupStore"/>, and <see cref="IDbUniqueViolationClassifier"/>.
     /// </summary>
     /// <remarks>
     /// Startup validation enforces (fail-closed) that every outbox <see cref="DbContext"/> targets the same SQL Server
-    /// <c>DataSource</c> and <c>InitialCatalog</c> as <paramref name="connectionString"/> using trimmed case-insensitive
-    /// string comparison. Equivalent server aliases (for example, <c>localhost</c> vs <c>.</c> or <c>127.0.0.1</c>) are
-    /// treated as distinct strings and fail startup validation; use the exact same <c>DataSource</c> value across all
-    /// registrations.
+    /// instance and database as <paramref name="connectionString"/>. Normalized local aliases (<c>.</c>, <c>(local)</c>,
+    /// <c>localhost</c>, <c>127.0.0.1</c>, <c>::1</c>), optional <c>tcp:</c> prefixes, and default port <c>,1433</c>
+    /// are matched without network I/O; non-matching strings are verified asynchronously against both connections
+    /// using <c>SERVERPROPERTY('ServerName')</c> and <c>DB_NAME()</c> with a 10-second timeout.
     /// </remarks>
     /// <param name="services">The target service collection.</param>
     /// <param name="connectionString">The SQL Server connection string. Never logged or exposed in exception messages.</param>
@@ -38,7 +38,9 @@ public static class AsterSqlServerMessagingServiceCollectionExtensions
         SqlServerSchemaValidation.ValidateSchema(schema, nameof(schema));
         var storeConnectionString = SqlServerSchemaValidation.ValidateAndBuildStoreConnectionString(connectionString, disableEnlist: true);
 
-        services.AddSingleton<IOutboxStore>(_ => new SqlServerOutboxStore(storeConnectionString, schema));
+        services.AddSingleton(_ => new SqlServerOutboxStore(storeConnectionString, schema));
+        services.AddSingleton<IOutboxStore>(sp => sp.GetRequiredService<SqlServerOutboxStore>());
+        services.AddSingleton<IOutboxAdmin>(sp => sp.GetRequiredService<SqlServerOutboxStore>());
         services.AddSingleton<IMessagingCleanupStore>(_ => new SqlServerMessagingCleanupStore(storeConnectionString, schema));
         services.TryAddSingleton<IDbUniqueViolationClassifier, SqlServerUniqueViolationClassifier>();
 

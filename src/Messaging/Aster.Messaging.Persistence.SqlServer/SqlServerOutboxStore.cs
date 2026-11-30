@@ -6,8 +6,20 @@ using Microsoft.Data.SqlClient;
 
 namespace Aster.Messaging.Persistence.SqlServer;
 
-internal sealed class SqlServerOutboxStore : IOutboxStore
+internal sealed class SqlServerOutboxStore : IOutboxStore, IOutboxAdmin
 {
+    private const int SqlDeadlockErrorNumber = 1205;
+    private const int MaxReplayIds = 1_000;
+    private const int MaxDeadLetterQueryCount = 1_000;
+    private const int MaxMessageIdLength = 128;
+
+    private static readonly TimeSpan[] DeadlockBackoffs =
+    [
+        TimeSpan.FromMilliseconds(50),
+        TimeSpan.FromMilliseconds(100),
+        TimeSpan.FromMilliseconds(200),
+    ];
+
     private static readonly IReadOnlyDictionary<string, string> EmptyHeaders = new Dictionary<string, string>(StringComparer.Ordinal);
 
     private readonly string _connectionString;
@@ -16,6 +28,12 @@ internal sealed class SqlServerOutboxStore : IOutboxStore
     private readonly string _rescheduleSql;
     private readonly string _markDeadLetteredSql;
     private readonly string _releaseLeaseSql;
+    private readonly string _getStatisticsSql;
+    private readonly string _getDeadLetteredSql;
+    private readonly string _cancelScheduledSql;
+    private long _deadlockRetryCount;
+
+    internal long DeadlockRetryCount => Volatile.Read(ref _deadlockRetryCount);
 
     public SqlServerOutboxStore(string connectionString, string schema)
     {
@@ -61,9 +79,30 @@ internal sealed class SqlServerOutboxStore : IOutboxStore
                 LeaseUntilUtc = NULL
             WHERE Id = @id AND LeaseToken = @leaseToken AND Status = 1;
             """;
+
+        _getStatisticsSql = BuildGetStatisticsSql(_schema);
+
+        _getDeadLetteredSql = $"""
+            SELECT TOP (@maxCount)
+                d.Id,
+                m.MessageId,
+                m.MessageType,
+                m.SchemaVersion,
+                d.TransportName,
+                d.Destination,
+                d.AttemptCount,
+                d.DeadLetteredAtUtc,
+                d.LastError
+            FROM [{_schema}].[OutboxDeliveries] d WITH (INDEX(IX_OutboxDeliveries_Cleanup))
+            INNER JOIN [{_schema}].[OutboxMessages] m ON m.Id = d.OutboxMessageId
+            WHERE d.Status = 3
+            ORDER BY d.DeadLetteredAtUtc ASC, d.CreatedAtUtc ASC, d.Id ASC;
+            """;
+
+        _cancelScheduledSql = BuildCancelScheduledSql(_schema);
     }
 
-    public async Task<IReadOnlyList<ClaimedOutboxDelivery>> Claim(
+    public Task<IReadOnlyList<ClaimedOutboxDelivery>> Claim(
         int batchSize,
         TimeSpan leaseDuration,
         IReadOnlyCollection<string> transportNames,
@@ -93,7 +132,7 @@ internal sealed class SqlServerOutboxStore : IOutboxStore
 
         if (distinctTransports.Count == 0)
         {
-            return Array.Empty<ClaimedOutboxDelivery>();
+            return Task.FromResult<IReadOnlyList<ClaimedOutboxDelivery>>(Array.Empty<ClaimedOutboxDelivery>());
         }
 
         SplitDuration(leaseDuration, out var leaseSec, out var leaseMs);
@@ -185,6 +224,24 @@ internal sealed class SqlServerOutboxStore : IOutboxStore
             ORDER BY cl.NextAttemptAtUtc, cl.CreatedAtUtc, cl.Id;
             """;
 
+        return ExecuteWithDeadlockRetry(
+            ct => ClaimOnceAsync(sql, batchSize, leaseSec, leaseMs, paramNames, distinctTransports, ct),
+            IsDeadlock1205,
+            TimeProvider.System,
+            jitterSource: null,
+            onRetry: IncrementDeadlockRetryCount,
+            cancellationToken: cancellationToken);
+    }
+
+    private async Task<IReadOnlyList<ClaimedOutboxDelivery>> ClaimOnceAsync(
+        string sql,
+        int batchSize,
+        int leaseSec,
+        int leaseMs,
+        string[] paramNames,
+        List<string> distinctTransports,
+        CancellationToken cancellationToken)
+    {
         var claimed = new List<ClaimedOutboxDelivery>();
 
         var connection = new SqlConnection(_connectionString);
@@ -470,8 +527,318 @@ internal sealed class SqlServerOutboxStore : IOutboxStore
         remainingMilliseconds = (int)(totalMs % 1000L);
     }
 
+    public async Task<OutboxStatistics> GetStatistics(CancellationToken cancellationToken = default)
+    {
+        var connection = new SqlConnection(_connectionString);
+        await using (connection.ConfigureAwait(false))
+        {
+            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+            var command = connection.CreateCommand();
+            await using (command.ConfigureAwait(false))
+            {
+                command.CommandText = _getStatisticsSql;
+                command.CommandType = CommandType.Text;
+
+                var reader = await command.ExecuteReaderAsync(CommandBehavior.SingleRow, cancellationToken).ConfigureAwait(false);
+                await using (reader.ConfigureAwait(false))
+                {
+                    if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                    {
+                        return new OutboxStatistics(0, 0, 0, null);
+                    }
+
+                    var pending = reader.GetInt64(0);
+                    var leased = reader.GetInt64(1);
+                    var deadLettered = reader.GetInt64(2);
+                    TimeSpan? oldestPendingAge = null;
+                    if (!reader.IsDBNull(3) && !reader.IsDBNull(4))
+                    {
+                        var oldestDueUtc = DateTime.SpecifyKind(reader.GetDateTime(3), DateTimeKind.Utc);
+                        var nowUtc = DateTime.SpecifyKind(reader.GetDateTime(4), DateTimeKind.Utc);
+                        oldestPendingAge = nowUtc > oldestDueUtc ? nowUtc - oldestDueUtc : TimeSpan.Zero;
+                    }
+
+                    return new OutboxStatistics(pending, leased, deadLettered, oldestPendingAge);
+                }
+            }
+        }
+    }
+
+    public async Task<IReadOnlyList<OutboxDeadLetteredDelivery>> GetDeadLettered(
+        int maxCount,
+        CancellationToken cancellationToken = default)
+    {
+        if (maxCount is < 1 or > MaxDeadLetterQueryCount)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(maxCount),
+                maxCount,
+                $"maxCount must be between 1 and {MaxDeadLetterQueryCount}.");
+        }
+
+        var results = new List<OutboxDeadLetteredDelivery>();
+        var connection = new SqlConnection(_connectionString);
+        await using (connection.ConfigureAwait(false))
+        {
+            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+            var command = connection.CreateCommand();
+            await using (command.ConfigureAwait(false))
+            {
+                command.CommandText = _getDeadLetteredSql;
+                command.Parameters.Add("@maxCount", SqlDbType.Int).Value = maxCount;
+
+                var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                await using (reader.ConfigureAwait(false))
+                {
+                    while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                    {
+                        var deliveryId = reader.GetGuid(0);
+                        var messageId = reader.GetString(1);
+                        var messageType = reader.GetString(2);
+                        var schemaVersion = reader.GetInt32(3);
+                        var transportName = reader.GetString(4);
+                        var destination = reader.GetString(5);
+                        var attemptCount = reader.GetInt32(6);
+                        DateTime? deadLetteredAtUtc = reader.IsDBNull(7)
+                            ? null
+                            : DateTime.SpecifyKind(reader.GetDateTime(7), DateTimeKind.Utc);
+                        var lastError = reader.IsDBNull(8) ? null : reader.GetString(8);
+
+                        results.Add(new OutboxDeadLetteredDelivery(
+                            deliveryId,
+                            messageId,
+                            messageType,
+                            schemaVersion,
+                            transportName,
+                            destination,
+                            attemptCount,
+                            deadLetteredAtUtc,
+                            lastError));
+                    }
+                }
+            }
+        }
+
+        return results;
+    }
+
+    public Task<int> Replay(
+        IReadOnlyCollection<Guid> deliveryIds,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(deliveryIds);
+        if (deliveryIds.Count > MaxReplayIds)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(deliveryIds),
+                deliveryIds.Count,
+                $"Cannot replay more than {MaxReplayIds} delivery IDs in a single call.");
+        }
+
+        if (deliveryIds.Count == 0)
+        {
+            return Task.FromResult(0);
+        }
+
+        var distinctIds = new List<Guid>(deliveryIds.Count);
+        var seen = new HashSet<Guid>();
+        foreach (var id in deliveryIds)
+        {
+            if (seen.Add(id))
+            {
+                distinctIds.Add(id);
+            }
+        }
+
+        var paramNames = new string[distinctIds.Count];
+        for (var i = 0; i < distinctIds.Count; i++)
+        {
+            paramNames[i] = string.Create(CultureInfo.InvariantCulture, $"@p{i}");
+        }
+
+        var sql = $"""
+            UPDATE [{_schema}].[OutboxDeliveries]
+            SET Status = 0,
+                AttemptCount = 0,
+                NextAttemptAtUtc = SYSUTCDATETIME(),
+                LeaseToken = NULL,
+                LeaseUntilUtc = NULL,
+                DeadLetteredAtUtc = NULL,
+                LastError = NULL
+            WHERE Id IN ({string.Join(", ", paramNames)}) AND Status = 3;
+            """;
+
+        return ExecuteWithDeadlockRetry(
+            async ct =>
+            {
+                var connection = new SqlConnection(_connectionString);
+                await using (connection.ConfigureAwait(false))
+                {
+                    await connection.OpenAsync(ct).ConfigureAwait(false);
+                    var command = connection.CreateCommand();
+                    await using (command.ConfigureAwait(false))
+                    {
+                        command.CommandText = sql;
+                        for (var i = 0; i < distinctIds.Count; i++)
+                        {
+                            command.Parameters.Add(paramNames[i], SqlDbType.UniqueIdentifier).Value = distinctIds[i];
+                        }
+
+                        return await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                    }
+                }
+            },
+            IsDeadlock1205,
+            TimeProvider.System,
+            jitterSource: null,
+            onRetry: IncrementDeadlockRetryCount,
+            cancellationToken: cancellationToken);
+    }
+
+    public Task<bool> CancelScheduled(
+        string messageId,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(messageId);
+        if (messageId.Length > MaxMessageIdLength)
+        {
+            return Task.FromResult(false);
+        }
+
+        return ExecuteWithDeadlockRetry(
+            async ct =>
+            {
+                var connection = new SqlConnection(_connectionString);
+                await using (connection.ConfigureAwait(false))
+                {
+                    await connection.OpenAsync(ct).ConfigureAwait(false);
+                    var command = connection.CreateCommand();
+                    await using (command.ConfigureAwait(false))
+                    {
+                        command.CommandText = _cancelScheduledSql;
+                        command.Parameters.Add("@id", SqlDbType.NVarChar, MaxMessageIdLength).Value = messageId;
+
+                        var rows = await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                        return rows > 0;
+                    }
+                }
+            },
+            IsDeadlock1205,
+            TimeProvider.System,
+            jitterSource: null,
+            onRetry: IncrementDeadlockRetryCount,
+            cancellationToken: cancellationToken);
+    }
+
+    internal static string BuildGetStatisticsSql(string schema)
+    {
+        var validated = SqlServerSchemaValidation.ValidateSchema(schema, nameof(schema));
+        return $"""
+            DECLARE @now datetime2(7) = SYSUTCDATETIME();
+            SELECT
+                (SELECT COUNT_BIG(*) FROM [{validated}].[OutboxDeliveries] WITH (INDEX(IX_OutboxDeliveries_Cleanup)) WHERE Status = 0) AS PendingCount,
+                (SELECT COUNT_BIG(*) FROM [{validated}].[OutboxDeliveries] WITH (INDEX(IX_OutboxDeliveries_Cleanup)) WHERE Status = 1) AS LeasedCount,
+                (SELECT COUNT_BIG(*) FROM [{validated}].[OutboxDeliveries] WITH (INDEX(IX_OutboxDeliveries_Cleanup)) WHERE Status = 3) AS DeadLetteredCount,
+                (SELECT TOP (1) NextAttemptAtUtc FROM [{validated}].[OutboxDeliveries] WITH (INDEX(IX_OutboxDeliveries_Claim)) WHERE Status < 2 AND Status = 0 AND NextAttemptAtUtc <= @now ORDER BY NextAttemptAtUtc ASC) AS OldestDueUtc,
+                @now AS NowUtc;
+            """;
+    }
+
+    internal static string BuildCancelScheduledSql(string schema)
+    {
+        var validated = SqlServerSchemaValidation.ValidateSchema(schema, nameof(schema));
+        return $"""
+            DELETE m
+            FROM [{validated}].[OutboxMessages] m
+            WHERE m.MessageId = @id
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM [{validated}].[OutboxDeliveries] d WITH (UPDLOCK, HOLDLOCK)
+                  WHERE d.OutboxMessageId = m.Id
+                    AND d.Status <> 0
+              );
+            """;
+    }
+
+    private void IncrementDeadlockRetryCount() => Interlocked.Increment(ref _deadlockRetryCount);
+
     internal static Task<T> ExecuteWithDeadlockRetry<T>(
         Func<CancellationToken, Task<T>> operation,
         CancellationToken cancellationToken = default) =>
-        throw new NotImplementedException("Planned: w2-persistence");
+        ExecuteWithDeadlockRetry(operation, IsDeadlock1205, TimeProvider.System, jitterSource: null, onRetry: null, cancellationToken);
+
+    internal static async Task<T> ExecuteWithDeadlockRetry<T>(
+        Func<CancellationToken, Task<T>> operation,
+        Func<Exception, bool> isDeadlock,
+        TimeProvider timeProvider,
+        Func<double>? jitterSource = null,
+        Action? onRetry = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(operation);
+        ArgumentNullException.ThrowIfNull(isDeadlock);
+        ArgumentNullException.ThrowIfNull(timeProvider);
+
+        for (var attempt = 0; ; attempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                return await operation(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException && isDeadlock(ex))
+            {
+                if (attempt >= DeadlockBackoffs.Length)
+                {
+                    throw CreateDeadlockRetryExhaustedException();
+                }
+
+                onRetry?.Invoke();
+                var baseDelay = DeadlockBackoffs[attempt];
+                var sample = Math.Clamp(jitterSource?.Invoke() ?? Random.Shared.NextDouble(), 0.0, 1.0);
+                var multiplier = 0.5 + sample;
+                var delay = TimeSpan.FromTicks((long)Math.Round(baseDelay.Ticks * multiplier, MidpointRounding.AwayFromZero));
+                await Task.Delay(delay, timeProvider, cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Creates the exception thrown when SQL 1205 retries are exhausted. It carries an internal marker in
+    /// <see cref="Exception.Data"/> (key <see cref="DeadlockRetryExhaustedDataKey"/>) so the cleanup hosted service
+    /// can distinguish it from any other <see cref="MessagingException"/> without exposing a new public type.
+    /// </summary>
+    internal static MessagingException CreateDeadlockRetryExhaustedException()
+    {
+        var exception = new MessagingException("The operation was chosen as a deadlock victim repeatedly.");
+        exception.Data[DeadlockRetryExhaustedDataKey] = true;
+        return exception;
+    }
+
+    /// <summary>Must match <c>MessagingCleanupService.DeadlockRetryExhaustedDataKey</c> in the EF Core package.</summary>
+    internal const string DeadlockRetryExhaustedDataKey = "Aster.Messaging.Persistence.DeadlockRetryExhausted";
+
+    internal static bool IsDeadlock1205(Exception exception)
+    {
+        for (var current = exception; current is not null; current = current.InnerException)
+        {
+            if (current is SqlException sqlEx)
+            {
+                if (sqlEx.Number == SqlDeadlockErrorNumber)
+                {
+                    return true;
+                }
+
+                foreach (SqlError err in sqlEx.Errors)
+                {
+                    if (err.Number == SqlDeadlockErrorNumber)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
 }
