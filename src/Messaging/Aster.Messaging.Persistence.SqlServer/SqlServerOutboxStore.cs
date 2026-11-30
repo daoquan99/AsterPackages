@@ -31,6 +31,9 @@ internal sealed class SqlServerOutboxStore : IOutboxStore, IOutboxAdmin
     private readonly string _getStatisticsSql;
     private readonly string _getDeadLetteredSql;
     private readonly string _cancelScheduledSql;
+    private long _deadlockRetryCount;
+
+    internal long DeadlockRetryCount => Volatile.Read(ref _deadlockRetryCount);
 
     public SqlServerOutboxStore(string connectionString, string schema)
     {
@@ -223,7 +226,11 @@ internal sealed class SqlServerOutboxStore : IOutboxStore, IOutboxAdmin
 
         return ExecuteWithDeadlockRetry(
             ct => ClaimOnceAsync(sql, batchSize, leaseSec, leaseMs, paramNames, distinctTransports, ct),
-            cancellationToken);
+            IsDeadlock1205,
+            TimeProvider.System,
+            jitterSource: null,
+            onRetry: IncrementDeadlockRetryCount,
+            cancellationToken: cancellationToken);
     }
 
     private async Task<IReadOnlyList<ClaimedOutboxDelivery>> ClaimOnceAsync(
@@ -661,25 +668,31 @@ internal sealed class SqlServerOutboxStore : IOutboxStore, IOutboxAdmin
             WHERE Id IN ({string.Join(", ", paramNames)}) AND Status = 3;
             """;
 
-        return ExecuteWithDeadlockRetry(async ct =>
-        {
-            var connection = new SqlConnection(_connectionString);
-            await using (connection.ConfigureAwait(false))
+        return ExecuteWithDeadlockRetry(
+            async ct =>
             {
-                await connection.OpenAsync(ct).ConfigureAwait(false);
-                var command = connection.CreateCommand();
-                await using (command.ConfigureAwait(false))
+                var connection = new SqlConnection(_connectionString);
+                await using (connection.ConfigureAwait(false))
                 {
-                    command.CommandText = sql;
-                    for (var i = 0; i < distinctIds.Count; i++)
+                    await connection.OpenAsync(ct).ConfigureAwait(false);
+                    var command = connection.CreateCommand();
+                    await using (command.ConfigureAwait(false))
                     {
-                        command.Parameters.Add(paramNames[i], SqlDbType.UniqueIdentifier).Value = distinctIds[i];
-                    }
+                        command.CommandText = sql;
+                        for (var i = 0; i < distinctIds.Count; i++)
+                        {
+                            command.Parameters.Add(paramNames[i], SqlDbType.UniqueIdentifier).Value = distinctIds[i];
+                        }
 
-                    return await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                        return await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                    }
                 }
-            }
-        }, cancellationToken);
+            },
+            IsDeadlock1205,
+            TimeProvider.System,
+            jitterSource: null,
+            onRetry: IncrementDeadlockRetryCount,
+            cancellationToken: cancellationToken);
     }
 
     public Task<bool> CancelScheduled(
@@ -692,23 +705,29 @@ internal sealed class SqlServerOutboxStore : IOutboxStore, IOutboxAdmin
             return Task.FromResult(false);
         }
 
-        return ExecuteWithDeadlockRetry(async ct =>
-        {
-            var connection = new SqlConnection(_connectionString);
-            await using (connection.ConfigureAwait(false))
+        return ExecuteWithDeadlockRetry(
+            async ct =>
             {
-                await connection.OpenAsync(ct).ConfigureAwait(false);
-                var command = connection.CreateCommand();
-                await using (command.ConfigureAwait(false))
+                var connection = new SqlConnection(_connectionString);
+                await using (connection.ConfigureAwait(false))
                 {
-                    command.CommandText = _cancelScheduledSql;
-                    command.Parameters.Add("@id", SqlDbType.NVarChar, MaxMessageIdLength).Value = messageId;
+                    await connection.OpenAsync(ct).ConfigureAwait(false);
+                    var command = connection.CreateCommand();
+                    await using (command.ConfigureAwait(false))
+                    {
+                        command.CommandText = _cancelScheduledSql;
+                        command.Parameters.Add("@id", SqlDbType.NVarChar, MaxMessageIdLength).Value = messageId;
 
-                    var rows = await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-                    return rows > 0;
+                        var rows = await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                        return rows > 0;
+                    }
                 }
-            }
-        }, cancellationToken);
+            },
+            IsDeadlock1205,
+            TimeProvider.System,
+            jitterSource: null,
+            onRetry: IncrementDeadlockRetryCount,
+            cancellationToken: cancellationToken);
     }
 
     internal static string BuildGetStatisticsSql(string schema)
@@ -741,16 +760,19 @@ internal sealed class SqlServerOutboxStore : IOutboxStore, IOutboxAdmin
             """;
     }
 
+    private void IncrementDeadlockRetryCount() => Interlocked.Increment(ref _deadlockRetryCount);
+
     internal static Task<T> ExecuteWithDeadlockRetry<T>(
         Func<CancellationToken, Task<T>> operation,
         CancellationToken cancellationToken = default) =>
-        ExecuteWithDeadlockRetry(operation, IsDeadlock1205, TimeProvider.System, jitterSource: null, cancellationToken);
+        ExecuteWithDeadlockRetry(operation, IsDeadlock1205, TimeProvider.System, jitterSource: null, onRetry: null, cancellationToken);
 
     internal static async Task<T> ExecuteWithDeadlockRetry<T>(
         Func<CancellationToken, Task<T>> operation,
         Func<Exception, bool> isDeadlock,
         TimeProvider timeProvider,
         Func<double>? jitterSource = null,
+        Action? onRetry = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(operation);
@@ -771,6 +793,7 @@ internal sealed class SqlServerOutboxStore : IOutboxStore, IOutboxAdmin
                     throw CreateDeadlockRetryExhaustedException();
                 }
 
+                onRetry?.Invoke();
                 var baseDelay = DeadlockBackoffs[attempt];
                 var sample = Math.Clamp(jitterSource?.Invoke() ?? Random.Shared.NextDouble(), 0.0, 1.0);
                 var multiplier = 0.5 + sample;

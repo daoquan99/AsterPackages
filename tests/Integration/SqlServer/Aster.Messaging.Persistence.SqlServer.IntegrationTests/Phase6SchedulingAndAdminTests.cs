@@ -520,6 +520,7 @@ public sealed class Phase6SchedulingAndAdminTests(SqlServerContainerFixture fixt
         }
 
         Assert.True(await SqlDeadlockHarness.GetDeadlockCountAsync(db.ConnectionString) > deadlocksBefore, "A real SQL 1205 deadlock must have occurred.");
+        Assert.True(deadlockStore.DeadlockRetryCount >= 1, "CancelScheduled must have retried at least one SQL 1205 deadlock.");
         Assert.True(forcedCancelResult, "CancelScheduled must succeed transparently after being chosen as deadlock victim.");
         Assert.Equal(0, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[OutboxMessages] WHERE MessageId = N'multi-deadlock-target';"));
 

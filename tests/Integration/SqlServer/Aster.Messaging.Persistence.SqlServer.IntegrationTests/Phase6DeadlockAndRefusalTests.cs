@@ -174,6 +174,8 @@ public sealed class Phase6DeadlockAndRefusalTests(SqlServerContainerFixture fixt
                     MaxAttempts = maxAttempts,
                     LeaseDuration = TimeSpan.FromSeconds(30),
                     PublishTimeout = TimeSpan.FromSeconds(10),
+                    InitialRetryDelay = TimeSpan.FromSeconds(10),
+                    MaxRetryDelay = TimeSpan.FromSeconds(30),
                     StatisticsInterval = TimeSpan.Zero,
                 }),
                 loggerFactory.CreateLogger<OutboxDispatcher>());
@@ -195,6 +197,8 @@ public sealed class Phase6DeadlockAndRefusalTests(SqlServerContainerFixture fixt
                     Assert.Equal(
                         (byte)OutboxDeliveryStatus.Pending,
                         await db.QueryScalarAsync<byte>($"SELECT Status FROM [messaging].[OutboxDeliveries] WHERE Id = '{deliveryId}';"));
+                    // Reschedule schedules a >= 8s backoff, so polling again before due time must claim 0 rows (no hot loop).
+                    Assert.Equal(0, await dispatcher.RunOnceAsync(runCts.Token));
                     await db.MakeDueNowAsync(deliveryId);
                 }
             }
@@ -211,6 +215,7 @@ public sealed class Phase6DeadlockAndRefusalTests(SqlServerContainerFixture fixt
 
             // Privacy: neither the transport password nor the connection URI leaks into persisted errors or logs.
             var lastError = await db.QueryScalarAsync<string>($"SELECT LastError FROM [messaging].[OutboxDeliveries] WHERE Id = '{deliveryId}';") ?? string.Empty;
+            Assert.Equal(typeof(MessagingException).FullName, lastError);
             Assert.DoesNotContain(limitedPassword, lastError, StringComparison.Ordinal);
             Assert.All(logCapture.Messages, m => Assert.DoesNotContain(limitedPassword, m, StringComparison.Ordinal));
         }
