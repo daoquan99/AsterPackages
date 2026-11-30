@@ -1,0 +1,78 @@
+# Observability (`Aster.Messaging.OpenTelemetry`)
+
+ASTER emits distributed tracing (`ActivitySource`) and metrics (`Meter`) directly from `Aster.Messaging` and `Aster.Messaging.Persistence.EFCore` using only .NET BCL primitives (`System.Diagnostics`), with zero required third-party dependencies.
+
+`Aster.Messaging.OpenTelemetry` adds convenience registration extensions on `TracerProviderBuilder` and `MeterProviderBuilder`.
+
+## Registration
+
+```csharp
+using OpenTelemetry.Metrics;
+using OpenTelemetry.Trace;
+
+builder.Services.AddOpenTelemetry()
+    .WithTracing(tracing => tracing
+        .AddAsterMessagingInstrumentation()
+        .AddOtlpExporter())
+    .WithMetrics(metrics => metrics
+        .AddAsterMessagingInstrumentation()
+        .AddOtlpExporter());
+```
+
+`AddAsterMessagingInstrumentation()` subscribes to both activity sources / meters defined on `AsterTelemetry`:
+
+- `AsterTelemetry.MessagingSourceName` = `"Aster.Messaging"`
+- `AsterTelemetry.PersistenceSourceName` = `"Aster.Messaging.Persistence"`
+
+Disable telemetry in-process via `messaging.Telemetry.Enabled = false`.
+
+## Distributed Tracing Spans
+
+| Span Name | Kind | Producer / Source | Notes |
+|---|---|---|---|
+| `publish {contract}` | `Producer` | `Aster.Messaging` | Injects active span as outgoing `TraceParent` |
+| `send {endpoint}` | `Producer` | `Aster.Messaging` | Injects active span as outgoing `TraceParent` |
+| `process {endpoint}` | `Consumer` | `Aster.Messaging` | Parent parsed from incoming `TraceParent` / `tracestate`; root span if invalid; attaches `ActivityEvent("aster.retry")` on immediate retries |
+| `outbox dispatch {transport}` | `Producer` | `Aster.Messaging.Persistence` | Links back via `ActivityLink` to `OutboxMessage.TraceParent` |
+| `request {endpoint}` | `Client` | `Aster.Messaging` | Created by `IRequestClient<TRequest, TResponse>.GetResponse` |
+| `saga {sagaName}` | `Internal` | `Aster.Messaging` | Created inside `SagaConsumerInvoker` |
+
+### Span Attributes & Privacy
+
+Recorded attributes follow OpenTelemetry messaging semantic conventions (`messaging.system`, `messaging.operation.type`, `messaging.operation.name`, `messaging.destination.name`, `messaging.message.id`, `messaging.message.conversation_id`, `messaging.message.body.size`, `error.type`) plus ASTER attributes (`aster.transport.name`, `aster.endpoint.name`, `aster.message.type`, `aster.message.schema_version`, `aster.delivery.attempt`, `aster.redelivery.count`). On Kafka producer/consumer spans, a passive `ActivityListener` also attaches `messaging.destination.partition.id` and `messaging.consumer.group.name`.
+
+- **Never recorded on spans or metrics:** message payloads, user headers, `TenantId` values, `PartitionKey` values, credentials, or exception messages/stack traces (`error.type` records only the exception CLR `FullName` truncated to 256 characters; error status uses fixed safe strings).
+- **`tracestate` limit & baggage:** `tracestate` longer than `512` characters is dropped; W3C `baggage` is never read or written.
+
+## Metrics & Bounded Cardinality
+
+All metric tag keys belong to a fixed allow-list (`messaging.system`, `aster.transport.name`, `aster.endpoint.name`, `messaging.destination.name`, `aster.message.type`, `messaging.operation.name`, `outcome`, `error.type`, `kind`, `reason`, `saga`), and every tag value is strictly bounded:
+
+- `aster.endpoint.name`: configured endpoint name, `"aster.reply"` for temporary reply endpoints, or `"_other"`.
+- `aster.message.type`: registered `<name>/v<version>`, or `"_unknown"` for forged/unregistered incoming types.
+- `messaging.destination.name`: configured endpoint/request-client destination, registered contract, or `"_other"`.
+- `error.type`: exception `FullName` (truncated to 256 chars) if in `System.*`, `Microsoft.*`, `Aster.*`, or a registered consumer assembly; otherwise `"_OTHER"`.
+
+| Instrument | Type | Unit | Source |
+|---|---|---|---|
+| `messaging.client.sent.messages` | `Counter<long>` | `{message}` | `Aster.Messaging` |
+| `messaging.client.consumed.messages` | `Counter<long>` | `{message}` | `Aster.Messaging` |
+| `messaging.client.operation.duration` | `Histogram<double>` | `s` | `Aster.Messaging` |
+| `messaging.process.duration` | `Histogram<double>` | `s` | `Aster.Messaging` |
+| `aster.messaging.consume.retries` | `Counter<long>` | `{retry}` | `Aster.Messaging` |
+| `aster.messaging.redeliveries` | `Counter<long>` | `{message}` | `Aster.Messaging` |
+| `aster.messaging.dead_letters` | `Counter<long>` | `{message}` | `Aster.Messaging` |
+| `aster.messaging.request.late_responses` | `Counter<long>` | `{message}` | `Aster.Messaging` |
+| `aster.messaging.request.reply_failures` | `Counter<long>` | `{message}` | `Aster.Messaging` |
+| `aster.messaging.saga.transitions` | `Counter<long>` | `{transition}` | `Aster.Messaging` |
+| `aster.messaging.inbox.duplicates` | `Counter<long>` | `{message}` | `Aster.Messaging.Persistence` (via consumer runtime / inbox) |
+| `aster.messaging.outbox.dispatched` | `Counter<long>` | `{delivery}` | `Aster.Messaging.Persistence` |
+| `aster.messaging.outbox.pending` | `ObservableGauge<long>` | `{delivery}` | `Aster.Messaging.Persistence` (cached snapshot) |
+| `aster.messaging.outbox.oldest_pending_age` | `ObservableGauge<double>` | `s` | `Aster.Messaging.Persistence` (cached snapshot) |
+| `aster.messaging.cleanup.deleted` | `Counter<long>` | `{row}` | `Aster.Messaging.Persistence` |
+
+> **Outbox gauge behavior:** `OutboxDispatcher` refreshes the `OutboxStatistics` snapshot on `OutboxDispatcherOptions.StatisticsInterval` (default `30 s`, `TimeSpan.Zero` disables). Observable gauge callbacks read the cached snapshot in memory and never perform database I/O.
+
+## Structured Logging
+
+All internal logging uses `[LoggerMessage]` source generation across assigned EventId bands (`2000–2199` runtime, `2400–2599` Kafka, `2601–2602`/`1001–1005` InMemory, `2701–2704` Request/Reply, `2001–2011`/`3005`/`3200–3204` Persistence, `3401–3403` Sagas, `4001–4015` RabbitMQ) and never logs payloads, headers, tenant/partition values, URIs, credentials, or raw exception messages.

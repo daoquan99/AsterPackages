@@ -1,0 +1,44 @@
+- name: Getting Started
+  href: getting-started.md
+- name: In-Process Libraries
+  items:
+    - name: Mediator
+      href: mediator.md
+    - name: Mapping
+      href: mapping.md
+    - name: Source Generators
+      href: source-generators.md
+- name: Messaging & Transports
+  items:
+    - name: Messaging Runtime
+      href: messaging.md
+    - name: RabbitMQ Transport
+      href: transports-rabbitmq.md
+    - name: Kafka Transport
+      href: transports-kafka.md
+    - name: Outbox, Inbox & Scheduling
+      href: outbox-inbox.md
+    - name: Retry, Redelivery & DLQ
+      href: retry-redelivery-dlq.md
+    - name: Request / Reply
+      href: request-reply.md
+    - name: Sagas
+      href: sagas.md
+- name: Operations & Security
+  items:
+    - name: Observability (OpenTelemetry)
+      href: observability.md
+    - name: Health Checks
+      href: health-checks.md
+    - name: Security
+      href: security.md
+    - name: Delivery Semantics
+      href: delivery-semantics.md
+- name: Lifecycle & Guidance
+  items:
+    - name: Migration Guide
+      href: migration-guide.md
+    - name: Support Policy
+      href: support-policy.md
+    - name: Known Limitations
+      href: known-limitations.md
