@@ -161,6 +161,10 @@ public sealed class ProjectDependencyTests
             .Select(e => e.Attribute("Remove")?.Value)
             .OfType<string>()
             .ToArray();
+        // Only Roslyn components (analyzer packages) may drop inherited references such as PublicApiAnalyzers.
+        Assert.True(
+            removed.Length == 0 || RoslynComponents.Contains(project, StringComparer.Ordinal),
+            $"{project}: only Roslyn components may use PackageReference Remove (found: {string.Join(", ", removed)})");
         var packageRefs = doc.Descendants("PackageReference")
             .Select(e => e.Attribute("Include")?.Value)
             .OfType<string>()

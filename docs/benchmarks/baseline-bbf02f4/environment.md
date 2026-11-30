@@ -38,7 +38,7 @@ pwsh eng/scripts/bench.ps1 -Project Aster.Benchmarks -Job default -Filter '*' -L
 Underlying command:
 
 ```
-dotnet run -c Release -f net10.0 --project D:\Projects\AsterPackages.worktrees\w0-bench-base\tests\Benchmarks\Aster.Benchmarks -- --job default --filter * --artifacts D:\Projects\AsterPackages.worktrees\w0-bench-base\artifacts\bench\baseline-bbf02f4 --exporters fulljson
+dotnet run -c Release -f net10.0 --project .\tests\Benchmarks\Aster.Benchmarks -- --job default --filter * --artifacts .\artifacts\bench\baseline-bbf02f4 --exporters fulljson
 ```
 
 ## dotnet --info
@@ -133,7 +133,7 @@ Environment variables:
   Not set
 
 global.json file:
-  D:\Projects\AsterPackages.worktrees\w0-bench-base\global.json
+  .\global.json
 
 Learn more:
   https://aka.ms/dotnet/info

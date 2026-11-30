@@ -37,6 +37,7 @@ param(
     [ValidateSet('default', 'short', 'dry')]
     [string] $Job = 'default',
 
+    [ValidatePattern('^[A-Za-z0-9_.*?:-]+$')]
     [string] $Filter = '*',
 
     [ValidatePattern('^[a-z0-9][a-z0-9-]*$')]
@@ -66,11 +67,12 @@ try {
         'run', '-c', 'Release', '-f', 'net10.0', '--project', $projectPath, '--',
         '--job', $Job, '--filter', $Filter, '--artifacts', $outDir, '--exporters', 'fulljson'
     )
-    $commandLine = 'dotnet ' + ($benchArgs -join ' ')
+    $commandLine = ('dotnet ' + ($benchArgs -join ' ')).Replace($repoRoot, '.')
 
     # --- Environment (captured before the run so a failed run still documents the machine) ---
     $sdkVersion = (dotnet --version).Trim()
-    $dotnetInfo = (dotnet --info) -join "`n"
+    # Scrub absolute paths (repo root, user profile) so committed reports never leak local usernames.
+    $dotnetInfo = ((dotnet --info) -join "`n").Replace($repoRoot, '.').Replace($HOME, '~')
     $os = [System.Runtime.InteropServices.RuntimeInformation]::OSDescription
     $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
     $cpu = 'unknown'
@@ -166,7 +168,10 @@ $dotnetInfo
     }
 
     if ($CopyTo) {
-        $target = Join-Path $repoRoot ($CopyTo -replace '\{sha\}', $sha)
+        $target = [IO.Path]::GetFullPath((Join-Path $repoRoot ($CopyTo -replace '\{sha\}', $sha)))
+        if (-not $target.StartsWith([IO.Path]::GetFullPath($repoRoot), [StringComparison]::OrdinalIgnoreCase)) {
+            throw "-CopyTo must resolve inside the repository."
+        }
         New-Item -ItemType Directory -Force -Path $target | Out-Null
         Copy-Item (Join-Path $outDir 'environment.md') $target -Force
         Get-ChildItem -Path $outDir -Recurse -Include '*-report-full.json', '*-report-github.md' |

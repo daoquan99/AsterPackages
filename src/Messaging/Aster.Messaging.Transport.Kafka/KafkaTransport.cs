@@ -123,8 +123,7 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
         throw new NotImplementedException("Planned: w3-kafka");
 
     /// <inheritdoc />
-    public ValueTask DisposeAsync() =>
-        throw new NotImplementedException("Planned: w3-kafka");
+    public ValueTask DisposeAsync() => ValueTask.CompletedTask; // Safe no-op until w3-kafka implements the transport.
 
     /// <inheritdoc />
     public TransportHealth GetHealth() =>
