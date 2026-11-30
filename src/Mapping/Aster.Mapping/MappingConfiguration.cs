@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using Aster.Mapping.Internal;
 
 namespace Aster.Mapping;
@@ -22,6 +23,8 @@ public sealed class MappingConfiguration
     private readonly List<string> _configErrors = [];
     private int _maxDepth = 64;
     private bool _built;
+
+    internal bool InlineNestedMaps { get; set; } = true;
 
     /// <summary>
     /// Gets or sets the maximum allowed nesting depth for nested object and collection mappings.
@@ -104,6 +107,23 @@ public sealed class MappingConfiguration
         RegisterConverter(typeof(TSource), typeof(TDestination), convert);
         return this;
     }
+
+    /// <summary>
+    /// Registers a compile-time generated mapping pair and its structural type fingerprint.
+    /// Intended for generated code only.
+    /// </summary>
+    /// <typeparam name="TSource">The source type.</typeparam>
+    /// <typeparam name="TDestination">The destination type.</typeparam>
+    /// <param name="map">The generated create-new mapping delegate.</param>
+    /// <param name="mapInto">Optional generated map-into-existing-destination delegate.</param>
+    /// <param name="fingerprint">The compile-time structural fingerprint verified during <see cref="BuildMapper"/>.</param>
+    /// <returns>This <see cref="MappingConfiguration"/> instance for chaining.</returns>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public MappingConfiguration AddGeneratedMap<TSource, TDestination>(
+        GeneratedMapFunc<TSource, TDestination> map,
+        GeneratedMapIntoFunc<TSource, TDestination>? mapInto,
+        string fingerprint) =>
+        throw new NotImplementedException("Planned: w1-mapping");
 
     /// <summary>
     /// Validates all configured mappings and compiles immutable mapping delegates into an <see cref="IMapper"/>.

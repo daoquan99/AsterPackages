@@ -28,3 +28,25 @@ Aster.Mapping.MappingException.MappingException(string? message) -> void
 Aster.Mapping.MappingException.MappingException(string? message, System.Exception? innerException) -> void
 Microsoft.Extensions.DependencyInjection.AsterMappingServiceCollectionExtensions
 static Microsoft.Extensions.DependencyInjection.AsterMappingServiceCollectionExtensions.AddAsterMapping(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services, System.Action<Aster.Mapping.MappingConfiguration!>! configure) -> Microsoft.Extensions.DependencyInjection.IServiceCollection!
+Aster.Mapping.GenerateMappingsAttribute
+Aster.Mapping.GenerateMappingsAttribute.GenerateMappingsAttribute() -> void
+Aster.Mapping.GenerateMappingsAttribute.MaxDepth.get -> int
+Aster.Mapping.GenerateMappingsAttribute.MaxDepth.set -> void
+Aster.Mapping.GeneratedMapFunc<TSource, TDestination>
+Aster.Mapping.GeneratedMapIntoFunc<TSource, TDestination>
+Aster.Mapping.GeneratedMappingSupport
+Aster.Mapping.IgnoreMemberAttribute
+Aster.Mapping.IgnoreMemberAttribute.DestinationMember.get -> string!
+Aster.Mapping.IgnoreMemberAttribute.IgnoreMemberAttribute(string! destinationMember) -> void
+Aster.Mapping.MapMemberAttribute
+Aster.Mapping.MapMemberAttribute.DestinationMember.get -> string!
+Aster.Mapping.MapMemberAttribute.MapMemberAttribute(string! sourceMember, string! destinationMember) -> void
+Aster.Mapping.MapMemberAttribute.SourceMember.get -> string!
+Aster.Mapping.MappingConfiguration.AddGeneratedMap<TSource, TDestination>(Aster.Mapping.GeneratedMapFunc<TSource, TDestination>! map, Aster.Mapping.GeneratedMapIntoFunc<TSource, TDestination>? mapInto, string! fingerprint) -> Aster.Mapping.MappingConfiguration!
+static Aster.Mapping.GeneratedMappingSupport.CheckDepth(int depth, int maxDepth) -> void
+static Aster.Mapping.GeneratedMappingSupport.ComputeFingerprint(System.Type! source, System.Type! destination) -> string!
+static Aster.Mapping.GeneratedMappingSupport.InvalidEnumName(string! enumType) -> Aster.Mapping.MappingException!
+static Aster.Mapping.GeneratedMappingSupport.NullToNonNullable(string! sourceType, string! destinationType, string! member) -> Aster.Mapping.MappingException!
+static Aster.Mapping.GeneratedMappingSupport.UndefinedEnumValue(string! enumType) -> Aster.Mapping.MappingException!
+virtual Aster.Mapping.GeneratedMapFunc<TSource, TDestination>.Invoke(TSource source, int depth, int maxDepth) -> TDestination
+virtual Aster.Mapping.GeneratedMapIntoFunc<TSource, TDestination>.Invoke(TSource source, TDestination destination, int depth, int maxDepth) -> TDestination

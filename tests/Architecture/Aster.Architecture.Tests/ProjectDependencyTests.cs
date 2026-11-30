@@ -46,7 +46,32 @@ public sealed class ProjectDependencyTests
         ["Aster.Messaging.Persistence.SqlServer"] = (
             ["Aster.Messaging.Abstractions", "Aster.Messaging.Persistence.Abstractions", "Aster.Messaging.Persistence.EFCore"],
             ["Microsoft.EntityFrameworkCore.SqlServer", "Microsoft.CodeAnalysis.PublicApiAnalyzers"]),
+
+        // Phases 6-9 (tech-design-p6-p9 §0.1/§0.5).
+        ["Aster.Messaging.Transport.Kafka"] = (
+            ["Aster.Messaging.Abstractions", "Aster.Messaging.Transport.Abstractions"],
+            ["Confluent.Kafka", "Microsoft.Extensions.Logging.Abstractions", "Microsoft.CodeAnalysis.PublicApiAnalyzers"]),
+        ["Aster.Messaging.OpenTelemetry"] = (["Aster.Messaging"], ["OpenTelemetry.Api", "Microsoft.CodeAnalysis.PublicApiAnalyzers"]),
+        ["Aster.Messaging.HealthChecks"] = (
+            ["Aster.Messaging", "Aster.Messaging.Transport.Abstractions", "Aster.Messaging.Persistence.Abstractions"],
+            ["Microsoft.Extensions.Diagnostics.HealthChecks", "Microsoft.CodeAnalysis.PublicApiAnalyzers"]),
+        ["Aster.Mediator.SourceGenerator"] = ([], ["Microsoft.CodeAnalysis.CSharp", "Microsoft.CodeAnalysis.Analyzers"]),
+        ["Aster.Mapping.SourceGenerator"] = ([], ["Microsoft.CodeAnalysis.CSharp", "Microsoft.CodeAnalysis.Analyzers"]),
     };
+
+    /// <summary>Roslyn components (IsRoslynComponent=true): netstandard2.0, consumed only as analyzers, never as libraries (§0.4, ADR-022).</summary>
+    internal static readonly string[] RoslynComponents = ["Aster.Mediator.SourceGenerator", "Aster.Mapping.SourceGenerator"];
+
+    /// <summary>Packable runtime libraries (everything in <see cref="Allowed"/> except Roslyn components).</summary>
+    internal static IEnumerable<string> RuntimeLibraries() => Allowed.Keys.Except(RoslynComponents, StringComparer.Ordinal);
+
+    /// <summary>Third-party packages that may appear only in tests/Benchmarks/Aster.Benchmarks.Comparison (§0.5 rule 2).</summary>
+    internal static readonly string[] ComparisonOnlyPackagePrefixes = ["MediatR", "AutoMapper", "Mediator.", "Riok.Mapperly"];
+
+    private static readonly string[] RoslynComponentTransitiveIds =
+    [
+        "Microsoft.CodeAnalysis.Analyzers/", "Microsoft.CodeAnalysis.Common/", "Microsoft.CodeAnalysis.CSharp/", "NETStandard.Library/",
+    ];
 
     /// <summary>
     /// Adapter-only transitive prefixes: only the adapter that wraps a broker/ORM may pull it (and its own dependency tree).
@@ -68,6 +93,11 @@ public sealed class ProjectDependencyTests
             .. EfCoreRuntimeIds, "Microsoft.EntityFrameworkCore.SqlServer", "Microsoft.Data.SqlClient", "Microsoft.SqlServer.Server",
             "Azure.Core", "Azure.Identity", "Microsoft.Identity.Client", "Microsoft.IdentityModel.", "Microsoft.Win32.SystemEvents",
         ],
+        ["Aster.Messaging.Transport.Kafka"] = ["Confluent.Kafka", "librdkafka.redist"],
+        ["Aster.Messaging.OpenTelemetry"] = ["OpenTelemetry.Api", "System.Diagnostics.DiagnosticSource"],
+        ["Aster.Messaging.HealthChecks"] = ["Microsoft.Extensions.Diagnostics.HealthChecks"],
+        ["Aster.Mediator.SourceGenerator"] = RoslynComponentTransitiveIds,
+        ["Aster.Mapping.SourceGenerator"] = RoslynComponentTransitiveIds,
     };
 
     /// <summary>Transitive closure of allowed project references, computed from <see cref="Allowed"/>.</summary>
@@ -92,7 +122,12 @@ public sealed class ProjectDependencyTests
 
     /// <summary>Packages that must never appear anywhere in a library's restored graph (direct or transitive).</summary>
     private static readonly string[] ForbiddenTransitive =
-        ["RabbitMQ.", "Microsoft.EntityFrameworkCore", "Autofac", "MediatR", "AutoMapper", "MassTransit", "WolverineFx", "Newtonsoft.Json"];
+        [
+            "RabbitMQ.", "Microsoft.EntityFrameworkCore", "Autofac", "MediatR", "AutoMapper", "MassTransit", "WolverineFx", "Newtonsoft.Json",
+
+            // Phases 6-9 (§0.5 rule 1/2): only the owning adapter (AdapterTransitivePrefixes) may pull these.
+            "Confluent.", "librdkafka", "OpenTelemetry", "Microsoft.Extensions.Diagnostics.HealthChecks", "Mediator.", "Riok.",
+        ];
 
     public static TheoryData<string> LibraryProjects()
     {
@@ -122,8 +157,18 @@ public sealed class ProjectDependencyTests
         var projectRefs = doc.Descendants("ProjectReference")
             .Select(e => Path.GetFileNameWithoutExtension(e.Attribute("Include")!.Value.Replace('\\', '/')))
             .ToArray();
-        var packageRefs = doc.Descendants("PackageReference").Select(e => e.Attribute("Include")!.Value)
-            .Concat(InheritedPackageReferences())
+        var removed = doc.Descendants("PackageReference")
+            .Select(e => e.Attribute("Remove")?.Value)
+            .OfType<string>()
+            .ToArray();
+        // Only Roslyn components (analyzer packages) may drop inherited references such as PublicApiAnalyzers.
+        Assert.True(
+            removed.Length == 0 || RoslynComponents.Contains(project, StringComparer.Ordinal),
+            $"{project}: only Roslyn components may use PackageReference Remove (found: {string.Join(", ", removed)})");
+        var packageRefs = doc.Descendants("PackageReference")
+            .Select(e => e.Attribute("Include")?.Value)
+            .OfType<string>()
+            .Concat(InheritedPackageReferences().Except(removed, StringComparer.Ordinal))
             .ToArray();
 
         var (allowedProjects, allowedPackages) = Allowed[project];
@@ -157,7 +202,10 @@ public sealed class ProjectDependencyTests
         foreach (var tfm in root.GetProperty("frameworks").EnumerateObject())
         {
             var direct = tfm.Value.TryGetProperty("dependencies", out var deps)
-                ? deps.EnumerateObject().Select(d => d.Name).ToArray()
+                ? deps.EnumerateObject()
+                    .Where(d => !(d.Value.TryGetProperty("autoReferenced", out var auto) && auto.ValueKind == JsonValueKind.True))
+                    .Select(d => d.Name)
+                    .ToArray()
                 : [];
             failures.AddRange(direct.Except(allowedPackages, StringComparer.OrdinalIgnoreCase)
                 .Select(p => $"{tfm.Name}: direct package '{p}'"));

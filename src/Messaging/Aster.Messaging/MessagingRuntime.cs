@@ -211,6 +211,11 @@ internal sealed class MessagingRuntime
         }
     }
 
+    public TransportHealth GetTransportHealth(string transportName) =>
+        throw new NotImplementedException("Planned: w1-runtime");
+
+    internal MessagingRuntimeTestHooks? TestHooks { get; set; }
+
     public MessageEnvelope Create(object message, MessageOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(message);

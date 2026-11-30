@@ -8,6 +8,9 @@
     <ProjectReference Include="..\Aster.Messaging.Abstractions\Aster.Messaging.Abstractions.csproj" />
     <InternalsVisibleTo Include="Aster.Messaging.Transport.InMemory" />
     <InternalsVisibleTo Include="Aster.Messaging.Transport.RabbitMQ" />
+    <InternalsVisibleTo Include="Aster.Messaging.Transport.Kafka" />
+    <InternalsVisibleTo Include="Aster.Messaging.Transport.Kafka.Tests" />
+    <InternalsVisibleTo Include="Aster.Messaging.Transport.Kafka.IntegrationTests" />
     <InternalsVisibleTo Include="Aster.Messaging.Tests" />
     <InternalsVisibleTo Include="Aster.Messaging.Transport.ContractTests" />
     <InternalsVisibleTo Include="Aster.Messaging.Transport.RabbitMQ.IntegrationTests" />

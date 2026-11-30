@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageId>Aster.Messaging.Transport.Kafka</PackageId>
+    <RootNamespace>Aster.Messaging.Transport.Kafka</RootNamespace>
+    <Description>Apache Kafka transport for ASTER Messaging (Confluent.Kafka): at-least-once delivery, per-partition ordering, explicit dead-letter topic, health probe and DLQ admin.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Aster.Messaging.Abstractions\Aster.Messaging.Abstractions.csproj" />
+    <ProjectReference Include="..\Aster.Messaging.Transport.Abstractions\Aster.Messaging.Transport.Abstractions.csproj" />
+    <PackageReference Include="Confluent.Kafka" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
+    <InternalsVisibleTo Include="Aster.Messaging.Transport.Kafka.Tests" />
+    <InternalsVisibleTo Include="Aster.Messaging.Transport.Kafka.IntegrationTests" />
+  </ItemGroup>
+</Project>

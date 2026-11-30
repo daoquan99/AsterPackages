@@ -124,3 +124,71 @@ static Aster.Messaging.Transport.TransportCapabilities.operator ==(Aster.Messagi
 static Aster.Messaging.Transport.TransportPublishResult.operator !=(Aster.Messaging.Transport.TransportPublishResult? left, Aster.Messaging.Transport.TransportPublishResult? right) -> bool
 static Aster.Messaging.Transport.TransportPublishResult.operator ==(Aster.Messaging.Transport.TransportPublishResult? left, Aster.Messaging.Transport.TransportPublishResult? right) -> bool
 virtual Aster.Messaging.Transport.TransportMessageHandler.Invoke(Aster.Messaging.Transport.TransportMessage! message, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task!
+Aster.Messaging.Transport.DeadLetterMessageInfo
+Aster.Messaging.Transport.DeadLetterMessageInfo.<Clone>$() -> Aster.Messaging.Transport.DeadLetterMessageInfo!
+Aster.Messaging.Transport.DeadLetterMessageInfo.CorrelationId.get -> string?
+Aster.Messaging.Transport.DeadLetterMessageInfo.CorrelationId.init -> void
+Aster.Messaging.Transport.DeadLetterMessageInfo.CreatedAtUtc.get -> System.DateTimeOffset
+Aster.Messaging.Transport.DeadLetterMessageInfo.CreatedAtUtc.init -> void
+Aster.Messaging.Transport.DeadLetterMessageInfo.DeadLetterMessageInfo(string! MessageId, string! MessageType, int SchemaVersion, string? Reason, string? ExceptionType, System.DateTimeOffset CreatedAtUtc, string? CorrelationId) -> void
+Aster.Messaging.Transport.DeadLetterMessageInfo.Deconstruct(out string! MessageId, out string! MessageType, out int SchemaVersion, out string? Reason, out string? ExceptionType, out System.DateTimeOffset CreatedAtUtc, out string? CorrelationId) -> void
+Aster.Messaging.Transport.DeadLetterMessageInfo.Equals(Aster.Messaging.Transport.DeadLetterMessageInfo? other) -> bool
+Aster.Messaging.Transport.DeadLetterMessageInfo.ExceptionType.get -> string?
+Aster.Messaging.Transport.DeadLetterMessageInfo.ExceptionType.init -> void
+Aster.Messaging.Transport.DeadLetterMessageInfo.MessageId.get -> string!
+Aster.Messaging.Transport.DeadLetterMessageInfo.MessageId.init -> void
+Aster.Messaging.Transport.DeadLetterMessageInfo.MessageType.get -> string!
+Aster.Messaging.Transport.DeadLetterMessageInfo.MessageType.init -> void
+Aster.Messaging.Transport.DeadLetterMessageInfo.Reason.get -> string?
+Aster.Messaging.Transport.DeadLetterMessageInfo.Reason.init -> void
+Aster.Messaging.Transport.DeadLetterMessageInfo.SchemaVersion.get -> int
+Aster.Messaging.Transport.DeadLetterMessageInfo.SchemaVersion.init -> void
+Aster.Messaging.Transport.EndpointDefinition.RedeliveryIntervals.get -> System.Collections.Generic.IReadOnlyList<System.TimeSpan>!
+Aster.Messaging.Transport.EndpointDefinition.RedeliveryIntervals.init -> void
+Aster.Messaging.Transport.EndpointDefinition.Temporary.get -> bool
+Aster.Messaging.Transport.EndpointDefinition.Temporary.init -> void
+Aster.Messaging.Transport.IDeadLetterQueueAdmin
+Aster.Messaging.Transport.IDeadLetterQueueAdmin.Inspect(string! endpointName, int maxMessages, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyList<Aster.Messaging.Transport.DeadLetterMessageInfo!>!>!
+Aster.Messaging.Transport.IDeadLetterQueueAdmin.Requeue(string! endpointName, int maxMessages, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<int>!
+Aster.Messaging.Transport.ITransportCapabilities.DelayedRedelivery.get -> bool
+Aster.Messaging.Transport.ITransportCapabilities.MessagingSystem.get -> string?
+Aster.Messaging.Transport.ITransportCapabilities.TemporaryEndpoints.get -> bool
+Aster.Messaging.Transport.ITransportHealthProbe
+Aster.Messaging.Transport.ITransportHealthProbe.GetHealth() -> Aster.Messaging.Transport.TransportHealth
+Aster.Messaging.Transport.ITransportRedeliveryScheduler
+Aster.Messaging.Transport.ITransportRedeliveryScheduler.ScheduleRedelivery(Aster.Messaging.Transport.TransportMessage! message, System.TimeSpan delay, int redeliveryCount, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+Aster.Messaging.Transport.TransportCapabilities.DelayedRedelivery.get -> bool
+Aster.Messaging.Transport.TransportCapabilities.DelayedRedelivery.init -> void
+Aster.Messaging.Transport.TransportCapabilities.MessagingSystem.get -> string?
+Aster.Messaging.Transport.TransportCapabilities.MessagingSystem.init -> void
+Aster.Messaging.Transport.TransportCapabilities.TemporaryEndpoints.get -> bool
+Aster.Messaging.Transport.TransportCapabilities.TemporaryEndpoints.init -> void
+Aster.Messaging.Transport.TransportHealth
+Aster.Messaging.Transport.TransportHealth.Deconstruct(out Aster.Messaging.Transport.TransportHealthStatus Status, out string! Description) -> void
+Aster.Messaging.Transport.TransportHealth.Description.get -> string!
+Aster.Messaging.Transport.TransportHealth.Description.init -> void
+Aster.Messaging.Transport.TransportHealth.Equals(Aster.Messaging.Transport.TransportHealth other) -> bool
+Aster.Messaging.Transport.TransportHealth.Status.get -> Aster.Messaging.Transport.TransportHealthStatus
+Aster.Messaging.Transport.TransportHealth.Status.init -> void
+Aster.Messaging.Transport.TransportHealth.TransportHealth() -> void
+Aster.Messaging.Transport.TransportHealth.TransportHealth(Aster.Messaging.Transport.TransportHealthStatus Status, string! Description) -> void
+Aster.Messaging.Transport.TransportHealthStatus
+Aster.Messaging.Transport.TransportHealthStatus.Degraded = 1 -> Aster.Messaging.Transport.TransportHealthStatus
+Aster.Messaging.Transport.TransportHealthStatus.Healthy = 0 -> Aster.Messaging.Transport.TransportHealthStatus
+Aster.Messaging.Transport.TransportHealthStatus.Unhealthy = 2 -> Aster.Messaging.Transport.TransportHealthStatus
+Aster.Messaging.Transport.TransportMessage.InReplyTo.get -> string?
+Aster.Messaging.Transport.TransportMessage.InReplyTo.init -> void
+Aster.Messaging.Transport.TransportMessage.RedeliveryCount.get -> int
+Aster.Messaging.Transport.TransportMessage.ReplyTo.get -> string?
+Aster.Messaging.Transport.TransportMessage.ReplyTo.init -> void
+Aster.Messaging.Transport.TransportMessage.TransportMessage(Aster.Messaging.MessageEnvelope! envelope, string! transportName, string! endpointName, int deliveryCount, int redeliveryCount) -> void
+override Aster.Messaging.Transport.DeadLetterMessageInfo.Equals(object? obj) -> bool
+override Aster.Messaging.Transport.DeadLetterMessageInfo.GetHashCode() -> int
+override Aster.Messaging.Transport.DeadLetterMessageInfo.ToString() -> string!
+override Aster.Messaging.Transport.TransportHealth.GetHashCode() -> int
+static Aster.Messaging.Transport.DeadLetterMessageInfo.operator !=(Aster.Messaging.Transport.DeadLetterMessageInfo? left, Aster.Messaging.Transport.DeadLetterMessageInfo? right) -> bool
+static Aster.Messaging.Transport.DeadLetterMessageInfo.operator ==(Aster.Messaging.Transport.DeadLetterMessageInfo? left, Aster.Messaging.Transport.DeadLetterMessageInfo? right) -> bool
+static Aster.Messaging.Transport.TransportHealth.operator !=(Aster.Messaging.Transport.TransportHealth left, Aster.Messaging.Transport.TransportHealth right) -> bool
+static Aster.Messaging.Transport.TransportHealth.operator ==(Aster.Messaging.Transport.TransportHealth left, Aster.Messaging.Transport.TransportHealth right) -> bool
+~override Aster.Messaging.Transport.TransportHealth.Equals(object obj) -> bool
+~override Aster.Messaging.Transport.TransportHealth.ToString() -> string

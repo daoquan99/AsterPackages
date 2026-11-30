@@ -40,3 +40,56 @@ override Aster.Messaging.Persistence.ClaimedOutboxDelivery.GetHashCode() -> int
 override Aster.Messaging.Persistence.ClaimedOutboxDelivery.ToString() -> string!
 static Aster.Messaging.Persistence.ClaimedOutboxDelivery.operator !=(Aster.Messaging.Persistence.ClaimedOutboxDelivery? left, Aster.Messaging.Persistence.ClaimedOutboxDelivery? right) -> bool
 static Aster.Messaging.Persistence.ClaimedOutboxDelivery.operator ==(Aster.Messaging.Persistence.ClaimedOutboxDelivery? left, Aster.Messaging.Persistence.ClaimedOutboxDelivery? right) -> bool
+Aster.Messaging.Persistence.IOutboxAdmin
+Aster.Messaging.Persistence.IOutboxAdmin.CancelScheduled(string! messageId, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<bool>!
+Aster.Messaging.Persistence.IOutboxAdmin.GetDeadLettered(int maxCount, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyList<Aster.Messaging.Persistence.OutboxDeadLetteredDelivery!>!>!
+Aster.Messaging.Persistence.IOutboxAdmin.GetStatistics(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Aster.Messaging.Persistence.OutboxStatistics!>!
+Aster.Messaging.Persistence.IOutboxAdmin.Replay(System.Collections.Generic.IReadOnlyCollection<System.Guid>! deliveryIds, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<int>!
+Aster.Messaging.Persistence.ISagaCleanupStore
+Aster.Messaging.Persistence.ISagaCleanupStore.DeleteCompletedSagasOlderThan(System.TimeSpan age, int batchSize, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<int>!
+Aster.Messaging.Persistence.OutboxDeadLetteredDelivery
+Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.<Clone>$() -> Aster.Messaging.Persistence.OutboxDeadLetteredDelivery!
+Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.AttemptCount.get -> int
+Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.AttemptCount.init -> void
+Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.DeadLetteredAtUtc.get -> System.DateTime?
+Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.DeadLetteredAtUtc.init -> void
+Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.Deconstruct(out System.Guid DeliveryId, out string! MessageId, out string! MessageType, out int SchemaVersion, out string! TransportName, out string! Destination, out int AttemptCount, out System.DateTime? DeadLetteredAtUtc, out string? LastError) -> void
+Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.DeliveryId.get -> System.Guid
+Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.DeliveryId.init -> void
+Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.Destination.get -> string!
+Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.Destination.init -> void
+Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.Equals(Aster.Messaging.Persistence.OutboxDeadLetteredDelivery? other) -> bool
+Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.LastError.get -> string?
+Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.LastError.init -> void
+Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.MessageId.get -> string!
+Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.MessageId.init -> void
+Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.MessageType.get -> string!
+Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.MessageType.init -> void
+Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.OutboxDeadLetteredDelivery(System.Guid DeliveryId, string! MessageId, string! MessageType, int SchemaVersion, string! TransportName, string! Destination, int AttemptCount, System.DateTime? DeadLetteredAtUtc, string? LastError) -> void
+Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.SchemaVersion.get -> int
+Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.SchemaVersion.init -> void
+Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.TransportName.get -> string!
+Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.TransportName.init -> void
+Aster.Messaging.Persistence.OutboxStatistics
+Aster.Messaging.Persistence.OutboxStatistics.<Clone>$() -> Aster.Messaging.Persistence.OutboxStatistics!
+Aster.Messaging.Persistence.OutboxStatistics.DeadLettered.get -> long
+Aster.Messaging.Persistence.OutboxStatistics.DeadLettered.init -> void
+Aster.Messaging.Persistence.OutboxStatistics.Deconstruct(out long Pending, out long Leased, out long DeadLettered, out System.TimeSpan? OldestPendingAge) -> void
+Aster.Messaging.Persistence.OutboxStatistics.Equals(Aster.Messaging.Persistence.OutboxStatistics? other) -> bool
+Aster.Messaging.Persistence.OutboxStatistics.Leased.get -> long
+Aster.Messaging.Persistence.OutboxStatistics.Leased.init -> void
+Aster.Messaging.Persistence.OutboxStatistics.OldestPendingAge.get -> System.TimeSpan?
+Aster.Messaging.Persistence.OutboxStatistics.OldestPendingAge.init -> void
+Aster.Messaging.Persistence.OutboxStatistics.OutboxStatistics(long Pending, long Leased, long DeadLettered, System.TimeSpan? OldestPendingAge) -> void
+Aster.Messaging.Persistence.OutboxStatistics.Pending.get -> long
+Aster.Messaging.Persistence.OutboxStatistics.Pending.init -> void
+override Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.Equals(object? obj) -> bool
+override Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.GetHashCode() -> int
+override Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.ToString() -> string!
+override Aster.Messaging.Persistence.OutboxStatistics.Equals(object? obj) -> bool
+override Aster.Messaging.Persistence.OutboxStatistics.GetHashCode() -> int
+override Aster.Messaging.Persistence.OutboxStatistics.ToString() -> string!
+static Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.operator !=(Aster.Messaging.Persistence.OutboxDeadLetteredDelivery? left, Aster.Messaging.Persistence.OutboxDeadLetteredDelivery? right) -> bool
+static Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.operator ==(Aster.Messaging.Persistence.OutboxDeadLetteredDelivery? left, Aster.Messaging.Persistence.OutboxDeadLetteredDelivery? right) -> bool
+static Aster.Messaging.Persistence.OutboxStatistics.operator !=(Aster.Messaging.Persistence.OutboxStatistics? left, Aster.Messaging.Persistence.OutboxStatistics? right) -> bool
+static Aster.Messaging.Persistence.OutboxStatistics.operator ==(Aster.Messaging.Persistence.OutboxStatistics? left, Aster.Messaging.Persistence.OutboxStatistics? right) -> bool

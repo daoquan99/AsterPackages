@@ -469,4 +469,9 @@ internal sealed class SqlServerOutboxStore : IOutboxStore
         wholeSeconds = (int)sec;
         remainingMilliseconds = (int)(totalMs % 1000L);
     }
+
+    internal static Task<T> ExecuteWithDeadlockRetry<T>(
+        Func<CancellationToken, Task<T>> operation,
+        CancellationToken cancellationToken = default) =>
+        throw new NotImplementedException("Planned: w2-persistence");
 }

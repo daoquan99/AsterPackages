@@ -175,8 +175,13 @@ internal sealed class MediatorDispatchCache(MediatorRegistry registry)
     private readonly ConcurrentDictionary<(Type RequestType, Type ResponseType), Lazy<RequestDispatcherBase>> _requestDispatchers = new();
     private readonly ConcurrentDictionary<Type, Lazy<NotificationDispatcher>> _notificationDispatchers = new();
     private int _wrapperBuildCount;
+    private int _makeGenericTypeCount;
 
     internal int WrapperBuildCount => Volatile.Read(ref _wrapperBuildCount);
+
+    internal int MakeGenericTypeCount => Volatile.Read(ref _makeGenericTypeCount);
+
+    internal void IncrementMakeGenericTypeCount() => Interlocked.Increment(ref _makeGenericTypeCount);
 
     public RequestDispatcherBase<TResponse> GetRequestDispatcher<TResponse>(Type requestType)
     {

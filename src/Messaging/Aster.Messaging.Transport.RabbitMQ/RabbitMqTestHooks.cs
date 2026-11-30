@@ -16,4 +16,8 @@ internal sealed class RabbitMqTestHooks
     public Func<string, Task>? AfterBasicConsume { get; set; }
 
     public Action<TransportMessage>? BeforeHandlerInvoke { get; set; }
+
+    public Func<Task>? BeforeReplyEndpointRedeclare { get; set; }
+
+    public Action? OnReplyConsumerAttached { get; set; }
 }
