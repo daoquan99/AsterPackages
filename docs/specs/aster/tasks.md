@@ -139,3 +139,9 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
   - **w1-mapping-p6** `a80bdbc`: đang review (security opus và QA haiku). Còn mở 2 việc: điểm nghi đọc env `ASTER_MAPPING_INLINE_NESTED_MAPS` trong src; benchmark inline phải đo lại khi máy rảnh, nếu không nhanh hơn thì [ruling] tắt inline mặc định.
   - **Bước tiếp theo:** đọc kết quả review Mapping và commit polish Mediator → merge 3 lane vào `integration/aster-p6` (kiểm `git diff bbf02f4` các file frozen) → package smoke 2 generator → W2 trên agy (`agyModel = Gemini 4 Hydrogen (XHigh)`).
   - **Đưa vào W2-inmemory:** `Redelivery_StopCancelsPendingTimers` và `Redelivery_AfterInterval…`.
+- **[ruling] Song song hoá theo đồ thị phụ thuộc (22:57, 30/11).** W1.runtime và W1.mediator đã merge vào integration (`11f1942`, `681d081`); frozen-diff so với `bbf02f4` rỗng. Vì `W1.runtime ─► W2{*}` và `W1.runtime ─► W3.kafka`, mở luôn 3 lane, không chờ Mapping (Mapping chỉ chặn W4.bench):
+  - `w3-kafka-p6` (agy XHigh → codex)
+  - `w2-inmemory-p6` (agy XHigh → codex), gồm 2 test redelivery theo timer do ruling W1 chuyển sang
+  - `w2-rabbitmq-p6` (codex → agy)
+  - `w2-persistence` mở khi có slot trống (giới hạn song song 3).
+- **Mapping:** security [approved] với NIT-1–4; QA xanh (904 lượt). Vòng sửa 1: fingerprint tính enum, assert 1225 cặp, determinism với input hoán vị.
