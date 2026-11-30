@@ -178,6 +178,35 @@ public sealed class MediatorParityTests
     }
 
     [Fact]
+    public async Task Parity_NullabilityVariantHandlers_SingleRegistration_SameDispatch()
+    {
+        await using var runtime = Build(generated: false);
+        await using var generated = Build(generated: true);
+        Assert.Equal(1, generated.Options.GeneratedModuleUseCount);
+
+        var key = (typeof(NullabilityVariantReq), typeof(string));
+        Assert.Equal(typeof(NullabilityVariantHandler), runtime.Registry.RequestHandlers[key]);
+        Assert.Equal(typeof(NullabilityVariantHandler), generated.Registry.RequestHandlers[key]);
+        Assert.Equal(
+            DescribeNotifications(runtime.Registry).Where(static d => d.Contains("NullabilityVariant", StringComparison.Ordinal)),
+            DescribeNotifications(generated.Registry).Where(static d => d.Contains("NullabilityVariant", StringComparison.Ordinal)));
+
+        var responses = new List<string?>();
+        foreach (var path in new[] { runtime, generated })
+        {
+            using var scope = path.Provider.CreateScope();
+            responses.Add(await scope.ServiceProvider.GetRequiredService<ISender>().Send(new NullabilityVariantReq(5)));
+            await scope.ServiceProvider.GetRequiredService<IPublisher>().Publish(new NullabilityVariantEnvelope<string>("x"));
+        }
+
+        Assert.Equal(responses[0], responses[1]);
+        Assert.NotNull(responses[0]);
+        Assert.Equal(runtime.Log.Entries, generated.Log.Entries);
+        Assert.Single(generated.Log.Entries);
+        Assert.Equal(0, generated.Cache.MakeGenericTypeCount);
+    }
+
+    [Fact]
     public async Task Parity_Exceptions_MissingHandler()
     {
         var runtimeError = await SendAndCapture(generated: false, static s => s.Send(new ParityOrphan()));

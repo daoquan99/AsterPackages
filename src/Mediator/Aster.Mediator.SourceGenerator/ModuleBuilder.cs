@@ -58,7 +58,8 @@ internal static class ModuleBuilder
             }
         }
 
-        // Duplicate (TRequest, TResponse) inside the assembly: compile-time error, same rule as the runtime scan.
+        // Duplicate (TRequest, TResponse) claimed by two DIFFERENT handler types inside the assembly: compile-time error,
+        // same rule as the runtime scan.
         // Inaccessible handlers still take part because the reflection fallback would register them too.
         var owners = new Dictionary<string, HandlerModel>(StringComparer.Ordinal);
         var anyDuplicate = false;
@@ -74,6 +75,12 @@ internal static class ModuleBuilder
                 var key = request.RequestKey + "|" + request.ResponseKey;
                 if (owners.TryGetValue(key, out var first))
                 {
+                    if (first.HandlerKey == handler.HandlerKey)
+                    {
+                        // Same handler type re-implementing the same runtime interface: not a duplicate.
+                        continue;
+                    }
+
                     anyDuplicate = true;
                     diagnostics.Add(Diagnostic(
                         MediatorDiagnostics.DuplicateRequestHandler.Id,

@@ -59,6 +59,7 @@ internal static class HandlerDiscovery
 
         var requests = new List<RequestRegistration>();
         var notifications = new List<string>();
+        var notificationKeys = new HashSet<string>(StringComparer.Ordinal);
         var allTypeArgumentsAccessible = true;
 
         foreach (var iface in symbol.AllInterfaces)
@@ -75,13 +76,14 @@ internal static class HandlerDiscovery
                 }
 
                 allTypeArgumentsAccessible &= IsAccessibleFromGeneratedCode(request, compilation) && IsAccessibleFromGeneratedCode(response, compilation);
-                requests.Add(new RequestRegistration(
+                AddRequest(requests, new RequestRegistration(
                     request.ToDisplayString(CodeFormat),
                     response.ToDisplayString(CodeFormat),
                     RuntimeKey(request),
                     RuntimeKey(response),
                     request.ToDisplayString(DisplayFormat),
-                    response.ToDisplayString(DisplayFormat)));
+                    response.ToDisplayString(DisplayFormat)),
+                    request);
             }
             else if (SymbolEqualityComparer.Default.Equals(definition, notificationHandler))
             {
@@ -92,7 +94,12 @@ internal static class HandlerDiscovery
                 }
 
                 allTypeArgumentsAccessible &= IsAccessibleFromGeneratedCode(notification, compilation);
-                notifications.Add(notification.ToDisplayString(CodeFormat));
+
+                // Interfaces differing only by nullability/tuple names are one runtime interface: keep the first.
+                if (notificationKeys.Add(RuntimeKey(notification)))
+                {
+                    notifications.Add(notification.ToDisplayString(CodeFormat));
+                }
             }
         }
 
@@ -119,6 +126,48 @@ internal static class HandlerDiscovery
             EquatableArray<RequestRegistration>.From(requests),
             EquatableArray<string>.From(notifications),
             LocationInfo.From(location));
+    }
+
+    /// <summary>
+    /// Adds a request registration, collapsing interfaces that are the same runtime interface (differing only by
+    /// nullability, tuple names or <c>dynamic</c>). When a handler implements such variants, the variant whose response
+    /// annotation matches the request's own <c>IRequest&lt;TResponse&gt;</c> declaration is kept, so the generated
+    /// <c>TRequest : IRequest&lt;TResponse&gt;</c> constraint has no nullability mismatch.
+    /// </summary>
+    private static void AddRequest(List<RequestRegistration> requests, RequestRegistration candidate, ITypeSymbol request)
+    {
+        for (var i = 0; i < requests.Count; i++)
+        {
+            var existing = requests[i];
+            if (existing.RequestKey != candidate.RequestKey || existing.ResponseKey != candidate.ResponseKey)
+            {
+                continue;
+            }
+
+            if (!DeclaresResponse(request, existing.ResponseType) && DeclaresResponse(request, candidate.ResponseType))
+            {
+                requests[i] = candidate;
+            }
+
+            return;
+        }
+
+        requests.Add(candidate);
+    }
+
+    private static bool DeclaresResponse(ITypeSymbol request, string responseCode)
+    {
+        foreach (var iface in request.AllInterfaces)
+        {
+            if (iface.OriginalDefinition.MetadataName == "IRequest`1"
+                && iface.ContainingNamespace?.ToDisplayString() == "Aster.Mediator"
+                && iface.TypeArguments[0].ToDisplayString(CodeFormat) == responseCode)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool IsOpenGeneric(INamedTypeSymbol symbol)
