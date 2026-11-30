@@ -235,3 +235,4 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
     - Gom test seam vào `RabbitMqTestHooks`.
     - Pool 2 slot dùng chung.
     - Ghi doc +1 delivery-limit cho trường hợp xoay vòng lỗi.
+- **w4-bench đã merge** (`8307765`): vòng sửa P2 được Coordinator xác minh qua diff và dry run nested (7/7, parity đạt; enum fixture `Shipped` có giá trị khác nhau giữa hai enum). Số liệu job default sẽ chạy khi máy rảnh, trước W5.
