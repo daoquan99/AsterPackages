@@ -28,6 +28,15 @@ internal static class ParityAssertions
         }
     }
 
+    public static void AssertIntoExistingEqualJson<T>(T expected, T seed, T returned, string scenario, string implementation)
+        where T : class
+    {
+        Require(
+            ReferenceEquals(seed, returned),
+            $"{scenario} ({implementation}): map-into-existing must return the same destination instance.");
+        AssertEqualJson(expected, returned, scenario, implementation);
+    }
+
     public static void AssertTransientRegistrations(
         IServiceCollection services,
         Type handlerServiceType,
