@@ -24,7 +24,7 @@ ASTER is a modular .NET ecosystem made of independent NuGet packages. It is free
 
 Installing a package only pulls in what it needs. For example, `Aster.Mediator` does not bring in RabbitMQ, Kafka, EF Core, OpenTelemetry, or Mapping. Architecture tests enforce this dependency graph. Source generator packages are analyzer-only development dependencies (`analyzers/dotnet/cs`) with no `lib/` output.
 
-> **Status: `0.1.0-preview.1` (pre-release advancing toward `1.0.0-rc.1`).** Phases 0–8 core runtime, RabbitMQ/Kafka/InMemory transports, outbox scheduling/cleanup, OpenTelemetry, health checks, request/reply, in-memory sagas, and Roslyn source generators are merged on this branch. Pending work before the `1.0.0-rc.1` baseline (`Wave 5`): EF Core/SQL Server saga persistence (`AddAsterSagaStore<TDbContext>` / `ConfigureAsterSagaEntities` currently throw `NotImplementedException("Planned: w3-saga-store")`), local SBOM/package-smoke/workflow artifacts (`w4-release`), idle-machine benchmark measurements in [docs/benchmarks/report-p6.md](docs/benchmarks/report-p6.md), and moving `PublicAPI.Unshipped.txt` into `PublicAPI.Shipped.txt`. Do not treat this preview as production-ready until those baseline and release checks complete.
+> **Status: `0.1.0-preview.1` (pre-release advancing toward `1.0.0-rc.1`).** Phases 0–8 core runtime, RabbitMQ/Kafka/InMemory transports, outbox scheduling/cleanup, OpenTelemetry, health checks, request/reply, sagas (in-memory and EF Core/SQL Server store with the `AddSagaStates` migration), and Roslyn source generators are merged on this branch. Pending work before the `1.0.0-rc.1` baseline (`Wave 5`): local SBOM/package-smoke/workflow artifacts (`w4-release`), idle-machine benchmark measurements in [docs/benchmarks/report-p6.md](docs/benchmarks/report-p6.md), and moving `PublicAPI.Unshipped.txt` into `PublicAPI.Shipped.txt`. Do not treat this preview as production-ready until those baseline and release checks complete.
 
 ## Target frameworks
 
@@ -63,7 +63,6 @@ Installing a package only pulls in what it needs. For example, `Aster.Mediator` 
   - The outbox dispatcher requires `PublisherConfirms == true` on **every** transport in the topology (fails closed).
   - Messaging-schema migrations support only the `messaging` schema. On EF Core 8, concurrent `MigrateAsync` calls across replicas are not serialized by a migration lock—run migrations once from a single process.
   - `Aster.Messaging.Persistence.EFCore` inspects runtime retry and telemetry configuration via reflection (`RuntimeConfigurationInspector`), which fails open under `TrimMode=full` trimming.
-  - `AddAsterSagaStore<TDbContext>` and `ConfigureAsterSagaEntities` in `Aster.Messaging.Persistence.EFCore` currently throw `NotImplementedException("Planned: w3-saga-store")` on this branch; use `AddAsterInMemorySagaStore` for in-process testing until `w3-saga-store` merges.
 - **InMemory:**
   - `InMemoryTransportConsumer.DisposeAsync` waits at most 30 s for handlers that ignore cancellation.
 - **AOT, Trimming, and Source Generators:**
