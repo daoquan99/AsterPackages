@@ -5,7 +5,7 @@ This document describes NuGet package signing options and the placeholder signin
 ## Policy
 
 - **No signing certificates or private keys in source control:** Never commit `.pfx`, `.p12`, `.snk`, `.pem`, private keys, or certificate passwords (even encrypted) to the repository.
-- **Placeholder workflow only before release keys exist:** While no production code-signing certificate is provisioned, `.github/workflows/sign.yml` (`w4-release`) acts as a structural placeholder whose actual `dotnet nuget sign` execution step is guarded by `if: false`.
+- **Placeholder workflow only before release keys exist:** While no production code-signing certificate is provisioned, `.github/workflows/sign.yml` acts as a structural placeholder whose actual `dotnet nuget sign` execution step is guarded by `if: false`.
 
 ## Signing Options for Production Releases
 
@@ -25,7 +25,7 @@ This document describes NuGet package signing options and the placeholder signin
 
 ## Placeholder Workflow Contract (`.github/workflows/sign.yml`)
 
-When implemented in `w4-release`, `.github/workflows/sign.yml` adheres to:
+`.github/workflows/sign.yml` adheres to:
 
 - Triggers: `workflow_call` (invoked by `release.yml`) and `workflow_dispatch`.
 - Permissions: `contents: read` (minimum required).

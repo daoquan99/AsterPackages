@@ -127,14 +127,14 @@ public sealed class W3EndToEndTests(
 
             // Dispose aborts in-flight handling -> middleware throws SimulatedCrashException ->
             // PartitionWorker abandons without StoreOffset and closes without committing offset.
-            await ((IAsyncDisposable)host1).DisposeAsync();
+            await ((IAsyncDisposable)host1).DisposeAsync().AsTask().WaitAsync(KafkaE2EFixture.SafetyTimeout);
             host1Disposed = true;
         }
         finally
         {
             if (!host1Disposed)
             {
-                await ((IAsyncDisposable)host1).DisposeAsync();
+                await ((IAsyncDisposable)host1).DisposeAsync().AsTask().WaitAsync(KafkaE2EFixture.SafetyTimeout);
             }
         }
 
@@ -396,6 +396,7 @@ public sealed class W3EndToEndTests(
                     {
                         e.Name = endpointName;
                         e.ConcurrentMessageLimit = 2;
+                        e.Retry = new RetryPolicyOptions { MaxAttempts = 5 };
                     });
                     m.AddDeadLetterObserver<CountingDeadLetterObserver>();
                     m.UseConsumeMiddleware<SagaStepCompletionMiddleware>(ConsumeMiddlewarePosition.Outer);
@@ -805,7 +806,21 @@ public sealed class W3EndToEndTests(
         Assert.DoesNotContain(capturedExceptions, ex =>
             ex.Message.Contains(Sentinel, StringComparison.Ordinal)
             || ex.ToString().Contains(Sentinel, StringComparison.Ordinal));
-        Assert.DoesNotContain(dlqInfo, info => info.ToString().Contains(Sentinel, StringComparison.Ordinal));
+        var dlqProperties = typeof(DeadLetterMessageInfo).GetProperties();
+        Assert.DoesNotContain(dlqProperties, p => string.Equals(p.Name, "Headers", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(dlqProperties, p => string.Equals(p.Name, "Body", StringComparison.OrdinalIgnoreCase));
+        Assert.All(dlqInfo, info =>
+        {
+            Assert.DoesNotContain(Sentinel, info.MessageId, StringComparison.Ordinal);
+            Assert.DoesNotContain(Sentinel, info.MessageType, StringComparison.Ordinal);
+            Assert.DoesNotContain(Sentinel, info.Reason ?? string.Empty, StringComparison.Ordinal);
+            Assert.DoesNotContain(Sentinel, info.ExceptionType ?? string.Empty, StringComparison.Ordinal);
+            Assert.DoesNotContain(Sentinel, info.CorrelationId ?? string.Empty, StringComparison.Ordinal);
+            foreach (var prop in dlqProperties)
+            {
+                Assert.DoesNotContain(Sentinel, prop.GetValue(info)?.ToString() ?? string.Empty, StringComparison.Ordinal);
+            }
+        });
         Assert.DoesNotContain(activities, a =>
             a.DisplayName.Contains(Sentinel, StringComparison.Ordinal)
             || a.TagObjects.Any(t => t.Value?.ToString()?.Contains(Sentinel, StringComparison.Ordinal) == true));
@@ -878,6 +893,130 @@ public sealed class W3EndToEndTests(
             Assert.Equal("active", loaded.State);
             Assert.Equal(1, loaded.Data.TotalSteps);
             Assert.Equal(["initial"], loaded.Data.AppliedSteps);
+        }
+    }
+
+    [Fact]
+    public async Task EfCoreSagaStore_DetachedUpdate_WrongTenantAndNullConcurrencyToken_ThrowsMessageRejectedException()
+    {
+        await using var db = await sqlFixture.CreateDatabaseAsync(migrateMessagingSchema: true);
+
+        var services = new ServiceCollection();
+        services.AddDbContext<W3E2ESagaDbContext>(o => o.UseSqlServer(db.ConnectionString));
+        services.AddAsterSqlServerOutboxStore(db.ConnectionString);
+        services.AddAsterSagaStore<W3E2ESagaDbContext>(o => o.Sagas.Add(typeof(ConcurrentOrderSaga)));
+
+        await using var sp = services.BuildServiceProvider();
+
+        await using (var seedScope = sp.CreateAsyncScope())
+        {
+            var store = seedScope.ServiceProvider.GetServices<ISagaStore>()
+                .Single(s => s.CanStore(typeof(ConcurrentOrderSaga)));
+            await store.Insert(
+                new SagaInstance<W3E2ESagaData>(
+                    "w3-e2e-concurrent",
+                    "corr-tenant-null-token",
+                    "active",
+                    new W3E2ESagaData { TotalSteps = 1, AppliedSteps = ["initial"] },
+                    completedAtUtc: null,
+                    concurrencyToken: null,
+                    tenantId: Sentinel),
+                CancellationToken.None);
+
+            await store.Insert(
+                new SagaInstance<W3E2ESagaData>(
+                    "w3-e2e-concurrent",
+                    "corr-null-tenant-null-token",
+                    "active",
+                    new W3E2ESagaData { TotalSteps = 1, AppliedSteps = ["initial-null"] },
+                    completedAtUtc: null,
+                    concurrencyToken: null,
+                    tenantId: null),
+                CancellationToken.None);
+        }
+
+        var versionBeforeTenanted = await QuerySagaVersionAsync(db.ConnectionString, "w3-e2e-concurrent", "corr-tenant-null-token");
+        var versionBeforeUntenanted = await QuerySagaVersionAsync(db.ConnectionString, "w3-e2e-concurrent", "corr-null-tenant-null-token");
+        Assert.NotNull(versionBeforeTenanted);
+        Assert.NotNull(versionBeforeUntenanted);
+
+        // Detached scope with wrong tenant AND null ConcurrencyToken must throw MessageRejectedException (not retryable SagaConcurrencyException).
+        await using (var wrongTenantScope = sp.CreateAsyncScope())
+        {
+            var store = wrongTenantScope.ServiceProvider.GetServices<ISagaStore>()
+                .Single(s => s.CanStore(typeof(ConcurrentOrderSaga)));
+
+            var wrongTenant = new SagaInstance<W3E2ESagaData>(
+                "w3-e2e-concurrent",
+                "corr-tenant-null-token",
+                "overwritten",
+                new W3E2ESagaData { TotalSteps = 99, AppliedSteps = ["overwritten"] },
+                completedAtUtc: null,
+                concurrencyToken: null,
+                tenantId: Sentinel + "-wrong");
+
+            var ex = await Assert.ThrowsAsync<MessageRejectedException>(() =>
+                store.Update(wrongTenant, CancellationToken.None));
+            Assert.DoesNotContain(Sentinel, ex.ToString(), StringComparison.Ordinal);
+        }
+
+        await using (var missingTenantScope = sp.CreateAsyncScope())
+        {
+            var store = missingTenantScope.ServiceProvider.GetServices<ISagaStore>()
+                .Single(s => s.CanStore(typeof(ConcurrentOrderSaga)));
+
+            var missingTenant = new SagaInstance<W3E2ESagaData>(
+                "w3-e2e-concurrent",
+                "corr-tenant-null-token",
+                "overwritten",
+                new W3E2ESagaData { TotalSteps = 99, AppliedSteps = ["overwritten"] },
+                completedAtUtc: null,
+                concurrencyToken: null,
+                tenantId: null);
+
+            var ex = await Assert.ThrowsAsync<MessageRejectedException>(() =>
+                store.Update(missingTenant, CancellationToken.None));
+            Assert.DoesNotContain(Sentinel, ex.ToString(), StringComparison.Ordinal);
+        }
+
+        await using (var unexpectedTenantScope = sp.CreateAsyncScope())
+        {
+            var store = unexpectedTenantScope.ServiceProvider.GetServices<ISagaStore>()
+                .Single(s => s.CanStore(typeof(ConcurrentOrderSaga)));
+
+            var unexpectedTenant = new SagaInstance<W3E2ESagaData>(
+                "w3-e2e-concurrent",
+                "corr-null-tenant-null-token",
+                "overwritten",
+                new W3E2ESagaData { TotalSteps = 99, AppliedSteps = ["overwritten"] },
+                completedAtUtc: null,
+                concurrencyToken: null,
+                tenantId: Sentinel);
+
+            var ex = await Assert.ThrowsAsync<MessageRejectedException>(() =>
+                store.Update(unexpectedTenant, CancellationToken.None));
+            Assert.DoesNotContain(Sentinel, ex.ToString(), StringComparison.Ordinal);
+        }
+
+        Assert.Equal(versionBeforeTenanted, await QuerySagaVersionAsync(db.ConnectionString, "w3-e2e-concurrent", "corr-tenant-null-token"));
+        Assert.Equal(versionBeforeUntenanted, await QuerySagaVersionAsync(db.ConnectionString, "w3-e2e-concurrent", "corr-null-tenant-null-token"));
+
+        await using (var verifyScope = sp.CreateAsyncScope())
+        {
+            var store = verifyScope.ServiceProvider.GetServices<ISagaStore>()
+                .Single(s => s.CanStore(typeof(ConcurrentOrderSaga)));
+
+            var tenanted = await store.Load<W3E2ESagaData>("w3-e2e-concurrent", "corr-tenant-null-token", CancellationToken.None);
+            Assert.NotNull(tenanted);
+            Assert.Equal("active", tenanted.State);
+            Assert.Equal(Sentinel, tenanted.TenantId);
+            Assert.Equal(["initial"], tenanted.Data.AppliedSteps);
+
+            var untenanted = await store.Load<W3E2ESagaData>("w3-e2e-concurrent", "corr-null-tenant-null-token", CancellationToken.None);
+            Assert.NotNull(untenanted);
+            Assert.Equal("active", untenanted.State);
+            Assert.Null(untenanted.TenantId);
+            Assert.Equal(["initial-null"], untenanted.Data.AppliedSteps);
         }
     }
 

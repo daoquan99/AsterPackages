@@ -1,5 +1,1 @@
 #nullable enable
-OpenTelemetry.Metrics.AsterMessagingMeterProviderBuilderExtensions
-OpenTelemetry.Trace.AsterMessagingTracerProviderBuilderExtensions
-static OpenTelemetry.Metrics.AsterMessagingMeterProviderBuilderExtensions.AddAsterMessagingInstrumentation(this OpenTelemetry.Metrics.MeterProviderBuilder! builder) -> OpenTelemetry.Metrics.MeterProviderBuilder!
-static OpenTelemetry.Trace.AsterMessagingTracerProviderBuilderExtensions.AddAsterMessagingInstrumentation(this OpenTelemetry.Trace.TracerProviderBuilder! builder) -> OpenTelemetry.Trace.TracerProviderBuilder!

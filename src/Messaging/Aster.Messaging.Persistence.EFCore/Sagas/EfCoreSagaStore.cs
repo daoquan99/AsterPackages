@@ -146,14 +146,9 @@ internal sealed class EfCoreSagaStore<TDbContext> : ISagaStore
         var dataJson = SerializeData(instance.Data);
 
         var entry = FindTrackedEntry(instance.SagaName, instance.CorrelationId);
+        var isDetached = entry is null;
         if (entry is null)
         {
-            if (instance.ConcurrencyToken is null)
-            {
-                throw new SagaConcurrencyException(
-                    "Saga concurrency token is required when updating a detached saga instance.");
-            }
-
             var loaded = await _dbContext.Set<SagaStateEntity>()
                 .SingleOrDefaultAsync(
                     e => e.SagaName == instance.SagaName && e.CorrelationId == instance.CorrelationId,
@@ -169,9 +164,22 @@ internal sealed class EfCoreSagaStore<TDbContext> : ISagaStore
         }
 
         // Metadata consistency check (not authorization); never include tenant values in exceptions or logs.
+        // Check tenant before requiring a concurrency token on detached entities so cross-tenant updates are rejected without retry.
         if (!string.Equals(entry.Entity.TenantId, instance.TenantId, StringComparison.Ordinal))
         {
+            if (isDetached)
+            {
+                entry.State = EntityState.Detached;
+            }
+
             throw new MessageRejectedException("Saga tenant does not match.");
+        }
+
+        if (isDetached && instance.ConcurrencyToken is null)
+        {
+            entry.State = EntityState.Detached;
+            throw new SagaConcurrencyException(
+                "Saga concurrency token is required when updating a detached saga instance.");
         }
 
         if (instance.ConcurrencyToken is byte[] expectedVersion)
@@ -180,6 +188,11 @@ internal sealed class EfCoreSagaStore<TDbContext> : ISagaStore
         }
         else if (instance.ConcurrencyToken is not null)
         {
+            if (isDetached)
+            {
+                entry.State = EntityState.Detached;
+            }
+
             throw new ArgumentException("Invalid saga concurrency token.", nameof(instance));
         }
 

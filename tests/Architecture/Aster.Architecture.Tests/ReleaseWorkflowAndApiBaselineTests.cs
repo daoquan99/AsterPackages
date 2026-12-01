@@ -1,10 +1,9 @@
-// Proposed architecture tests for tests/Architecture/Aster.Architecture.Tests/ (test-plan-p6-p9 §6 & §R1 NIT17/NIT18).
-// Coordinator moves this file into tests/Architecture/Aster.Architecture.Tests/ when applying release.yml & sign.yml to .github/workflows/
-// and optionally exposes AsterReleaseBuild via <AssemblyMetadata Include="AsterReleaseBuild" Value="$(AsterReleaseBuild)" /> in
-// tests/Architecture/Aster.Architecture.Tests/Aster.Architecture.Tests.csproj.
+// Architecture tests for release workflows, action SHA pinning, and API baseline enforcement
+// (test-plan-p6-p9 §6 & §R1 NIT17/NIT18; tech-design-p6-p9 §6.1).
 
 using System.Reflection;
 using System.Text.RegularExpressions;
+using System.Xml.Linq;
 
 namespace Aster.Architecture.Tests;
 
@@ -42,10 +41,7 @@ public sealed partial class ReleaseWorkflowAndApiBaselineTests
     [Fact]
     public void Workflow_NoSecretsInherit()
     {
-        var workflowsDir = Path.Combine(ProjectDependencyTests.RepoRoot(), ".github", "workflows");
-        var files = Directory.GetFiles(workflowsDir, "*.yml", SearchOption.AllDirectories)
-            .Concat(Directory.GetFiles(workflowsDir, "*.yaml", SearchOption.AllDirectories))
-            .ToArray();
+        var files = GetWorkflowFiles();
 
         Assert.NotEmpty(files);
         foreach (var file in files)
@@ -54,6 +50,58 @@ public sealed partial class ReleaseWorkflowAndApiBaselineTests
             Assert.DoesNotMatch(SecretsInheritPattern(), text);
             Assert.DoesNotMatch(LiteralPasswordPattern(), text);
         }
+    }
+
+    [Fact]
+    public void Workflow_UsesActions_PinnedToNonZeroCommitSha()
+    {
+        var root = ProjectDependencyTests.RepoRoot();
+        var files = GetWorkflowFiles();
+
+        Assert.NotEmpty(files);
+        var failures = new List<string>();
+        var usesCount = 0;
+
+        foreach (var file in files)
+        {
+            var rel = Path.GetRelativePath(root, file).Replace('\\', '/');
+            var lines = File.ReadAllLines(file);
+            for (var i = 0; i < lines.Length; i++)
+            {
+                var line = lines[i];
+                var match = UsesLinePattern().Match(line);
+                if (!match.Success)
+                {
+                    continue;
+                }
+
+                usesCount++;
+                var target = match.Groups["target"].Value.Trim();
+                if (!IsValidUsesTarget(target, root, out var reason))
+                {
+                    failures.Add($"{rel}:{i + 1}: '{target}' — {reason}");
+                }
+            }
+        }
+
+        Assert.True(usesCount > 0, "Expected at least one 'uses:' reference in .github/workflows/*.yml.");
+        Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
+    }
+
+    [Theory]
+    [InlineData("actions/checkout@11d5960a326750d5838078e36cf38b85af677262", true)]
+    [InlineData("actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9", true)]
+    [InlineData("./.github/workflows/ci.yml", true)]
+    [InlineData("./.github/workflows/does-not-exist.yml", false)]
+    [InlineData("actions/checkout@0000000000000000000000000000000000000000", false)]
+    [InlineData("actions/checkout@v4", false)]
+    [InlineData("actions/checkout@v4.4.0", false)]
+    [InlineData("actions/checkout@11d5960a326750d5838078e36cf38b85af67726", false)]
+    [InlineData("actions/checkout@11D5960A326750D5838078E36CF38B85AF677262", false)]
+    public void UsesTargetValidation_RejectsZeroShaAndTags_AcceptsVerifiedSha(string target, bool shouldBeValid)
+    {
+        var valid = IsValidUsesTarget(target, ProjectDependencyTests.RepoRoot(), out _);
+        Assert.Equal(shouldBeValid, valid);
     }
 
     [Theory]
@@ -162,6 +210,11 @@ public sealed partial class ReleaseWorkflowAndApiBaselineTests
             return;
         }
 
+        AssertPublicApiUnshippedIsEmpty();
+    }
+
+    internal static void AssertPublicApiUnshippedIsEmpty()
+    {
         var failures = new List<string>();
         foreach (var csproj in ProjectDependencyTests.SrcProjects())
         {
@@ -171,7 +224,15 @@ public sealed partial class ReleaseWorkflowAndApiBaselineTests
                 continue;
             }
 
-            var unshippedPath = Path.Combine(Path.GetDirectoryName(csproj)!, "PublicAPI.Unshipped.txt");
+            var dir = Path.GetDirectoryName(csproj)!;
+            var shippedPath = Path.Combine(dir, "PublicAPI.Shipped.txt");
+            var unshippedPath = Path.Combine(dir, "PublicAPI.Unshipped.txt");
+
+            if (!File.Exists(shippedPath))
+            {
+                failures.Add($"{name}: missing PublicAPI.Shipped.txt");
+            }
+
             if (!File.Exists(unshippedPath))
             {
                 failures.Add($"{name}: missing PublicAPI.Unshipped.txt");
@@ -185,11 +246,53 @@ public sealed partial class ReleaseWorkflowAndApiBaselineTests
 
             if (nonTrivialLines.Length > 0)
             {
-                failures.Add($"{name}: PublicAPI.Unshipped.txt must be empty for release builds (found {nonTrivialLines.Length} entries).");
+                failures.Add($"{name}: PublicAPI.Unshipped.txt must contain only '#nullable enable' (found {nonTrivialLines.Length} entries).");
             }
         }
 
         Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
+    }
+
+    private static string[] GetWorkflowFiles()
+    {
+        var workflowsDir = Path.Combine(ProjectDependencyTests.RepoRoot(), ".github", "workflows");
+        return Directory.GetFiles(workflowsDir, "*.yml", SearchOption.AllDirectories)
+            .Concat(Directory.GetFiles(workflowsDir, "*.yaml", SearchOption.AllDirectories))
+            .ToArray();
+    }
+
+    private static bool IsValidUsesTarget(string target, string repoRoot, out string reason)
+    {
+        if (target.StartsWith("./", StringComparison.Ordinal))
+        {
+            var localPath = Path.GetFullPath(Path.Combine(repoRoot, target[2..]));
+            if (!localPath.StartsWith(repoRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+                || !File.Exists(localPath))
+            {
+                reason = "local workflow path does not exist";
+                return false;
+            }
+
+            reason = string.Empty;
+            return true;
+        }
+
+        var shaMatch = ExternalActionShaPattern().Match(target);
+        if (!shaMatch.Success)
+        {
+            reason = "must be pinned to a 40-char lowercase hex commit SHA";
+            return false;
+        }
+
+        var sha = shaMatch.Groups["sha"].Value;
+        if (sha == "0000000000000000000000000000000000000000")
+        {
+            reason = "placeholder all-zero commit SHA is forbidden";
+            return false;
+        }
+
+        reason = string.Empty;
+        return true;
     }
 
     [GeneratedRegex(@"\bdotnet\s+pack\b")]
@@ -205,5 +308,36 @@ public sealed partial class ReleaseWorkflowAndApiBaselineTests
     private static partial Regex LiteralPasswordPattern();
 
     [GeneratedRegex(StrictSemVerRegex)]
-    private static partial Regex StrictSemVerPattern();
+    internal static partial Regex StrictSemVerPattern();
+
+    [GeneratedRegex(@"^\s*(?:-\s*)?uses:\s*(?<target>[^#\s]+)(?:\s+#.*)?$")]
+    private static partial Regex UsesLinePattern();
+
+    [GeneratedRegex(@"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_./-]+)?@(?<sha>[0-9a-f]{40})$")]
+    private static partial Regex ExternalActionShaPattern();
+}
+
+public sealed class PublicApiShippedBaselineTests
+{
+    [Fact]
+    public void PublicApi_UnshippedEmpty_WhenNotPreview()
+    {
+        var propsPath = Path.Combine(ProjectDependencyTests.RepoRoot(), "Directory.Build.props");
+        Assert.True(File.Exists(propsPath), "Missing Directory.Build.props");
+
+        var version = XDocument.Load(propsPath)
+            .Descendants("Version")
+            .FirstOrDefault()
+            ?.Value.Trim();
+
+        Assert.False(string.IsNullOrWhiteSpace(version), "Directory.Build.props <Version> must be set.");
+        Assert.Matches(ReleaseWorkflowAndApiBaselineTests.StrictSemVerPattern(), version);
+
+        if (version.Contains("-preview", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        ReleaseWorkflowAndApiBaselineTests.AssertPublicApiUnshippedIsEmpty();
+    }
 }
