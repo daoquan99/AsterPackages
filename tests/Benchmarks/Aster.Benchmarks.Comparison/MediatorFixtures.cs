@@ -287,3 +287,75 @@ namespace Comparison.MartinothamarMediator
         }
     }
 }
+
+namespace Aster.Benchmarks.Comparison.MassTransitMediator
+{
+    using Aster.Benchmarks.Comparison.Shared;
+    using global::MassTransit;
+
+    public sealed record MassTransitBenchRequest(int Value);
+
+    public sealed record MassTransitBenchResponse(int Value);
+
+    public sealed class MassTransitBenchRequestConsumer(BenchInvocationCounter counter)
+        : IConsumer<MassTransitBenchRequest>
+    {
+        public Task Consume(ConsumeContext<MassTransitBenchRequest> context)
+        {
+            counter.RecordHandler(this);
+            return context.RespondAsync(new MassTransitBenchResponse(context.Message.Value + 1));
+        }
+    }
+
+    public sealed class MassTransitPassThroughFilterOne<T>(BenchInvocationCounter counter)
+        : IFilter<ConsumeContext<T>>
+        where T : class
+    {
+        public Task Send(ConsumeContext<T> context, IPipe<ConsumeContext<T>> next)
+        {
+            counter.RecordBehaviorOne(this);
+            return next.Send(context);
+        }
+
+        public void Probe(ProbeContext context)
+        {
+        }
+    }
+
+    public sealed class MassTransitPassThroughFilterTwo<T>(BenchInvocationCounter counter)
+        : IFilter<ConsumeContext<T>>
+        where T : class
+    {
+        public Task Send(ConsumeContext<T> context, IPipe<ConsumeContext<T>> next)
+        {
+            counter.RecordBehaviorTwo(this);
+            return next.Send(context);
+        }
+
+        public void Probe(ProbeContext context)
+        {
+        }
+    }
+
+    public sealed record MassTransitBenchNotification(int Value);
+
+    public sealed class MassTransitNotificationConsumerOne(BenchInvocationCounter counter)
+        : IConsumer<MassTransitBenchNotification>
+    {
+        public Task Consume(ConsumeContext<MassTransitBenchNotification> context)
+        {
+            counter.RecordNotificationOne();
+            return Task.CompletedTask;
+        }
+    }
+
+    public sealed class MassTransitNotificationConsumerTwo(BenchInvocationCounter counter)
+        : IConsumer<MassTransitBenchNotification>
+    {
+        public Task Consume(ConsumeContext<MassTransitBenchNotification> context)
+        {
+            counter.RecordNotificationTwo();
+            return Task.CompletedTask;
+        }
+    }
+}
