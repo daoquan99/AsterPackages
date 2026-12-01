@@ -3,12 +3,13 @@ using Microsoft.Data.SqlClient;
 
 namespace Aster.Messaging.Persistence.SqlServer;
 
-internal sealed class SqlServerMessagingCleanupStore : IMessagingCleanupStore
+internal sealed partial class SqlServerMessagingCleanupStore : IMessagingCleanupStore, ISagaCleanupStore
 {
     private readonly string _connectionString;
     private readonly TimeProvider? _timeProvider;
     private readonly string _deletePublishedSql;
     private readonly string _deleteInboxSql;
+    private readonly string _deleteCompletedSagasSql;
 
     public SqlServerMessagingCleanupStore(string connectionString, string schema, TimeProvider? timeProvider = null)
     {
@@ -60,6 +61,8 @@ internal sealed class SqlServerMessagingCleanupStore : IMessagingCleanupStore
                AND t.TransportName = i.TransportName
                AND t.MessageId = i.MessageId;
             """;
+
+        _deleteCompletedSagasSql = BuildDeleteCompletedSagasSql(validatedSchema, nowExpr);
     }
 
     public Task<int> DeletePublishedOlderThan(

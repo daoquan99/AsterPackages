@@ -37,18 +37,29 @@ public static class SampleApp
             return 0;
         }
 
-        var useInMemory = args.Any(a => string.Equals(a, "--in-memory", StringComparison.OrdinalIgnoreCase));
-        var hostArgs = args.Where(a => !string.Equals(a, "--in-memory", StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (!TryParseCliArgs(args, out var cli, out var cliError))
+        {
+            Console.Error.WriteLine(cliError);
+            return 2;
+        }
+
+        var useInMemory = cli.UseInMemory;
+        var hostArgs = cli.HostArgs;
         var transportName = useInMemory ? "in-memory" : "rabbitmq";
 
         var builder = Host.CreateApplicationBuilder(hostArgs);
-        builder.Logging.SetMinimumLevel(LogLevel.Information);
+        builder.Logging.SetMinimumLevel(cli.Command == SampleCommand.RunDemo ? LogLevel.Information : LogLevel.Warning);
 
         var sqlConnectionString = builder.Configuration.GetConnectionString("Sql");
         if (string.IsNullOrWhiteSpace(sqlConnectionString) || IsPlaceholder(sqlConnectionString))
         {
             throw new InvalidOperationException(
                 "Missing SQL Server connection string. Configure 'ConnectionStrings:Sql' via appsettings, environment variable ConnectionStrings__Sql, user secrets, or --ConnectionStrings:Sql=...");
+        }
+
+        if (cli.Command is SampleCommand.OutboxDeadLetters or SampleCommand.OutboxReplay)
+        {
+            return await RunOutboxAdminCommandAsync(cli, sqlConnectionString, cancellationToken).ConfigureAwait(false);
         }
 
         string? rabbitUri = null;
@@ -60,6 +71,18 @@ public static class SampleApp
                 throw new InvalidOperationException(
                     "Missing RabbitMQ URI. Configure 'RabbitMQ:Uri' via appsettings, environment variable RabbitMQ__Uri, user secrets, or pass --in-memory.");
             }
+        }
+
+        if (cli.Command == SampleCommand.DlqRequeue)
+        {
+            return await RunDlqRequeueCommandAsync(
+                cli,
+                builder,
+                sqlConnectionString,
+                useInMemory,
+                transportName,
+                rabbitUri,
+                cancellationToken).ConfigureAwait(false);
         }
 
         builder.Services.AddSingleton(TimeProvider.System);
@@ -207,6 +230,236 @@ public static class SampleApp
         }
     }
 
+    private static async Task<int> RunOutboxAdminCommandAsync(
+        ParsedCliArgs cli,
+        string sqlConnectionString,
+        CancellationToken cancellationToken)
+    {
+        var services = new ServiceCollection();
+        services.AddAsterSqlServerOutboxStore(sqlConnectionString);
+        await using var sp = services.BuildServiceProvider();
+        var outboxAdmin = sp.GetRequiredService<IOutboxAdmin>();
+
+        if (cli.Command == SampleCommand.OutboxDeadLetters)
+        {
+            var deliveries = await outboxAdmin.GetDeadLettered(cli.MaxCount, cancellationToken).ConfigureAwait(false);
+            if (deliveries.Count == 0)
+            {
+                Console.WriteLine("No dead-lettered outbox deliveries found.");
+            }
+            else
+            {
+                foreach (var item in deliveries)
+                {
+                    Console.WriteLine(
+                        $"{item.DeliveryId:D} | MessageId={item.MessageId} | Type={item.MessageType}/v{item.SchemaVersion} | Transport={item.TransportName} | Destination={item.Destination} | Attempts={item.AttemptCount} | DeadLetteredAtUtc={item.DeadLetteredAtUtc:O} | LastError={item.LastError ?? "-"}");
+                }
+            }
+
+            return 0;
+        }
+
+        var replayed = await outboxAdmin.Replay([cli.DeliveryId], cancellationToken).ConfigureAwait(false);
+        Console.WriteLine($"Replayed {replayed} outbox delivery(s) for DeliveryId={cli.DeliveryId:D}.");
+        return 0;
+    }
+
+    private static async Task<int> RunDlqRequeueCommandAsync(
+        ParsedCliArgs cli,
+        HostApplicationBuilder builder,
+        string sqlConnectionString,
+        bool useInMemory,
+        string transportName,
+        string? rabbitUri,
+        CancellationToken cancellationToken)
+    {
+        builder.Services.AddSingleton(TimeProvider.System);
+        builder.Services.AddSingleton<SampleCompletionSignal>();
+        builder.Services.AddDbContext<InventoryDbContext>(options => options.UseSqlServer(sqlConnectionString));
+        builder.Services.AddAsterMediator(options =>
+        {
+            options.RegisterServicesFromAssemblyContaining<CreateOrderCommand>();
+        });
+
+        builder.Services.AddAsterMessaging(messaging =>
+        {
+            if (useInMemory)
+            {
+                messaging.AddTransport<InMemoryTransport>(transportName);
+            }
+            else
+            {
+                messaging.AddTransport<RabbitMqTransport>(transportName, t =>
+                {
+                    t.ConnectionString(rabbitUri!);
+                    t.PublisherConfirms = true;
+                });
+            }
+
+            messaging.UseDefaultTransport(transportName);
+            messaging.AddMessageContract<OrderCreated>();
+            messaging.AddConsumer<InventoryOrderCreatedConsumer>();
+            messaging.ConfigureEndpoint<InventoryOrderCreatedConsumer>(ep =>
+            {
+                ep.Name = InventoryEndpointName;
+                ep.Transport = transportName;
+            });
+        });
+
+        using var host = builder.Build();
+        await host.StartAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var admin = host.Services.GetRequiredService<IDeadLetterAdmin>();
+            var requeued = await admin.Requeue(transportName, cli.EndpointName!, cli.MaxCount, cancellationToken).ConfigureAwait(false);
+            Console.WriteLine($"Requeued {requeued} dead-lettered message(s) for endpoint '{cli.EndpointName}' on transport '{transportName}'.");
+            return 0;
+        }
+        catch (Exception ex) when (ex is ArgumentException or UnsupportedTransportCapabilityException)
+        {
+            Console.Error.WriteLine($"DLQ requeue failed: {ex.Message}");
+            return 2;
+        }
+        finally
+        {
+            await host.StopAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+    }
+
+    private static bool TryParseCliArgs(string[] args, out ParsedCliArgs parsed, out string error)
+    {
+        var useInMemory = false;
+        var command = SampleCommand.RunDemo;
+        Guid deliveryId = default;
+        string? endpointName = null;
+        var maxCount = 1_000;
+        var hostArgs = new List<string>(args.Length);
+
+        for (var i = 0; i < args.Length; i++)
+        {
+            var arg = args[i];
+            if (string.Equals(arg, "--in-memory", StringComparison.OrdinalIgnoreCase))
+            {
+                useInMemory = true;
+                continue;
+            }
+
+            if (string.Equals(arg, "--outbox-dead-letters", StringComparison.OrdinalIgnoreCase))
+            {
+                if (command != SampleCommand.RunDemo)
+                {
+                    parsed = default;
+                    error = "Only one administrative command may be specified at a time.";
+                    return false;
+                }
+
+                command = SampleCommand.OutboxDeadLetters;
+                if (i + 1 < args.Length && !args[i + 1].StartsWith('-'))
+                {
+                    if (!int.TryParse(args[i + 1], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var parsedCount)
+                        || parsedCount is < 1 or > 1_000)
+                    {
+                        parsed = default;
+                        error = "Invalid count for --outbox-dead-letters; expected an integer between 1 and 1000.";
+                        return false;
+                    }
+
+                    maxCount = parsedCount;
+                    i++;
+                }
+
+                continue;
+            }
+
+            if (string.Equals(arg, "--outbox-replay", StringComparison.OrdinalIgnoreCase))
+            {
+                if (command != SampleCommand.RunDemo)
+                {
+                    parsed = default;
+                    error = "Only one administrative command may be specified at a time.";
+                    return false;
+                }
+
+                if (i + 1 >= args.Length || args[i + 1].StartsWith('-'))
+                {
+                    parsed = default;
+                    error = "Missing delivery ID for --outbox-replay <id>.";
+                    return false;
+                }
+
+                if (!Guid.TryParse(args[i + 1], out deliveryId) || deliveryId == Guid.Empty)
+                {
+                    parsed = default;
+                    error = "Invalid delivery ID for --outbox-replay; expected a non-empty GUID.";
+                    return false;
+                }
+
+                command = SampleCommand.OutboxReplay;
+                i++;
+                continue;
+            }
+
+            if (string.Equals(arg, "--dlq-requeue", StringComparison.OrdinalIgnoreCase))
+            {
+                if (command != SampleCommand.RunDemo)
+                {
+                    parsed = default;
+                    error = "Only one administrative command may be specified at a time.";
+                    return false;
+                }
+
+                if (i + 2 >= args.Length || args[i + 1].StartsWith('-') || args[i + 2].StartsWith('-'))
+                {
+                    parsed = default;
+                    error = "Missing arguments for --dlq-requeue <endpoint> <n>.";
+                    return false;
+                }
+
+                endpointName = args[i + 1];
+                if (string.IsNullOrWhiteSpace(endpointName))
+                {
+                    parsed = default;
+                    error = "Endpoint name for --dlq-requeue cannot be empty.";
+                    return false;
+                }
+
+                if (!int.TryParse(args[i + 2], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out maxCount)
+                    || maxCount is < 1 or > 10_000)
+                {
+                    parsed = default;
+                    error = "Invalid message count for --dlq-requeue; expected an integer between 1 and 10000.";
+                    return false;
+                }
+
+                command = SampleCommand.DlqRequeue;
+                i += 2;
+                continue;
+            }
+
+            hostArgs.Add(arg);
+        }
+
+        parsed = new ParsedCliArgs(useInMemory, command, deliveryId, endpointName, maxCount, [.. hostArgs]);
+        error = string.Empty;
+        return true;
+    }
+
+    private enum SampleCommand
+    {
+        RunDemo = 0,
+        OutboxDeadLetters = 1,
+        OutboxReplay = 2,
+        DlqRequeue = 3,
+    }
+
+    private readonly record struct ParsedCliArgs(
+        bool UseInMemory,
+        SampleCommand Command,
+        Guid DeliveryId,
+        string? EndpointName,
+        int MaxCount,
+        string[] HostArgs);
+
     private static bool IsHelpFlag(string arg) =>
         string.Equals(arg, "--help", StringComparison.OrdinalIgnoreCase)
         || string.Equals(arg, "-h", StringComparison.OrdinalIgnoreCase)
@@ -225,6 +478,9 @@ public static class SampleApp
               --in-memory                          Use InMemoryTransport instead of RabbitMQ (SQL Server still required).
               --ConnectionStrings:Sql=<connstr>    SQL Server connection string (or env var ConnectionStrings__Sql).
               --RabbitMQ:Uri=<amqp-uri>            RabbitMQ AMQP/AMQPS URI (or env var RabbitMQ__Uri; ignored with --in-memory).
+              --outbox-dead-letters [n]            List up to n (default 1000) dead-lettered outbox deliveries (SQL only).
+              --outbox-replay <id>                 Reset dead-lettered outbox delivery <id> back to Pending (SQL only).
+              --dlq-requeue <endpoint> <n>         Requeue up to <n> messages from transport DLQ back to <endpoint>.
               -h, --help                           Display this usage information and exit with code 0.
             """);
     }

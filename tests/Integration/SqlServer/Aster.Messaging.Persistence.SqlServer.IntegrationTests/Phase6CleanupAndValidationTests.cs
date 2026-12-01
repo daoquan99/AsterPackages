@@ -344,6 +344,21 @@ public sealed class Phase6CleanupAndValidationTests(SqlServerContainerFixture fi
             }
         }
 
+        // 6. SagaStates: active (CompletedAtUtc NULL, old timestamps) + completed at {older, exact, newer}.
+        var expectedRemainingSagas = new List<string>();
+        await InsertSagaWithTimestampAsync(db.ConnectionString, "saga-matrix", "saga-active-old", "running", completedAtUtc: null, timestampUtc: older);
+        expectedRemainingSagas.Add("saga-active-old");
+
+        foreach (var (label, ts) in new[] { ("older", older), ("exact", exact), ("newer", newer) })
+        {
+            var correlationId = $"saga-completed-{label}";
+            await InsertSagaWithTimestampAsync(db.ConnectionString, "saga-matrix", correlationId, "completed", completedAtUtc: ts, timestampUtc: older);
+            if (ts >= cutoff)
+            {
+                expectedRemainingSagas.Add(correlationId);
+            }
+        }
+
         var cleanupStore = new SqlServerMessagingCleanupStore(db.ConnectionString, "messaging", fakeTime);
         var service = new MessagingCleanupService(
             Microsoft.Extensions.Options.Options.Create(new MessagingCleanupOptions
@@ -351,22 +366,27 @@ public sealed class Phase6CleanupAndValidationTests(SqlServerContainerFixture fi
                 Enabled = true,
                 PublishedOutboxRetention = retention,
                 ProcessedInboxRetention = retention,
+                CompletedSagaRetention = retention,
                 BatchSize = 5,
                 MaxBatchesPerRun = 50,
             }),
+            cleanupStore,
             cleanupStore);
 
         var deleted = await service.RunOnceAsync(CancellationToken.None);
-        Assert.Equal(3, deleted); // single-s2-older + multi-all-pub-old + inbox-older
+        Assert.Equal(4, deleted); // single-s2-older + multi-all-pub-old + inbox-older + saga-completed-older
 
         expectedRemainingOutbox.Sort(StringComparer.Ordinal);
         expectedRemainingInbox.Sort(StringComparer.Ordinal);
+        expectedRemainingSagas.Sort(StringComparer.Ordinal);
 
         var actualOutbox = await QueryStringsAsync(db.ConnectionString, "SELECT MessageId FROM [messaging].[OutboxMessages] ORDER BY MessageId;");
         var actualInbox = await QueryStringsAsync(db.ConnectionString, "SELECT MessageId FROM [messaging].[InboxMessages] ORDER BY MessageId;");
+        var actualSagas = await QueryStringsAsync(db.ConnectionString, "SELECT CorrelationId FROM [messaging].[SagaStates] ORDER BY CorrelationId;");
 
         Assert.Equal(expectedRemainingOutbox, actualOutbox);
         Assert.Equal(expectedRemainingInbox, actualInbox);
+        Assert.Equal(expectedRemainingSagas, actualSagas);
     }
 
     [Fact]
@@ -692,6 +712,31 @@ public sealed class Phase6CleanupAndValidationTests(SqlServerContainerFixture fi
             """;
         cmd.Parameters.Add("@messageId", SqlDbType.NVarChar, 128).Value = messageId;
         cmd.Parameters.Add("@ts", SqlDbType.DateTime2).Value = processedAtUtc;
+        await cmd.ExecuteNonQueryAsync();
+    }
+
+    private static async Task InsertSagaWithTimestampAsync(
+        string connectionString,
+        string sagaName,
+        string correlationId,
+        string state,
+        DateTime? completedAtUtc,
+        DateTime timestampUtc)
+    {
+        await using var conn = new SqlConnection(connectionString);
+        await conn.OpenAsync();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO [messaging].[SagaStates]
+                (SagaName, CorrelationId, TenantId, CurrentState, Data, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc)
+            VALUES
+                (@sagaName, @correlationId, NULL, @state, N'{}', @ts, @ts, @completedAt);
+            """;
+        cmd.Parameters.Add("@sagaName", SqlDbType.NVarChar, 200).Value = sagaName;
+        cmd.Parameters.Add("@correlationId", SqlDbType.NVarChar, 128).Value = correlationId;
+        cmd.Parameters.Add("@state", SqlDbType.NVarChar, 128).Value = state;
+        cmd.Parameters.Add("@ts", SqlDbType.DateTime2).Value = timestampUtc;
+        cmd.Parameters.Add("@completedAt", SqlDbType.DateTime2).Value = completedAtUtc.HasValue ? completedAtUtc.Value : DBNull.Value;
         await cmd.ExecuteNonQueryAsync();
     }
 

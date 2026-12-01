@@ -313,9 +313,11 @@ public static partial class AsterMessagingModelBuilderExtensions
     /// When <see langword="true"/> (default for business module DbContexts), excludes the shared table from module migrations.
     /// </param>
     /// <returns>The <paramref name="modelBuilder"/> for chaining.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="modelBuilder"/> or <paramref name="schema"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException"><paramref name="schema"/> does not match <c>\A[A-Za-z_][A-Za-z0-9_]{0,127}\z</c>.</exception>
     public static ModelBuilder ConfigureAsterSagaEntities(
         this ModelBuilder modelBuilder,
         string schema = "messaging",
         bool excludeFromMigrations = true) =>
-        throw new NotImplementedException("Planned: w3-saga-store");
+        SagaEntityConfiguration.Configure(modelBuilder, schema, excludeFromMigrations);
 }

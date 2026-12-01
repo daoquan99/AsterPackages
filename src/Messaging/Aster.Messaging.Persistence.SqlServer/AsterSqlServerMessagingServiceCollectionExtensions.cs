@@ -13,7 +13,7 @@ public static class AsterSqlServerMessagingServiceCollectionExtensions
 {
     /// <summary>
     /// Registers SQL Server implementations of <see cref="IOutboxStore"/>, <see cref="IOutboxAdmin"/>,
-    /// <see cref="IMessagingCleanupStore"/>, and <see cref="IDbUniqueViolationClassifier"/>.
+    /// <see cref="IMessagingCleanupStore"/>, <see cref="ISagaCleanupStore"/>, and <see cref="IDbUniqueViolationClassifier"/>.
     /// </summary>
     /// <remarks>
     /// Startup validation enforces (fail-closed) that every outbox <see cref="DbContext"/> targets the same SQL Server
@@ -41,7 +41,9 @@ public static class AsterSqlServerMessagingServiceCollectionExtensions
         services.AddSingleton(_ => new SqlServerOutboxStore(storeConnectionString, schema));
         services.AddSingleton<IOutboxStore>(sp => sp.GetRequiredService<SqlServerOutboxStore>());
         services.AddSingleton<IOutboxAdmin>(sp => sp.GetRequiredService<SqlServerOutboxStore>());
-        services.AddSingleton<IMessagingCleanupStore>(_ => new SqlServerMessagingCleanupStore(storeConnectionString, schema));
+        services.AddSingleton(_ => new SqlServerMessagingCleanupStore(storeConnectionString, schema));
+        services.AddSingleton<IMessagingCleanupStore>(sp => sp.GetRequiredService<SqlServerMessagingCleanupStore>());
+        services.AddSingleton<ISagaCleanupStore>(sp => sp.GetRequiredService<SqlServerMessagingCleanupStore>());
         services.TryAddSingleton<IDbUniqueViolationClassifier, SqlServerUniqueViolationClassifier>();
 
         services.AddSingleton<IHostedService>(sp =>
