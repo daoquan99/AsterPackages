@@ -274,3 +274,12 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
 
   - **Ghi chú để W5:** fallback `SagaMinimumAttemptsRetryPolicy` chưa kiểm `MaxRetryBudget`.
 - **07:45, 01/12.** Quota Claude reset; đã resume 3 reviewer của `w3-saga-store` (security, QA, migration). `w4-docs` xong ở `c40aec6` (agy) và đang được QA (sonnet) review, kèm spot-check độ chính xác với code. Đã mở `w4-release-p6` trên agy; workflow GitHub viết dưới dạng đề xuất trong `docs/release/proposed/`, Coordinator sẽ áp vào `.github/`.
+- **w3-saga-store (`70783ae`, agy).** Đủ điều kiện merge.
+  - **Kết quả review:**
+    - Security [approved]: 0 P0/P1; tenant check ở Update, rowversion, PK race → `SagaConcurrencyException`; SQL có tham số.
+    - Migration-engineer [approved] cho `AddSagaStates`: chỉ tạo bảng mới trong schema `messaging`, `Down()` không phá huỷ dữ liệu khác.
+    - QA: SQL 124/124, `Migration_NoPendingModelChanges` pass, arch 105×3.
+  - **Dọn checkout chính:** 2 file migration rỗng do agy chạy `dotnet ef` nhầm thư mục, snapshot mất BOM → đã xoá và khôi phục.
+  - **[ruling] R3-S1:** chấp nhận 5 file wiring DI/cleanup ngoài whitelist, kèm sửa ma trận cleanup (3→4).
+  - **[ruling] R3-S2:** B1 `ConcurrentEventsSameCorrelation_NoLostUpdate` (2 worker qua bus) và B2 `Saga_SecondStartWithoutInStates…` bản SQL là test E2E giữa runtime và store → chuyển sang suite E2E cổng W3.
+  - **Gộp vào task E2E:** B3 (null-null), B4 (log capture), NIT-1 security (detached + token null phải ném lỗi), cùng R3-K2 `CrashBeforeCommit_Redelivered_InboxSuppresses` và B2 SQL inbox `Respond_ThenCommitFails` (R3-A2).
