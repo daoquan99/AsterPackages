@@ -3,6 +3,7 @@
     <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.OpenTelemetry\Aster.Messaging.OpenTelemetry.csproj" />
     <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging\Aster.Messaging.csproj" />
     <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.Transport.InMemory\Aster.Messaging.Transport.InMemory.csproj" />
+    <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.Persistence\Aster.Messaging.Persistence.csproj" />
     <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.Persistence.EFCore\Aster.Messaging.Persistence.EFCore.csproj" />
     <PackageReference Include="OpenTelemetry" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" />

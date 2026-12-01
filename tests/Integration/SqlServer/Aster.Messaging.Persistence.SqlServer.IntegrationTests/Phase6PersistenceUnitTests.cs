@@ -401,7 +401,7 @@ public sealed class Phase6PersistenceUnitTests
             var delivery = MakeClaimed("mem", "publish:orders.order-created/v1", "orders.order-created", 1);
 
             // 1. No listener on the persistence source: the no-op scope must leave Activity.Current untouched.
-            using (var telemetry = new PersistenceTelemetry())
+            using (var telemetry = new OutboxDispatcherTelemetry())
             {
                 using (var scope = telemetry.StartDispatch(delivery, "mem", "orders", "orders.order-created", null, null))
                 {
@@ -413,7 +413,7 @@ public sealed class Phase6PersistenceUnitTests
             }
 
             // 2. Listener present: the dispatch span is a new root, and disposing restores the previous Activity.Current.
-            using (var telemetry = new PersistenceTelemetry())
+            using (var telemetry = new OutboxDispatcherTelemetry())
             {
                 using var listener = new ActivityListener
                 {
@@ -432,7 +432,7 @@ public sealed class Phase6PersistenceUnitTests
                 Assert.Same(outer, Activity.Current);
 
                 // 3. Default (never-started) scope disposal is a no-op.
-                default(PersistenceTelemetry.DispatchActivityScope).Dispose();
+                default(OutboxDispatcherTelemetry.DispatchActivityScope).Dispose();
                 Assert.Same(outer, Activity.Current);
             }
         }
@@ -580,7 +580,7 @@ public sealed class Phase6PersistenceUnitTests
     [Fact]
     public async Task Dispatcher_KeyedSnapshotProvider_RespectsTelemetryAndStatisticsInterval()
     {
-        // 1. Telemetry.Enabled = false disables PersistenceTelemetry ActivitySource/Meter when resolved via DI.
+        // 1. Telemetry.Enabled = false disables OutboxDispatcherTelemetry and EFCore PersistenceTelemetry ActivitySource/Meter when resolved via DI.
         var servicesDisabled = new ServiceCollection();
         servicesDisabled.AddAsterMessaging(m =>
         {
@@ -589,13 +589,19 @@ public sealed class Phase6PersistenceUnitTests
         });
         servicesDisabled.AddSingleton<IOutboxStore>(new FakeOutboxStore());
         servicesDisabled.AddAsterOutboxDispatcher(o => o.Enabled = false);
+        servicesDisabled.AddAsterMessagingCleanup(o => o.Enabled = false);
 
         await using (var sp = servicesDisabled.BuildServiceProvider())
         {
-            var telemetry = sp.GetRequiredService<PersistenceTelemetry>();
-            Assert.False(telemetry.Enabled);
-            Assert.Null(telemetry.Source);
-            Assert.Null(telemetry.Meter);
+            var dispatcherTelemetry = sp.GetRequiredService<OutboxDispatcherTelemetry>();
+            Assert.False(dispatcherTelemetry.Enabled);
+            Assert.Null(dispatcherTelemetry.Source);
+            Assert.Null(dispatcherTelemetry.Meter);
+
+            var efCoreTelemetry = sp.GetRequiredService<PersistenceTelemetry>();
+            Assert.False(efCoreTelemetry.Enabled);
+            Assert.Null(efCoreTelemetry.Source);
+            Assert.Null(efCoreTelemetry.Meter);
         }
 
         // 2. Keyed snapshot provider returns null when StatisticsInterval == 0 or before first refresh, and returns snapshot once populated.
@@ -679,7 +685,7 @@ public sealed class Phase6PersistenceUnitTests
         };
 
         var measurements = new ConcurrentQueue<(string Name, double Value, KeyValuePair<string, object?>[] Tags)>();
-        using var telemetry = new PersistenceTelemetry();
+        using var telemetry = new OutboxDispatcherTelemetry();
         using var listener = new MeterListener
         {
             InstrumentPublished = (instrument, l) =>

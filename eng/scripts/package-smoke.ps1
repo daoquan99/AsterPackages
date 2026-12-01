@@ -92,6 +92,55 @@ function Assert-GeneratorPackageLayout {
     }
 }
 
+function Assert-PersistencePackageLayout {
+    param([string] $PackagePath)
+    $pkgName = Split-Path $PackagePath -Leaf
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($PackagePath)
+    try {
+        $entries = @($zip.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
+        foreach ($tfm in @('net8.0', 'net10.0', 'net11.0')) {
+            if ($entries -notcontains "lib/$tfm/Aster.Messaging.Persistence.dll") {
+                throw "Package '$pkgName' is missing lib/$tfm/Aster.Messaging.Persistence.dll."
+            }
+            if ($entries -notcontains "lib/$tfm/Aster.Messaging.Persistence.xml") {
+                throw "Package '$pkgName' is missing lib/$tfm/Aster.Messaging.Persistence.xml."
+            }
+        }
+        foreach ($reqFile in @('README.md', 'LICENSE', 'NOTICE')) {
+            if ($entries -notcontains $reqFile) {
+                throw "Package '$pkgName' is missing $reqFile."
+            }
+        }
+
+        $nuspecEntry = $zip.Entries | Where-Object { $_.FullName -notlike '*/*' -and $_.FullName.EndsWith('.nuspec', [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
+        if (-not $nuspecEntry) {
+            throw "Package '$pkgName' is missing root .nuspec."
+        }
+        $reader = [System.IO.StreamReader]::new($nuspecEntry.Open())
+        try {
+            [xml]$nuspec = $reader.ReadToEnd()
+        }
+        finally {
+            $reader.Dispose()
+        }
+
+        $depIds = @($nuspec.SelectNodes('//*[local-name()="dependencies"]//*[local-name()="dependency"]') | ForEach-Object { $_.GetAttribute('id') })
+        foreach ($forbidden in $depIds) {
+            if ($forbidden -like 'Microsoft.EntityFrameworkCore*' -or $forbidden -eq 'Aster.Messaging.Persistence.EFCore') {
+                throw "Package '$pkgName' unexpectedly depends on EF Core package '$forbidden'."
+            }
+        }
+        foreach ($requiredDep in @('Aster.Messaging', 'Aster.Messaging.Persistence.Abstractions')) {
+            if ($depIds -notcontains $requiredDep) {
+                throw "Package '$pkgName' is missing expected dependency '$requiredDep' in .nuspec."
+            }
+        }
+    }
+    finally {
+        $zip.Dispose()
+    }
+}
+
 function Get-LocalNuGetGlobalPackagesFolder {
     $out = & dotnet nuget locals global-packages --list 2>$null
     if ($LASTEXITCODE -eq 0 -and $out) {
@@ -157,13 +206,16 @@ try {
         }
     }
 
-    foreach ($pkgId in @('Aster.Mediator', 'Aster.Mediator.SourceGenerator', 'Aster.Mapping', 'Aster.Mapping.SourceGenerator')) {
+    foreach ($pkgId in @('Aster.Mediator', 'Aster.Mediator.SourceGenerator', 'Aster.Mapping', 'Aster.Mapping.SourceGenerator', 'Aster.Messaging.Persistence')) {
         $pkgPath = Join-Path $feedDir "$pkgId.$resolvedVersion.nupkg"
         if (-not (Test-Path $pkgPath)) {
             throw "Required package '$pkgId.$resolvedVersion.nupkg' not found in feed."
         }
         if ($pkgId -like '*.SourceGenerator') {
             Assert-GeneratorPackageLayout -PackagePath $pkgPath
+        }
+        elseif ($pkgId -eq 'Aster.Messaging.Persistence') {
+            Assert-PersistencePackageLayout -PackagePath $pkgPath
         }
     }
 
@@ -204,7 +256,9 @@ try {
 using System.Reflection;
 using Aster.Mapping;
 using Aster.Mediator;
+using Aster.Messaging.Persistence.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 
 var services = new ServiceCollection();
 services.AddAsterMediator(options =>
@@ -215,6 +269,11 @@ services.AddAsterMediator(options =>
 services.AddAsterMapping(config =>
 {
     SmokeMappings.RegisterAsterMappings(config);
+});
+services.AddAsterOutboxDispatcher(options =>
+{
+    options.Enabled = false;
+    options.BatchSize = 25;
 });
 
 using var provider = services.BuildServiceProvider();
@@ -272,7 +331,13 @@ if (viaDi.Id != 101 || viaDi.Name != "Ada" || viaDi.Status != "Active" || viaDi.
     throw new InvalidOperationException("DI IMapper generated mapping assertion failed.");
 }
 
-Console.WriteLine($"Package smoke PASS on {Environment.Version}: Mediator={sum}, Mapping={viaDi.Name}/{viaDi.Status}");
+var dispatcherOpts = scope.ServiceProvider.GetRequiredService<IOptions<OutboxDispatcherOptions>>().Value;
+if (dispatcherOpts.Enabled || dispatcherOpts.BatchSize != 25)
+{
+    throw new InvalidOperationException("OutboxDispatcherOptions smoke assertion failed.");
+}
+
+Console.WriteLine($"Package smoke PASS on {Environment.Version}: Mediator={sum}, Mapping={viaDi.Name}/{viaDi.Status}, PersistenceBatchSize={dispatcherOpts.BatchSize}");
 
 public sealed class SmokeTracker
 {
@@ -438,6 +503,7 @@ public static partial class SmokeMappings
     <PackageReference Include="Aster.Mediator.SourceGenerator" Version="$resolvedVersion" PrivateAssets="all" />
     <PackageReference Include="Aster.Mapping" Version="$resolvedVersion" />
     <PackageReference Include="Aster.Mapping.SourceGenerator" Version="$resolvedVersion" PrivateAssets="all" />
+    <PackageReference Include="Aster.Messaging.Persistence" Version="$resolvedVersion" />
   </ItemGroup>
 </Project>
 "@

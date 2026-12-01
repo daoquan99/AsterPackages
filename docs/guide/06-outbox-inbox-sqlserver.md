@@ -1,6 +1,6 @@
 # 06 — Transactional Outbox, Inbox & SQL Server
 
-Bộ package `Aster.Messaging.Persistence.EFCore` và `Aster.Messaging.Persistence.SqlServer` (cùng `Aster.Messaging.Persistence.Abstractions`) cung cấp Outbox ghi cùng transaction với dữ liệu nghiệp vụ, hẹn giờ `NotBefore`, Inbox chống xử lý trùng lặp, `IOutboxAdmin` và dịch vụ dọn dẹp nền `MessagingCleanupService`.
+Bộ package `Aster.Messaging.Persistence.EFCore`, `Aster.Messaging.Persistence.SqlServer` và `Aster.Messaging.Persistence` (cùng `Aster.Messaging.Persistence.Abstractions`) cung cấp Outbox ghi cùng transaction với dữ liệu nghiệp vụ, `OutboxDispatcher` nền (provider-neutral, không phụ thuộc EF Core), hẹn giờ `NotBefore`, Inbox chống xử lý trùng lặp, `IOutboxAdmin` và dịch vụ dọn dẹp nền `MessagingCleanupService`.
 
 ---
 
@@ -9,13 +9,14 @@ Bộ package `Aster.Messaging.Persistence.EFCore` và `Aster.Messaging.Persisten
 ```xml
 <ItemGroup>
   <PackageReference Include="Aster.Messaging" Version="1.0.0-rc.1" />
+  <PackageReference Include="Aster.Messaging.Persistence" Version="1.0.0-rc.1" /> <!-- Worker chạy AddAsterOutboxDispatcher -->
   <PackageReference Include="Aster.Messaging.Persistence.EFCore" Version="1.0.0-rc.1" />
   <PackageReference Include="Aster.Messaging.Persistence.SqlServer" Version="1.0.0-rc.1" />
   <PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" Version="10.0.15" />
 </ItemGroup>
 ```
 
-*(Chọn phiên bản `Microsoft.EntityFrameworkCore.SqlServer` tương ứng TFM: `8.0.34` cho `net8.0`, `10.0.15` cho `net10.0`, `11.0.0` cho `net11.0`.)*
+*(Chọn phiên bản `Microsoft.EntityFrameworkCore.SqlServer` tương ứng TFM: `8.0.34` cho `net8.0`, `10.0.15` cho `net10.0`, `11.0.0` cho `net11.0`. Nếu API Host chỉ enqueue outbox mà không chạy `OutboxDispatcher`, chỉ cần `EFCore` + `SqlServer`; Worker Service chạy `AddAsterOutboxDispatcher` nên khai báo tường minh `Aster.Messaging.Persistence`.)*
 
 ---
 
@@ -248,7 +249,7 @@ builder.Services.AddAsterInbox<InventoryDbContext>(options =>
     options.Consumers.Add(typeof(InventoryOrderCreatedConsumer));
 });
 
-// Outbox Dispatcher nền
+// Outbox Dispatcher nền (extension từ Aster.Messaging.Persistence; OutboxDispatcherOptions giữ namespace Aster.Messaging.Persistence.EntityFrameworkCore)
 builder.Services.AddAsterOutboxDispatcher(options =>
 {
     options.BatchSize = outboxSection.GetValue("BatchSize", 50);

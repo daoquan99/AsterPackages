@@ -2,13 +2,14 @@
   <PropertyGroup>
     <PackageId>Aster.Messaging.Persistence.EFCore</PackageId>
     <RootNamespace>Aster.Messaging.Persistence.EntityFrameworkCore</RootNamespace>
-    <Description>EF Core integration for the ASTER transactional outbox and inbox: shared entity mapping for multiple module DbContexts, typed IOutboxPublisher, dispatcher and inbox consume middleware.</Description>
+    <Description>EF Core integration for the ASTER transactional outbox and inbox: shared entity mapping for multiple module DbContexts, typed IOutboxPublisher and inbox consume middleware.</Description>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Aster.Messaging.Abstractions\Aster.Messaging.Abstractions.csproj" />
     <ProjectReference Include="..\Aster.Messaging.Transport.Abstractions\Aster.Messaging.Transport.Abstractions.csproj" />
     <ProjectReference Include="..\Aster.Messaging\Aster.Messaging.csproj" />
     <ProjectReference Include="..\Aster.Messaging.Persistence.Abstractions\Aster.Messaging.Persistence.Abstractions.csproj" />
+    <ProjectReference Include="..\Aster.Messaging.Persistence\Aster.Messaging.Persistence.csproj" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" />
     <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" />

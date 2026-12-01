@@ -1,14 +1,12 @@
 using Aster.Messaging;
-using Aster.Messaging.Persistence;
 using Aster.Messaging.Persistence.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 
 namespace Microsoft.Extensions.DependencyInjection;
 
 /// <summary>
-/// Dependency injection registration extensions for EF Core ASTER Messaging outbox, inbox, and dispatcher services.
+/// Dependency injection registration extensions for EF Core ASTER Messaging outbox and inbox services.
 /// </summary>
 public static class AsterOutboxServiceCollectionExtensions
 {
@@ -84,46 +82,6 @@ public static class AsterOutboxServiceCollectionExtensions
         return services;
     }
 
-    /// <summary>
-    /// Registers the background outbox dispatcher hosted service that claims and publishes persisted outbox deliveries.
-    /// Requires an <see cref="Aster.Messaging.Persistence.IOutboxStore"/> implementation (for example from <c>Aster.Messaging.Persistence.SqlServer</c>).
-    /// </summary>
-    /// <remarks>
-    /// Validates <c>PublisherConfirms == true</c> across every transport registered in the messaging topology
-    /// (fail-closed), failing startup if any registered transport advertises <c>PublisherConfirms == false</c>.
-    /// Transport-unavailability circuit backoff (1 s to 30 s) applies globally across the dispatcher instance.
-    /// </remarks>
-    /// <param name="services">The target service collection.</param>
-    /// <param name="configure">Optional callback to configure <see cref="OutboxDispatcherOptions"/>.</param>
-    /// <returns>The <paramref name="services"/> collection for chaining.</returns>
-    /// <exception cref="ArgumentNullException"><paramref name="services"/> is <see langword="null"/>.</exception>
-    public static IServiceCollection AddAsterOutboxDispatcher(
-        this IServiceCollection services,
-        Action<OutboxDispatcherOptions>? configure = null)
-    {
-        ArgumentNullException.ThrowIfNull(services);
-
-        services.AddOptions<OutboxDispatcherOptions>();
-        if (configure is not null)
-        {
-            services.Configure(configure);
-        }
-
-        services.TryAddSingleton<PersistenceTelemetry>();
-        services.TryAddSingleton<OutboxDispatcher>();
-        services.TryAddKeyedSingleton<Func<OutboxStatistics?>>(
-            "aster.outbox.statistics-snapshot",
-            (sp, _) => sp.GetRequiredService<OutboxDispatcher>().GetCachedStatisticsSnapshot);
-        if (!services.Any(d => d.ServiceType == typeof(OutboxDispatcherHostedMarker)))
-        {
-            services.AddSingleton<OutboxDispatcherHostedMarker>();
-            services.AddSingleton<IHostedService>(sp => sp.GetRequiredService<OutboxDispatcher>());
-        }
-
-        RegisterValidationHostedService(services);
-        return services;
-    }
-
     private static void RegisterValidationHostedService(IServiceCollection services)
     {
         if (!services.Any(d => d.ServiceType == typeof(PersistenceValidationHostedMarker)))
@@ -134,8 +92,6 @@ public static class AsterOutboxServiceCollectionExtensions
     }
 
     private sealed class OutboxRegistrationMarker<TDbContext>;
-
-    private sealed class OutboxDispatcherHostedMarker;
 
     private sealed class PersistenceValidationHostedMarker;
 }

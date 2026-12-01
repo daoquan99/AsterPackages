@@ -1,1 +1,46 @@
 #nullable enable
+*REMOVED*Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions
+*REMOVED*Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.BatchSize.get -> int
+*REMOVED*Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.BatchSize.set -> void
+*REMOVED*Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.Enabled.get -> bool
+*REMOVED*Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.Enabled.set -> void
+*REMOVED*Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.InitialRetryDelay.get -> System.TimeSpan
+*REMOVED*Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.InitialRetryDelay.set -> void
+*REMOVED*Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.JitterFactor.get -> double
+*REMOVED*Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.JitterFactor.set -> void
+*REMOVED*Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.LeaseDuration.get -> System.TimeSpan
+*REMOVED*Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.LeaseDuration.set -> void
+*REMOVED*Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.MaxAttempts.get -> int
+*REMOVED*Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.MaxAttempts.set -> void
+*REMOVED*Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.MaxRetryDelay.get -> System.TimeSpan
+*REMOVED*Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.MaxRetryDelay.set -> void
+*REMOVED*Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.OutboxDispatcherOptions() -> void
+*REMOVED*Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.PollInterval.get -> System.TimeSpan
+*REMOVED*Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.PollInterval.set -> void
+*REMOVED*Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.PublishTimeout.get -> System.TimeSpan
+*REMOVED*Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.PublishTimeout.set -> void
+*REMOVED*Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.StatisticsInterval.get -> System.TimeSpan
+*REMOVED*Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.StatisticsInterval.set -> void
+*REMOVED*static Microsoft.Extensions.DependencyInjection.AsterOutboxServiceCollectionExtensions.AddAsterOutboxDispatcher(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services, System.Action<Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions!>? configure = null) -> Microsoft.Extensions.DependencyInjection.IServiceCollection!
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.BatchSize.get -> int (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.BatchSize.set -> void (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.Enabled.get -> bool (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.Enabled.set -> void (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.InitialRetryDelay.get -> System.TimeSpan (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.InitialRetryDelay.set -> void (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.JitterFactor.get -> double (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.JitterFactor.set -> void (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.LeaseDuration.get -> System.TimeSpan (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.LeaseDuration.set -> void (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.MaxAttempts.get -> int (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.MaxAttempts.set -> void (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.MaxRetryDelay.get -> System.TimeSpan (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.MaxRetryDelay.set -> void (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.OutboxDispatcherOptions() -> void (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.PollInterval.get -> System.TimeSpan (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.PollInterval.set -> void (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.PublishTimeout.get -> System.TimeSpan (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.PublishTimeout.set -> void (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.StatisticsInterval.get -> System.TimeSpan (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.StatisticsInterval.set -> void (forwarded, contained in Aster.Messaging.Persistence)

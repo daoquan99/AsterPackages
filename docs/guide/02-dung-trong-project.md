@@ -14,12 +14,12 @@ Khi dùng ASTER từ mã nguồn vừa build (trước hoặc ngoài NuGet.org),
 
 ## Cách 1: Feed NuGet cục bộ (Khuyến nghị)
 
-### Bước 1 — Pack toàn bộ 15 package ra thư mục cục bộ
+### Bước 1 — Pack toàn bộ 16 package ra thư mục cục bộ
 
 Mở terminal tại thư mục gốc của repo ASTER và chạy:
 
 ```powershell
-# Đóng gói toàn bộ 13 runtime package + 2 source generator vào D:\LocalNuGet
+# Đóng gói toàn bộ 14 runtime package + 2 source generator vào D:\LocalNuGet
 dotnet pack Aster.slnx -c Release -o D:\LocalNuGet
 ```
 
@@ -89,7 +89,8 @@ Chỉ cài những package mà ứng dụng thực sự dùng. Hai gói `*.Sourc
     <PackageReference Include="Aster.Messaging.Transport.RabbitMQ" Version="1.0.0-local.1" />
     <PackageReference Include="Aster.Messaging.Transport.Kafka" Version="1.0.0-local.1" />
 
-    <!-- Persistence EF Core + SQL Server (Outbox, Inbox, Saga Store) -->
+    <!-- Persistence (OutboxDispatcher, EF Core, SQL Server) -->
+    <PackageReference Include="Aster.Messaging.Persistence" Version="1.0.0-local.1" />
     <PackageReference Include="Aster.Messaging.Persistence.EFCore" Version="1.0.0-local.1" />
     <PackageReference Include="Aster.Messaging.Persistence.SqlServer" Version="1.0.0-local.1" />
 
@@ -119,6 +120,7 @@ Nếu solution của bạn bật Central Package Management (CPM), đặt versio
     <PackageVersion Include="Aster.Messaging.Transport.InMemory" Version="1.0.0-local.1" />
     <PackageVersion Include="Aster.Messaging.Transport.RabbitMQ" Version="1.0.0-local.1" />
     <PackageVersion Include="Aster.Messaging.Transport.Kafka" Version="1.0.0-local.1" />
+    <PackageVersion Include="Aster.Messaging.Persistence" Version="1.0.0-local.1" />
     <PackageVersion Include="Aster.Messaging.Persistence.EFCore" Version="1.0.0-local.1" />
     <PackageVersion Include="Aster.Messaging.Persistence.SqlServer" Version="1.0.0-local.1" />
     <PackageVersion Include="Aster.Messaging.OpenTelemetry" Version="1.0.0-local.1" />
@@ -217,7 +219,8 @@ Giả sử TFM của app bạn là `<tfm>` (`net10.0`, `net8.0` hoặc `net11.0`
 | `Aster.Messaging.Transport.RabbitMQ.dll` | `Aster.Messaging.Abstractions.dll`, `Aster.Messaging.Transport.Abstractions.dll`, `Microsoft.Extensions.Logging.Abstractions`, **`RabbitMQ.Client` (`7.3.0`)** |
 | `Aster.Messaging.Transport.Kafka.dll` | `Aster.Messaging.Abstractions.dll`, `Aster.Messaging.Transport.Abstractions.dll`, `Microsoft.Extensions.Logging.Abstractions`, **`Confluent.Kafka` (`2.16.0`)** |
 | `Aster.Messaging.Persistence.Abstractions.dll` | `Aster.Messaging.Abstractions.dll` |
-| `Aster.Messaging.Persistence.EFCore.dll` | `Aster.Messaging.Abstractions.dll`, `Aster.Messaging.Transport.Abstractions.dll`, `Aster.Messaging.dll`, `Aster.Messaging.Persistence.Abstractions.dll`, **`Microsoft.EntityFrameworkCore.Relational`**, `Microsoft.Extensions.{DependencyInjection,Hosting,Logging}.Abstractions`, `Microsoft.Extensions.Options` |
+| `Aster.Messaging.Persistence.dll` | `Aster.Messaging.Abstractions.dll`, `Aster.Messaging.Transport.Abstractions.dll`, `Aster.Messaging.dll`, `Aster.Messaging.Persistence.Abstractions.dll`, `Microsoft.Extensions.{DependencyInjection,Hosting,Logging}.Abstractions`, `Microsoft.Extensions.Options` |
+| `Aster.Messaging.Persistence.EFCore.dll` | `Aster.Messaging.Abstractions.dll`, `Aster.Messaging.Transport.Abstractions.dll`, `Aster.Messaging.dll`, `Aster.Messaging.Persistence.Abstractions.dll`, `Aster.Messaging.Persistence.dll`, **`Microsoft.EntityFrameworkCore.Relational`**, `Microsoft.Extensions.{DependencyInjection,Hosting,Logging}.Abstractions`, `Microsoft.Extensions.Options` |
 | `Aster.Messaging.Persistence.SqlServer.dll` | `Aster.Messaging.Abstractions.dll`, `Aster.Messaging.Persistence.Abstractions.dll`, `Aster.Messaging.Persistence.EFCore.dll`, **`Microsoft.EntityFrameworkCore.SqlServer`** |
 | `Aster.Messaging.OpenTelemetry.dll` | `Aster.Messaging.dll`, **`OpenTelemetry.Api` (`1.20.1`)** |
 | `Aster.Messaging.HealthChecks.dll` | `Aster.Messaging.dll`, `Aster.Messaging.Transport.Abstractions.dll`, `Aster.Messaging.Persistence.Abstractions.dll`, **`Microsoft.Extensions.Diagnostics.HealthChecks`** |

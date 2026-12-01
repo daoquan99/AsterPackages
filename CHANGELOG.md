@@ -2,6 +2,17 @@
 
 All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and Semantic Versioning (`0.x` = pre-release API).
 
+## [Unreleased] — Phase 10 (`1.0.0-rc.2`)
+
+### Added
+- **`Aster.Messaging.Persistence`:** New provider-neutral outbox dispatcher package containing `OutboxDispatcher`, `OutboxDispatcherOptions` (kept in namespace `Aster.Messaging.Persistence.EntityFrameworkCore`), dispatcher telemetry/logging, and `AsterOutboxDispatcherServiceCollectionExtensions.AddAsterOutboxDispatcher` (namespace `Microsoft.Extensions.DependencyInjection`), with zero EF Core dependency.
+
+### Changed
+- **`Aster.Messaging.Persistence.EFCore` (outbox dispatcher extraction):**
+  - Removed `AsterOutboxServiceCollectionExtensions.AddAsterOutboxDispatcher` from `Aster.Messaging.Persistence.EFCore` (replaced by `AsterOutboxDispatcherServiceCollectionExtensions.AddAsterOutboxDispatcher` in `Aster.Messaging.Persistence`).
+  - Moved `OutboxDispatcherOptions` to `Aster.Messaging.Persistence` (retaining namespace `Aster.Messaging.Persistence.EntityFrameworkCore`) with `[TypeForwardedTo]` in `Aster.Messaging.Persistence.EFCore`.
+  - Source callers referencing `Aster.Messaging.Persistence.EFCore` continue to compile because `Aster.Messaging.Persistence.EFCore` references `Aster.Messaging.Persistence` (add an explicit `<PackageReference Include="Aster.Messaging.Persistence" />` when calling `AddAsterOutboxDispatcher`, or when using the dispatcher without EF Core). Precompiled `1.0.0-rc.1` binaries calling the removed `AsterOutboxServiceCollectionExtensions.AddAsterOutboxDispatcher` method must recompile against `1.0.0-rc.2`.
+
 ## [Unreleased] — Phases 6–9 (`1.0.0-rc.1` API baseline)
 
 ### Added

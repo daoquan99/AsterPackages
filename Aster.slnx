@@ -17,6 +17,7 @@
     <Project Path="src/Messaging/Aster.Messaging.OpenTelemetry/Aster.Messaging.OpenTelemetry.csproj" />
     <Project Path="src/Messaging/Aster.Messaging.HealthChecks/Aster.Messaging.HealthChecks.csproj" />
     <Project Path="src/Messaging/Aster.Messaging.Persistence.Abstractions/Aster.Messaging.Persistence.Abstractions.csproj" />
+    <Project Path="src/Messaging/Aster.Messaging.Persistence/Aster.Messaging.Persistence.csproj" />
     <Project Path="src/Messaging/Aster.Messaging.Persistence.EFCore/Aster.Messaging.Persistence.EFCore.csproj" />
     <Project Path="src/Messaging/Aster.Messaging.Persistence.SqlServer/Aster.Messaging.Persistence.SqlServer.csproj" />
   </Folder>
