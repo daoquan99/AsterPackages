@@ -148,6 +148,12 @@ internal sealed class EfCoreSagaStore<TDbContext> : ISagaStore
         var entry = FindTrackedEntry(instance.SagaName, instance.CorrelationId);
         if (entry is null)
         {
+            if (instance.ConcurrencyToken is null)
+            {
+                throw new SagaConcurrencyException(
+                    "Saga concurrency token is required when updating a detached saga instance.");
+            }
+
             var loaded = await _dbContext.Set<SagaStateEntity>()
                 .SingleOrDefaultAsync(
                     e => e.SagaName == instance.SagaName && e.CorrelationId == instance.CorrelationId,
