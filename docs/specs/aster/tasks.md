@@ -307,3 +307,5 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
     - License build-time.
     - Bỏ nội suy `matrix`.
 - **08:41, 01/12: account agy hết AI credits.** `w3-e2e-p6` dừng giữa chừng ở `39fa2fb` (đã sửa prompt để lần sau chạy tiếp từ đây); `w4-release-fix1` chưa có thay đổi nào. Theo luật người dùng: chờ agy hồi quota, không fallback.
+
+- 2026-12-01 — agy quota hồi; w3-e2e-p6 (13c6886) và w4-release-fix1 (297561e) xong. Review Claude: E2E security 0 P0/P1 (4 NIT ⇒ W5), QA build 0 warn, arch 139×3, SQL 125/131/131 pass 0 fail (6 test chỉ net10+/net11 là migration/sample theo TFM, có sẵn); release devops [approved] (P2: SHA placeholder ⇒ W5). Merge integration: 3bc2856 (release), 93fd39e (E2E). Frozen tests không đổi. **W3 gate passed.** SHA action v4 xác minh bằng git ls-remote. W5 (w5-hardening: rc.1, PublicAPI Shipped, áp workflow pin SHA, NIT E2E) giao agy.
