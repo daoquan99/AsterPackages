@@ -504,7 +504,7 @@ public sealed class W3EndToEndTests(
             Assert.Equal(1, dlqContext.Attempts);
 
             var admin = host.Services.GetRequiredService<IDeadLetterAdmin>();
-            var inspected = await admin.Inspect("mem", endpointName, 10);
+            var inspected = await WaitForDeadLettersAsync(admin, "mem", endpointName, expectedCount: 1);
             var dlqEntry = Assert.Single(inspected);
             Assert.Equal("consumer-faulted", dlqEntry.Reason);
             Assert.Equal(typeof(SagaEventNotAllowedException).FullName, dlqEntry.ExceptionType);
@@ -628,8 +628,11 @@ public sealed class W3EndToEndTests(
                 Assert.Equal(typeof(MessageRejectedException).FullName, dlq.ExceptionType);
             });
 
-            var inspected = await host.Services.GetRequiredService<IDeadLetterAdmin>()
-                .Inspect("mem", endpointName, 10);
+            var inspected = await WaitForDeadLettersAsync(
+                host.Services.GetRequiredService<IDeadLetterAdmin>(),
+                "mem",
+                endpointName,
+                expectedCount: 3);
             Assert.Equal(3, inspected.Count);
             Assert.All(inspected, i =>
             {
@@ -680,13 +683,8 @@ public sealed class W3EndToEndTests(
             .ConfigureServices(services =>
             {
                 services.AddDbContext<W3E2ESagaDbContext>(o => o.UseSqlServer(db.ConnectionString));
-                services.AddSingleton(new TenantSagaSignals(corr =>
-                {
-                    if (corr == "corr-priv")
-                    {
-                        started.TrySetResult();
-                    }
-                }));
+                services.AddSingleton(new OuterSuccessSignal(() => started.TrySetResult()));
+                services.AddSingleton(new TenantSagaSignals(_ => { }));
                 services.AddSingleton(new DeadLetterRecorder(_ => rejectedDlq.TrySetResult()));
                 services.AddSingleton(capturedExceptions);
 
@@ -702,6 +700,7 @@ public sealed class W3EndToEndTests(
                     m.ConfigureEndpoint<TenantE2ESaga>(e => e.Name = endpointName);
                     m.AddDeadLetterObserver<RecordingTenantDeadLetterObserver>();
                     m.UseConsumeMiddleware<ExceptionCapturingMiddleware>(ConsumeMiddlewarePosition.Outer);
+                    m.UseConsumeMiddleware<OuterSuccessMiddleware>(ConsumeMiddlewarePosition.Outer);
                 });
 
                 services.AddAsterSqlServerOutboxStore(db.ConnectionString);
@@ -738,6 +737,7 @@ public sealed class W3EndToEndTests(
             measurements.Enqueue((instrument.Name, tags.ToArray())));
         meterListener.Start();
 
+        IReadOnlyList<DeadLetterMessageInfo> dlqInfo;
         await host.StartAsync();
         try
         {
@@ -783,29 +783,34 @@ public sealed class W3EndToEndTests(
                 store.Update(crossTenant, CancellationToken.None));
             capturedExceptions.Enqueue(storeEx);
 
-            var dlqInfo = await host.Services.GetRequiredService<IDeadLetterAdmin>()
-                .Inspect("mem", endpointName, 10);
-
-            Assert.Contains(logs.Records, r => r.EventId.Id == 3403 && r.Level == LogLevel.Warning);
-            Assert.NotEmpty(logs.Texts);
-            Assert.NotEmpty(capturedExceptions);
-            Assert.Single(dlqInfo);
-
-            Assert.DoesNotContain(logs.Texts, t => t.Contains(Sentinel, StringComparison.Ordinal));
-            Assert.DoesNotContain(capturedExceptions, ex =>
-                ex.Message.Contains(Sentinel, StringComparison.Ordinal)
-                || ex.ToString().Contains(Sentinel, StringComparison.Ordinal));
-            Assert.DoesNotContain(dlqInfo, info => info.ToString().Contains(Sentinel, StringComparison.Ordinal));
-            Assert.DoesNotContain(activities, a =>
-                a.DisplayName.Contains(Sentinel, StringComparison.Ordinal)
-                || a.TagObjects.Any(t => t.Value?.ToString()?.Contains(Sentinel, StringComparison.Ordinal) == true));
-            Assert.DoesNotContain(measurements, m =>
-                m.Tags.Any(t => t.Value?.ToString()?.Contains(Sentinel, StringComparison.Ordinal) == true));
+            dlqInfo = await WaitForDeadLettersAsync(
+                host.Services.GetRequiredService<IDeadLetterAdmin>(),
+                "mem",
+                endpointName,
+                expectedCount: 1);
         }
         finally
         {
             await host.StopAsync();
         }
+
+        Assert.Contains(logs.Records, r => r.EventId.Id == 3403 && r.Level == LogLevel.Warning);
+        Assert.NotEmpty(logs.Texts);
+        Assert.NotEmpty(capturedExceptions);
+        Assert.NotEmpty(activities);
+        Assert.NotEmpty(measurements);
+        Assert.Single(dlqInfo);
+
+        Assert.DoesNotContain(logs.Texts, t => t.Contains(Sentinel, StringComparison.Ordinal));
+        Assert.DoesNotContain(capturedExceptions, ex =>
+            ex.Message.Contains(Sentinel, StringComparison.Ordinal)
+            || ex.ToString().Contains(Sentinel, StringComparison.Ordinal));
+        Assert.DoesNotContain(dlqInfo, info => info.ToString().Contains(Sentinel, StringComparison.Ordinal));
+        Assert.DoesNotContain(activities, a =>
+            a.DisplayName.Contains(Sentinel, StringComparison.Ordinal)
+            || a.TagObjects.Any(t => t.Value?.ToString()?.Contains(Sentinel, StringComparison.Ordinal) == true));
+        Assert.DoesNotContain(measurements, m =>
+            m.Tags.Any(t => t.Value?.ToString()?.Contains(Sentinel, StringComparison.Ordinal) == true));
     }
 
     [Fact]
@@ -832,7 +837,7 @@ public sealed class W3EndToEndTests(
                     new W3E2ESagaData { TotalSteps = 1, AppliedSteps = ["initial"] },
                     completedAtUtc: null,
                     concurrencyToken: null,
-                    tenantId: "tenant-1"),
+                    tenantId: Sentinel),
                 CancellationToken.None);
         }
 
@@ -853,10 +858,11 @@ public sealed class W3EndToEndTests(
                 new W3E2ESagaData { TotalSteps = 99, AppliedSteps = ["overwritten"] },
                 completedAtUtc: null,
                 concurrencyToken: null,
-                tenantId: "tenant-1");
+                tenantId: Sentinel);
 
-            await Assert.ThrowsAsync<SagaConcurrencyException>(() =>
+            var ex = await Assert.ThrowsAsync<SagaConcurrencyException>(() =>
                 store.Update(unversioned, CancellationToken.None));
+            Assert.DoesNotContain(Sentinel, ex.ToString(), StringComparison.Ordinal);
         }
 
         var versionAfter = await QuerySagaVersionAsync(db.ConnectionString, "w3-e2e-concurrent", "corr-null-token");
@@ -872,6 +878,31 @@ public sealed class W3EndToEndTests(
             Assert.Equal("active", loaded.State);
             Assert.Equal(1, loaded.Data.TotalSteps);
             Assert.Equal(["initial"], loaded.Data.AppliedSteps);
+        }
+    }
+
+    private static async Task<IReadOnlyList<DeadLetterMessageInfo>> WaitForDeadLettersAsync(
+        IDeadLetterAdmin admin,
+        string transportName,
+        string endpointName,
+        int expectedCount)
+    {
+        var deadline = DateTime.UtcNow + DefaultTimeout;
+        while (true)
+        {
+            var items = await admin.Inspect(transportName, endpointName, Math.Max(10, expectedCount));
+            if (items.Count >= expectedCount)
+            {
+                return items;
+            }
+
+            if (DateTime.UtcNow >= deadline)
+            {
+                throw new TimeoutException(
+                    $"Expected {expectedCount} dead-letter entry/entries on '{transportName}/{endpointName}', observed {items.Count}.");
+            }
+
+            await Task.Delay(10);
         }
     }
 
@@ -1172,7 +1203,17 @@ public sealed class W3EndToEndTests(
                     owner.Texts.Enqueue(exception.ToString());
                 }
 
-                owner._scopes?.ForEachScope((s, t) => t.Enqueue(s?.ToString() ?? string.Empty), owner.Texts);
+                owner._scopes?.ForEachScope((s, t) =>
+                {
+                    t.Enqueue(s?.ToString() ?? string.Empty);
+                    if (s is IEnumerable<KeyValuePair<string, object?>> scopeStructured)
+                    {
+                        foreach (var kvp in scopeStructured)
+                        {
+                            t.Enqueue(kvp.Key + "=" + kvp.Value);
+                        }
+                    }
+                }, owner.Texts);
                 owner.Records.Enqueue((logLevel, eventId, msg));
             }
         }
