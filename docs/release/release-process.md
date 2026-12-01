@@ -20,7 +20,8 @@ When promoting from `0.1.0-preview.1` to `1.0.0-rc.1`:
 1. Complete [API Review Checklist](../api/api-review-checklist.md) for all 15 packable projects under `src/`.
 2. Move all declared symbols from `PublicAPI.Unshipped.txt` into `PublicAPI.Shipped.txt` across each packable library, leaving only `#nullable enable` in `PublicAPI.Unshipped.txt`.
 3. Update `<Version>1.0.0-rc.1</Version>` in `Directory.Build.props`.
-4. Verify with `dotnet build Aster.slnx -c Release -p:AsterReleaseBuild=true` and run `Aster.Architecture.Tests` (confirming `PublicApi_UnshippedEmpty_OnlyWhenReleaseBuild` / `PublicApi_UnshippedEmpty_WhenNotPreview` passes).
+4. Verify with `dotnet build Aster.slnx -c Release -p:AsterReleaseBuild=true` and run `Aster.Architecture.Tests` (confirming `PublicApi_UnshippedEmpty_OnlyWhenReleaseBuild` and `PublicApi_UnshippedEmpty_WhenNotPreview` pass).
+   > **Note (`AsterReleaseBuild`):** `-p:AsterReleaseBuild=true` only populates the `AsterReleaseBuild` assembly metadata on `Aster.Architecture.Tests` (it does **not** toggle Roslyn analyzers — `Microsoft.CodeAnalysis.PublicApiAnalyzers` runs on `src/**` on every build). `Aster.Architecture.Tests` checks that metadata to enforce empty `PublicAPI.Unshipped.txt` files during release builds (and only when `Version` has no `-preview` suffix for `PublicApiShippedBaselineTests`, per Coordinator ruling R5-1). Rebuild `Aster.Architecture.Tests` whenever toggling `AsterReleaseBuild` so the assembly metadata updates.
 5. Keep `EnablePackageValidation=true` enabled on all runtime libraries (verifying cross-TFM compatibility across `net8.0`, `net10.0`, and `net11.0`).
 6. **After the first real NuGet publish of `1.0.0`:** set `<PackageValidationBaselineVersion>1.0.0</PackageValidationBaselineVersion>` for every packable runtime library so future `1.0.x` / `1.x` builds validate binary and source compatibility against the published package on the feed. (Do **not** set `PackageValidationBaselineVersion` before a baseline package exists on the feed.)
 
@@ -32,6 +33,7 @@ Execute the full 7-level verification locally before cutting a release:
    ```bash
    dotnet build Aster.slnx -c Release -p:AsterReleaseBuild=true
    ```
+   *(Passes `AsterReleaseBuild=true` into `Aster.Architecture.Tests` assembly metadata so release baseline tests enforce empty `PublicAPI.Unshipped.txt`; does not toggle analyzers.)*
 2. **Unit, Contract, and Architecture Tests (all TFMs: `net8.0`, `net10.0`, `net11.0`):**
    ```bash
    dotnet test Aster.slnx -c Release
@@ -68,7 +70,7 @@ The release pipeline (§6.4 and §R1.14 NIT18) follows these security and reliab
   1. `build-test` restores and builds with `-p:AsterReleaseBuild=true -p:Version="$ASTER_VERSION"` and runs unit, contract, and architecture tests across `net8.0`/`net10.0`/`net11.0`.
   2. `pack` runs a single `dotnet pack` into `artifacts/`, verifies only `src/**` packages and exact `.nuspec` versions, emits `SHA256SUMS` and `THIRD-PARTY-LICENSES.md`, and runs `eng/scripts/package-smoke.ps1 -SkipPack`.
   3. `sbom` downloads `release-packages` and runs `eng/scripts/sbom.ps1 -SkipPack` to emit and verify `manifest.spdx.json` exclusively over the packed `src/` `.nupkg` artifacts.
-  4. `sign` invokes `.github/workflows/sign.yml` (placeholder; see [Package Signing](signing.md)).
+  4. `sign` invokes `.github/workflows/sign.yml` (placeholder; see [Package Signing](signing.md)). *Limitation:* when `sign.yml` is invoked standalone via `workflow_dispatch`, `actions/download-artifact` defaults to the current workflow run and will not find `release-packages` unless extended to accept and pass a prior `release.yml` `run-id` (with `actions: read`).
   5. `publish` runs only when `github.ref == 'refs/heads/main' && !inputs.dry_run`, requires GitHub environment `nuget-release`, verifies every `.nupkg` SHA-256 against both `SHA256SUMS` and `manifest.spdx.json`, queries NuGet `v3-flatcontainer` so an already-published version aborts fast before `--skip-duplicate`, and pushes via `dotnet nuget push --skip-duplicate`.
 - Lint workflow YAML locally with `actionlint` (when installed) and parse-validate with `YamlDotNet`.
 

@@ -940,11 +940,14 @@ public sealed class W3EndToEndTests(
         Assert.NotNull(versionBeforeTenanted);
         Assert.NotNull(versionBeforeUntenanted);
 
-        // Detached scope with wrong tenant AND null ConcurrencyToken must throw MessageRejectedException (not retryable SagaConcurrencyException).
+        // Detached scope with wrong tenant AND null ConcurrencyToken must throw MessageRejectedException (not retryable SagaConcurrencyException),
+        // detach the loaded SagaStateEntity on throw, and allow a subsequent valid Update in the same scope/DbContext.
+        byte[]? versionAfterValidUpdate;
         await using (var wrongTenantScope = sp.CreateAsyncScope())
         {
             var store = wrongTenantScope.ServiceProvider.GetServices<ISagaStore>()
                 .Single(s => s.CanStore(typeof(ConcurrentOrderSaga)));
+            var dbContext = wrongTenantScope.ServiceProvider.GetRequiredService<W3E2ESagaDbContext>();
 
             var wrongTenant = new SagaInstance<W3E2ESagaData>(
                 "w3-e2e-concurrent",
@@ -958,12 +961,29 @@ public sealed class W3EndToEndTests(
             var ex = await Assert.ThrowsAsync<MessageRejectedException>(() =>
                 store.Update(wrongTenant, CancellationToken.None));
             Assert.DoesNotContain(Sentinel, ex.ToString(), StringComparison.Ordinal);
+            Assert.Empty(dbContext.ChangeTracker.Entries<SagaStateEntity>());
+            Assert.Equal(versionBeforeTenanted, await QuerySagaVersionAsync(db.ConnectionString, "w3-e2e-concurrent", "corr-tenant-null-token"));
+
+            var validUpdate = new SagaInstance<W3E2ESagaData>(
+                "w3-e2e-concurrent",
+                "corr-tenant-null-token",
+                "recovered",
+                new W3E2ESagaData { TotalSteps = 2, AppliedSteps = ["initial", "after-detach"] },
+                completedAtUtc: null,
+                concurrencyToken: versionBeforeTenanted,
+                tenantId: Sentinel);
+
+            await store.Update(validUpdate, CancellationToken.None);
+            versionAfterValidUpdate = await QuerySagaVersionAsync(db.ConnectionString, "w3-e2e-concurrent", "corr-tenant-null-token");
+            Assert.NotNull(versionAfterValidUpdate);
+            Assert.NotEqual(versionBeforeTenanted, versionAfterValidUpdate);
         }
 
         await using (var missingTenantScope = sp.CreateAsyncScope())
         {
             var store = missingTenantScope.ServiceProvider.GetServices<ISagaStore>()
                 .Single(s => s.CanStore(typeof(ConcurrentOrderSaga)));
+            var dbContext = missingTenantScope.ServiceProvider.GetRequiredService<W3E2ESagaDbContext>();
 
             var missingTenant = new SagaInstance<W3E2ESagaData>(
                 "w3-e2e-concurrent",
@@ -977,12 +997,14 @@ public sealed class W3EndToEndTests(
             var ex = await Assert.ThrowsAsync<MessageRejectedException>(() =>
                 store.Update(missingTenant, CancellationToken.None));
             Assert.DoesNotContain(Sentinel, ex.ToString(), StringComparison.Ordinal);
+            Assert.Empty(dbContext.ChangeTracker.Entries<SagaStateEntity>());
         }
 
         await using (var unexpectedTenantScope = sp.CreateAsyncScope())
         {
             var store = unexpectedTenantScope.ServiceProvider.GetServices<ISagaStore>()
                 .Single(s => s.CanStore(typeof(ConcurrentOrderSaga)));
+            var dbContext = unexpectedTenantScope.ServiceProvider.GetRequiredService<W3E2ESagaDbContext>();
 
             var unexpectedTenant = new SagaInstance<W3E2ESagaData>(
                 "w3-e2e-concurrent",
@@ -996,9 +1018,10 @@ public sealed class W3EndToEndTests(
             var ex = await Assert.ThrowsAsync<MessageRejectedException>(() =>
                 store.Update(unexpectedTenant, CancellationToken.None));
             Assert.DoesNotContain(Sentinel, ex.ToString(), StringComparison.Ordinal);
+            Assert.Empty(dbContext.ChangeTracker.Entries<SagaStateEntity>());
         }
 
-        Assert.Equal(versionBeforeTenanted, await QuerySagaVersionAsync(db.ConnectionString, "w3-e2e-concurrent", "corr-tenant-null-token"));
+        Assert.Equal(versionAfterValidUpdate, await QuerySagaVersionAsync(db.ConnectionString, "w3-e2e-concurrent", "corr-tenant-null-token"));
         Assert.Equal(versionBeforeUntenanted, await QuerySagaVersionAsync(db.ConnectionString, "w3-e2e-concurrent", "corr-null-tenant-null-token"));
 
         await using (var verifyScope = sp.CreateAsyncScope())
@@ -1008,9 +1031,10 @@ public sealed class W3EndToEndTests(
 
             var tenanted = await store.Load<W3E2ESagaData>("w3-e2e-concurrent", "corr-tenant-null-token", CancellationToken.None);
             Assert.NotNull(tenanted);
-            Assert.Equal("active", tenanted.State);
+            Assert.Equal("recovered", tenanted.State);
             Assert.Equal(Sentinel, tenanted.TenantId);
-            Assert.Equal(["initial"], tenanted.Data.AppliedSteps);
+            Assert.Equal(2, tenanted.Data.TotalSteps);
+            Assert.Equal(["initial", "after-detach"], tenanted.Data.AppliedSteps);
 
             var untenanted = await store.Load<W3E2ESagaData>("w3-e2e-concurrent", "corr-null-tenant-null-token", CancellationToken.None);
             Assert.NotNull(untenanted);
