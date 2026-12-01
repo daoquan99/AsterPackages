@@ -12,6 +12,8 @@ Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.LeaseDur
 Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.LeaseDuration.set -> void
 Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.MaxAttempts.get -> int
 Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.MaxAttempts.set -> void
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.MaxPublishConcurrency.get -> int
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.MaxPublishConcurrency.set -> void
 Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.MaxRetryDelay.get -> System.TimeSpan
 Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.MaxRetryDelay.set -> void
 Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.OutboxDispatcherOptions() -> void

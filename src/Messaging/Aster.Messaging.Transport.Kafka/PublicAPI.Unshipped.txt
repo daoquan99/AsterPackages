@@ -1,1 +1,13 @@
 #nullable enable
+Aster.Messaging.Transport.Kafka.KafkaCompression
+Aster.Messaging.Transport.Kafka.KafkaCompression.Gzip = 1 -> Aster.Messaging.Transport.Kafka.KafkaCompression
+Aster.Messaging.Transport.Kafka.KafkaCompression.Lz4 = 3 -> Aster.Messaging.Transport.Kafka.KafkaCompression
+Aster.Messaging.Transport.Kafka.KafkaCompression.None = 0 -> Aster.Messaging.Transport.Kafka.KafkaCompression
+Aster.Messaging.Transport.Kafka.KafkaCompression.Snappy = 2 -> Aster.Messaging.Transport.Kafka.KafkaCompression
+Aster.Messaging.Transport.Kafka.KafkaCompression.Zstd = 4 -> Aster.Messaging.Transport.Kafka.KafkaCompression
+Aster.Messaging.Transport.Kafka.KafkaTransport.ProducerBatchSizeBytes.get -> int?
+Aster.Messaging.Transport.Kafka.KafkaTransport.ProducerBatchSizeBytes.set -> void
+Aster.Messaging.Transport.Kafka.KafkaTransport.ProducerCompression.get -> Aster.Messaging.Transport.Kafka.KafkaCompression
+Aster.Messaging.Transport.Kafka.KafkaTransport.ProducerCompression.set -> void
+Aster.Messaging.Transport.Kafka.KafkaTransport.ProducerLinger.get -> System.TimeSpan?
+Aster.Messaging.Transport.Kafka.KafkaTransport.ProducerLinger.set -> void

@@ -73,4 +73,10 @@ public sealed class AsterInboxOptions
     /// Gets the set of concrete consumer CLR types whose consumption executes inside the inbox transaction.
     /// </summary>
     public ISet<Type> Consumers { get; } = new HashSet<Type>();
+
+    /// <summary>
+    /// Gets or sets the duplicate-detection mode for incoming messages.
+    /// Defaults to <see cref="InboxDuplicateCheck.InsertFirst"/>.
+    /// </summary>
+    public InboxDuplicateCheck DuplicateCheck { get; set; } = InboxDuplicateCheck.InsertFirst;
 }

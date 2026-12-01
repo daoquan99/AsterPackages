@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.Persistence.MongoDb\Aster.Messaging.Persistence.MongoDb.csproj" />
+    <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.Persistence\Aster.Messaging.Persistence.csproj" />
+    <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging\Aster.Messaging.csproj" />
+    <PackageReference Include="MongoDB.Driver" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
+    <PackageReference Include="Microsoft.Extensions.Hosting" />
+    <PackageReference Include="Microsoft.Extensions.Logging" />
+  </ItemGroup>
+</Project>

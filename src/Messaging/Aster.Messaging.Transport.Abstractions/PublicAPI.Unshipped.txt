@@ -1,1 +1,24 @@
 #nullable enable
+Aster.Messaging.Transport.ITransportBatchPublisher
+Aster.Messaging.Transport.ITransportBatchPublisher.PublishBatch(System.Collections.Generic.IReadOnlyList<Aster.Messaging.Transport.TransportBatchItem>! items, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyList<Aster.Messaging.Transport.TransportBatchResult!>!>!
+Aster.Messaging.Transport.TransportBatch
+const Aster.Messaging.Transport.TransportBatch.MaxItems = 1000 -> int
+Aster.Messaging.Transport.TransportBatchItem
+Aster.Messaging.Transport.TransportBatchItem.Deconstruct(out Aster.Messaging.MessageEnvelope! Envelope, out string? Destination) -> void
+Aster.Messaging.Transport.TransportBatchItem.Destination.get -> string?
+Aster.Messaging.Transport.TransportBatchItem.Destination.init -> void
+Aster.Messaging.Transport.TransportBatchItem.Envelope.get -> Aster.Messaging.MessageEnvelope!
+Aster.Messaging.Transport.TransportBatchItem.Envelope.init -> void
+Aster.Messaging.Transport.TransportBatchItem.Equals(Aster.Messaging.Transport.TransportBatchItem other) -> bool
+Aster.Messaging.Transport.TransportBatchItem.TransportBatchItem() -> void
+Aster.Messaging.Transport.TransportBatchItem.TransportBatchItem(Aster.Messaging.MessageEnvelope! Envelope, string? Destination) -> void
+Aster.Messaging.Transport.TransportBatchResult
+Aster.Messaging.Transport.TransportBatchResult.Error.get -> System.Exception?
+Aster.Messaging.Transport.TransportBatchResult.Result.get -> Aster.Messaging.Transport.TransportPublishResult?
+Aster.Messaging.Transport.TransportBatchResult.TransportBatchResult(Aster.Messaging.Transport.TransportPublishResult! result) -> void
+Aster.Messaging.Transport.TransportBatchResult.TransportBatchResult(System.Exception! error) -> void
+override Aster.Messaging.Transport.TransportBatchItem.GetHashCode() -> int
+static Aster.Messaging.Transport.TransportBatchItem.operator !=(Aster.Messaging.Transport.TransportBatchItem left, Aster.Messaging.Transport.TransportBatchItem right) -> bool
+static Aster.Messaging.Transport.TransportBatchItem.operator ==(Aster.Messaging.Transport.TransportBatchItem left, Aster.Messaging.Transport.TransportBatchItem right) -> bool
+~override Aster.Messaging.Transport.TransportBatchItem.Equals(object obj) -> bool
+~override Aster.Messaging.Transport.TransportBatchItem.ToString() -> string

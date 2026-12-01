@@ -11,6 +11,9 @@
     <InternalsVisibleTo Include="Aster.Messaging.Transport.Kafka" />
     <InternalsVisibleTo Include="Aster.Messaging.Transport.Kafka.Tests" />
     <InternalsVisibleTo Include="Aster.Messaging.Transport.Kafka.IntegrationTests" />
+    <InternalsVisibleTo Include="Aster.Messaging.Transport.Redis" />
+    <InternalsVisibleTo Include="Aster.Messaging.Transport.Redis.Tests" />
+    <InternalsVisibleTo Include="Aster.Messaging.Transport.Redis.IntegrationTests" />
     <InternalsVisibleTo Include="Aster.Messaging.Tests" />
     <InternalsVisibleTo Include="Aster.Messaging.Transport.ContractTests" />
     <InternalsVisibleTo Include="Aster.Messaging.Transport.RabbitMQ.IntegrationTests" />

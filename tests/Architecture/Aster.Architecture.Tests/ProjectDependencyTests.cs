@@ -66,6 +66,28 @@ public sealed class ProjectDependencyTests
             ["Aster.Messaging.Abstractions", "Aster.Messaging.Persistence.Abstractions", "Aster.Messaging.Persistence.EFCore"],
             ["Microsoft.EntityFrameworkCore.SqlServer", "Microsoft.CodeAnalysis.PublicApiAnalyzers"]),
 
+        // Phase 10 (tech-design-p10 §0.1/§0.4).
+        ["Aster.Messaging.Persistence.PostgreSql"] = (
+            ["Aster.Messaging.Abstractions", "Aster.Messaging.Persistence.Abstractions", "Aster.Messaging.Persistence.EFCore"],
+            ["Npgsql.EntityFrameworkCore.PostgreSQL", "Microsoft.CodeAnalysis.PublicApiAnalyzers"]),
+        ["Aster.Messaging.Persistence.MongoDb"] = (
+            [
+                "Aster.Messaging.Abstractions",
+                "Aster.Messaging",
+                "Aster.Messaging.Persistence.Abstractions",
+                "Aster.Messaging.Persistence",
+            ],
+            [
+                "MongoDB.Driver",
+                "Microsoft.Extensions.Logging.Abstractions",
+                "Microsoft.Extensions.Hosting.Abstractions",
+                "Microsoft.Extensions.Options",
+                "Microsoft.CodeAnalysis.PublicApiAnalyzers",
+            ]),
+        ["Aster.Messaging.Transport.Redis"] = (
+            ["Aster.Messaging.Abstractions", "Aster.Messaging.Transport.Abstractions"],
+            ["StackExchange.Redis", "Microsoft.Extensions.Logging.Abstractions", "Microsoft.CodeAnalysis.PublicApiAnalyzers"]),
+
         // Phases 6-9 (tech-design-p6-p9 §0.1/§0.5).
         ["Aster.Messaging.Transport.Kafka"] = (
             ["Aster.Messaging.Abstractions", "Aster.Messaging.Transport.Abstractions"],
@@ -115,6 +137,9 @@ public sealed class ProjectDependencyTests
         ["Aster.Messaging.Transport.Kafka"] = ["Confluent.Kafka", "librdkafka.redist"],
         ["Aster.Messaging.OpenTelemetry"] = ["OpenTelemetry.Api", "System.Diagnostics.DiagnosticSource"],
         ["Aster.Messaging.HealthChecks"] = ["Microsoft.Extensions.Diagnostics.HealthChecks"],
+        ["Aster.Messaging.Persistence.PostgreSql"] = [.. EfCoreRuntimeIds, "Npgsql"],
+        ["Aster.Messaging.Persistence.MongoDb"] = ["MongoDB.", "DnsClient", "SharpCompress", "Snappier", "ZstdSharp"],
+        ["Aster.Messaging.Transport.Redis"] = ["StackExchange.Redis", "RESPite"],
         ["Aster.Mediator.SourceGenerator"] = RoslynComponentTransitiveIds,
         ["Aster.Mapping.SourceGenerator"] = RoslynComponentTransitiveIds,
     };
@@ -146,6 +171,9 @@ public sealed class ProjectDependencyTests
 
             // Phases 6-9 (§0.5 rule 1/2): only the owning adapter (AdapterTransitivePrefixes) may pull these.
             "Confluent.", "librdkafka", "OpenTelemetry", "Microsoft.Extensions.Diagnostics.HealthChecks", "Mediator.", "Riok.",
+
+            // Phase 10 (§0.4 rule 1/3): only owning adapters / benchmarks may pull these.
+            "Npgsql", "MongoDB.", "StackExchange.Redis", "RESPite", "Foundatio.", "Mapster",
         ];
 
     public static TheoryData<string> LibraryProjects()

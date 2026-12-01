@@ -16,5 +16,10 @@
     <InternalsVisibleTo Include="Aster.Messaging.Persistence.SqlServer.IntegrationTests" />
     <InternalsVisibleTo Include="Aster.Messaging.Transport.RabbitMQ.IntegrationTests" />
     <InternalsVisibleTo Include="Aster.Messaging.Transport.Kafka.IntegrationTests" />
+    <InternalsVisibleTo Include="Aster.Messaging.Transport.Redis.IntegrationTests" />
+    <InternalsVisibleTo Include="Aster.Messaging.Persistence.EFCore.Tests" />
+    <InternalsVisibleTo Include="Aster.Messaging.Persistence.ConformanceTests" />
+    <InternalsVisibleTo Include="Aster.Messaging.Persistence.PostgreSql.IntegrationTests" />
+    <InternalsVisibleTo Include="Aster.Messaging.Persistence.MongoDb.IntegrationTests" />
   </ItemGroup>
 </Project>

@@ -92,18 +92,23 @@ function Assert-GeneratorPackageLayout {
     }
 }
 
-function Assert-PersistencePackageLayout {
-    param([string] $PackagePath)
+function Assert-StandardPackageLayout {
+    param(
+        [string] $PackagePath,
+        [string] $AssemblyName,
+        [string[]] $RequiredDependencies = @(),
+        [string[]] $ForbiddenDependencyPrefixes = @()
+    )
     $pkgName = Split-Path $PackagePath -Leaf
     $zip = [System.IO.Compression.ZipFile]::OpenRead($PackagePath)
     try {
         $entries = @($zip.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
         foreach ($tfm in @('net8.0', 'net10.0', 'net11.0')) {
-            if ($entries -notcontains "lib/$tfm/Aster.Messaging.Persistence.dll") {
-                throw "Package '$pkgName' is missing lib/$tfm/Aster.Messaging.Persistence.dll."
+            if ($entries -notcontains "lib/$tfm/$AssemblyName.dll") {
+                throw "Package '$pkgName' is missing lib/$tfm/$AssemblyName.dll."
             }
-            if ($entries -notcontains "lib/$tfm/Aster.Messaging.Persistence.xml") {
-                throw "Package '$pkgName' is missing lib/$tfm/Aster.Messaging.Persistence.xml."
+            if ($entries -notcontains "lib/$tfm/$AssemblyName.xml") {
+                throw "Package '$pkgName' is missing lib/$tfm/$AssemblyName.xml."
             }
         }
         foreach ($reqFile in @('README.md', 'LICENSE', 'NOTICE')) {
@@ -126,11 +131,13 @@ function Assert-PersistencePackageLayout {
 
         $depIds = @($nuspec.SelectNodes('//*[local-name()="dependencies"]//*[local-name()="dependency"]') | ForEach-Object { $_.GetAttribute('id') })
         foreach ($forbidden in $depIds) {
-            if ($forbidden -like 'Microsoft.EntityFrameworkCore*' -or $forbidden -eq 'Aster.Messaging.Persistence.EFCore') {
-                throw "Package '$pkgName' unexpectedly depends on EF Core package '$forbidden'."
+            foreach ($prefix in $ForbiddenDependencyPrefixes) {
+                if ($forbidden.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+                    throw "Package '$pkgName' unexpectedly depends on forbidden package '$forbidden'."
+                }
             }
         }
-        foreach ($requiredDep in @('Aster.Messaging', 'Aster.Messaging.Persistence.Abstractions')) {
+        foreach ($requiredDep in $RequiredDependencies) {
             if ($depIds -notcontains $requiredDep) {
                 throw "Package '$pkgName' is missing expected dependency '$requiredDep' in .nuspec."
             }
@@ -139,6 +146,15 @@ function Assert-PersistencePackageLayout {
     finally {
         $zip.Dispose()
     }
+}
+
+function Assert-PersistencePackageLayout {
+    param([string] $PackagePath)
+    Assert-StandardPackageLayout `
+        -PackagePath $PackagePath `
+        -AssemblyName 'Aster.Messaging.Persistence' `
+        -RequiredDependencies @('Aster.Messaging', 'Aster.Messaging.Persistence.Abstractions') `
+        -ForbiddenDependencyPrefixes @('Microsoft.EntityFrameworkCore', 'Aster.Messaging.Persistence.EFCore')
 }
 
 function Get-LocalNuGetGlobalPackagesFolder {
@@ -206,7 +222,15 @@ try {
         }
     }
 
-    foreach ($pkgId in @('Aster.Mediator', 'Aster.Mediator.SourceGenerator', 'Aster.Mapping', 'Aster.Mapping.SourceGenerator', 'Aster.Messaging.Persistence')) {
+    foreach ($pkgId in @(
+            'Aster.Mediator',
+            'Aster.Mediator.SourceGenerator',
+            'Aster.Mapping',
+            'Aster.Mapping.SourceGenerator',
+            'Aster.Messaging.Persistence',
+            'Aster.Messaging.Persistence.PostgreSql',
+            'Aster.Messaging.Persistence.MongoDb',
+            'Aster.Messaging.Transport.Redis')) {
         $pkgPath = Join-Path $feedDir "$pkgId.$resolvedVersion.nupkg"
         if (-not (Test-Path $pkgPath)) {
             throw "Required package '$pkgId.$resolvedVersion.nupkg' not found in feed."
@@ -216,6 +240,15 @@ try {
         }
         elseif ($pkgId -eq 'Aster.Messaging.Persistence') {
             Assert-PersistencePackageLayout -PackagePath $pkgPath
+        }
+        elseif ($pkgId -eq 'Aster.Messaging.Persistence.PostgreSql') {
+            Assert-StandardPackageLayout -PackagePath $pkgPath -AssemblyName $pkgId -RequiredDependencies @('Aster.Messaging.Persistence.EFCore', 'Npgsql.EntityFrameworkCore.PostgreSQL')
+        }
+        elseif ($pkgId -eq 'Aster.Messaging.Persistence.MongoDb') {
+            Assert-StandardPackageLayout -PackagePath $pkgPath -AssemblyName $pkgId -RequiredDependencies @('Aster.Messaging.Persistence', 'MongoDB.Driver') -ForbiddenDependencyPrefixes @('Microsoft.EntityFrameworkCore', 'Aster.Messaging.Persistence.EFCore')
+        }
+        elseif ($pkgId -eq 'Aster.Messaging.Transport.Redis') {
+            Assert-StandardPackageLayout -PackagePath $pkgPath -AssemblyName $pkgId -RequiredDependencies @('Aster.Messaging.Transport.Abstractions', 'StackExchange.Redis')
         }
     }
 
