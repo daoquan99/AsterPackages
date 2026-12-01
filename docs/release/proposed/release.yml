@@ -41,7 +41,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ ! "$ASTER_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+          semver_re='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$'
+          if [[ ! "$ASTER_VERSION" =~ $semver_re ]]; then
             echo "::error::Invalid SemVer 2.0 version input."
             exit 1
           fi
@@ -58,7 +59,7 @@ jobs:
 
       - name: Restore solution
         shell: bash
-        run: dotnet restore Aster.slnx
+        run: dotnet restore Aster.slnx -p:Version="$ASTER_VERSION"
 
       - name: Build solution (release mode enforces PublicAPI checks)
         shell: bash
@@ -81,7 +82,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ ! "$ASTER_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+          semver_re='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$'
+          if [[ ! "$ASTER_VERSION" =~ $semver_re ]]; then
             echo "::error::Invalid SemVer 2.0 version input."
             exit 1
           fi
@@ -98,7 +100,7 @@ jobs:
 
       - name: Restore solution
         shell: bash
-        run: dotnet restore Aster.slnx
+        run: dotnet restore Aster.slnx -p:Version="$ASTER_VERSION"
 
       - name: Pack src packages (single pack job)
         shell: bash
@@ -108,9 +110,10 @@ jobs:
         shell: pwsh
         run: eng/scripts/licenses.ps1
 
-      - name: Verify src-only packages and emit SHA256SUMS
+      - name: Verify src-only packages, nuspec versions, and emit SHA256SUMS
         shell: pwsh
         run: |
+          $targetVersion = $env:ASTER_VERSION
           $expectedIds = @(
             Get-ChildItem -Path 'src' -Filter '*.csproj' -Recurse | ForEach-Object {
               [xml]$doc = Get-Content $_.FullName -Raw
@@ -129,10 +132,18 @@ jobs:
             $zip = [System.IO.Compression.ZipFile]::OpenRead($pkg.FullName)
             try {
               $entry = $zip.Entries | Where-Object { $_.FullName -notlike '*/*' -and $_.FullName.EndsWith('.nuspec', [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
+              if (-not $entry) { throw "Missing root .nuspec in $($pkg.Name)." }
               $sr = [IO.StreamReader]::new($entry.Open())
               try { [xml]$nuspec = $sr.ReadToEnd() } finally { $sr.Dispose() }
-              $id = $nuspec.SelectSingleNode('//*[local-name()="id"]').InnerText.Trim()
+              $idNode = $nuspec.SelectSingleNode('//*[local-name()="metadata"]/*[local-name()="id"]')
+              $verNode = $nuspec.SelectSingleNode('//*[local-name()="metadata"]/*[local-name()="version"]')
+              if (-not $idNode -or -not $verNode) { throw "Missing metadata <id> or <version> in $($pkg.Name)." }
+              $id = $idNode.InnerText.Trim()
+              $pkgVer = $verNode.InnerText.Trim()
               if ($expectedIds -notcontains $id) { throw "Unexpected non-src package: $($pkg.Name)" }
+              if (-not $pkgVer.Equals($targetVersion, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Nuspec version mismatch for $($pkg.Name): expected '$targetVersion', found '$pkgVer'."
+              }
             }
             finally { $zip.Dispose() }
           }
@@ -170,7 +181,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ ! "$ASTER_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+          semver_re='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$'
+          if [[ ! "$ASTER_VERSION" =~ $semver_re ]]; then
             echo "::error::Invalid SemVer 2.0 version input."
             exit 1
           fi
@@ -213,21 +225,22 @@ jobs:
 
   publish:
     needs: [pack, sbom, sign]
-    if: ${{ !inputs.dry_run }}
+    if: github.ref == 'refs/heads/main' && !inputs.dry_run
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # Protect GitHub environment `nuget-release` with a deployment branch policy (`main` only) and required human reviewers.
     environment: nuget-release
     permissions:
       contents: read
     env:
       ASTER_VERSION: ${{ inputs.version }}
-      NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
     steps:
       - name: Validate SemVer version input
         shell: bash
         run: |
           set -euo pipefail
-          if [[ ! "$ASTER_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+          semver_re='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$'
+          if [[ ! "$ASTER_VERSION" =~ $semver_re ]]; then
             echo "::error::Invalid SemVer 2.0 version input."
             exit 1
           fi
@@ -296,40 +309,61 @@ jobs:
           }
           Write-Host "Verified $($nupkgs.Count) .nupkg checksums against both SHA256SUMS and manifest.spdx.json."
 
-      - name: Fail if target version is already published on NuGet.org
+      - name: Verify nuspec versions and fail if target version already exists on NuGet.org
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $targetVersion = $env:ASTER_VERSION
-          foreach ($pkg in (Get-ChildItem 'artifacts' -Filter '*.nupkg' -File | Sort-Object Name)) {
-            $zip = [System.IO.Compression.ZipFile]::OpenRead($pkg.FullName)
-            try {
-              $entry = $zip.Entries | Where-Object { $_.FullName -notlike '*/*' -and $_.FullName.EndsWith('.nuspec', [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
-              $sr = [IO.StreamReader]::new($entry.Open())
-              try { [xml]$nuspec = $sr.ReadToEnd() } finally { $sr.Dispose() }
-              $pkgId = $nuspec.SelectSingleNode('//*[local-name()="id"]').InnerText.Trim()
-            }
-            finally { $zip.Dispose() }
+          $http = [System.Net.Http.HttpClient]::new()
+          $http.Timeout = [TimeSpan]::FromSeconds(30)
+          try {
+            foreach ($pkg in (Get-ChildItem 'artifacts' -Filter '*.nupkg' -File | Sort-Object Name)) {
+              $zip = [System.IO.Compression.ZipFile]::OpenRead($pkg.FullName)
+              try {
+                $entry = $zip.Entries | Where-Object { $_.FullName -notlike '*/*' -and $_.FullName.EndsWith('.nuspec', [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
+                if (-not $entry) { throw "Missing root .nuspec in $($pkg.Name)." }
+                $sr = [IO.StreamReader]::new($entry.Open())
+                try { [xml]$nuspec = $sr.ReadToEnd() } finally { $sr.Dispose() }
+                $idNode = $nuspec.SelectSingleNode('//*[local-name()="metadata"]/*[local-name()="id"]')
+                $verNode = $nuspec.SelectSingleNode('//*[local-name()="metadata"]/*[local-name()="version"]')
+                if (-not $idNode -or -not $verNode) { throw "Missing metadata <id> or <version> in $($pkg.Name)." }
+                $pkgId = $idNode.InnerText.Trim()
+                $pkgVer = $verNode.InnerText.Trim()
+              }
+              finally { $zip.Dispose() }
 
-            $raw = & dotnet package search $pkgId --source https://api.nuget.org/v3/index.json --exact-match --prerelease --format json
-            if ($LASTEXITCODE -ne 0) {
-              throw "dotnet package search failed for $pkgId (exit $LASTEXITCODE)."
-            }
-            $json = $raw | ConvertFrom-Json
-            if ($json.problems -and $json.problems.Count -gt 0) {
-              throw "NuGet package search reported problems for ${pkgId}: $($json.problems | Out-String)"
-            }
-            foreach ($res in $json.searchResult) {
-              foreach ($hit in $res.packages) {
-                if ($hit.id.Equals($pkgId, [StringComparison]::OrdinalIgnoreCase) -and $hit.version.Equals($targetVersion, [StringComparison]::OrdinalIgnoreCase)) {
-                  throw "Package $pkgId version $targetVersion already exists on NuGet.org; aborting before --skip-duplicate."
+              if (-not $pkgVer.Equals($targetVersion, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Nuspec version mismatch for $($pkg.Name): expected '$targetVersion', found '$pkgVer'."
+              }
+
+              $indexUrl = "https://api.nuget.org/v3-flatcontainer/$($pkgId.ToLowerInvariant())/index.json"
+              $resp = $http.GetAsync($indexUrl).GetAwaiter().GetResult()
+              try {
+                if ($resp.StatusCode -eq [System.Net.HttpStatusCode]::NotFound) {
+                  continue
+                }
+                if (-not $resp.IsSuccessStatusCode) {
+                  throw "NuGet flatcontainer query failed for $pkgId ($indexUrl) with HTTP $([int]$resp.StatusCode)."
+                }
+                $json = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
+                if ($null -eq $json -or $null -eq $json.versions) {
+                  throw "Unexpected flatcontainer payload for $pkgId."
+                }
+                foreach ($existingVer in @($json.versions)) {
+                  if ([string]$existingVer -and ([string]$existingVer).Equals($pkgVer, [StringComparison]::OrdinalIgnoreCase)) {
+                    throw "Package $pkgId version $pkgVer already exists on NuGet.org; aborting before --skip-duplicate."
+                  }
                 }
               }
+              finally { $resp.Dispose() }
             }
           }
+          finally { $http.Dispose() }
 
       - name: Push packages to NuGet.org
         shell: bash
+        env:
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
         run: |
           set -euo pipefail
           if [[ -z "${NUGET_API_KEY:-}" ]]; then

@@ -35,15 +35,18 @@ jobs:
     permissions:
       contents: read
     steps:
+      # TODO (when enabling real code signing):
+      #   1. Signing mutates .nupkg/.snupkg archives and invalidates previously computed SHA-256 checksums.
+      #   2. You MUST upload the signed packages back as a workflow artifact (e.g. `release-packages-signed`
+      #      via actions/upload-artifact) and update `release.yml`'s `publish` job to download the signed artifact.
+      #   3. You MUST recompute `SHA256SUMS` and regenerate the SBOM (`manifest.spdx.json`) over the signed
+      #      packages (or execute signing BEFORE SHA256SUMS + SBOM generation in the release pipeline).
       - uses: actions/download-artifact@0000000000000000000000000000000000000000 # PLACEHOLDER SHA — replace with verified SHA for actions/download-artifact@v4
         with:
           name: ${{ inputs.artifact_name || 'release-packages' }}
           path: artifacts
 
       # Placeholder signing step (if: false per §6.3 and ADR-023).
-      # IMPORTANT: Author signing mutates .nupkg/.snupkg archives and changes SHA-256 checksums.
-      # When enabling real author signing, run signing BEFORE generating SHA256SUMS and SBOM
-      # (or regenerate SHA256SUMS + manifest.spdx.json over the signed packages) and upload the signed artifact.
       - name: Sign NuGet packages (placeholder — disabled until signing certificate is provisioned)
         if: false
         shell: bash
@@ -61,6 +64,7 @@ jobs:
           #   --certificate-password "$ASTER_SIGNING_CERT_PASSWORD" \
           #   --timestamper "http://timestamp.digicert.com"
           # dotnet nuget verify --all "artifacts/*.nupkg"
+          # TODO: Also recompute SHA256SUMS + SBOM and upload signed packages via actions/upload-artifact.
 
       - name: Report signing placeholder status
         shell: bash

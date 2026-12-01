@@ -24,7 +24,7 @@ param(
     [ValidateSet('Release', 'Debug')]
     [string] $Configuration = 'Release',
 
-    [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$')]
+    [ValidatePattern('^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$')]
     [string] $Version,
 
     [ValidateSet('all', 'floor', 'ceiling')]
@@ -43,12 +43,22 @@ $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..' '..')).Path
 function Format-SafePath {
     param([string] $Text)
     if ([string]::IsNullOrEmpty($Text)) { return $Text }
-    $result = [regex]::Replace($Text, [regex]::Escape($repoRoot), '.', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
-    if ($HOME) {
-        $result = [regex]::Replace($result, [regex]::Escape($HOME), '~', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    $result = $Text
+    $replacements = [System.Collections.Generic.List[object]]::new()
+    foreach ($pair in @(
+            @{ Path = $repoRoot; Alias = '.' },
+            @{ Path = $HOME; Alias = '~' },
+            @{ Path = $env:USERPROFILE; Alias = '~' }
+        )) {
+        if ([string]::IsNullOrWhiteSpace($pair.Path)) { continue }
+        $replacements.Add([pscustomobject]@{ Pattern = $pair.Path; Alias = $pair.Alias })
+        $fwd = $pair.Path.Replace('\', '/')
+        if ($fwd -ne $pair.Path) {
+            $replacements.Add([pscustomobject]@{ Pattern = $fwd; Alias = $pair.Alias })
+        }
     }
-    if ($env:USERPROFILE -and $env:USERPROFILE -ne $HOME) {
-        $result = [regex]::Replace($result, [regex]::Escape($env:USERPROFILE), '~', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    foreach ($item in ($replacements | Sort-Object { $_.Pattern.Length } -Descending)) {
+        $result = [regex]::Replace($result, [regex]::Escape($item.Pattern), $item.Alias, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
     }
     return $result
 }
@@ -104,6 +114,10 @@ try {
         Get-RepoDefaultVersion -PropsPath (Join-Path $repoRoot 'Directory.Build.props')
     }
 
+    if ($resolvedVersion -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$') {
+        throw "Resolved version '$resolvedVersion' is not a valid SemVer 2.0 string."
+    }
+
     $installedSdks = @(& dotnet --list-sdks | ForEach-Object { ($_ -split '\s+')[0].Trim() })
     if ($LASTEXITCODE -ne 0 -or $installedSdks.Count -eq 0) {
         throw "Unable to list installed .NET SDKs."
@@ -133,9 +147,13 @@ try {
             $packArgs.Add("-p:Version=$resolvedVersion")
         }
         Write-Host "Packing ./Aster.slnx ($Configuration, version $resolvedVersion) to ./artifacts/package-smoke/feed ..."
-        & dotnet @packArgs
-        if ($LASTEXITCODE -ne 0) {
-            throw "dotnet pack failed with exit code $LASTEXITCODE."
+        $packOut = & dotnet @packArgs 2>&1
+        $packExit = $LASTEXITCODE
+        if ($packOut) {
+            $packOut | ForEach-Object { Write-Host (Format-SafePath -Text ([string]$_)) }
+        }
+        if ($packExit -ne 0) {
+            throw "dotnet pack failed with exit code $packExit."
         }
     }
 

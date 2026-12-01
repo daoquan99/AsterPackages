@@ -47,7 +47,7 @@ jobs:
           dotnet-version: |
             10.0.x
             11.0.x
-      - run: dotnet run -c Release --project tests/Benchmarks/Aster.Benchmarks.Comparison -- --filter * --job dry
+      - run: dotnet run -c Release --project tests/Benchmarks/Aster.Benchmarks.Comparison -- --filter '*' --job dry
 
   integration-tests:
     runs-on: ubuntu-latest
@@ -62,6 +62,7 @@ jobs:
       DOTNET_NOLOGO: true
       DOTNET_CLI_TELEMETRY_OPTOUT: true
       MSSQL_MEMORY_LIMIT_MB: 2048
+      TARGET_TFM: ${{ matrix.tfm }}
     steps:
       - uses: actions/checkout@0000000000000000000000000000000000000000 # PLACEHOLDER SHA — replace with verified SHA for actions/checkout@v4
       - uses: actions/setup-dotnet@0000000000000000000000000000000000000000 # PLACEHOLDER SHA — replace with verified SHA for actions/setup-dotnet@v4
@@ -72,7 +73,7 @@ jobs:
             11.0.x
       - name: Run integration suites sequentially (Category!=Disruptive)
         shell: pwsh
-        run: eng/scripts/test-integration.ps1 -TargetFrameworks ${{ matrix.tfm }}
+        run: eng/scripts/test-integration.ps1 -TargetFrameworks $env:TARGET_TFM
 
   integration-disruptive:
     runs-on: ubuntu-latest
@@ -87,6 +88,7 @@ jobs:
       DOTNET_NOLOGO: true
       DOTNET_CLI_TELEMETRY_OPTOUT: true
       MSSQL_MEMORY_LIMIT_MB: 2048
+      TARGET_TFM: ${{ matrix.tfm }}
     steps:
       - uses: actions/checkout@0000000000000000000000000000000000000000 # PLACEHOLDER SHA — replace with verified SHA for actions/checkout@v4
       - uses: actions/setup-dotnet@0000000000000000000000000000000000000000 # PLACEHOLDER SHA — replace with verified SHA for actions/setup-dotnet@v4
@@ -97,7 +99,7 @@ jobs:
             11.0.x
       - name: Run disruptive integration tests sequentially (Category=Disruptive)
         shell: pwsh
-        run: eng/scripts/test-integration.ps1 -TargetFrameworks ${{ matrix.tfm }} -Disruptive
+        run: eng/scripts/test-integration.ps1 -TargetFrameworks $env:TARGET_TFM -Disruptive
 
   sbom-licenses-docs:
     runs-on: ubuntu-latest

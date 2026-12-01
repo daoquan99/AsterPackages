@@ -25,7 +25,7 @@ param(
     [ValidateSet('Release', 'Debug')]
     [string] $Configuration = 'Release',
 
-    [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$')]
+    [ValidatePattern('^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$')]
     [string] $Version,
 
     [switch] $ReleaseBuild,
@@ -43,12 +43,22 @@ $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..' '..')).Path
 function Format-SafePath {
     param([string] $Text)
     if ([string]::IsNullOrEmpty($Text)) { return $Text }
-    $result = [regex]::Replace($Text, [regex]::Escape($repoRoot), '.', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
-    if ($HOME) {
-        $result = [regex]::Replace($result, [regex]::Escape($HOME), '~', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    $result = $Text
+    $replacements = [System.Collections.Generic.List[object]]::new()
+    foreach ($pair in @(
+            @{ Path = $repoRoot; Alias = '.' },
+            @{ Path = $HOME; Alias = '~' },
+            @{ Path = $env:USERPROFILE; Alias = '~' }
+        )) {
+        if ([string]::IsNullOrWhiteSpace($pair.Path)) { continue }
+        $replacements.Add([pscustomobject]@{ Pattern = $pair.Path; Alias = $pair.Alias })
+        $fwd = $pair.Path.Replace('\', '/')
+        if ($fwd -ne $pair.Path) {
+            $replacements.Add([pscustomobject]@{ Pattern = $fwd; Alias = $pair.Alias })
+        }
     }
-    if ($env:USERPROFILE -and $env:USERPROFILE -ne $HOME) {
-        $result = [regex]::Replace($result, [regex]::Escape($env:USERPROFILE), '~', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    foreach ($item in ($replacements | Sort-Object { $_.Pattern.Length } -Descending)) {
+        $result = [regex]::Replace($result, [regex]::Escape($item.Pattern), $item.Alias, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
     }
     return $result
 }
@@ -118,7 +128,7 @@ function Read-NupkgMetadata {
         $zip = [System.IO.Compression.ZipFile]::OpenRead($PackagePath)
     }
     catch {
-        throw "Invalid NuGet archive '$(Split-Path $PackagePath -Leaf)': $($_.Exception.Message)"
+        throw "Invalid NuGet archive '$(Split-Path $PackagePath -Leaf)': $(Format-SafePath -Text $_.Exception.Message)"
     }
     try {
         $nuspecEntry = $zip.Entries | Where-Object { $_.FullName -notlike '*/*' -and $_.FullName.EndsWith('.nuspec', [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
@@ -166,7 +176,7 @@ try {
         Get-RepoDefaultVersion -PropsPath (Join-Path $repoRoot 'Directory.Build.props')
     }
 
-    if ($resolvedVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
+    if ($resolvedVersion -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$') {
         throw "Resolved version '$resolvedVersion' is not a valid SemVer 2.0 string."
     }
 
@@ -196,9 +206,13 @@ try {
         }
 
         Write-Host "Packing ./Aster.slnx ($Configuration, version $resolvedVersion) -> ./artifacts ..."
-        & dotnet @packArgs
-        if ($LASTEXITCODE -ne 0) {
-            throw "dotnet pack failed with exit code $LASTEXITCODE."
+        $packOut = & dotnet @packArgs 2>&1
+        $packExit = $LASTEXITCODE
+        if ($packOut) {
+            $packOut | ForEach-Object { Write-Host (Format-SafePath -Text ([string]$_)) }
+        }
+        if ($packExit -ne 0) {
+            throw "dotnet pack failed with exit code $packExit."
         }
     }
 

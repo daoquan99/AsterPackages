@@ -10,6 +10,9 @@ namespace Aster.Architecture.Tests;
 
 public sealed partial class ReleaseWorkflowAndApiBaselineTests
 {
+    internal const string StrictSemVerRegex =
+        @"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$";
+
     [Fact]
     public void Workflow_Release_VersionOnlyViaEnv_SemVerValidated()
     {
@@ -23,10 +26,17 @@ public sealed partial class ReleaseWorkflowAndApiBaselineTests
         Assert.DoesNotMatch(@"(?m)^\s*(push|pull_request|release|schedule):", yaml);
         Assert.Matches(@"(?ms)dry_run:.*?default:\s*true", yaml);
 
-        // inputs.version must only pass via env: ASTER_VERSION and never be interpolated into run:.
+        // inputs.version must only pass via env: ASTER_VERSION and never be interpolated into run: (single or multiline).
         Assert.Contains("ASTER_VERSION: ${{ inputs.version }}", yaml, StringComparison.Ordinal);
-        Assert.DoesNotMatch(@"(?ms)\brun:\s*[^\n]*\$\{\{\s*inputs\.version\s*\}\}", yaml);
-        Assert.Contains("^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$", yaml, StringComparison.Ordinal);
+        var versionExprLines = yaml.Split('\n')
+            .Select(l => l.TrimEnd('\r'))
+            .Where(l => InputsVersionExpression().IsMatch(l))
+            .ToArray();
+        Assert.NotEmpty(versionExprLines);
+        Assert.All(versionExprLines, line =>
+            Assert.Matches(@"^\s*ASTER_VERSION:\s*\$\{\{\s*inputs\.version\s*\}\}\s*(#.*)?$", line));
+
+        Assert.Contains(StrictSemVerRegex, yaml, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -41,9 +51,63 @@ public sealed partial class ReleaseWorkflowAndApiBaselineTests
         foreach (var file in files)
         {
             var text = File.ReadAllText(file);
-            Assert.DoesNotMatch(@"secrets:\s*inherit", text);
-            Assert.DoesNotMatch(@"(?im)password:\s*['""]?[A-Za-z0-9!@#$%^&*_-]{3,}", text);
+            Assert.DoesNotMatch(SecretsInheritPattern(), text);
+            Assert.DoesNotMatch(LiteralPasswordPattern(), text);
         }
+    }
+
+    [Theory]
+    [InlineData("secrets:\n  ASTER_SIGNING_CERT_PASSWORD:\n    required: false", false)]
+    [InlineData("inputs:\n  cert_password:\n    description: 'Cert password'\n    required: false\n    type: string", false)]
+    [InlineData("env:\n  ASTER_SIGNING_CERT_PASSWORD: ${{ secrets.ASTER_SIGNING_CERT_PASSWORD }}", false)]
+    [InlineData("env:\n  DB_PASSWORD: \"${{ secrets.DB_PASSWORD }}\"", false)]
+    [InlineData("password: required", false)]
+    [InlineData("password: type", false)]
+    [InlineData("password: description", false)]
+    [InlineData("password:\n  required: false", false)]
+    [InlineData("password: secret123", true)]
+    [InlineData("ASTER_SIGNING_CERT_PASSWORD: \"my-secret-pass\"", true)]
+    [InlineData("db_password: 'hunter2'", true)]
+    [InlineData("password: required123", true)]
+    public void LiteralPasswordPattern_MatchesOnlyLiteralPasswords_AndIgnoresSafeYaml(string sampleYaml, bool shouldMatch)
+    {
+        var matched = LiteralPasswordPattern().IsMatch(sampleYaml);
+        Assert.Equal(shouldMatch, matched);
+    }
+
+    [Theory]
+    [InlineData("secrets:\n  ASTER_SIGNING_CERT_PASSWORD: ${{ secrets.ASTER_SIGNING_CERT_PASSWORD }}", false)]
+    [InlineData("uses: ./.github/workflows/sign.yml\nsecrets: inherit", true)]
+    [InlineData("secrets:\n  inherit", true)]
+    public void SecretsInheritPattern_DetectsOnlyInherit(string sampleYaml, bool shouldMatch)
+    {
+        var matched = SecretsInheritPattern().IsMatch(sampleYaml);
+        Assert.Equal(shouldMatch, matched);
+    }
+
+    [Theory]
+    [InlineData("0.1.0", true)]
+    [InlineData("1.0.0", true)]
+    [InlineData("1.0.0-rc.1", true)]
+    [InlineData("0.1.0-preview.1", true)]
+    [InlineData("10.20.30-alpha.0.beta-1", true)]
+    [InlineData("1.0.0-0a", true)]
+    [InlineData("01.0.0", false)]
+    [InlineData("1.02.0", false)]
+    [InlineData("1.0.03", false)]
+    [InlineData("1.0.0-", false)]
+    [InlineData("1.0.0-.rc", false)]
+    [InlineData("1.0.0-rc.", false)]
+    [InlineData("1.0.0-rc..1", false)]
+    [InlineData("1.0.0-01", false)]
+    [InlineData("1.0.0-rc.01", false)]
+    [InlineData("1.0", false)]
+    [InlineData("v1.0.0", false)]
+    [InlineData("1.0.0+build.1", false)]
+    public void StrictSemVerPattern_ValidatesVersionStrictly(string version, bool shouldMatch)
+    {
+        var matched = StrictSemVerPattern().IsMatch(version);
+        Assert.Equal(shouldMatch, matched);
     }
 
     [Fact]
@@ -59,8 +123,10 @@ public sealed partial class ReleaseWorkflowAndApiBaselineTests
         Assert.Contains("SHA256SUMS", yaml, StringComparison.Ordinal);
         Assert.Contains("manifest.spdx.json", yaml, StringComparison.Ordinal);
         Assert.Contains("environment: nuget-release", yaml, StringComparison.Ordinal);
+        Assert.Contains("refs/heads/main", yaml, StringComparison.Ordinal);
         Assert.Contains("!inputs.dry_run", yaml, StringComparison.Ordinal);
-        Assert.Contains("--exact-match", yaml, StringComparison.Ordinal);
+        Assert.Contains("v3-flatcontainer", yaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("dotnet package search", yaml, StringComparison.Ordinal);
         Assert.Contains("--skip-duplicate", yaml, StringComparison.Ordinal);
     }
 
@@ -78,7 +144,8 @@ public sealed partial class ReleaseWorkflowAndApiBaselineTests
         Assert.Matches(@"(?m)^\s+if:\s*false\b", yaml);
         Assert.Contains("ASTER_SIGNING_CERT_BASE64", yaml, StringComparison.Ordinal);
         Assert.Contains("ASTER_SIGNING_CERT_PASSWORD", yaml, StringComparison.Ordinal);
-        Assert.DoesNotMatch(@"secrets:\s*inherit", yaml);
+        Assert.DoesNotMatch(SecretsInheritPattern(), yaml);
+        Assert.DoesNotMatch(LiteralPasswordPattern(), yaml);
     }
 
     [Fact]
@@ -127,4 +194,16 @@ public sealed partial class ReleaseWorkflowAndApiBaselineTests
 
     [GeneratedRegex(@"\bdotnet\s+pack\b")]
     private static partial Regex DotnetPackCommand();
+
+    [GeneratedRegex(@"\$\{\{\s*inputs\.version\s*\}\}")]
+    private static partial Regex InputsVersionExpression();
+
+    [GeneratedRegex(@"secrets:\s*inherit")]
+    private static partial Regex SecretsInheritPattern();
+
+    [GeneratedRegex(@"(?im)password:[ \t]*['""]?(?!\$\{\{|(?:required|type|description)\b)[A-Za-z0-9!@#$%^&*_-]{3,}")]
+    private static partial Regex LiteralPasswordPattern();
+
+    [GeneratedRegex(StrictSemVerRegex)]
+    private static partial Regex StrictSemVerPattern();
 }
