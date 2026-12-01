@@ -1,0 +1,376 @@
+# Proposed workflow for .github/workflows/release.yml (Coordinator reviews and applies to .github/workflows/)
+# Implements tech-design-p6-p9 §6.4, §R1.14 (NIT17/NIT18), and ADR-023.
+# NOTE: Replace each placeholder 40-char commit SHA below with the verified release commit SHA before enabling.
+
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'SemVer 2.0 release version (e.g. 1.0.0-rc.1 or 1.0.0)'
+        required: true
+        type: string
+      dry_run:
+        description: 'Dry run only (skip NuGet publish)'
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      ASTER_VERSION: ${{ inputs.version }}
+    steps:
+      - name: Validate SemVer version input
+        shell: bash
+        run: |
+          set -euo pipefail
+          semver_re='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$'
+          if [[ ! "$ASTER_VERSION" =~ $semver_re ]]; then
+            echo "::error::Invalid SemVer 2.0 version input."
+            exit 1
+          fi
+
+      - uses: actions/checkout@0000000000000000000000000000000000000000 # PLACEHOLDER SHA — replace with verified SHA for actions/checkout@v4
+
+      - uses: actions/setup-dotnet@0000000000000000000000000000000000000000 # PLACEHOLDER SHA — replace with verified SHA for actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.300
+            10.0.x
+            11.0.x
+
+      - name: Restore solution
+        shell: bash
+        run: dotnet restore Aster.slnx -p:Version="$ASTER_VERSION"
+
+      - name: Build solution (release mode enforces PublicAPI checks)
+        shell: bash
+        run: dotnet build Aster.slnx -c Release --no-restore -p:AsterReleaseBuild=true -p:Version="$ASTER_VERSION"
+
+      - name: Run unit, contract, and architecture tests (net8.0, net10.0, net11.0)
+        shell: bash
+        run: dotnet test Aster.slnx -c Release --no-build --filter "FullyQualifiedName!~IntegrationTests"
+
+  pack:
+    needs: [build-test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      ASTER_VERSION: ${{ inputs.version }}
+    steps:
+      - name: Validate SemVer version input
+        shell: bash
+        run: |
+          set -euo pipefail
+          semver_re='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$'
+          if [[ ! "$ASTER_VERSION" =~ $semver_re ]]; then
+            echo "::error::Invalid SemVer 2.0 version input."
+            exit 1
+          fi
+
+      - uses: actions/checkout@0000000000000000000000000000000000000000 # PLACEHOLDER SHA — replace with verified SHA for actions/checkout@v4
+
+      - uses: actions/setup-dotnet@0000000000000000000000000000000000000000 # PLACEHOLDER SHA — replace with verified SHA for actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.300
+            10.0.x
+            11.0.x
+
+      - name: Restore solution
+        shell: bash
+        run: dotnet restore Aster.slnx -p:Version="$ASTER_VERSION"
+
+      - name: Pack src packages (single pack job)
+        shell: bash
+        run: dotnet pack Aster.slnx -c Release --no-restore -o artifacts -p:AsterReleaseBuild=true -p:Version="$ASTER_VERSION"
+
+      - name: Generate offline third-party license report
+        shell: pwsh
+        run: eng/scripts/licenses.ps1
+
+      - name: Verify src-only packages, nuspec versions, and emit SHA256SUMS
+        shell: pwsh
+        run: |
+          $targetVersion = $env:ASTER_VERSION
+          $expectedIds = @(
+            Get-ChildItem -Path 'src' -Filter '*.csproj' -Recurse | ForEach-Object {
+              [xml]$doc = Get-Content $_.FullName -Raw
+              $isPackable = @($doc.SelectNodes('//IsPackable'))
+              if ($isPackable.Count -gt 0 -and $isPackable[-1].InnerText.Trim().Equals('false', [StringComparison]::OrdinalIgnoreCase)) { return }
+              $pkgNode = $doc.SelectSingleNode('//PackageId')
+              if ($pkgNode -and -not [string]::IsNullOrWhiteSpace($pkgNode.InnerText)) { $pkgNode.InnerText.Trim() } else { [IO.Path]::GetFileNameWithoutExtension($_.Name) }
+            }
+          )
+          $nupkgs = @(Get-ChildItem -Path 'artifacts' -Filter '*.nupkg' -File | Sort-Object Name)
+          if ($nupkgs.Count -ne $expectedIds.Count) {
+            throw "Expected $($expectedIds.Count) src packages, found $($nupkgs.Count)."
+          }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          foreach ($pkg in $nupkgs) {
+            $zip = [System.IO.Compression.ZipFile]::OpenRead($pkg.FullName)
+            try {
+              $entry = $zip.Entries | Where-Object { $_.FullName -notlike '*/*' -and $_.FullName.EndsWith('.nuspec', [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
+              if (-not $entry) { throw "Missing root .nuspec in $($pkg.Name)." }
+              $sr = [IO.StreamReader]::new($entry.Open())
+              try { [xml]$nuspec = $sr.ReadToEnd() } finally { $sr.Dispose() }
+              $idNode = $nuspec.SelectSingleNode('//*[local-name()="metadata"]/*[local-name()="id"]')
+              $verNode = $nuspec.SelectSingleNode('//*[local-name()="metadata"]/*[local-name()="version"]')
+              if (-not $idNode -or -not $verNode) { throw "Missing metadata <id> or <version> in $($pkg.Name)." }
+              $id = $idNode.InnerText.Trim()
+              $pkgVer = $verNode.InnerText.Trim()
+              if ($expectedIds -notcontains $id) { throw "Unexpected non-src package: $($pkg.Name)" }
+              if (-not $pkgVer.Equals($targetVersion, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Nuspec version mismatch for $($pkg.Name): expected '$targetVersion', found '$pkgVer'."
+              }
+            }
+            finally { $zip.Dispose() }
+          }
+          $files = @(Get-ChildItem -Path 'artifacts' -File | Where-Object { $_.Extension -in @('.nupkg', '.snupkg') } | Sort-Object Name)
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($f.Name)"
+          }
+          [IO.File]::WriteAllText((Join-Path (Resolve-Path 'artifacts').Path 'SHA256SUMS'), (($lines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+
+      - name: Run NuGet consumer package smoke on SDK 9.0.300 (net8.0) and SDK 11.0.100 (net10.0)
+        shell: pwsh
+        run: eng/scripts/package-smoke.ps1 -SkipPack -Version "$env:ASTER_VERSION"
+
+      - uses: actions/upload-artifact@0000000000000000000000000000000000000000 # PLACEHOLDER SHA — replace with verified SHA for actions/upload-artifact@v4
+        with:
+          name: release-packages
+          path: |
+            artifacts/*.nupkg
+            artifacts/*.snupkg
+            artifacts/SHA256SUMS
+            artifacts/THIRD-PARTY-LICENSES.md
+          if-no-files-found: error
+
+  sbom:
+    needs: [pack]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      ASTER_VERSION: ${{ inputs.version }}
+    steps:
+      - name: Validate SemVer version input
+        shell: bash
+        run: |
+          set -euo pipefail
+          semver_re='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$'
+          if [[ ! "$ASTER_VERSION" =~ $semver_re ]]; then
+            echo "::error::Invalid SemVer 2.0 version input."
+            exit 1
+          fi
+
+      - uses: actions/checkout@0000000000000000000000000000000000000000 # PLACEHOLDER SHA — replace with verified SHA for actions/checkout@v4
+
+      - uses: actions/setup-dotnet@0000000000000000000000000000000000000000 # PLACEHOLDER SHA — replace with verified SHA for actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+
+      - uses: actions/download-artifact@0000000000000000000000000000000000000000 # PLACEHOLDER SHA — replace with verified SHA for actions/download-artifact@v4
+        with:
+          name: release-packages
+          path: artifacts
+
+      - name: Restore local dotnet tools
+        shell: bash
+        run: dotnet tool restore
+
+      - name: Generate and verify SPDX 2.2 SBOM for packed src packages
+        shell: pwsh
+        run: eng/scripts/sbom.ps1 -SkipPack -Version "$env:ASTER_VERSION"
+
+      - uses: actions/upload-artifact@0000000000000000000000000000000000000000 # PLACEHOLDER SHA — replace with verified SHA for actions/upload-artifact@v4
+        with:
+          name: release-sbom
+          path: artifacts/_manifest/**
+          if-no-files-found: error
+
+  sign:
+    needs: [pack, sbom]
+    uses: ./.github/workflows/sign.yml
+    with:
+      artifact_name: release-packages
+    secrets:
+      ASTER_SIGNING_CERT_BASE64: ${{ secrets.ASTER_SIGNING_CERT_BASE64 }}
+      ASTER_SIGNING_CERT_PASSWORD: ${{ secrets.ASTER_SIGNING_CERT_PASSWORD }}
+
+  publish:
+    needs: [pack, sbom, sign]
+    if: github.ref == 'refs/heads/main' && !inputs.dry_run
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Protect GitHub environment `nuget-release` with a deployment branch policy (`main` only) and required human reviewers.
+    environment: nuget-release
+    permissions:
+      contents: read
+    env:
+      ASTER_VERSION: ${{ inputs.version }}
+    steps:
+      - name: Validate SemVer version input
+        shell: bash
+        run: |
+          set -euo pipefail
+          semver_re='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$'
+          if [[ ! "$ASTER_VERSION" =~ $semver_re ]]; then
+            echo "::error::Invalid SemVer 2.0 version input."
+            exit 1
+          fi
+
+      - uses: actions/setup-dotnet@0000000000000000000000000000000000000000 # PLACEHOLDER SHA — replace with verified SHA for actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+
+      - uses: actions/download-artifact@0000000000000000000000000000000000000000 # PLACEHOLDER SHA — replace with verified SHA for actions/download-artifact@v4
+        with:
+          name: release-packages
+          path: artifacts
+
+      - uses: actions/download-artifact@0000000000000000000000000000000000000000 # PLACEHOLDER SHA — replace with verified SHA for actions/download-artifact@v4
+        with:
+          name: release-sbom
+          path: artifacts/_manifest
+
+      - name: Verify package SHA256 against SHA256SUMS and manifest.spdx.json
+        shell: pwsh
+        run: |
+          $artifactsDir = (Resolve-Path 'artifacts').Path
+          $sumsPath = Join-Path $artifactsDir 'SHA256SUMS'
+          $manifestPath = Join-Path $artifactsDir '_manifest/spdx_2.2/manifest.spdx.json'
+          if (-not (Test-Path $sumsPath) -or -not (Test-Path $manifestPath)) {
+            throw 'Missing SHA256SUMS or manifest.spdx.json.'
+          }
+
+          $recordedSums = @{}
+          foreach ($line in (Get-Content $sumsPath)) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            if ($line -notmatch '^([0-9a-f]{64})  (.+)$') {
+              throw "Malformed SHA256SUMS line: $line"
+            }
+            $recordedSums[$Matches[2]] = $Matches[1]
+          }
+
+          $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
+          if ($manifest.spdxVersion -ne 'SPDX-2.2') {
+            throw "Unexpected SBOM version: $($manifest.spdxVersion)"
+          }
+          $sbomSums = @{}
+          foreach ($f in $manifest.files) {
+            $leaf = Split-Path $f.fileName -Leaf
+            $sha = @($f.checksums | Where-Object { $_.algorithm -eq 'SHA256' }) | Select-Object -First 1
+            if ($sha) { $sbomSums[$leaf] = $sha.checksumValue.ToLowerInvariant() }
+          }
+
+          $nupkgs = @(Get-ChildItem $artifactsDir -Filter '*.nupkg' -File)
+          if ($nupkgs.Count -eq 0) { throw 'No .nupkg files to publish.' }
+          foreach ($pkg in $nupkgs) {
+            $actual = (Get-FileHash $pkg.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($recordedSums[$pkg.Name] -ne $actual) {
+              throw "SHA256SUMS mismatch for $($pkg.Name)"
+            }
+            if ($sbomSums[$pkg.Name] -ne $actual) {
+              throw "manifest.spdx.json SHA256 mismatch or missing entry for $($pkg.Name)"
+            }
+          }
+
+          foreach ($spkg in (Get-ChildItem $artifactsDir -Filter '*.snupkg' -File)) {
+            $actual = (Get-FileHash $spkg.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($recordedSums[$spkg.Name] -ne $actual) {
+              throw "SHA256SUMS mismatch for $($spkg.Name)"
+            }
+          }
+          Write-Host "Verified $($nupkgs.Count) .nupkg checksums against both SHA256SUMS and manifest.spdx.json."
+
+      - name: Verify nuspec versions and fail if target version already exists on NuGet.org
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $targetVersion = $env:ASTER_VERSION
+          $http = [System.Net.Http.HttpClient]::new()
+          $http.Timeout = [TimeSpan]::FromSeconds(30)
+          try {
+            foreach ($pkg in (Get-ChildItem 'artifacts' -Filter '*.nupkg' -File | Sort-Object Name)) {
+              $zip = [System.IO.Compression.ZipFile]::OpenRead($pkg.FullName)
+              try {
+                $entry = $zip.Entries | Where-Object { $_.FullName -notlike '*/*' -and $_.FullName.EndsWith('.nuspec', [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
+                if (-not $entry) { throw "Missing root .nuspec in $($pkg.Name)." }
+                $sr = [IO.StreamReader]::new($entry.Open())
+                try { [xml]$nuspec = $sr.ReadToEnd() } finally { $sr.Dispose() }
+                $idNode = $nuspec.SelectSingleNode('//*[local-name()="metadata"]/*[local-name()="id"]')
+                $verNode = $nuspec.SelectSingleNode('//*[local-name()="metadata"]/*[local-name()="version"]')
+                if (-not $idNode -or -not $verNode) { throw "Missing metadata <id> or <version> in $($pkg.Name)." }
+                $pkgId = $idNode.InnerText.Trim()
+                $pkgVer = $verNode.InnerText.Trim()
+              }
+              finally { $zip.Dispose() }
+
+              if (-not $pkgVer.Equals($targetVersion, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Nuspec version mismatch for $($pkg.Name): expected '$targetVersion', found '$pkgVer'."
+              }
+
+              $indexUrl = "https://api.nuget.org/v3-flatcontainer/$($pkgId.ToLowerInvariant())/index.json"
+              $resp = $http.GetAsync($indexUrl).GetAwaiter().GetResult()
+              try {
+                if ($resp.StatusCode -eq [System.Net.HttpStatusCode]::NotFound) {
+                  continue
+                }
+                if (-not $resp.IsSuccessStatusCode) {
+                  throw "NuGet flatcontainer query failed for $pkgId ($indexUrl) with HTTP $([int]$resp.StatusCode)."
+                }
+                $json = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
+                if ($null -eq $json -or $null -eq $json.versions) {
+                  throw "Unexpected flatcontainer payload for $pkgId."
+                }
+                foreach ($existingVer in @($json.versions)) {
+                  if ([string]$existingVer -and ([string]$existingVer).Equals($pkgVer, [StringComparison]::OrdinalIgnoreCase)) {
+                    throw "Package $pkgId version $pkgVer already exists on NuGet.org; aborting before --skip-duplicate."
+                  }
+                }
+              }
+              finally { $resp.Dispose() }
+            }
+          }
+          finally { $http.Dispose() }
+
+      - name: Push packages to NuGet.org
+        shell: bash
+        env:
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${NUGET_API_KEY:-}" ]]; then
+            echo "::error::NUGET_API_KEY secret is not configured in environment nuget-release."
+            exit 1
+          fi
+          dotnet nuget push "artifacts/*.nupkg" \
+            --api-key "$NUGET_API_KEY" \
+            --source https://api.nuget.org/v3/index.json \
+            --skip-duplicate
