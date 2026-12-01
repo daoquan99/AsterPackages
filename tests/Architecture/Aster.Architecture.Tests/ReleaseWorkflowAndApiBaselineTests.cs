@@ -91,17 +91,108 @@ public sealed partial class ReleaseWorkflowAndApiBaselineTests
     [Theory]
     [InlineData("actions/checkout@11d5960a326750d5838078e36cf38b85af677262", true)]
     [InlineData("actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9", true)]
+    [InlineData("actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02", true)]
+    [InlineData("actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093", true)]
     [InlineData("./.github/workflows/ci.yml", true)]
     [InlineData("./.github/workflows/does-not-exist.yml", false)]
+    [InlineData("./.github/workflows/../README.md", false)]
+    [InlineData("./README.md", false)]
     [InlineData("actions/checkout@0000000000000000000000000000000000000000", false)]
     [InlineData("actions/checkout@v4", false)]
     [InlineData("actions/checkout@v4.4.0", false)]
     [InlineData("actions/checkout@11d5960a326750d5838078e36cf38b85af67726", false)]
     [InlineData("actions/checkout@11D5960A326750D5838078E36CF38B85AF677262", false)]
-    public void UsesTargetValidation_RejectsZeroShaAndTags_AcceptsVerifiedSha(string target, bool shouldBeValid)
+    [InlineData("evil-fork/checkout@11d5960a326750d5838078e36cf38b85af677262", false)]
+    [InlineData("actions/checkout@67a3573c9a986a3f9c594539f4ab511d57bb3ce9", false)]
+    [InlineData("actions/checkout@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", false)]
+    [InlineData("some-org/some-action@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", false)]
+    [InlineData("actions/checkout/subpath@11d5960a326750d5838078e36cf38b85af677262", false)]
+    public void UsesTargetValidation_RejectsZeroShaTagsAndUnallowlistedForks_AcceptsAllowlistedActionSha(string target, bool shouldBeValid)
     {
         var valid = IsValidUsesTarget(target, ProjectDependencyTests.RepoRoot(), out _);
         Assert.Equal(shouldBeValid, valid);
+    }
+
+    [Fact]
+    public void Workflow_ForbidsDangerousTriggers_PullRequestTargetAndWorkflowRun()
+    {
+        var root = ProjectDependencyTests.RepoRoot();
+        var files = GetWorkflowFiles();
+
+        Assert.NotEmpty(files);
+        var failures = new List<string>();
+        foreach (var file in files)
+        {
+            var rel = Path.GetRelativePath(root, file).Replace('\\', '/');
+            foreach (var violation in FindDangerousTriggers(File.ReadAllText(file)))
+            {
+                failures.Add($"{rel}: {violation}");
+            }
+        }
+
+        Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
+    }
+
+    [Theory]
+    [InlineData("on:\n  push:\n    branches: [main]", false)]
+    [InlineData("on:\n  workflow_dispatch:\n    inputs:\n      version:\n        type: string", false)]
+    [InlineData("on:\n  push:\n    branches: [feature/workflow_run-test]", false)]
+    [InlineData("# on:\n#   pull_request_target:\non:\n  pull_request:", false)]
+    [InlineData("on:\n  pull_request_target:", true)]
+    [InlineData("on:\n  pull_request_target:\n    types: [opened, synchronize]", true)]
+    [InlineData("on:\n  workflow_run:\n    workflows: [\"ci\"]\n    types: [completed]", true)]
+    [InlineData("on: pull_request_target", true)]
+    [InlineData("on: workflow_run", true)]
+    [InlineData("on: [push, pull_request_target]", true)]
+    [InlineData("on: [push, workflow_run]", true)]
+    [InlineData("on:\n  [\n    push,\n    pull_request_target\n  ]", true)]
+    [InlineData("on:\n  'workflow_run':", true)]
+    [InlineData("on:\n- push\n- workflow_run", true)]
+    public void DangerousTriggerDetection_RejectsPullRequestTargetAndWorkflowRun_AllowsSafeTriggers(string sampleYaml, bool shouldReject)
+    {
+        var violations = FindDangerousTriggers(sampleYaml);
+        Assert.Equal(shouldReject, violations.Count > 0);
+    }
+
+    [Fact]
+    public void Workflow_NoRunExpressionInterpolation()
+    {
+        var root = ProjectDependencyTests.RepoRoot();
+        var files = GetWorkflowFiles();
+
+        Assert.NotEmpty(files);
+        var failures = new List<string>();
+        foreach (var file in files)
+        {
+            var rel = Path.GetRelativePath(root, file).Replace('\\', '/');
+            foreach (var violation in FindRunInterpolationViolations(File.ReadAllText(file)))
+            {
+                failures.Add($"{rel}: {violation}");
+            }
+        }
+
+        Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
+    }
+
+    [Theory]
+    [InlineData("steps:\n  - env:\n      ASTER_VERSION: ${{ inputs.version }}\n    run: dotnet build -p:Version=\"$ASTER_VERSION\"", false)]
+    [InlineData("steps:\n  - name: Safe pwsh\n    shell: pwsh\n    run: |\n      $v = $env:ASTER_VERSION\n      Write-Host $v\n    env:\n      ASTER_VERSION: ${{ inputs.version }}", false)]
+    [InlineData("# - run: echo ${{ inputs.version }}\nsteps:\n  - run: echo ok", false)]
+    [InlineData("on:\n  workflow_dispatch:\n    inputs:\n      dry_run:\n        type: boolean\njobs:\n  p:\n    if: ${{ !inputs.dry_run }}\n    steps:\n      - run: echo ok", false)]
+    [InlineData("steps:\n  - name: Sibling if after run block\n    run: |\n      echo ok\n    if: ${{ !inputs.dry_run }}", false)]
+    [InlineData("steps:\n  - name: Sibling if after inline run\n    run: echo ok\n    if: ${{ !inputs.dry_run }}", false)]
+    [InlineData("steps:\n  - run: echo ${{ inputs.version }}", true)]
+    [InlineData("steps:\n  - name: Bad inline\n    run: dotnet build -p:Version=\"${{ inputs.version }}\"", true)]
+    [InlineData("steps:\n  - name: Bad block\n    shell: bash\n    run: |\n      set -euo pipefail\n      echo \"${{ inputs.version }}\"", true)]
+    [InlineData("steps:\n  - name: Shell comment inside run block\n    run: |\n      # ${{ github.event.pull_request.title }}\n      echo ok", true)]
+    [InlineData("steps:\n  - name: Bad block after blank line\n    run: |-\n      echo ok\n\n      echo ${{ github.head_ref }}", true)]
+    [InlineData("steps:\n  - name: Bad folded block\n    run: >\n      echo ${{ github.event.pull_request.title }}", true)]
+    [InlineData("steps:\n  - name: Bad multiline plain\n    run:\n      echo ${{ inputs.version }}", true)]
+    [InlineData("steps:\n  - name: Non-header dot after pipe\n    run: |.\n      echo ${{ inputs.version }}", true)]
+    public void RunInterpolationDetection_RejectsExpressionsInSingleLineAndBlockRun_AllowsEnvAndComments(string sampleYaml, bool shouldReject)
+    {
+        var violations = FindRunInterpolationViolations(sampleYaml);
+        Assert.Equal(shouldReject, violations.Count > 0);
     }
 
     [Theory]
@@ -199,12 +290,7 @@ public sealed partial class ReleaseWorkflowAndApiBaselineTests
     [Fact]
     public void PublicApi_UnshippedEmpty_OnlyWhenReleaseBuild()
     {
-        var releaseFlag = typeof(ReleaseWorkflowAndApiBaselineTests).Assembly
-            .GetCustomAttributes<AssemblyMetadataAttribute>()
-            .FirstOrDefault(a => string.Equals(a.Key, "AsterReleaseBuild", StringComparison.Ordinal))
-            ?.Value;
-
-        if (!string.Equals(releaseFlag, "true", StringComparison.OrdinalIgnoreCase))
+        if (!IsAsterReleaseBuild(GetAsterReleaseBuildFlag()))
         {
             // NIT17: Only enforced during release builds (-p:AsterReleaseBuild=true) so rc.1 -> rc.2 work is not blocked in regular CI.
             return;
@@ -253,6 +339,238 @@ public sealed partial class ReleaseWorkflowAndApiBaselineTests
         Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
     }
 
+    private static readonly Dictionary<string, string> AllowedActionShas = new(StringComparer.Ordinal)
+    {
+        ["actions/checkout"] = "11d5960a326750d5838078e36cf38b85af677262",
+        ["actions/setup-dotnet"] = "67a3573c9a986a3f9c594539f4ab511d57bb3ce9",
+        ["actions/upload-artifact"] = "ea165f8d65b6e75b540449e92b4886f43607fa02",
+        ["actions/download-artifact"] = "d3f86a106a0bac45b974a628896c90dbdf5c8093",
+    };
+
+    private static List<string> FindDangerousTriggers(string yaml)
+    {
+        var violations = new List<string>();
+        var lines = yaml.Split('\n');
+        var inOnBlock = false;
+        var inFlowSequenceOrMapping = false;
+        int? onChildIndent = null;
+
+        for (var i = 0; i < lines.Length; i++)
+        {
+            var stripped = StripYamlComment(lines[i].TrimEnd('\r'));
+            if (string.IsNullOrWhiteSpace(stripped))
+            {
+                continue;
+            }
+
+            var indent = CountLeadingSpaces(stripped);
+            if (!inOnBlock)
+            {
+                var onHeader = OnTriggerHeaderPattern().Match(stripped);
+                if (!onHeader.Success)
+                {
+                    continue;
+                }
+
+                var rest = onHeader.Groups["rest"].Value.Trim();
+                if (DangerousTriggerTokenPattern().IsMatch(rest))
+                {
+                    violations.Add($"line {i + 1}: forbidden trigger in 'on:' ({rest})");
+                }
+
+                inFlowSequenceOrMapping = (rest.Contains('[') && !rest.Contains(']'))
+                    || (rest.Contains('{') && !rest.Contains('}'));
+                inOnBlock = string.IsNullOrEmpty(rest) || inFlowSequenceOrMapping;
+                onChildIndent = null;
+                continue;
+            }
+
+            var trimmed = stripped.Trim();
+            if (indent == 0
+                && !trimmed.StartsWith("- ", StringComparison.Ordinal)
+                && !trimmed.Equals("-", StringComparison.Ordinal)
+                && !trimmed.StartsWith("---", StringComparison.Ordinal))
+            {
+                inOnBlock = false;
+                inFlowSequenceOrMapping = false;
+                onChildIndent = null;
+                i--;
+                continue;
+            }
+
+            if (trimmed.StartsWith('[') || trimmed.StartsWith('{'))
+            {
+                inFlowSequenceOrMapping = true;
+            }
+
+            if (inFlowSequenceOrMapping)
+            {
+                if (DangerousTriggerTokenPattern().IsMatch(trimmed))
+                {
+                    violations.Add($"line {i + 1}: forbidden trigger in 'on:' ({trimmed})");
+                }
+
+                if (trimmed.Contains(']') || trimmed.Contains('}'))
+                {
+                    inFlowSequenceOrMapping = false;
+                }
+
+                continue;
+            }
+
+            onChildIndent ??= indent;
+            if (indent == onChildIndent.Value)
+            {
+                var keyMatch = YamlSequenceItemOrKeyPattern().Match(trimmed);
+                if (keyMatch.Success && DangerousTriggerTokenPattern().IsMatch(keyMatch.Groups["key"].Value))
+                {
+                    violations.Add($"line {i + 1}: forbidden trigger '{keyMatch.Groups["key"].Value}'");
+                }
+            }
+        }
+
+        return violations;
+    }
+
+    private static List<string> FindRunInterpolationViolations(string yaml)
+    {
+        var violations = new List<string>();
+        var lines = yaml.Split('\n');
+        var inRunScalar = false;
+        var runKeyIndent = 0;
+
+        for (var i = 0; i < lines.Length; i++)
+        {
+            var rawLine = lines[i].TrimEnd('\r');
+
+            if (inRunScalar)
+            {
+                if (string.IsNullOrWhiteSpace(rawLine))
+                {
+                    continue;
+                }
+
+                var indent = CountLeadingSpaces(rawLine);
+                if (indent <= runKeyIndent)
+                {
+                    inRunScalar = false;
+                    i--;
+                    continue;
+                }
+
+                if (rawLine.Contains("${{", StringComparison.Ordinal))
+                {
+                    violations.Add($"line {i + 1}: '${{{{' expression inside 'run:' block is forbidden");
+                }
+
+                continue;
+            }
+
+            var stripped = StripYamlComment(rawLine);
+            if (string.IsNullOrWhiteSpace(stripped))
+            {
+                continue;
+            }
+
+            var runMatch = RunKeyLinePattern().Match(stripped);
+            if (!runMatch.Success)
+            {
+                continue;
+            }
+
+            runKeyIndent = runMatch.Groups["prefix"].Length;
+            var rest = runMatch.Groups["rest"].Value;
+            if (BlockScalarHeaderPattern().IsMatch(rest))
+            {
+                inRunScalar = true;
+                continue;
+            }
+
+            if (rest.Contains("${{", StringComparison.Ordinal))
+            {
+                violations.Add($"line {i + 1}: '${{{{' expression inside 'run:' is forbidden");
+            }
+
+            inRunScalar = true;
+        }
+
+        return violations;
+    }
+
+    private static int CountLeadingSpaces(string line)
+    {
+        var count = 0;
+        while (count < line.Length && line[count] == ' ')
+        {
+            count++;
+        }
+
+        return count;
+    }
+
+    private static string StripYamlComment(string line)
+    {
+        var inSingleQuote = false;
+        var inDoubleQuote = false;
+
+        for (var i = 0; i < line.Length; i++)
+        {
+            var ch = line[i];
+            if (inSingleQuote)
+            {
+                if (ch == '\'')
+                {
+                    if (i + 1 < line.Length && line[i + 1] == '\'')
+                    {
+                        i++;
+                    }
+                    else
+                    {
+                        inSingleQuote = false;
+                    }
+                }
+            }
+            else if (inDoubleQuote)
+            {
+                if (ch == '\\')
+                {
+                    i++;
+                }
+                else if (ch == '"')
+                {
+                    inDoubleQuote = false;
+                }
+            }
+            else if (ch == '\'')
+            {
+                inSingleQuote = true;
+            }
+            else if (ch == '"')
+            {
+                inDoubleQuote = true;
+            }
+            else if (ch == '#' && (i == 0 || char.IsWhiteSpace(line[i - 1])))
+            {
+                return line[..i];
+            }
+        }
+
+        return line;
+    }
+
+    internal static string? GetAsterReleaseBuildFlag() =>
+        typeof(ReleaseWorkflowAndApiBaselineTests).Assembly
+            .GetCustomAttributes<AssemblyMetadataAttribute>()
+            .FirstOrDefault(a => string.Equals(a.Key, "AsterReleaseBuild", StringComparison.Ordinal))
+            ?.Value;
+
+    internal static bool IsAsterReleaseBuild(string? releaseFlag) =>
+        string.Equals(releaseFlag, "true", StringComparison.OrdinalIgnoreCase);
+
+    internal static bool ShouldEnforceShippedBaseline(string? releaseFlag, string version) =>
+        IsAsterReleaseBuild(releaseFlag)
+        && !version.Contains("-preview", StringComparison.OrdinalIgnoreCase);
+
     private static string[] GetWorkflowFiles()
     {
         var workflowsDir = Path.Combine(ProjectDependencyTests.RepoRoot(), ".github", "workflows");
@@ -265,11 +583,13 @@ public sealed partial class ReleaseWorkflowAndApiBaselineTests
     {
         if (target.StartsWith("./", StringComparison.Ordinal))
         {
+            var workflowsRoot = Path.GetFullPath(Path.Combine(repoRoot, ".github", "workflows"));
             var localPath = Path.GetFullPath(Path.Combine(repoRoot, target[2..]));
-            if (!localPath.StartsWith(repoRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+            if (!target.StartsWith("./.github/workflows/", StringComparison.Ordinal)
+                || !localPath.StartsWith(workflowsRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
                 || !File.Exists(localPath))
             {
-                reason = "local workflow path does not exist";
+                reason = "local workflow path must resolve to an existing file under ./.github/workflows/";
                 return false;
             }
 
@@ -284,10 +604,23 @@ public sealed partial class ReleaseWorkflowAndApiBaselineTests
             return false;
         }
 
+        var action = shaMatch.Groups["action"].Value;
         var sha = shaMatch.Groups["sha"].Value;
         if (sha == "0000000000000000000000000000000000000000")
         {
             reason = "placeholder all-zero commit SHA is forbidden";
+            return false;
+        }
+
+        if (!AllowedActionShas.TryGetValue(action, out var expectedSha))
+        {
+            reason = $"action '{action}' is not in the allowlist";
+            return false;
+        }
+
+        if (!string.Equals(sha, expectedSha, StringComparison.Ordinal))
+        {
+            reason = $"action '{action}' must use allowlisted SHA '{expectedSha}'";
             return false;
         }
 
@@ -313,8 +646,23 @@ public sealed partial class ReleaseWorkflowAndApiBaselineTests
     [GeneratedRegex(@"^\s*(?:-\s*)?uses:\s*(?<target>[^#\s]+)(?:\s+#.*)?$")]
     private static partial Regex UsesLinePattern();
 
-    [GeneratedRegex(@"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_./-]+)?@(?<sha>[0-9a-f]{40})$")]
+    [GeneratedRegex(@"^(?<action>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_./-]+)?)@(?<sha>[0-9a-f]{40})$")]
     private static partial Regex ExternalActionShaPattern();
+
+    [GeneratedRegex(@"^['""]?on['""]?\s*:(?<rest>.*)$")]
+    private static partial Regex OnTriggerHeaderPattern();
+
+    [GeneratedRegex(@"(?<![A-Za-z0-9_-])(?:pull_request_target|workflow_run)(?![A-Za-z0-9_-])")]
+    private static partial Regex DangerousTriggerTokenPattern();
+
+    [GeneratedRegex(@"^(?:-\s+)?['""]?(?<key>[A-Za-z0-9_.-]+)['""]?(?:\s*:.*)?$")]
+    private static partial Regex YamlSequenceItemOrKeyPattern();
+
+    [GeneratedRegex(@"^(?<prefix>\s*(?:-\s+)?)['""]?run['""]?\s*:(?<rest>.*)$")]
+    private static partial Regex RunKeyLinePattern();
+
+    [GeneratedRegex(@"^\s*[|>][+\-0-9]*\s*$")]
+    private static partial Regex BlockScalarHeaderPattern();
 }
 
 public sealed class PublicApiShippedBaselineTests
@@ -333,11 +681,31 @@ public sealed class PublicApiShippedBaselineTests
         Assert.False(string.IsNullOrWhiteSpace(version), "Directory.Build.props <Version> must be set.");
         Assert.Matches(ReleaseWorkflowAndApiBaselineTests.StrictSemVerPattern(), version);
 
-        if (version.Contains("-preview", StringComparison.OrdinalIgnoreCase))
+        if (!ReleaseWorkflowAndApiBaselineTests.ShouldEnforceShippedBaseline(
+            ReleaseWorkflowAndApiBaselineTests.GetAsterReleaseBuildFlag(),
+            version))
         {
+            // Coordinator ruling R5-1 (01/12): §R1 (NIT17) > §6 — only enforce empty Unshipped when AsterReleaseBuild=true AND Version has no -preview suffix.
             return;
         }
 
         ReleaseWorkflowAndApiBaselineTests.AssertPublicApiUnshippedIsEmpty();
+    }
+
+    [Theory]
+    [InlineData("true", "1.0.0-rc.1", true)]
+    [InlineData("true", "1.0.0", true)]
+    [InlineData("TRUE", "1.0.0-rc.2", true)]
+    [InlineData("true", "0.1.0-preview.1", false)]
+    [InlineData(null, "1.0.0-rc.1", false)]
+    [InlineData("", "1.0.0-rc.1", false)]
+    [InlineData("false", "1.0.0-rc.1", false)]
+    [InlineData("false", "1.0.0", false)]
+    public void ShouldEnforceShippedBaseline_RequiresBothReleaseBuildAndNonPreviewVersion(
+        string? releaseBuildFlag,
+        string version,
+        bool expected)
+    {
+        Assert.Equal(expected, ReleaseWorkflowAndApiBaselineTests.ShouldEnforceShippedBaseline(releaseBuildFlag, version));
     }
 }

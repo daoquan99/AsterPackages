@@ -714,6 +714,7 @@ public static partial class OrderMappings
 - `EnablePackageValidation=true` giữ (kiểm tương thích giữa TFM trong gói). `PackageValidationBaselineVersion` **chưa đặt** (không có gói gốc trên feed). `docs/release/release-process.md` ghi bước: sau publish đầu tiên đặt `PackageValidationBaselineVersion=1.0.0` cho mọi package.
 - `docs/api/api-review-checklist.md`: naming, `CancellationToken` cuối & mặc định, `Task` vs `ValueTask`, nullable, không lộ kiểu bên thứ ba ngoài adapter, exception/XML doc `<exception>`, options validate, `EditorBrowsable(Never)` cho API generated, không claim exactly-once, mọi public type có XML doc, sealed mặc định.
 - Architecture test: `PublicApiShippedBaselineTests` — Unshipped chỉ chứa `#nullable enable` khi `Version` không có hậu tố `-preview`.
+- **Coordinator ruling R5-1 (01/12):** §R1 (NIT17) > §6 ⇒ `PublicApiShippedBaselineTests` chỉ enforce khi assembly metadata `AsterReleaseBuild == "true"` **và** `Version` không chứa `-preview`; ngoài ra return sớm để API mới cho `rc.2` được vào `PublicAPI.Unshipped.txt` mà CI thường vẫn xanh.
 
 ### 6.2 SBOM (local)
 - `eng/scripts/sbom.ps1`: `dotnet pack -c Release -o artifacts` ⇒ `dotnet tool run sbom-tool generate -b artifacts -bc . -pn ASTER -pv <Version> -ps "ASTER contributors" -nsb https://aster.invalid/sbom -V Warning` ⇒ `artifacts/_manifest/spdx_2.2/manifest.spdx.json`. Namespace base dùng domain `.invalid` (không gắn danh tính thật; cập nhật khi có domain).
