@@ -109,9 +109,21 @@ public class MediatorResolveOnceBenchmarks
         _mediatRTwoBehaviorsScope.Dispose();
         _mediatorNoBehaviorScope.Dispose();
         _mediatorTwoBehaviorsScope.Dispose();
-        _massTransitNoBehaviorScope.Dispose();
-        _massTransitTwoBehaviorsScope.Dispose();
+        DisposeScope(_massTransitNoBehaviorScope);
+        DisposeScope(_massTransitTwoBehaviorsScope);
         _suite.Dispose();
+    }
+
+    private static void DisposeScope(IServiceScope scope)
+    {
+        if (scope is IAsyncDisposable asyncDisposable)
+        {
+            asyncDisposable.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+        else
+        {
+            scope.Dispose();
+        }
     }
 
     internal void ResetCountersForVerification() => _suite.ResetCounters();
@@ -474,8 +486,8 @@ internal sealed class MediatorBenchmarkSuite : IDisposable
         MediatRTwoBehaviorsProvider.Dispose();
         MediatorNoBehaviorProvider.Dispose();
         MediatorTwoBehaviorsProvider.Dispose();
-        MassTransitNoBehaviorProvider.Dispose();
-        MassTransitTwoBehaviorsProvider.Dispose();
+        MassTransitNoBehaviorProvider.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        MassTransitTwoBehaviorsProvider.DisposeAsync().AsTask().GetAwaiter().GetResult();
     }
 
     private static void AssertNoDisposableFixtures()
@@ -819,27 +831,44 @@ internal sealed class MediatorBenchmarkSuite : IDisposable
         int second;
         if (verifyScopePerRequest)
         {
-            using (var s1 = provider.CreateScope())
+            var s1 = provider.CreateAsyncScope();
+            try
             {
                 var client1 = s1.ServiceProvider.GetRequiredService<global::MassTransit.Mediator.IScopedMediator>()
                     .CreateRequestClient<MassTransitBenchRequest>();
                 first = client1.GetResponse<MassTransitBenchResponse>(MassTransitRequest).GetAwaiter().GetResult().Message.Value;
             }
+            finally
+            {
+                s1.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            }
 
-            using (var s2 = provider.CreateScope())
+            var s2 = provider.CreateAsyncScope();
+            try
             {
                 var client2 = s2.ServiceProvider.GetRequiredService<global::MassTransit.Mediator.IScopedMediator>()
                     .CreateRequestClient<MassTransitBenchRequest>();
                 second = client2.GetResponse<MassTransitBenchResponse>(MassTransitRequest).GetAwaiter().GetResult().Message.Value;
             }
+            finally
+            {
+                s2.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            }
         }
         else
         {
-            using var scope = provider.CreateScope();
-            var client = scope.ServiceProvider.GetRequiredService<global::MassTransit.Mediator.IMediator>()
-                .CreateRequestClient<MassTransitBenchRequest>();
-            first = client.GetResponse<MassTransitBenchResponse>(MassTransitRequest).GetAwaiter().GetResult().Message.Value;
-            second = client.GetResponse<MassTransitBenchResponse>(MassTransitRequest).GetAwaiter().GetResult().Message.Value;
+            var scope = provider.CreateAsyncScope();
+            try
+            {
+                var client = scope.ServiceProvider.GetRequiredService<global::MassTransit.Mediator.IMediator>()
+                    .CreateRequestClient<MassTransitBenchRequest>();
+                first = client.GetResponse<MassTransitBenchResponse>(MassTransitRequest).GetAwaiter().GetResult().Message.Value;
+                second = client.GetResponse<MassTransitBenchResponse>(MassTransitRequest).GetAwaiter().GetResult().Message.Value;
+            }
+            finally
+            {
+                scope.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            }
         }
 
         ParityAssertions.Require(first == 43 && second == 43, $"{label}: Send returned {first}, {second}; expected 43.");
@@ -847,14 +876,21 @@ internal sealed class MediatorBenchmarkSuite : IDisposable
 
         if (!withBehaviors)
         {
-            using var scope = provider.CreateScope();
-            var mediator = verifyScopePerRequest
-                ? (global::MassTransit.Mediator.IMediator)scope.ServiceProvider.GetRequiredService<global::MassTransit.Mediator.IScopedMediator>()
-                : scope.ServiceProvider.GetRequiredService<global::MassTransit.Mediator.IMediator>();
-            mediator.Publish(MassTransitNotification).GetAwaiter().GetResult();
-            ParityAssertions.Require(
-                counter.NotificationOneCount == 1 && counter.NotificationTwoCount == 1,
-                $"{label}: Publish invoked ({counter.NotificationOneCount}, {counter.NotificationTwoCount}) handlers, expected (1, 1).");
+            var scope = provider.CreateAsyncScope();
+            try
+            {
+                var mediator = verifyScopePerRequest
+                    ? (global::MassTransit.Mediator.IMediator)scope.ServiceProvider.GetRequiredService<global::MassTransit.Mediator.IScopedMediator>()
+                    : scope.ServiceProvider.GetRequiredService<global::MassTransit.Mediator.IMediator>();
+                mediator.Publish(MassTransitNotification).GetAwaiter().GetResult();
+                ParityAssertions.Require(
+                    counter.NotificationOneCount == 1 && counter.NotificationTwoCount == 1,
+                    $"{label}: Publish invoked ({counter.NotificationOneCount}, {counter.NotificationTwoCount}) handlers, expected (1, 1).");
+            }
+            finally
+            {
+                scope.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            }
         }
 
         counter.TrackInstances = false;

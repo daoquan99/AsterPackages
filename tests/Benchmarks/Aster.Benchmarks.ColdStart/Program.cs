@@ -237,7 +237,7 @@ internal static class Program
         psi.ArgumentList.Add(dllPath);
         psi.ArgumentList.Add("--child");
         psi.ArgumentList.Add(caseId);
-        psi.Environment["DOTNET_ReadyToRun"] = "0";
+        psi.Environment.Remove("DOTNET_ReadyToRun");
         psi.Environment.Remove("DOTNET_TieredPGO");
 
         using var proc = Process.Start(psi);
