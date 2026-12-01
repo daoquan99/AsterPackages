@@ -283,3 +283,8 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
   - **[ruling] R3-S1:** chấp nhận 5 file wiring DI/cleanup ngoài whitelist, kèm sửa ma trận cleanup (3→4).
   - **[ruling] R3-S2:** B1 `ConcurrentEventsSameCorrelation_NoLostUpdate` (2 worker qua bus) và B2 `Saga_SecondStartWithoutInStates…` bản SQL là test E2E giữa runtime và store → chuyển sang suite E2E cổng W3.
   - **Gộp vào task E2E:** B3 (null-null), B4 (log capture), NIT-1 security (detached + token null phải ném lỗi), cùng R3-K2 `CrashBeforeCommit_Redelivered_InboxSuppresses` và B2 SQL inbox `Respond_ThenCommitFails` (R3-A2).
+- **W3 đã merge cả 4 lane và docs.**
+  - **Mốc integration:** saga-store `50abed8` (SQL 124/124, Messaging 412, arch 105); w4-docs `6bee3f1` (QA không có BLOCKER; arch 139×3; DocFX 0 warning; spot-check ~40 khẳng định, không có API bịa).
+  - **Coordinator sửa 2 câu docs** (`ef2112d`, `90d9344`): thời gian chờ của `basic.cancel`; README còn ghi saga store "chưa implement".
+  - **Csproj (R3-K2):** Coordinator thêm tham chiếu Kafka và `Testcontainers.Kafka` vào csproj test SQL (`7b68d58`); build 0 warning, arch 139×3.
+  - **Đã mở `w3-e2e-p6` trên agy:** 6 test E2E (R3-K2, R3-A2, R3-S2, B3, B4) cùng NIT-1 store.
