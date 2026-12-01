@@ -95,6 +95,7 @@ public sealed partial class ReleaseWorkflowAndApiBaselineTests
     [InlineData("actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093", true)]
     [InlineData("./.github/workflows/ci.yml", true)]
     [InlineData("./.github/workflows/does-not-exist.yml", false)]
+    [InlineData("./.github/workflows/../README.md", false)]
     [InlineData("./README.md", false)]
     [InlineData("actions/checkout@0000000000000000000000000000000000000000", false)]
     [InlineData("actions/checkout@v4", false)]
@@ -178,12 +179,16 @@ public sealed partial class ReleaseWorkflowAndApiBaselineTests
     [InlineData("steps:\n  - name: Safe pwsh\n    shell: pwsh\n    run: |\n      $v = $env:ASTER_VERSION\n      Write-Host $v\n    env:\n      ASTER_VERSION: ${{ inputs.version }}", false)]
     [InlineData("# - run: echo ${{ inputs.version }}\nsteps:\n  - run: echo ok", false)]
     [InlineData("on:\n  workflow_dispatch:\n    inputs:\n      dry_run:\n        type: boolean\njobs:\n  p:\n    if: ${{ !inputs.dry_run }}\n    steps:\n      - run: echo ok", false)]
+    [InlineData("steps:\n  - name: Sibling if after run block\n    run: |\n      echo ok\n    if: ${{ !inputs.dry_run }}", false)]
+    [InlineData("steps:\n  - name: Sibling if after inline run\n    run: echo ok\n    if: ${{ !inputs.dry_run }}", false)]
     [InlineData("steps:\n  - run: echo ${{ inputs.version }}", true)]
     [InlineData("steps:\n  - name: Bad inline\n    run: dotnet build -p:Version=\"${{ inputs.version }}\"", true)]
     [InlineData("steps:\n  - name: Bad block\n    shell: bash\n    run: |\n      set -euo pipefail\n      echo \"${{ inputs.version }}\"", true)]
+    [InlineData("steps:\n  - name: Shell comment inside run block\n    run: |\n      # ${{ github.event.pull_request.title }}\n      echo ok", true)]
     [InlineData("steps:\n  - name: Bad block after blank line\n    run: |-\n      echo ok\n\n      echo ${{ github.head_ref }}", true)]
     [InlineData("steps:\n  - name: Bad folded block\n    run: >\n      echo ${{ github.event.pull_request.title }}", true)]
     [InlineData("steps:\n  - name: Bad multiline plain\n    run:\n      echo ${{ inputs.version }}", true)]
+    [InlineData("steps:\n  - name: Non-header dot after pipe\n    run: |.\n      echo ${{ inputs.version }}", true)]
     public void RunInterpolationDetection_RejectsExpressionsInSingleLineAndBlockRun_AllowsEnvAndComments(string sampleYaml, bool shouldReject)
     {
         var violations = FindRunInterpolationViolations(sampleYaml);
@@ -373,9 +378,9 @@ public sealed partial class ReleaseWorkflowAndApiBaselineTests
                     violations.Add($"line {i + 1}: forbidden trigger in 'on:' ({rest})");
                 }
 
-                inOnBlock = string.IsNullOrEmpty(rest) || rest.Contains('[') || rest.Contains('{');
                 inFlowSequenceOrMapping = (rest.Contains('[') && !rest.Contains(']'))
                     || (rest.Contains('{') && !rest.Contains('}'));
+                inOnBlock = string.IsNullOrEmpty(rest) || inFlowSequenceOrMapping;
                 onChildIndent = null;
                 continue;
             }
@@ -656,7 +661,7 @@ public sealed partial class ReleaseWorkflowAndApiBaselineTests
     [GeneratedRegex(@"^(?<prefix>\s*(?:-\s+)?)['""]?run['""]?\s*:(?<rest>.*)$")]
     private static partial Regex RunKeyLinePattern();
 
-    [GeneratedRegex(@"^\s*[|>][+-0-9]*\s*$")]
+    [GeneratedRegex(@"^\s*[|>][+\-0-9]*\s*$")]
     private static partial Regex BlockScalarHeaderPattern();
 }
 
