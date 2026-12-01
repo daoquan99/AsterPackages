@@ -306,3 +306,4 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
     - Sanitize output.
     - License build-time.
     - Bỏ nội suy `matrix`.
+- **08:41, 01/12: account agy hết AI credits.** `w3-e2e-p6` dừng giữa chừng ở `39fa2fb` (đã sửa prompt để lần sau chạy tiếp từ đây); `w4-release-fix1` chưa có thay đổi nào. Theo luật người dùng: chờ agy hồi quota, không fallback.
