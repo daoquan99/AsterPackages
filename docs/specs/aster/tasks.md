@@ -288,3 +288,21 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
   - **Coordinator sửa 2 câu docs** (`ef2112d`, `90d9344`): thời gian chờ của `basic.cancel`; README còn ghi saga store "chưa implement".
   - **Csproj (R3-K2):** Coordinator thêm tham chiếu Kafka và `Testcontainers.Kafka` vào csproj test SQL (`7b68d58`); build 0 warning, arch 139×3.
   - **Đã mở `w3-e2e-p6` trên agy:** 6 test E2E (R3-K2, R3-A2, R3-S2, B3, B4) cùng NIT-1 store.
+- **w4-release review (`3abc52f`, agy).** `devops-release-engineer` chạy thật toàn bộ script:
+  - `sbom.ps1`: 15 nupkg, tất cả từ `src/**`; SHA256SUMS và SPDX 2.2 khớp nhau.
+  - `licenses.ps1`: 126 mục, chạy offline.
+  - `package-smoke.ps1`: pass trên SDK 9.0.300/net8 và 11.0.100/net10.
+  - `test-integration -WhatIf`: liệt kê 9 lệnh.
+  - **2 P1:**
+    - Regex `password:` trong test đề xuất đọc tràn sang dòng sau.
+    - `--filter *` chưa có nháy trong CI.
+  - **Vòng sửa `w4-release-fix1` (agy):** sửa 2 P1, kèm 10 P2.
+    - Scope `NUGET_API_KEY` chỉ ở bước push.
+    - Kiểm version tồn tại qua flatcontainer.
+    - Kiểm version trong nuspec.
+    - Giới hạn theo ref.
+    - Restore kèm Version.
+    - SemVer chặt.
+    - Sanitize output.
+    - License build-time.
+    - Bỏ nội suy `matrix`.
