@@ -28,7 +28,7 @@ For schema setup, model configuration, and cleanup services, see [Outbox & Inbox
 | Aspect | InMemory | RabbitMQ | Kafka |
 | --- | --- | --- | --- |
 | **Durability** | Non-durable; queued messages, pending timers, and in-flight work are lost on stop | Durable when broker queues/messages are durable; quorum queues default `delivery-limit` to `20` | Durable committed log; `auto.offset.reset=earliest` on new consumer groups |
-| **Shutdown behavior** | `DisposeAsync` waits up to `30` seconds for active work | Sends `basic.cancel` with an internal timeout independent of the callers token, then closes channels (channel close waits up to `2` seconds) | Stops poll/consume loops and skips uncommitted tail offsets on crash or `PartitionsLost` |
+| **Shutdown behavior** | `DisposeAsync` waits up to `30` seconds for active work | Sends `basic.cancel` with an internal timeout independent of the caller's token, then closes channels (channel close waits up to `2` seconds) | Stops poll/consume loops and skips uncommitted tail offsets on crash or `PartitionsLost` |
 | **Retry / redelivery** | Immediate retry + in-memory delayed redelivery timers | Immediate retry + broker retry TTL queues (without broker-side jitter) | Immediate retry in-process only; `DelayedRedelivery` is `false` in v1 |
 | **Requeue / rotation** | In-memory FIFO requeue | Tail rotation on `Requeue` (increments delivery count on failure; never `BasicNack(requeue: true)` on quorum DLQ) | In-process `Seek` preserves `DeliveryCount > 1` within process; restart resets `DeliveryCount = 1` |
 | **Request / reply** | Supported (`TemporaryEndpoints = true`) | Supported (`TemporaryEndpoints = true`) | Unsupported (`TemporaryEndpoints = false`) |
