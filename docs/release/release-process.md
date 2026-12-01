@@ -1,0 +1,84 @@
+# ASTER Release Process
+
+This document defines the hardening, validation, SBOM, packaging, and release workflow steps for ASTER (see `docs/specs/aster/tech-design-p6-p9.md` §6.1–§6.4, §R1.14, and ADR-023).
+
+> **Hard-stop rule:** Never run `dotnet nuget push`, create release tags, or publish to any NuGet feed without explicit user/maintainer sign-off and cleared NuGet package IDs/trademarks (the working name `"ASTER"` is provisional per blueprint §15).
+
+## 1. Current Repository State (`1.0.0-rc.1` Baseline)
+
+On the current branch:
+
+- `Directory.Build.props` sets `<Version>1.0.0-rc.1</Version>`.
+- All 13 packable runtime libraries have moved their declared symbols from `PublicAPI.Unshipped.txt` into `PublicAPI.Shipped.txt`, leaving only `#nullable enable` in `PublicAPI.Unshipped.txt`.
+- `.config/dotnet-tools.json` pins `microsoft.sbom.dotnettool` (`4.1.13`) and `docfx` (`2.81.0`).
+- `eng/scripts/*.ps1` and `.github/workflows/{ci,release,sign}.yml` are applied and validated.
+
+## 2. API Baseline Transition (Wave 5)
+
+When promoting from `0.1.0-preview.1` to `1.0.0-rc.1`:
+
+1. Complete [API Review Checklist](../api/api-review-checklist.md) for all 15 packable projects under `src/`.
+2. Move all declared symbols from `PublicAPI.Unshipped.txt` into `PublicAPI.Shipped.txt` across each packable library, leaving only `#nullable enable` in `PublicAPI.Unshipped.txt`.
+3. Update `<Version>1.0.0-rc.1</Version>` in `Directory.Build.props`.
+4. Verify with `dotnet build Aster.slnx -c Release -p:AsterReleaseBuild=true` and run `Aster.Architecture.Tests` (confirming `PublicApi_UnshippedEmpty_OnlyWhenReleaseBuild` and `PublicApi_UnshippedEmpty_WhenNotPreview` pass).
+   > **Note (`AsterReleaseBuild`):** `-p:AsterReleaseBuild=true` only populates the `AsterReleaseBuild` assembly metadata on `Aster.Architecture.Tests` (it does **not** toggle Roslyn analyzers — `Microsoft.CodeAnalysis.PublicApiAnalyzers` runs on `src/**` on every build). `Aster.Architecture.Tests` checks that metadata to enforce empty `PublicAPI.Unshipped.txt` files during release builds (and only when `Version` has no `-preview` suffix for `PublicApiShippedBaselineTests`, per Coordinator ruling R5-1). Rebuild `Aster.Architecture.Tests` whenever toggling `AsterReleaseBuild` so the assembly metadata updates.
+5. Keep `EnablePackageValidation=true` enabled on all runtime libraries (verifying cross-TFM compatibility across `net8.0`, `net10.0`, and `net11.0`).
+6. **After the first real NuGet publish of `1.0.0`:** set `<PackageValidationBaselineVersion>1.0.0</PackageValidationBaselineVersion>` for every packable runtime library so future `1.0.x` / `1.x` builds validate binary and source compatibility against the published package on the feed. (Do **not** set `PackageValidationBaselineVersion` before a baseline package exists on the feed.)
+
+## 3. Local Build, Test, Pack, SBOM, and Docs Verification
+
+Execute the full 7-level verification locally before cutting a release:
+
+1. **Compile & Public API:**
+   ```bash
+   dotnet build Aster.slnx -c Release -p:AsterReleaseBuild=true
+   ```
+   *(Passes `AsterReleaseBuild=true` into `Aster.Architecture.Tests` assembly metadata so release baseline tests enforce empty `PublicAPI.Unshipped.txt`; does not toggle analyzers.)*
+2. **Unit, Contract, and Architecture Tests (all TFMs: `net8.0`, `net10.0`, `net11.0`):**
+   ```bash
+   dotnet test Aster.slnx -c Release
+   ```
+   Run integration suites (`tests/Integration/RabbitMQ`, `tests/Integration/SqlServer`, `tests/Integration/Kafka`) sequentially per project and per TFM (`-f net8.0`, `-f net10.0`, `-f net11.0`), separating `Category=Disruptive` tests into an isolated pass (`eng/scripts/test-integration.ps1`).
+3. **Pack & Package Smoke:**
+   ```bash
+   dotnet pack Aster.slnx -c Release -p:AsterReleaseBuild=true -o artifacts
+   ```
+   Verify package smoke against both the floor SDK (`9.0.300`, Roslyn 4.14 minimum) and ceiling SDK (`11.0.100`) using `eng/scripts/package-smoke.ps1`. Confirm source generator packages pack strictly into `analyzers/dotnet/cs` with no `lib/` folder, and runtime packages include `net8.0`, `net10.0`, `net11.0` assemblies, XML docs, `README.md`, `LICENSE`, and `NOTICE`.
+4. **SBOM (SPDX 2.2) and Third-Party Licenses:**
+   Using `eng/scripts/sbom.ps1` and `eng/scripts/licenses.ps1`:
+   - Pack only `src/**` `IsPackable=true` packages into `artifacts/`.
+   - Generate SPDX 2.2 manifest via pinned local tool:
+     ```bash
+     dotnet tool run sbom-tool generate -b artifacts -bc src -bl <buildListFile> -pn ASTER -pv <Version> -ps "ASTER contributors" -nsb https://aster.invalid/sbom -V Warning
+     ```
+     *(Replace the `.invalid` placeholder namespace base once a real organization domain is assigned.)*
+   - Generate `artifacts/THIRD-PARTY-LICENSES.md` offline from `project.assets.json` metadata.
+5. **Documentation Site:**
+   ```bash
+   dotnet tool run docfx docs/site/docfx.json --warningsAsErrors
+   ```
+   Ensure `_site/` and generated `api/` metadata are never committed.
+
+## 4. Automated Release Workflow Design (`.github/workflows/release.yml`)
+
+The release pipeline (§6.4 and §R1.14 NIT18) follows these security and reliability invariants:
+
+- **Trigger:** `workflow_dispatch` only (never automatic push/tag triggers), with inputs `version` and `dry_run` (default `true`).
+- **Input safety:** Pass `inputs.version` strictly through `env: ASTER_VERSION: ${{ inputs.version }}` (never inline `${{ inputs.version }}` inside `run:` scripts) and validate against strict SemVer 2.0 (`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$`).
+- **Least privilege & no `secrets: inherit`:** Minimal `permissions`, third-party actions pinned by verified 40-char commit SHA, and secrets referenced explicitly by name (`${{ secrets.NUGET_API_KEY }}`).
+- **Single-pack integrity chain:**
+  1. `build-test` restores and builds with `-p:AsterReleaseBuild=true -p:Version="$ASTER_VERSION"` and runs unit, contract, and architecture tests across `net8.0`/`net10.0`/`net11.0`.
+  2. `pack` runs a single `dotnet pack` into `artifacts/`, verifies only `src/**` packages and exact `.nuspec` versions, emits `SHA256SUMS` and `THIRD-PARTY-LICENSES.md`, and runs `eng/scripts/package-smoke.ps1 -SkipPack`.
+  3. `sbom` downloads `release-packages` and runs `eng/scripts/sbom.ps1 -SkipPack` to emit and verify `manifest.spdx.json` exclusively over the packed `src/` `.nupkg` artifacts.
+  4. `sign` invokes `.github/workflows/sign.yml` (placeholder; see [Package Signing](signing.md)). *Limitation:* when `sign.yml` is invoked standalone via `workflow_dispatch`, `actions/download-artifact` defaults to the current workflow run and will not find `release-packages` unless extended to accept and pass a prior `release.yml` `run-id` (with `actions: read`).
+  5. `publish` runs only when `github.ref == 'refs/heads/main' && !inputs.dry_run`, requires GitHub environment `nuget-release`, verifies every `.nupkg` SHA-256 against both `SHA256SUMS` and `manifest.spdx.json`, queries NuGet `v3-flatcontainer` so an already-published version aborts fast before `--skip-duplicate`, and pushes via `dotnet nuget push --skip-duplicate`.
+- Lint workflow YAML locally with `actionlint` (when installed) and parse-validate with `YamlDotNet`.
+
+## 5. GitHub Environment & Pre-Publish Checklist
+
+Before running a non-dry-run release (`dry_run=false`):
+
+- [ ] **Configure GitHub environment `nuget-release`:** enable **Required reviewers** (at least one maintainer sign-off before `publish` executes) and restrict **Deployment branches and tags** strictly to branch `main` only.
+- [ ] **Provision environment secrets:** configure `NUGET_API_KEY` inside the `nuget-release` environment (never as a repository-wide plain variable), and provision `ASTER_SIGNING_CERT_BASE64` / `ASTER_SIGNING_CERT_PASSWORD` before enabling real signing in `sign.yml`.
+- [ ] **Package ID & trademark clearance:** verify NuGet package IDs and trademark clearance for `"ASTER"` (blueprint §15) and replace the `https://aster.invalid/sbom` SBOM namespace placeholder with an owned domain.
+- [ ] **Baseline validation reminder:** after the first real `1.0.0` NuGet publish, add `<PackageValidationBaselineVersion>1.0.0</PackageValidationBaselineVersion>` to packable runtime libraries.

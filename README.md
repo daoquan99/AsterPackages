@@ -1,61 +1,90 @@
 # ASTER
 
-ASTER is a modular .NET ecosystem made of independent NuGet packages. It is free to use and needs no license key.
+ASTER is a modular .NET ecosystem made of independent NuGet packages. It is free to use under Apache-2.0 and needs no license key.
 
-| Package | What it does |
-|---|---|
-| `Aster.Mediator` | In-process request/response, notifications and pipeline behaviors |
-| `Aster.Mapping` | Convention-based and explicit object mapping with startup validation and compiled delegates |
-| `Aster.Messaging.Abstractions` | Message envelope, contracts, consumer and publish/send abstractions |
-| `Aster.Messaging.Transport.Abstractions` | Transport provider contracts and capability model |
-| `Aster.Messaging` | Runtime: named transports, endpoint topology, consumer activation |
-| `Aster.Messaging.Transport.InMemory` | Deterministic, non-durable transport for tests and local development |
-| `Aster.Messaging.Transport.RabbitMQ` | RabbitMQ transport (RabbitMQ.Client 7) |
-| `Aster.Messaging.Persistence.Abstractions` | Outbox/inbox store contracts |
-| `Aster.Messaging.Persistence.EFCore` | Transactional outbox/inbox for EF Core module DbContexts, dispatcher |
-| `Aster.Messaging.Persistence.SqlServer` | SQL Server store, atomic lease-based claim, messaging-schema migrations |
+## Packages
 
-Installing a package only pulls in what it needs. For example, `Aster.Mediator` does not bring in RabbitMQ, EF Core or
-Mapping. Architecture tests enforce this.
+| Package | Target Frameworks | What it does |
+|---|---|---|
+| `Aster.Mediator` | `net8.0;net10.0;net11.0` | In-process request/response, sequential/parallel notifications, ordered pipeline behaviors, low-allocation dispatch |
+| `Aster.Mediator.SourceGenerator` | `netstandard2.0` (analyzer) | Compile-time Roslyn handler registration module and reflection-free dispatcher factory (`ASTER1001`–`ASTER1004`) |
+| `Aster.Mapping` | `net8.0;net10.0;net11.0` | Convention and explicit object mapping, startup validation, compiled delegates, inline nested maps, `MaxDepth` cycle guard |
+| `Aster.Mapping.SourceGenerator` | `netstandard2.0` (analyzer) | Compile-time Roslyn partial mapping generator with structural fingerprint `v2` (`ASTER2001`–`ASTER2010`) |
+| `Aster.Messaging.Abstractions` | `net8.0;net10.0;net11.0` | Message envelope, contracts, consumer, publish/send, retry/redelivery/DLQ, and request/reply abstractions |
+| `Aster.Messaging.Transport.Abstractions` | `net8.0;net10.0;net11.0` | Transport provider contracts, capabilities, redelivery scheduler, health probe, and DLQ admin contracts |
+| `Aster.Messaging` | `net8.0;net10.0;net11.0` | Runtime: named transports, topology, allow-list registry, retry/redelivery pipeline, DLQ admin facade, request/reply, sagas, BCL telemetry |
+| `Aster.Messaging.Transport.InMemory` | `net8.0;net10.0;net11.0` | Deterministic, non-durable transport with `FakeTimeProvider`-friendly timers, DLQ admin, temporary endpoints, and shared contract suite |
+| `Aster.Messaging.Transport.RabbitMQ` | `net8.0;net10.0;net11.0` | RabbitMQ transport (`RabbitMQ.Client` 7): confirms, mandatory routing, quorum queues, TTL retry queues, DLQ admin, TLS 1.2+ |
+| `Aster.Messaging.Transport.Kafka` | `net8.0;net10.0;net11.0` | Apache Kafka transport (`Confluent.Kafka` 2.16.0): per-partition ordering, explicit DLQ topic, DLQ admin, health probe, TLS/SASL |
+| `Aster.Messaging.Persistence.Abstractions` | `net8.0;net10.0;net11.0` | Outbox/inbox store, `IOutboxAdmin`, `IMessagingCleanupStore`, and `ISagaCleanupStore` contracts |
+| `Aster.Messaging.Persistence.EFCore` | `net8.0;net10.0;net11.0` | Transactional outbox/inbox for EF Core module DbContexts, `NotBefore` scheduling, dispatcher, and background cleanup service |
+| `Aster.Messaging.Persistence.SqlServer` | `net8.0;net10.0;net11.0` | SQL Server outbox/inbox store, lease claim, `IOutboxAdmin`, deadlock 1205 retry, cleanup, and `messaging`-schema migrations |
+| `Aster.Messaging.OpenTelemetry` | `net8.0;net10.0;net11.0` | `TracerProviderBuilder` and `MeterProviderBuilder` helpers wiring `Aster.Messaging` and `Aster.Messaging.Persistence` |
+| `Aster.Messaging.HealthChecks` | `net8.0;net10.0;net11.0` | ASP.NET Core readiness health checks (`AddAsterMessaging` and `AddAsterOutbox`) |
 
-> **Status: `0.1.0-preview.1`. This is pre-release and the API may change.** It covers Phases 0–5 of the
-> [technical blueprint](ASTER-Technical-Blueprint-v1.md). Phases 6–9 are not implemented yet. These are retry/redelivery
-> policies, OpenTelemetry, health checks, a hosted cleanup service, a second transport, sagas and the 1.0 hardening work.
-> The blueprint's 1.0 criteria are not complete, so do not treat this release as production-ready.
+Installing a package only pulls in what it needs. For example, `Aster.Mediator` does not bring in RabbitMQ, Kafka, EF Core, OpenTelemetry, or Mapping. Architecture tests enforce this dependency graph. Source generator packages are analyzer-only development dependencies (`analyzers/dotnet/cs`) with no `lib/` output.
+
+> **Status: `1.0.0-rc.1` (release candidate API baseline).** Phases 0–9 core runtime, RabbitMQ/Kafka/InMemory transports, outbox scheduling/cleanup, OpenTelemetry, health checks, request/reply, sagas (in-memory and EF Core/SQL Server store with the `AddSagaStates` migration), Roslyn source generators, local SBOM/license/package-smoke scripts, release/CI workflows, and `PublicAPI.Shipped.txt` baselines are merged on this branch. Pending before `1.0.0` GA: idle-machine benchmark measurements in [docs/benchmarks/report-p6.md](docs/benchmarks/report-p6.md), NuGet package ID/trademark clearance, and signed release publishing.
 
 ## Target frameworks
 
-The packages target `net8.0`, `net10.0` and `net11.0`.
-
-- **.NET 10 (LTS) is the recommended baseline.**
-- `net8.0` is **compatibility-only**. Microsoft support for .NET 8 ended on 2026-11-10, and ASTER cannot provide runtime
-  security servicing for it.
-- EF Core packages are resolved per target framework: net8.0 uses 8.0.34, net10.0 uses 10.0.15, net11.0 uses 11.0.0.
+- Runtime packages target `net8.0`, `net10.0`, and `net11.0`:
+  - **.NET 10 (LTS) is the recommended baseline.**
+  - **.NET 11 (STS)** is supported.
+  - **`net8.0` is compatibility-only.** Microsoft support for .NET 8 ended on 2026-11-10, and ASTER cannot provide runtime security servicing for it.
+- EF Core and `Microsoft.Extensions.*` packages resolve per target framework (`net8.0` uses EF Core `8.0.34`; `net10.0` uses `10.0.15`; `net11.0` uses `11.0.0`).
+- Source generator packages (`Aster.Mediator.SourceGenerator` and `Aster.Mapping.SourceGenerator`) target `netstandard2.0` and require **Roslyn 4.14** (`.NET SDK 9.0.300+` or Visual Studio 17.14+).
 
 ## Honest semantics
 
-- Messaging is **at-least-once**. ASTER never claims exactly-once delivery, so consumers must be idempotent. The inbox
-  removes duplicates for committed processing.
-- The outbox commits business data and outbox rows in **one** module DbContext transaction. Two DbContexts do not share
-  a transaction, even when they use the same connection string.
-- InMemory is **not durable**. When it stops, queued and in-flight messages are lost. A confirmed publish on InMemory
-  only means the message was accepted, not that it was processed.
-- `TenantId` in the envelope is **metadata, not authorization**.
-- Payloads are never logged. Deserialization only targets explicitly registered contracts (allow-list).
+- **At-least-once delivery:** Messaging is **at-least-once** across every transport. ASTER never claims exactly-once delivery, so consumers must be idempotent. The transactional inbox suppresses duplicates for committed message processing.
+- **Single-DbContext outbox transactions:** The outbox commits business data and outbox rows in **one** module `DbContext` transaction. Two `DbContext` instances do not share a transaction, even when targeting the same database.
+- **Non-durable InMemory transport:** When `InMemoryTransport` stops, queued messages, pending redelivery timers, and in-flight work are lost.
+- **`TenantId` is metadata, not authorization:** `MessageEnvelope.TenantId` and `SagaInstance.TenantId` / `SagaContext.TenantId` provide informational metadata and saga consistency checking; applications must enforce authentication and authorization independently.
+- **Privacy and allow-list deserialization:** Message payloads, user headers, secrets, and consumer/SQL/Kafka exception messages are never logged or traced. Deserialization only resolves contracts explicitly registered via `[AsterMessage]` / `IMessageContractRegistry`.
 
-## Known limitations (preview)
+## Known limitations
 
-- RabbitMQ: if the broker hangs, `basic.cancel` gives up after 2 s. Oversized messages are dead-lettered by the broker,
-  so the reason only appears in `x-death`. Channel close continues in the background after `Stop` returns. A
-  channel-level `AlreadyClosedException` (for example, a user with configure but no write permission) is treated as
-  "transport unavailable". The message is retried without losing data, but it never moves to the dead-letter queue.
-- Quorum queues in RabbitMQ 4.x have a default delivery limit of 20.
-- The outbox dispatcher requires publisher confirms on **every** transport in the topology, so it fails closed. The
-  check that the store and the module DbContext point at the same database compares DataSource and InitialCatalog as
-  strings: `localhost` and `.` count as different.
-- `InMemoryTransportConsumer.DisposeAsync` waits at most 30 s for handlers that ignore cancellation.
-- Messaging-schema migrations support only the `messaging` schema. On EF 8, concurrent `MigrateAsync` from several
-  replicas is not locked, so run migrations once from a single process.
+- **RabbitMQ:**
+  - If the broker hangs on shutdown, `basic.cancel` times out after 2 s. Channel closing continues in the background after `Stop` returns.
+  - Oversized messages (`> MaxMessageSizeBytes`) are rejected without requeue so the broker dead-letter exchange routes the original payload intact; the rejection reason appears only in `x-death`.
+  - Quorum queues in RabbitMQ 4.x apply a default `delivery-limit` of 20. Repeated shutdown abandons or failed DLQ rotation fallbacks increment broker delivery attempts toward that limit.
+  - Registering an endpoint named `<x>.dead-letter` is rejected when endpoint `<x>` is already registered (because `<x>` reserves `<x>.dead-letter`).
+  - `IDeadLetterQueueAdmin.Inspect` rotates messages (`basic.get` + confirmed republish to the DLQ tail + ack), which changes DLQ order and can duplicate an entry if a crash occurs between publish and ack. DLQ copies retain only allow-listed AMQP properties (`MessageId`, `CorrelationId`, `ContentType`, `Type`, `DeliveryMode`, `Timestamp`, and headers), omitting `UserId`, `Expiration`, `AppId`, `Priority`, and `ReplyTo`.
+  - Delayed redelivery uses deterministic per-queue TTLs with **no** broker-side jitter (jitter applies only to immediate in-process retries).
+- **Kafka:**
+  - Delayed redelivery (`DelayedRedelivery = false`) and broker request/reply (`TemporaryEndpoints = false`) are not supported in v1; configuring either fails startup with `UnsupportedTransportCapabilityException`.
+  - Consumer `DeliveryCount` is always `1` (except in-process `Seek` redeliveries) because Kafka does not maintain a broker delivery counter; after a crash, redelivered records report `DeliveryCount = 1`.
+  - When producing to `<endpoint>.dead-letter` fails with an allow-listed payload/corrupt error (`MsgSizeTooLarge`, `RecordListTooLarge`, `InvalidRecord`, `InvalidMsg`), Kafka transport emits a reduced copy with an empty body (`aster-dlq-body-dropped=true`) and allow-listed headers truncated to 256 characters; `IDeadLetterQueueAdmin.Requeue` skips reduced copies.
+- **Request/reply:**
+  - `RequestOptions.MessageId` is ignored by `IRequestClient<,>.GetResponse`; the runtime always generates a fresh `MessageId` for correlation.
+  - `ConsumeContext.Respond` only sends to validated `aster.reply.<32hex>` temporary reply endpoints and is rejected on transports with `TemporaryEndpoints = false`.
+- **Persistence & Sagas:**
+  - The outbox dispatcher requires `PublisherConfirms == true` on **every** transport in the topology (fails closed).
+  - Messaging-schema migrations support only the `messaging` schema. On EF Core 8, concurrent `MigrateAsync` calls across replicas are not serialized by a migration lock—run migrations once from a single process.
+  - `Aster.Messaging.Persistence.EFCore` inspects runtime retry and telemetry configuration via reflection (`RuntimeConfigurationInspector`), which fails open under `TrimMode=full` trimming.
+- **InMemory:**
+  - `InMemoryTransportConsumer.DisposeAsync` waits at most 30 s for handlers that ignore cancellation.
+- **AOT, Trimming, and Source Generators:**
+  - `Aster.Messaging` uses `MakeGenericType` at startup/request-client registration and is not NativeAOT-compatible in v1.
+  - Source generators require Roslyn 4.14 (`.NET SDK 9.0.300+`).
+  - `Aster.Mapping.SourceGenerator` v1 does not emit a dedicated generator diagnostic when a destination `required` member is satisfied solely by a constructor lacking `[SetsRequiredMembers]` (the C# compiler reports `CS9035`).
+- **Observability & Benchmarks:**
+  - There is no opt-in payload logging in v1.
+  - Broker and database throughput benchmarks from the blueprint are deferred in v1; see [Benchmark Report (Phase 6–9)](docs/benchmarks/report-p6.md) for micro-benchmark methodology and status.
+
+## Benchmarks
+
+Single-machine micro-benchmark methodology, fairness setup, and comparison results against `MediatR`, `Mediator`, `AutoMapper`, and `Riok.Mapperly` live in [docs/benchmarks/report-p6.md](docs/benchmarks/report-p6.md) (baseline captured at [docs/benchmarks/baseline-bbf02f4](docs/benchmarks/baseline-bbf02f4/README.md); final `DefaultJob` measurements are populated by the Coordinator on an idle machine).
+
+## Documentation
+
+- **Docs site (DocFX):** [docs/site/index.md](docs/site/index.md) — build locally with `dotnet tool run docfx docs/site/docfx.json --warningsAsErrors`.
+- **Support policy:** [docs/site/articles/support-policy.md](docs/site/articles/support-policy.md)
+- **Migration guide:** [docs/site/articles/migration-guide.md](docs/site/articles/migration-guide.md)
+- **Security policy & checklist:** [SECURITY.md](SECURITY.md), [docs/security/security-review-checklist.md](docs/security/security-review-checklist.md)
+- **API review & release docs:** [docs/api/api-review-checklist.md](docs/api/api-review-checklist.md), [docs/release/release-process.md](docs/release/release-process.md), [docs/release/signing.md](docs/release/signing.md)
+- **Changelog:** [CHANGELOG.md](CHANGELOG.md)
 
 ## Samples
 
@@ -68,9 +97,10 @@ dotnet run --project samples/ModularMonolith.Sample -- --help   # see samples/Mo
 ## Build and test
 
 ```bash
-dotnet build Aster.slnx -c Release   # warnings are errors
-dotnet test  Aster.slnx -c Release   # net8.0, net10.0, net11.0; integration tests need Docker
+dotnet build Aster.slnx -c Release                                # warnings are errors
+dotnet test  Aster.slnx -c Release                                # net8.0, net10.0, net11.0; integration tests need Docker
 dotnet pack  Aster.slnx -c Release -o artifacts
+dotnet tool run docfx docs/site/docfx.json --warningsAsErrors
 ```
 
 ## License

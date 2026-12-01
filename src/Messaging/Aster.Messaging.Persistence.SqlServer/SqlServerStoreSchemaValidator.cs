@@ -1,3 +1,4 @@
+using System.Data;
 using Aster.Messaging.Persistence.EntityFrameworkCore;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
@@ -8,9 +9,12 @@ namespace Aster.Messaging.Persistence.SqlServer;
 
 internal sealed class SqlServerStoreSchemaValidator : IHostedService
 {
+    private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(10);
+
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly string _storeSchema;
-    private readonly string _storeDataSource;
+    private readonly string _storeConnectionString;
+    private readonly string _normalizedStoreDataSource;
     private readonly string _storeInitialCatalog;
     private readonly IReadOnlyList<Type> _moduleDbContextTypes;
     private readonly IReadOnlySet<Type> _outboxDbContextTypes;
@@ -24,18 +28,19 @@ internal sealed class SqlServerStoreSchemaValidator : IHostedService
     {
         _scopeFactory = scopeFactory;
         _storeSchema = storeSchema;
+        _storeConnectionString = storeConnectionString;
         var builder = new SqlConnectionStringBuilder(storeConnectionString);
-        _storeDataSource = (builder.DataSource ?? string.Empty).Trim();
+        _normalizedStoreDataSource = NormalizeDataSource(builder.DataSource);
         _storeInitialCatalog = (builder.InitialCatalog ?? string.Empty).Trim();
         _moduleDbContextTypes = moduleDbContextTypes;
         _outboxDbContextTypes = outboxDbContextTypes;
     }
 
-    public Task StartAsync(CancellationToken cancellationToken)
+    public async Task StartAsync(CancellationToken cancellationToken)
     {
         if (_moduleDbContextTypes.Count == 0)
         {
-            return Task.CompletedTask;
+            return;
         }
 
         var errors = new List<string>();
@@ -54,7 +59,7 @@ internal sealed class SqlServerStoreSchemaValidator : IHostedService
 
             if (_outboxDbContextTypes.Contains(contextType))
             {
-                CheckDatabaseTarget(db, contextType, errors);
+                await CheckDatabaseTargetAsync(db, contextType, errors, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -62,8 +67,6 @@ internal sealed class SqlServerStoreSchemaValidator : IHostedService
         {
             throw new MessagingConfigurationException(errors);
         }
-
-        return Task.CompletedTask;
     }
 
     public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
@@ -78,7 +81,11 @@ internal sealed class SqlServerStoreSchemaValidator : IHostedService
         }
     }
 
-    private void CheckDatabaseTarget(DbContext db, Type contextType, List<string> errors)
+    private async Task CheckDatabaseTargetAsync(
+        DbContext db,
+        Type contextType,
+        List<string> errors,
+        CancellationToken cancellationToken)
     {
         if (!db.Database.IsRelational())
         {
@@ -106,15 +113,122 @@ internal sealed class SqlServerStoreSchemaValidator : IHostedService
             return;
         }
 
-        var ctxDataSource = (ctxBuilder.DataSource ?? string.Empty).Trim();
+        var normalizedCtxDataSource = NormalizeDataSource(ctxBuilder.DataSource);
         var ctxInitialCatalog = (ctxBuilder.InitialCatalog ?? string.Empty).Trim();
 
-        if (!string.Equals(_storeDataSource, ctxDataSource, StringComparison.OrdinalIgnoreCase)
-            || !string.Equals(_storeInitialCatalog, ctxInitialCatalog, StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(_normalizedStoreDataSource, normalizedCtxDataSource, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(_storeInitialCatalog, ctxInitialCatalog, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        // Normalized strings differ: probe both targets asynchronously (fail-closed, 10s timeout, no SQL details leaked).
+        using var timeoutCts = new CancellationTokenSource(ProbeTimeout);
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
+
+        (string ServerName, string DatabaseName) storeTarget;
+        (string ServerName, string DatabaseName) ctxTarget;
+        try
+        {
+            storeTarget = await ProbeDatabaseTargetAsync(_storeConnectionString, linkedCts.Token).ConfigureAwait(false);
+            ctxTarget = await ProbeDatabaseTargetAsync(contextConnectionString, linkedCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception)
+        {
+            errors.Add(
+                $"ASTER Messaging could not verify that the outbox DbContext '{contextType.Name}' and the SQL Server outbox store target the same database (connection failed).");
+            return;
+        }
+
+        if (!string.Equals(storeTarget.ServerName, ctxTarget.ServerName, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(storeTarget.DatabaseName, ctxTarget.DatabaseName, StringComparison.OrdinalIgnoreCase))
         {
             // Never include connection string, server name, database name, or credentials in the error message.
             errors.Add(
                 $"Outbox DbContext '{contextType.Name}' targets a different SQL Server DataSource or InitialCatalog than the configured SQL Server outbox store.");
         }
     }
+
+    private static async Task<(string ServerName, string DatabaseName)> ProbeDatabaseTargetAsync(
+        string connectionString,
+        CancellationToken cancellationToken)
+    {
+        var conn = new SqlConnection(connectionString);
+        await using (conn.ConfigureAwait(false))
+        {
+            await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
+            var cmd = conn.CreateCommand();
+            await using (cmd.ConfigureAwait(false))
+            {
+                cmd.CommandText = "SELECT CAST(SERVERPROPERTY('ServerName') AS nvarchar(256)), DB_NAME();";
+                cmd.CommandType = CommandType.Text;
+                var reader = await cmd.ExecuteReaderAsync(CommandBehavior.SingleRow, cancellationToken).ConfigureAwait(false);
+                await using (reader.ConfigureAwait(false))
+                {
+                    if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
+                        || reader.IsDBNull(0)
+                        || reader.IsDBNull(1))
+                    {
+                        throw new InvalidOperationException("Database target probe returned incomplete metadata.");
+                    }
+
+                    return (reader.GetString(0), reader.GetString(1));
+                }
+            }
+        }
+    }
+
+    internal static string NormalizeDataSource(string? dataSource)
+    {
+        if (string.IsNullOrWhiteSpace(dataSource))
+        {
+            return string.Empty;
+        }
+
+        var value = dataSource.Trim();
+        if (value.StartsWith("tcp:", StringComparison.OrdinalIgnoreCase))
+        {
+            value = value[4..].Trim();
+        }
+
+        string hostAndInstance;
+        var portSuffix = string.Empty;
+        var commaIndex = value.IndexOf(',', StringComparison.Ordinal);
+        if (commaIndex >= 0)
+        {
+            hostAndInstance = value[..commaIndex].Trim();
+            var portPart = value[(commaIndex + 1)..].Trim();
+            if (!string.Equals(portPart, "1433", StringComparison.Ordinal))
+            {
+                portSuffix = "," + portPart;
+            }
+        }
+        else
+        {
+            hostAndInstance = value;
+        }
+
+        var slashIndex = hostAndInstance.IndexOf('\\', StringComparison.Ordinal);
+        var host = slashIndex >= 0 ? hostAndInstance[..slashIndex].Trim() : hostAndInstance;
+        var instance = slashIndex >= 0 ? hostAndInstance[slashIndex..].Trim() : string.Empty;
+
+        if (IsLocalAlias(host))
+        {
+            host = "(local)";
+        }
+
+        return host + instance + portSuffix;
+    }
+
+    private static bool IsLocalAlias(string host) =>
+        string.Equals(host, ".", StringComparison.Ordinal)
+        || string.Equals(host, "(local)", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(host, "127.0.0.1", StringComparison.Ordinal)
+        || string.Equals(host, "::1", StringComparison.Ordinal)
+        || string.Equals(host, "[::1]", StringComparison.Ordinal);
 }

@@ -1,9 +1,11 @@
 <Solution>
   <Folder Name="/src/Mediator/">
     <Project Path="src/Mediator/Aster.Mediator/Aster.Mediator.csproj" />
+    <Project Path="src/Mediator/Aster.Mediator.SourceGenerator/Aster.Mediator.SourceGenerator.csproj" />
   </Folder>
   <Folder Name="/src/Mapping/">
     <Project Path="src/Mapping/Aster.Mapping/Aster.Mapping.csproj" />
+    <Project Path="src/Mapping/Aster.Mapping.SourceGenerator/Aster.Mapping.SourceGenerator.csproj" />
   </Folder>
   <Folder Name="/src/Messaging/">
     <Project Path="src/Messaging/Aster.Messaging.Abstractions/Aster.Messaging.Abstractions.csproj" />
@@ -11,20 +13,32 @@
     <Project Path="src/Messaging/Aster.Messaging.Transport.InMemory/Aster.Messaging.Transport.InMemory.csproj" />
     <Project Path="src/Messaging/Aster.Messaging/Aster.Messaging.csproj" />
     <Project Path="src/Messaging/Aster.Messaging.Transport.RabbitMQ/Aster.Messaging.Transport.RabbitMQ.csproj" />
+    <Project Path="src/Messaging/Aster.Messaging.Transport.Kafka/Aster.Messaging.Transport.Kafka.csproj" />
+    <Project Path="src/Messaging/Aster.Messaging.OpenTelemetry/Aster.Messaging.OpenTelemetry.csproj" />
+    <Project Path="src/Messaging/Aster.Messaging.HealthChecks/Aster.Messaging.HealthChecks.csproj" />
     <Project Path="src/Messaging/Aster.Messaging.Persistence.Abstractions/Aster.Messaging.Persistence.Abstractions.csproj" />
     <Project Path="src/Messaging/Aster.Messaging.Persistence.EFCore/Aster.Messaging.Persistence.EFCore.csproj" />
     <Project Path="src/Messaging/Aster.Messaging.Persistence.SqlServer/Aster.Messaging.Persistence.SqlServer.csproj" />
   </Folder>
   <Folder Name="/tests/Unit/">
     <Project Path="tests/Unit/Aster.Mapping.Tests/Aster.Mapping.Tests.csproj" />
+    <Project Path="tests/Unit/Aster.Mapping.SourceGenerator.Tests/Aster.Mapping.SourceGenerator.Tests.csproj" />
     <Project Path="tests/Unit/Aster.Mediator.Tests/Aster.Mediator.Tests.csproj" />
+    <Project Path="tests/Unit/Aster.Mediator.SourceGenerator.Tests/Aster.Mediator.SourceGenerator.Tests.csproj" />
     <Project Path="tests/Unit/Aster.Messaging.Tests/Aster.Messaging.Tests.csproj" />
+    <Project Path="tests/Unit/Aster.Messaging.Transport.Kafka.Tests/Aster.Messaging.Transport.Kafka.Tests.csproj" />
+    <Project Path="tests/Unit/Aster.Messaging.OpenTelemetry.Tests/Aster.Messaging.OpenTelemetry.Tests.csproj" />
+    <Project Path="tests/Unit/Aster.Messaging.HealthChecks.Tests/Aster.Messaging.HealthChecks.Tests.csproj" />
+  </Folder>
+  <Folder Name="/tests/Parity/">
+    <Project Path="tests/Parity/Aster.Generators.ParityTests/Aster.Generators.ParityTests.csproj" />
   </Folder>
   <Folder Name="/tests/Contract/">
     <Project Path="tests/Contract/Aster.Messaging.Transport.ContractTests/Aster.Messaging.Transport.ContractTests.csproj" />
   </Folder>
   <Folder Name="/tests/Integration/">
     <Project Path="tests/Integration/RabbitMQ/Aster.Messaging.Transport.RabbitMQ.IntegrationTests/Aster.Messaging.Transport.RabbitMQ.IntegrationTests.csproj" />
+    <Project Path="tests/Integration/Kafka/Aster.Messaging.Transport.Kafka.IntegrationTests/Aster.Messaging.Transport.Kafka.IntegrationTests.csproj" />
     <Project Path="tests/Integration/SqlServer/Aster.Messaging.Persistence.SqlServer.IntegrationTests/Aster.Messaging.Persistence.SqlServer.IntegrationTests.csproj" />
   </Folder>
   <Folder Name="/tests/Architecture/">
@@ -32,6 +46,7 @@
   </Folder>
   <Folder Name="/tests/Benchmarks/">
     <Project Path="tests/Benchmarks/Aster.Benchmarks/Aster.Benchmarks.csproj" />
+    <Project Path="tests/Benchmarks/Aster.Benchmarks.Comparison/Aster.Benchmarks.Comparison.csproj" />
   </Folder>
   <Folder Name="/samples/">
     <Project Path="samples/Mapping.Sample/Mapping.Sample.csproj" />

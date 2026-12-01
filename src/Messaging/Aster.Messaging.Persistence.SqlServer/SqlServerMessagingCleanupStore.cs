@@ -3,21 +3,26 @@ using Microsoft.Data.SqlClient;
 
 namespace Aster.Messaging.Persistence.SqlServer;
 
-internal sealed class SqlServerMessagingCleanupStore : IMessagingCleanupStore
+internal sealed partial class SqlServerMessagingCleanupStore : IMessagingCleanupStore, ISagaCleanupStore
 {
     private readonly string _connectionString;
+    private readonly TimeProvider? _timeProvider;
     private readonly string _deletePublishedSql;
     private readonly string _deleteInboxSql;
+    private readonly string _deleteCompletedSagasSql;
 
-    public SqlServerMessagingCleanupStore(string connectionString, string schema)
+    public SqlServerMessagingCleanupStore(string connectionString, string schema, TimeProvider? timeProvider = null)
     {
         _connectionString = SqlServerSchemaValidation.ValidateAndBuildStoreConnectionString(connectionString, disableEnlist: true);
+        _timeProvider = timeProvider;
         var validatedSchema = SqlServerSchemaValidation.ValidateSchema(schema, nameof(schema));
+
+        var nowExpr = _timeProvider is null ? "SYSUTCDATETIME()" : "@now";
 
         // Deletes messages only when they have at least one delivery and ALL deliveries are Published
         // with PublishedAtUtc strictly older than cutoff. Cascading FK removes child deliveries.
         _deletePublishedSql = $"""
-            DECLARE @cutoff datetime2(7) = DATEADD(second, -@ageSec, DATEADD(millisecond, -@ageMs, SYSUTCDATETIME()));
+            DECLARE @cutoff datetime2(7) = DATEADD(second, -@ageSec, DATEADD(millisecond, -@ageMs, {nowExpr}));
 
             ;WITH targets AS (
                 SELECT TOP (@batch) m.Id
@@ -41,7 +46,7 @@ internal sealed class SqlServerMessagingCleanupStore : IMessagingCleanupStore
             """;
 
         _deleteInboxSql = $"""
-            DECLARE @cutoff datetime2(7) = DATEADD(second, -@ageSec, DATEADD(millisecond, -@ageMs, SYSUTCDATETIME()));
+            DECLARE @cutoff datetime2(7) = DATEADD(second, -@ageSec, DATEADD(millisecond, -@ageMs, {nowExpr}));
 
             ;WITH targets AS (
                 SELECT TOP (@batch) ConsumerName, TransportName, MessageId
@@ -56,9 +61,11 @@ internal sealed class SqlServerMessagingCleanupStore : IMessagingCleanupStore
                AND t.TransportName = i.TransportName
                AND t.MessageId = i.MessageId;
             """;
+
+        _deleteCompletedSagasSql = BuildDeleteCompletedSagasSql(validatedSchema, nowExpr);
     }
 
-    public async Task<int> DeletePublishedOlderThan(
+    public Task<int> DeletePublishedOlderThan(
         TimeSpan age,
         int batchSize,
         CancellationToken cancellationToken = default)
@@ -66,24 +73,12 @@ internal sealed class SqlServerMessagingCleanupStore : IMessagingCleanupStore
         ValidateCleanupArgs(age, batchSize);
         SqlServerOutboxStore.SplitDuration(age, out var ageSec, out var ageMs);
 
-        var connection = new SqlConnection(_connectionString);
-        await using (connection.ConfigureAwait(false))
-        {
-            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-            var command = connection.CreateCommand();
-            await using (command.ConfigureAwait(false))
-            {
-                command.CommandText = _deletePublishedSql;
-                command.Parameters.Add("@batch", SqlDbType.Int).Value = batchSize;
-                command.Parameters.Add("@ageSec", SqlDbType.Int).Value = ageSec;
-                command.Parameters.Add("@ageMs", SqlDbType.Int).Value = ageMs;
-
-                return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-            }
-        }
+        return SqlServerOutboxStore.ExecuteWithDeadlockRetry(
+            ct => ExecuteDeleteAsync(_deletePublishedSql, ageSec, ageMs, batchSize, ct),
+            cancellationToken);
     }
 
-    public async Task<int> DeleteProcessedInboxOlderThan(
+    public Task<int> DeleteProcessedInboxOlderThan(
         TimeSpan age,
         int batchSize,
         CancellationToken cancellationToken = default)
@@ -91,6 +86,18 @@ internal sealed class SqlServerMessagingCleanupStore : IMessagingCleanupStore
         ValidateCleanupArgs(age, batchSize);
         SqlServerOutboxStore.SplitDuration(age, out var ageSec, out var ageMs);
 
+        return SqlServerOutboxStore.ExecuteWithDeadlockRetry(
+            ct => ExecuteDeleteAsync(_deleteInboxSql, ageSec, ageMs, batchSize, ct),
+            cancellationToken);
+    }
+
+    private async Task<int> ExecuteDeleteAsync(
+        string sql,
+        int ageSec,
+        int ageMs,
+        int batchSize,
+        CancellationToken cancellationToken)
+    {
         var connection = new SqlConnection(_connectionString);
         await using (connection.ConfigureAwait(false))
         {
@@ -98,10 +105,14 @@ internal sealed class SqlServerMessagingCleanupStore : IMessagingCleanupStore
             var command = connection.CreateCommand();
             await using (command.ConfigureAwait(false))
             {
-                command.CommandText = _deleteInboxSql;
+                command.CommandText = sql;
                 command.Parameters.Add("@batch", SqlDbType.Int).Value = batchSize;
                 command.Parameters.Add("@ageSec", SqlDbType.Int).Value = ageSec;
                 command.Parameters.Add("@ageMs", SqlDbType.Int).Value = ageMs;
+                if (_timeProvider is not null)
+                {
+                    command.Parameters.Add("@now", SqlDbType.DateTime2).Value = _timeProvider.GetUtcNow().UtcDateTime;
+                }
 
                 return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             }

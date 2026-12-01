@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageId>Aster.Messaging.OpenTelemetry</PackageId>
+    <RootNamespace>Aster.Messaging.OpenTelemetry</RootNamespace>
+    <Description>OpenTelemetry TracerProviderBuilder and MeterProviderBuilder extensions for ASTER Messaging and Persistence telemetry sources.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Aster.Messaging\Aster.Messaging.csproj" />
+    <PackageReference Include="OpenTelemetry.Api" />
+  </ItemGroup>
+</Project>

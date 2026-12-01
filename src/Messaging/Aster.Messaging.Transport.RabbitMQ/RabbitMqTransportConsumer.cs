@@ -46,6 +46,16 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
     private bool _recoveryPending;
     private Task? _recoveryTask;
 
+    private int _attached;
+    private long _attachedAtEpoch;
+
+    private void SetAttached(bool attached)
+    {
+        var value = attached ? 1 : 0;
+        var previous = Interlocked.Exchange(ref _attached, value);
+        if (Endpoint.Temporary && previous != value) _transport.ReplyConsumerAttachmentChanged(value - previous);
+    }
+
     public RabbitMqTransportConsumer(
         RabbitMqTransport transport,
         EndpointDefinition endpoint,
@@ -138,7 +148,16 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
 
     internal void OnTransportFaulted()
     {
+        SetAttached(false);
         CancelRecovery();
+    }
+
+    internal void OnConnectionShutdown()
+    {
+        if (Endpoint.Temporary)
+        {
+            SetAttached(false);
+        }
     }
 
     internal async Task OnConnectionReadyAsync(CancellationToken cancellationToken)
@@ -158,7 +177,10 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
 
         try
         {
-            await _transport.EnsureEndpointProvisionedOnBrokerAsync(Endpoint, cancellationToken).ConfigureAwait(false);
+            if (!Endpoint.Temporary)
+            {
+                await _transport.EnsureEndpointProvisionedOnBrokerAsync(Endpoint, cancellationToken).ConfigureAwait(false);
+            }
             await AttachConsumerAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (MessagingConfigurationException)
@@ -174,14 +196,16 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         }
     }
 
-    internal void OnConnectionRecovered()
+    internal void OnConnectionRecovered(long currentConnectionEpoch)
     {
         bool needsRecovery;
         lock (_gate)
         {
             needsRecovery = _state == ConsumerState.Started
                 && !_transport.IsFaulted
-                && (_channel is null || !_channel.IsOpen);
+                && (Endpoint.Temporary
+                    ? _attachedAtEpoch < currentConnectionEpoch || _channel is null || !_channel.IsOpen
+                    : _channel is null || !_channel.IsOpen);
         }
 
         if (needsRecovery)
@@ -397,6 +421,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
 
             var connection = _transport.TryGetOpenConnection()
                 ?? throw new TransportUnavailableException("RabbitMQ transport is not currently connected to the broker.");
+            var connectEpoch = _transport.ConnectionEpoch;
 
             ushort concurrency = (ushort)(Endpoint.ConcurrentMessageLimit ?? 1);
             ushort prefetch = (ushort)(Endpoint.PrefetchCount ?? Math.Max(16, (int)concurrency));
@@ -411,6 +436,11 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             string? consumerTag = null;
             try
             {
+                if (Endpoint.Temporary)
+                {
+                    await _transport.RedeclareReplyEndpointAsync(Endpoint, channel, cancellationToken).ConfigureAwait(false);
+                }
+
                 await channel.BasicQosAsync(prefetchSize: 0, prefetchCount: prefetch, global: false, cancellationToken).ConfigureAwait(false);
 
                 basicConsumer = new AsyncEventingBasicConsumer(channel);
@@ -447,6 +477,8 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                     if (keepChannel)
                     {
                         _consumerTag = consumerTag;
+                        _attachedAtEpoch = connectEpoch;
+                        SetAttached(true);
                     }
                     else if (ReferenceEquals(_channel, channel))
                     {
@@ -464,9 +496,11 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                     await CancelBrokerConsumerSafeAsync(channel, consumerTag).ConfigureAwait(false);
                     await CloseChannelSafeAsync(channel).ConfigureAwait(false);
                 }
-                else if (_transport.TestHooks?.AfterBasicConsume is { } afterBasicConsume)
+                else
                 {
-                    await afterBasicConsume(Endpoint.Name).ConfigureAwait(false);
+                    if (Endpoint.Temporary) _transport.TestHooks?.OnReplyConsumerAttached?.Invoke();
+                    if (_transport.TestHooks?.AfterBasicConsume is { } afterBasicConsume)
+                        await afterBasicConsume(Endpoint.Name).ConfigureAwait(false);
                 }
 
                 return;
@@ -476,6 +510,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             }
             catch
             {
+                SetAttached(false);
                 lock (_gate)
                 {
                     if (ReferenceEquals(_channel, channel))
@@ -705,6 +740,11 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         string reason,
         string? exceptionType)
     {
+        if (Endpoint.Temporary)
+        {
+            await BasicRejectSafeAsync(channel, ea.DeliveryTag, requeue: false).ConfigureAwait(false);
+            return;
+        }
         var dlqProps = RabbitMqEnvelopeMapper.CreateDeadLetterProperties(
             ea.BasicProperties,
             Endpoint.Name,
@@ -754,6 +794,11 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             return Task.CompletedTask;
         }
 
+        if (Endpoint.Temporary)
+        {
+            SetAttached(false);
+        }
+
         bool shouldRecover;
         lock (_gate)
         {
@@ -775,6 +820,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
 
     internal void TriggerRecovery(string trigger)
     {
+        SetAttached(false);
         lock (_gate)
         {
             if (_state != ConsumerState.Started || _transport.IsFaulted)
@@ -816,6 +862,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                         {
                             return;
                         }
+                        _recoveryPending = false;
                     }
 
                     attempt++;
@@ -826,7 +873,10 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                             throw new TransportUnavailableException("Broker connection is not currently open.");
                         }
 
-                        await _transport.EnsureEndpointProvisionedOnBrokerAsync(Endpoint, _recoveryToken).ConfigureAwait(false);
+                        if (!Endpoint.Temporary)
+                        {
+                            await _transport.EnsureEndpointProvisionedOnBrokerAsync(Endpoint, _recoveryToken).ConfigureAwait(false);
+                        }
                         await AttachConsumerAsync(_recoveryToken).ConfigureAwait(false);
                         RabbitMqTransportLog.ConsumerRecovered(_logger, _transport.TransportName, Endpoint.Name);
                         recovered = true;
@@ -1118,6 +1168,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
 
     private async Task DetachAndCloseChannelAsync(CancellationToken cancellationToken)
     {
+        SetAttached(false);
         var acquired = false;
         try
         {

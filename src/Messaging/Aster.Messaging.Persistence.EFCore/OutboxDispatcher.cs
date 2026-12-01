@@ -1,5 +1,8 @@
+using System.Collections.Concurrent;
+using System.Collections.Frozen;
 using System.IO;
 using System.Net.Sockets;
+using System.Reflection;
 using Aster.Messaging.Transport;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -20,6 +23,13 @@ internal sealed class OutboxDispatcher : BackgroundService
     private static readonly TimeSpan CircuitInitialBackoff = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan CircuitMaxBackoff = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan DefaultLeaseSafetyMargin = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan MinStatisticsInterval = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// Upper bound for one statistics refresh query (same default as <c>AsterOutboxHealthCheckOptions.QueryTimeout</c>);
+    /// never exceeds the minimum <see cref="OutboxDispatcherOptions.StatisticsInterval"/>.
+    /// </summary>
+    internal static readonly TimeSpan StatisticsRefreshTimeout = TimeSpan.FromSeconds(5);
 
     private readonly IOutboxStore _store;
     private readonly ITransportEnvelopePublisher _publisher;
@@ -29,8 +39,16 @@ internal sealed class OutboxDispatcher : BackgroundService
     private readonly ILogger<OutboxDispatcher> _logger;
     private readonly TimeProvider _timeProvider;
     private readonly OutboxDispatcherTestHooks? _testHooks;
+    private readonly IMessageContractRegistry? _contractRegistry;
+    private readonly IOutboxAdmin? _outboxAdmin;
+    private readonly PersistenceTelemetry _telemetry;
+    private readonly bool _ownsTelemetry;
     private readonly HashSet<string> _knownTransports;
+    private readonly FrozenSet<string> _endpointNames;
+    private readonly FrozenSet<Assembly> _userAssemblies;
+    private readonly ConcurrentDictionary<string, string?> _messagingSystems = new(StringComparer.OrdinalIgnoreCase);
 
+    private volatile StatisticsSnapshot? _statisticsSnapshot;
     private bool _lastRunHitTransportUnavailable;
     private bool _capabilitiesValidated;
 
@@ -42,7 +60,10 @@ internal sealed class OutboxDispatcher : BackgroundService
         IOptions<OutboxDispatcherOptions> options,
         ILogger<OutboxDispatcher>? logger = null,
         TimeProvider? timeProvider = null,
-        OutboxDispatcherTestHooks? testHooks = null)
+        OutboxDispatcherTestHooks? testHooks = null,
+        IMessageContractRegistry? contractRegistry = null,
+        IOutboxAdmin? outboxAdmin = null,
+        PersistenceTelemetry? telemetry = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(publisher);
@@ -58,7 +79,24 @@ internal sealed class OutboxDispatcher : BackgroundService
         _logger = logger ?? NullLogger<OutboxDispatcher>.Instance;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _testHooks = testHooks;
+        _contractRegistry = contractRegistry;
+        _outboxAdmin = outboxAdmin ?? (store as IOutboxAdmin);
+        if (telemetry is not null)
+        {
+            _telemetry = telemetry;
+            _ownsTelemetry = false;
+        }
+        else
+        {
+            _telemetry = new PersistenceTelemetry();
+            _ownsTelemetry = true;
+        }
+
+        _telemetry.RegisterStatisticsProvider(GetStatisticsSnapshotForGauge);
+
         _knownTransports = new HashSet<string>(topology.Transports, StringComparer.OrdinalIgnoreCase);
+        _endpointNames = topology.Endpoints.Select(e => e.Name).ToFrozenSet(StringComparer.Ordinal);
+        _userAssemblies = topology.EndpointConsumers.Values.Select(t => t.Assembly).ToFrozenSet();
     }
 
     internal Func<ClaimedOutboxDelivery, CancellationToken, Task>? BeforeMarkPublished { get; set; }
@@ -97,9 +135,20 @@ internal sealed class OutboxDispatcher : BackgroundService
 
         var circuitBackoff = CircuitInitialBackoff;
         var storeBackoff = CircuitInitialBackoff;
+        var hasRefreshedStats = false;
+        var lastStatsRefresh = _timeProvider.GetTimestamp();
 
         while (!stoppingToken.IsCancellationRequested)
         {
+            if (_options.StatisticsInterval > TimeSpan.Zero
+                && _outboxAdmin is not null
+                && (!hasRefreshedStats || _timeProvider.GetElapsedTime(lastStatsRefresh) >= _options.StatisticsInterval))
+            {
+                await RefreshStatisticsAsync(stoppingToken).ConfigureAwait(false);
+                hasRefreshedStats = true;
+                lastStatsRefresh = _timeProvider.GetTimestamp();
+            }
+
             int processed;
             try
             {
@@ -201,23 +250,48 @@ internal sealed class OutboxDispatcher : BackgroundService
                     // Foreign transport: never dead-letter, just release lease without attempt penalty.
                     nextUnprocessedIndex = i + 1;
                     using var releaseCts = new CancellationTokenSource(CompletionTimeout);
-                    await ReleaseSingleSafeAsync(delivery, releaseCts.Token).ConfigureAwait(false);
+                    var releasedForeign = await ReleaseSingleSafeAsync(delivery, releaseCts.Token).ConfigureAwait(false);
+                    var foreignTags = BuildTelemetryTags(delivery, isParsed: false, isSend: false, targetEndpoint: null, validEnvelope: false);
+                    _telemetry.RecordOutboxDispatched(
+                        releasedForeign ? "released" : "lease_lost",
+                        foreignTags.TransportTag,
+                        foreignTags.DestinationTag,
+                        foreignTags.ContractTag,
+                        foreignTags.EndpointTag,
+                        foreignTags.MessagingSystem,
+                        error: null,
+                        _userAssemblies);
                     continue;
                 }
+
+                var isParsed = TryParseDestination(delivery.Destination, out var isSend, out var targetEndpoint);
+                var validEnvelope = IsStructurallyValidEnvelope(delivery.Envelope);
+                var tags = BuildTelemetryTags(delivery, isParsed, isSend, targetEndpoint, validEnvelope);
+
+                using var dispatchScope = _telemetry.StartDispatch(
+                    delivery,
+                    tags.TransportTag,
+                    tags.DestinationTag,
+                    tags.ContractTag,
+                    tags.EndpointTag,
+                    tags.MessagingSystem);
 
                 if (delivery.AttemptCount > _options.MaxAttempts)
                 {
                     nextUnprocessedIndex = i + 1;
-                    await MarkDeadLetteredSafeAsync(delivery, "max-attempts-exceeded").ConfigureAwait(false);
+                    PersistenceTelemetry.SetError(dispatchScope.Activity);
+                    var deadLettered = await MarkDeadLetteredSafeAsync(delivery, "max-attempts-exceeded").ConfigureAwait(false);
+                    RecordDispatchedOutcome(deadLettered ? "dead_lettered" : "lease_lost", tags, error: null);
                     processed++;
                     continue;
                 }
 
-                if (!TryParseDestination(delivery.Destination, out var isSend, out var targetEndpoint)
-                    || !IsStructurallyValidEnvelope(delivery.Envelope))
+                if (!isParsed || !validEnvelope)
                 {
                     nextUnprocessedIndex = i + 1;
-                    await MarkDeadLetteredSafeAsync(delivery, "invalid-envelope").ConfigureAwait(false);
+                    PersistenceTelemetry.SetError(dispatchScope.Activity);
+                    var deadLettered = await MarkDeadLetteredSafeAsync(delivery, "invalid-envelope").ConfigureAwait(false);
+                    RecordDispatchedOutcome(deadLettered ? "dead_lettered" : "lease_lost", tags, error: null);
                     processed++;
                     continue;
                 }
@@ -236,36 +310,44 @@ internal sealed class OutboxDispatcher : BackgroundService
                 {
                     break;
                 }
-                catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested)
+                catch (OperationCanceledException ex) when (timeoutCts.IsCancellationRequested)
                 {
                     _lastRunHitTransportUnavailable = true;
+                    PersistenceTelemetry.SetError(dispatchScope.Activity, ex);
                     PersistenceLog.TransportUnavailable(_logger, delivery.TransportName, "PublishTimeout", batch.Count - i, (long)CircuitInitialBackoff.TotalMilliseconds);
                     break;
                 }
                 catch (ArgumentException ex)
                 {
                     nextUnprocessedIndex = i + 1;
-                    await MarkDeadLetteredSafeAsync(delivery, FormatSafeError(ex)).ConfigureAwait(false);
+                    PersistenceTelemetry.SetError(dispatchScope.Activity, ex);
+                    var deadLettered = await MarkDeadLetteredSafeAsync(delivery, FormatSafeError(ex)).ConfigureAwait(false);
+                    RecordDispatchedOutcome(deadLettered ? "dead_lettered" : "lease_lost", tags, ex);
                     processed++;
                     continue;
                 }
                 catch (MessageRejectedException ex)
                 {
                     nextUnprocessedIndex = i + 1;
-                    await MarkDeadLetteredSafeAsync(delivery, FormatSafeError(ex)).ConfigureAwait(false);
+                    PersistenceTelemetry.SetError(dispatchScope.Activity, ex);
+                    var deadLettered = await MarkDeadLetteredSafeAsync(delivery, FormatSafeError(ex)).ConfigureAwait(false);
+                    RecordDispatchedOutcome(deadLettered ? "dead_lettered" : "lease_lost", tags, ex);
                     processed++;
                     continue;
                 }
                 catch (Exception ex) when (IsTransportUnavailable(ex))
                 {
                     _lastRunHitTransportUnavailable = true;
+                    PersistenceTelemetry.SetError(dispatchScope.Activity, ex);
                     PersistenceLog.TransportUnavailable(_logger, delivery.TransportName, FormatSafeError(ex), batch.Count - i, (long)CircuitInitialBackoff.TotalMilliseconds);
                     break;
                 }
                 catch (Exception ex)
                 {
                     nextUnprocessedIndex = i + 1;
-                    await HandleMessageFailureAsync(delivery, FormatSafeError(ex)).ConfigureAwait(false);
+                    PersistenceTelemetry.SetError(dispatchScope.Activity, ex);
+                    var outcome = await HandleMessageFailureAsync(delivery, FormatSafeError(ex)).ConfigureAwait(false);
+                    RecordDispatchedOutcome(outcome, tags, ex);
                     processed++;
                     continue;
                 }
@@ -287,24 +369,35 @@ internal sealed class OutboxDispatcher : BackgroundService
                         if (!marked)
                         {
                             PersistenceLog.LeaseLost(_logger, delivery.DeliveryId, delivery.TransportName, nameof(IOutboxStore.MarkPublished));
+                            RecordDispatchedOutcome("lease_lost", tags, error: null);
+                        }
+                        else
+                        {
+                            RecordDispatchedOutcome("published", tags, error: null);
                         }
                     }
                     catch (Exception ex)
                     {
                         // Confirmed by transport; never Reschedule on SQL failure. Let lease expire (at-least-once duplicate, never loss).
                         PersistenceLog.MarkPublishedFailed(_logger, delivery.DeliveryId, delivery.TransportName, FormatSafeError(ex));
+                        PersistenceTelemetry.SetError(dispatchScope.Activity, ex);
+                        RecordDispatchedOutcome("lease_lost", tags, ex);
                     }
 
                     processed++;
                 }
                 else if (!result.Routed)
                 {
-                    await HandleMessageFailureAsync(delivery, "TransportPublishResult:Unroutable").ConfigureAwait(false);
+                    PersistenceTelemetry.SetError(dispatchScope.Activity);
+                    var outcome = await HandleMessageFailureAsync(delivery, "TransportPublishResult:Unroutable").ConfigureAwait(false);
+                    RecordDispatchedOutcome(outcome, tags, error: null);
                     processed++;
                 }
                 else
                 {
-                    await HandleMessageFailureAsync(delivery, "TransportPublishResult:NotConfirmed").ConfigureAwait(false);
+                    PersistenceTelemetry.SetError(dispatchScope.Activity);
+                    var outcome = await HandleMessageFailureAsync(delivery, "TransportPublishResult:NotConfirmed").ConfigureAwait(false);
+                    RecordDispatchedOutcome(outcome, tags, error: null);
                     processed++;
                 }
             }
@@ -419,20 +512,26 @@ internal sealed class OutboxDispatcher : BackgroundService
             errors.Add($"OutboxDispatcherOptions.JitterFactor must be in [0.0, 1.0] (actual: {options.JitterFactor}).");
         }
 
+        if (options.StatisticsInterval < TimeSpan.Zero
+            || (options.StatisticsInterval > TimeSpan.Zero && options.StatisticsInterval < MinStatisticsInterval))
+        {
+            errors.Add($"OutboxDispatcherOptions.StatisticsInterval must be TimeSpan.Zero or at least 5 seconds (actual: {options.StatisticsInterval}).");
+        }
+
         if (errors.Count > 0)
         {
             throw new MessagingConfigurationException(errors);
         }
     }
 
-    private async Task HandleMessageFailureAsync(
+    private async Task<string> HandleMessageFailureAsync(
         ClaimedOutboxDelivery delivery,
         string errorCode)
     {
         if (delivery.AttemptCount >= _options.MaxAttempts)
         {
-            await MarkDeadLetteredSafeAsync(delivery, errorCode).ConfigureAwait(false);
-            return;
+            var deadLettered = await MarkDeadLetteredSafeAsync(delivery, errorCode).ConfigureAwait(false);
+            return deadLettered ? "dead_lettered" : "lease_lost";
         }
 
         var delay = ComputeRetryDelay(delivery.AttemptCount, _options, Random.Shared.NextDouble());
@@ -441,14 +540,14 @@ internal sealed class OutboxDispatcher : BackgroundService
         if (!updated)
         {
             PersistenceLog.LeaseLost(_logger, delivery.DeliveryId, delivery.TransportName, nameof(IOutboxStore.Reschedule));
+            return "lease_lost";
         }
-        else
-        {
-            PersistenceLog.DeliveryRescheduled(_logger, delivery.DeliveryId, delivery.TransportName, delivery.AttemptCount, errorCode, (long)delay.TotalMilliseconds);
-        }
+
+        PersistenceLog.DeliveryRescheduled(_logger, delivery.DeliveryId, delivery.TransportName, delivery.AttemptCount, errorCode, (long)delay.TotalMilliseconds);
+        return "rescheduled";
     }
 
-    private async Task MarkDeadLetteredSafeAsync(
+    private async Task<bool> MarkDeadLetteredSafeAsync(
         ClaimedOutboxDelivery delivery,
         string errorCode)
     {
@@ -462,6 +561,8 @@ internal sealed class OutboxDispatcher : BackgroundService
         {
             PersistenceLog.DeliveryDeadLettered(_logger, delivery.DeliveryId, delivery.TransportName, delivery.AttemptCount, errorCode);
         }
+
+        return updated;
     }
 
     private async Task ReleaseRemainingAsync(IReadOnlyList<ClaimedOutboxDelivery> batch, int startIndex)
@@ -469,11 +570,16 @@ internal sealed class OutboxDispatcher : BackgroundService
         using var releaseCts = new CancellationTokenSource(ShutdownReleaseTimeout);
         for (var j = startIndex; j < batch.Count; j++)
         {
-            await ReleaseSingleSafeAsync(batch[j], releaseCts.Token).ConfigureAwait(false);
+            var delivery = batch[j];
+            var released = await ReleaseSingleSafeAsync(delivery, releaseCts.Token).ConfigureAwait(false);
+            var isParsed = TryParseDestination(delivery.Destination, out var isSend, out var targetEndpoint);
+            var validEnvelope = IsStructurallyValidEnvelope(delivery.Envelope);
+            var tags = BuildTelemetryTags(delivery, isParsed, isSend, targetEndpoint, validEnvelope);
+            RecordDispatchedOutcome(released ? "released" : "lease_lost", tags, error: null);
         }
     }
 
-    private async Task ReleaseSingleSafeAsync(ClaimedOutboxDelivery delivery, CancellationToken cancellationToken = default)
+    private async Task<bool> ReleaseSingleSafeAsync(ClaimedOutboxDelivery delivery, CancellationToken cancellationToken = default)
     {
         try
         {
@@ -482,12 +588,145 @@ internal sealed class OutboxDispatcher : BackgroundService
             {
                 PersistenceLog.LeaseLost(_logger, delivery.DeliveryId, delivery.TransportName, nameof(IOutboxStore.ReleaseLease));
             }
+
+            return released;
         }
         catch (Exception ex)
         {
             PersistenceLog.ReleaseLeaseFailed(_logger, delivery.DeliveryId, FormatSafeError(ex));
+            return false;
         }
     }
+
+    internal async Task RefreshStatisticsAsync(CancellationToken cancellationToken)
+    {
+        if (_options.StatisticsInterval <= TimeSpan.Zero || _outboxAdmin is null)
+        {
+            _statisticsSnapshot = null;
+            return;
+        }
+
+        // Bounded by its own timeout so a slow COUNT query can never stall the dispatch loop.
+        using var timeoutCts = new CancellationTokenSource(StatisticsRefreshTimeout, _timeProvider);
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
+        try
+        {
+            var stats = await _outboxAdmin.GetStatistics(linkedCts.Token).ConfigureAwait(false);
+            _statisticsSnapshot = new StatisticsSnapshot(stats, _timeProvider.GetTimestamp());
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _statisticsSnapshot = null;
+            PersistenceLog.OutboxStatisticsRefreshFailed(_logger, FormatSafeError(ex));
+        }
+    }
+
+    internal OutboxStatistics? GetCachedStatisticsSnapshot()
+    {
+        if (!_options.Enabled || _options.StatisticsInterval <= TimeSpan.Zero || !_busState.IsStarted)
+        {
+            return null;
+        }
+
+        var snapshot = _statisticsSnapshot;
+        if (snapshot is null)
+        {
+            return null;
+        }
+
+        var maxAge = TimeSpan.FromTicks(_options.StatisticsInterval.Ticks * 2);
+        return _timeProvider.GetElapsedTime(snapshot.Timestamp) <= maxAge
+            ? snapshot.Stats
+            : null;
+    }
+
+    private OutboxStatistics? GetStatisticsSnapshotForGauge() =>
+        _options.StatisticsInterval > TimeSpan.Zero ? _statisticsSnapshot?.Stats : null;
+
+    public override void Dispose()
+    {
+        base.Dispose();
+        if (_ownsTelemetry)
+        {
+            _telemetry.Dispose();
+        }
+    }
+
+    private TelemetryTags BuildTelemetryTags(
+        ClaimedOutboxDelivery delivery,
+        bool isParsed,
+        bool isSend,
+        string? targetEndpoint,
+        bool validEnvelope)
+    {
+        var transportTag = _knownTransports.Contains(delivery.TransportName)
+            ? delivery.TransportName
+            : PersistenceTelemetry.OtherDestination;
+
+        var contractTag = validEnvelope && _contractRegistry is not null
+            && _contractRegistry.TryGetByName(delivery.Envelope.MessageType, delivery.Envelope.SchemaVersion, out var contract)
+            ? contract.Id.ToString()
+            : PersistenceTelemetry.UnknownContract;
+
+        var endpointTag = isParsed && isSend
+            ? (_endpointNames.Contains(targetEndpoint!) ? targetEndpoint! : PersistenceTelemetry.OtherDestination)
+            : null;
+
+        var destinationTag = !isParsed
+            ? PersistenceTelemetry.OtherDestination
+            : (isSend ? endpointTag! : contractTag);
+
+        var messagingSystem = GetMessagingSystemSafe(delivery.TransportName);
+        return new TelemetryTags(transportTag, destinationTag, contractTag, endpointTag, messagingSystem);
+    }
+
+    private void RecordDispatchedOutcome(string outcome, in TelemetryTags tags, Exception? error) =>
+        _telemetry.RecordOutboxDispatched(
+            outcome,
+            tags.TransportTag,
+            tags.DestinationTag,
+            tags.ContractTag,
+            tags.EndpointTag,
+            tags.MessagingSystem,
+            error,
+            _userAssemblies);
+
+    private string? GetMessagingSystemSafe(string transportName)
+    {
+        if (!_knownTransports.Contains(transportName) || !_busState.IsStarted)
+        {
+            return null;
+        }
+
+        if (_messagingSystems.TryGetValue(transportName, out var cached))
+        {
+            return cached;
+        }
+
+        try
+        {
+            var system = _busState.GetTransportCapabilities(transportName).MessagingSystem;
+            _messagingSystems.TryAdd(transportName, system);
+            return system;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private sealed record StatisticsSnapshot(OutboxStatistics Stats, long Timestamp);
+
+    private readonly record struct TelemetryTags(
+        string TransportTag,
+        string DestinationTag,
+        string ContractTag,
+        string? EndpointTag,
+        string? MessagingSystem);
 
     private async Task<bool> DelaySafeAsync(TimeSpan delay, CancellationToken cancellationToken)
     {

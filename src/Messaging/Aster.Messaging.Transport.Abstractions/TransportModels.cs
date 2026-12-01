@@ -23,7 +23,18 @@ public sealed record EndpointDefinition(
     IReadOnlyList<MessageContractId> MessageTypes,
     int? PrefetchCount,
     int? ConcurrentMessageLimit,
-    bool? Durable);
+    bool? Durable)
+{
+    /// <summary>
+    /// Gets the ordered list of delayed redelivery intervals declared in transport topology during provisioning.
+    /// </summary>
+    public IReadOnlyList<TimeSpan> RedeliveryIntervals { get; init; } = [];
+
+    /// <summary>
+    /// Gets a value indicating whether the endpoint is a temporary, non-durable, exclusive reply endpoint without dead-lettering.
+    /// </summary>
+    public bool Temporary { get; init; }
+}
 
 /// <summary>
 /// Represents the transport-level outcome of a publish or send operation.
@@ -38,8 +49,10 @@ public sealed record TransportPublishResult(bool Confirmed, bool Routed, string?
 /// </summary>
 public sealed class TransportMessage
 {
+    private const int MaxRedeliveryCount = 1_000;
+
     /// <summary>
-    /// Initializes a new instance of the <see cref="TransportMessage"/> class.
+    /// Initializes a new instance of the <see cref="TransportMessage"/> class with <see cref="RedeliveryCount"/> set to 0.
     /// </summary>
     /// <param name="envelope">The delivered message envelope.</param>
     /// <param name="transportName">The name of the transport that delivered the message.</param>
@@ -49,6 +62,22 @@ public sealed class TransportMessage
     /// <exception cref="ArgumentException"><paramref name="transportName"/> or <paramref name="endpointName"/> is empty.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="deliveryCount"/> is less than 1.</exception>
     public TransportMessage(MessageEnvelope envelope, string transportName, string endpointName, int deliveryCount)
+        : this(envelope, transportName, endpointName, deliveryCount, 0)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="TransportMessage"/> class with an explicit delayed redelivery count.
+    /// </summary>
+    /// <param name="envelope">The delivered message envelope.</param>
+    /// <param name="transportName">The name of the transport that delivered the message.</param>
+    /// <param name="endpointName">The name of the endpoint receiving the message.</param>
+    /// <param name="deliveryCount">The 1-based delivery attempt count.</param>
+    /// <param name="redeliveryCount">The 0-based count of delayed redeliveries already performed (0 to 1000).</param>
+    /// <exception cref="ArgumentNullException"><paramref name="envelope"/>, <paramref name="transportName"/>, or <paramref name="endpointName"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException"><paramref name="transportName"/> or <paramref name="endpointName"/> is empty.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="deliveryCount"/> is less than 1, or <paramref name="redeliveryCount"/> is outside 0 to 1000.</exception>
+    public TransportMessage(MessageEnvelope envelope, string transportName, string endpointName, int deliveryCount, int redeliveryCount)
     {
         ArgumentNullException.ThrowIfNull(envelope);
         ArgumentException.ThrowIfNullOrEmpty(transportName);
@@ -58,10 +87,16 @@ public sealed class TransportMessage
             throw new ArgumentOutOfRangeException(nameof(deliveryCount), "Delivery count must be at least 1.");
         }
 
+        if (redeliveryCount is < 0 or > MaxRedeliveryCount)
+        {
+            throw new ArgumentOutOfRangeException(nameof(redeliveryCount), redeliveryCount, $"Redelivery count must be between 0 and {MaxRedeliveryCount}.");
+        }
+
         Envelope = envelope;
         TransportName = transportName;
         EndpointName = endpointName;
         DeliveryCount = deliveryCount;
+        RedeliveryCount = redeliveryCount;
     }
 
     /// <summary>
@@ -83,6 +118,21 @@ public sealed class TransportMessage
     /// Gets the 1-based delivery count for this message.
     /// </summary>
     public int DeliveryCount { get; }
+
+    /// <summary>
+    /// Gets the 0-based delayed redelivery count for this message.
+    /// </summary>
+    public int RedeliveryCount { get; }
+
+    /// <summary>
+    /// Gets the validated wire reply-to endpoint address extracted by the transport, or <see langword="null"/> if absent.
+    /// </summary>
+    public string? ReplyTo { get; init; }
+
+    /// <summary>
+    /// Gets the wire in-reply-to message identifier extracted by the transport, or <see langword="null"/> if absent.
+    /// </summary>
+    public string? InReplyTo { get; init; }
 }
 
 /// <summary>

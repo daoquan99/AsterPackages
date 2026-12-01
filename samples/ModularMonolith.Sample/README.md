@@ -45,6 +45,33 @@ Run with `--help` to display CLI usage without requiring database or broker conf
 dotnet run --project samples/ModularMonolith.Sample -c Release -- --help
 ```
 
+## Replay & Dead-Letter Tooling
+
+List dead-lettered outbox deliveries (SQL Server only; never displays payload or tenant values):
+
+```bash
+dotnet run --project samples/ModularMonolith.Sample -c Release -- \
+  --outbox-dead-letters \
+  --ConnectionStrings:Sql="<your-sql-connection-string>"
+```
+
+Replay a dead-lettered outbox delivery back to `Pending`:
+
+```bash
+dotnet run --project samples/ModularMonolith.Sample -c Release -- \
+  --outbox-replay <delivery-id> \
+  --ConnectionStrings:Sql="<your-sql-connection-string>"
+```
+
+Requeue up to `n` dead-lettered messages from a transport DLQ back to a configured endpoint:
+
+```bash
+dotnet run --project samples/ModularMonolith.Sample -c Release -- \
+  --dlq-requeue inventory.order-created 10 \
+  --ConnectionStrings:Sql="<your-sql-connection-string>" \
+  --RabbitMQ:Uri="<your-amqp-uri>"
+```
+
 ## Operational Notes (Fail-Closed Validation)
 
 - **Outbox dispatcher `PublisherConfirms` check:** `OutboxDispatcher` verifies that `PublisherConfirms` is enabled for **every** transport registered in the messaging topology (fail-closed), not only transports that currently have pending outbox deliveries. If any registered transport advertises `PublisherConfirms == false`, startup fails with `MessagingConfigurationException`.

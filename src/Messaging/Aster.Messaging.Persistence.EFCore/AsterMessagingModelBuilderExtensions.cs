@@ -6,7 +6,7 @@ namespace Aster.Messaging.Persistence.EntityFrameworkCore;
 /// <see cref="ModelBuilder"/> extensions for mapping shared ASTER Messaging outbox and inbox entities
 /// into module <see cref="DbContext"/> models and the dedicated messaging schema context.
 /// </summary>
-public static class AsterMessagingModelBuilderExtensions
+public static partial class AsterMessagingModelBuilderExtensions
 {
     /// <summary>
     /// Maps <see cref="OutboxMessage"/> and <see cref="OutboxDelivery"/> to the shared messaging tables with explicit
@@ -302,4 +302,22 @@ public static class AsterMessagingModelBuilderExtensions
 
         return modelBuilder;
     }
+
+    /// <summary>
+    /// Maps <see cref="SagaStateEntity"/> to the shared <c>SagaStates</c> table with composite primary key,
+    /// rowversion concurrency token, and completed-saga cleanup index.
+    /// </summary>
+    /// <param name="modelBuilder">The EF Core model builder.</param>
+    /// <param name="schema">The database schema name. Defaults to <c>"messaging"</c>.</param>
+    /// <param name="excludeFromMigrations">
+    /// When <see langword="true"/> (default for business module DbContexts), excludes the shared table from module migrations.
+    /// </param>
+    /// <returns>The <paramref name="modelBuilder"/> for chaining.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="modelBuilder"/> or <paramref name="schema"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException"><paramref name="schema"/> does not match <c>\A[A-Za-z_][A-Za-z0-9_]{0,127}\z</c>.</exception>
+    public static ModelBuilder ConfigureAsterSagaEntities(
+        this ModelBuilder modelBuilder,
+        string schema = "messaging",
+        bool excludeFromMigrations = true) =>
+        SagaEntityConfiguration.Configure(modelBuilder, schema, excludeFromMigrations);
 }

@@ -59,6 +59,21 @@ public interface ITransportCapabilities
     /// Gets the maximum number of custom headers allowed by the transport, or <see langword="null"/> if not additionally bounded by the transport.
     /// </summary>
     int? MaxHeaderCount { get; }
+
+    /// <summary>
+    /// Gets a value indicating whether the transport supports delayed redelivery via <see cref="ITransportRedeliveryScheduler"/>.
+    /// </summary>
+    bool DelayedRedelivery { get; }
+
+    /// <summary>
+    /// Gets a value indicating whether the transport supports temporary exclusive endpoints for request/reply.
+    /// </summary>
+    bool TemporaryEndpoints { get; }
+
+    /// <summary>
+    /// Gets the OpenTelemetry messaging semantic-convention system identifier (for example <c>"rabbitmq"</c>, <c>"kafka"</c>, or <c>"aster_inmemory"</c>).
+    /// </summary>
+    string? MessagingSystem { get; }
 }
 
 /// <summary>
@@ -98,4 +113,13 @@ public sealed record TransportCapabilities : ITransportCapabilities
 
     /// <inheritdoc />
     public int? MaxHeaderCount { get; init; }
+
+    /// <inheritdoc />
+    public bool DelayedRedelivery { get; init; }
+
+    /// <inheritdoc />
+    public bool TemporaryEndpoints { get; init; }
+
+    /// <inheritdoc />
+    public string? MessagingSystem { get; init; }
 }

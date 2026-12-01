@@ -25,6 +25,12 @@ internal sealed class CompiledMapper : IMapper
 
     internal int CompileCount => CompileCounter.Count;
 
+    /// <summary>Number of nested-map sites inlined at build time (diagnostics for tests; tech-design-p6-p9 §5.2).</summary>
+    internal int InlinedNestedMapCount { get; init; }
+
+    /// <summary>Number of nested-map sites that call the slot delegate (recursive, budget or depth fallback).</summary>
+    internal int SlotNestedMapCount { get; init; }
+
     public TDestination Map<TSource, TDestination>(TSource source)
     {
         ArgumentNullException.ThrowIfNull(source);

@@ -25,6 +25,7 @@ public sealed class AsterMessagingSchemaDbContext : DbContext
 
         modelBuilder.ConfigureAsterOutboxEntities(SqlServerSchemaValidation.DefaultSchema, excludeFromMigrations: false);
         modelBuilder.ConfigureAsterInboxEntities(SqlServerSchemaValidation.DefaultSchema, excludeFromMigrations: false);
+        modelBuilder.ConfigureAsterSagaEntities(SqlServerSchemaValidation.DefaultSchema, excludeFromMigrations: false);
 
         // Attach SQL Server INCLUDE (TransportName) to the filtered claim index (tech-design-p4-p5 §6.1).
         modelBuilder.Entity<OutboxDelivery>()

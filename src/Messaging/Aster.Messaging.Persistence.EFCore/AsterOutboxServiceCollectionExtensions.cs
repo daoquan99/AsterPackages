@@ -1,4 +1,5 @@
 using Aster.Messaging;
+using Aster.Messaging.Persistence;
 using Aster.Messaging.Persistence.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -108,7 +109,11 @@ public static class AsterOutboxServiceCollectionExtensions
             services.Configure(configure);
         }
 
+        services.TryAddSingleton<PersistenceTelemetry>();
         services.TryAddSingleton<OutboxDispatcher>();
+        services.TryAddKeyedSingleton<Func<OutboxStatistics?>>(
+            "aster.outbox.statistics-snapshot",
+            (sp, _) => sp.GetRequiredService<OutboxDispatcher>().GetCachedStatisticsSnapshot);
         if (!services.Any(d => d.ServiceType == typeof(OutboxDispatcherHostedMarker)))
         {
             services.AddSingleton<OutboxDispatcherHostedMarker>();

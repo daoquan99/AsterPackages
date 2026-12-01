@@ -17,6 +17,17 @@ public sealed class OutboxPublishOptions : MessageOptions
     /// otherwise it is <c>"send:&lt;endpoint&gt;"</c>.
     /// </summary>
     public string? SendTo { get; set; }
+
+    /// <summary>
+    /// Gets or sets an optional UTC eligibility timestamp before which the outbox dispatcher must not claim this message.
+    /// Values more than 365 days in the future throw <see cref="ArgumentOutOfRangeException"/>.
+    /// </summary>
+    /// <remarks>
+    /// Values less than or equal to the application's <see cref="TimeProvider"/> UTC clock enqueue for immediate delivery
+    /// using the database clock (<c>SYSUTCDATETIME()</c>). Future values are written to <see cref="OutboxDelivery.NextAttemptAtUtc"/>
+    /// in UTC; clock skew between the application clock and database server clock affects scheduled delivery accuracy.
+    /// </remarks>
+    public DateTimeOffset? NotBefore { get; set; }
 }
 
 /// <summary>
@@ -126,4 +137,11 @@ public sealed class OutboxDispatcherOptions
     /// Gets or sets a value indicating whether background polling is enabled. Defaults to <see langword="true"/>.
     /// </summary>
     public bool Enabled { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets the interval at which the dispatcher refreshes cached <see cref="IOutboxAdmin.GetStatistics"/> snapshots
+    /// for telemetry gauges and health checks. Set to <see cref="TimeSpan.Zero"/> to disable; otherwise at least 5 seconds.
+    /// Defaults to 30 seconds.
+    /// </summary>
+    public TimeSpan StatisticsInterval { get; set; } = TimeSpan.FromSeconds(30);
 }

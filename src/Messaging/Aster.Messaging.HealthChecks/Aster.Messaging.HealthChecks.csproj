@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageId>Aster.Messaging.HealthChecks</PackageId>
+    <RootNamespace>Aster.Messaging.HealthChecks</RootNamespace>
+    <Description>ASP.NET Core / Microsoft.Extensions.Diagnostics.HealthChecks readiness checks for ASTER Messaging transports and outbox backlog.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Aster.Messaging\Aster.Messaging.csproj" />
+    <ProjectReference Include="..\Aster.Messaging.Transport.Abstractions\Aster.Messaging.Transport.Abstractions.csproj" />
+    <ProjectReference Include="..\Aster.Messaging.Persistence.Abstractions\Aster.Messaging.Persistence.Abstractions.csproj" />
+    <PackageReference Include="Microsoft.Extensions.Diagnostics.HealthChecks" />
+  </ItemGroup>
+</Project>

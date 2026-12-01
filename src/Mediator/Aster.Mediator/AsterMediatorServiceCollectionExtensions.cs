@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
 using Aster.Mediator;
 using Aster.Mediator.Internal;
@@ -44,14 +45,31 @@ public static class AsterMediatorServiceCollectionExtensions
         var requestHandlers = new Dictionary<(Type RequestType, Type ResponseType), Type>();
         var notificationHandlers = new List<NotificationHandlerRegistration>();
         var handlerConcreteTypes = new HashSet<Type>();
+        var requestDispatcherFactories = new Dictionary<(Type RequestType, Type ResponseType), Func<Type[], RequestDispatcherBase>>();
 
-        ScanAssemblies(options.Assemblies, requestHandlers, notificationHandlers, handlerConcreteTypes);
+        for (var i = 0; i < options.Assemblies.Count; i++)
+        {
+            var assembly = options.Assemblies[i];
+            if (options.UseGeneratedRegistrations && TryGetGeneratedModule(assembly, out var module))
+            {
+                var registrar = new AsterGeneratedMediatorRegistrar();
+                module.Register(registrar);
+                registrar.Apply(requestHandlers, requestDispatcherFactories, notificationHandlers, handlerConcreteTypes);
+                options.GeneratedModuleUseCount++;
+            }
+            else
+            {
+                ScanAssembly(assembly, requestHandlers, notificationHandlers, handlerConcreteTypes);
+                options.ReflectionScanCount++;
+            }
+        }
 
         var registry = new MediatorRegistry(
             requestHandlers,
             [.. notificationHandlers],
             [.. options.Behaviors],
-            options.NotificationPublishStrategy);
+            options.NotificationPublishStrategy,
+            requestDispatcherFactories);
 
         services.AddSingleton(registry);
         services.AddSingleton<MediatorDispatchCache>();
@@ -108,70 +126,98 @@ public static class AsterMediatorServiceCollectionExtensions
         }
     }
 
-    private static void ScanAssemblies(
-        IReadOnlyList<Assembly> assemblies,
+    /// <summary>
+    /// Finds the compile-time module emitted by <c>Aster.Mediator.SourceGenerator</c>. Any unusable module (wrong type,
+    /// no public parameterless constructor, or a <see cref="IAsterGeneratedMediatorModule.ContractVersion"/> other than 1)
+    /// silently falls back to reflection scanning for that assembly (tech-design-p6-p9 §5.3).
+    /// </summary>
+    private static bool TryGetGeneratedModule(Assembly assembly, [NotNullWhen(true)] out IAsterGeneratedMediatorModule? module)
+    {
+        module = null;
+        var attribute = assembly.GetCustomAttribute<AsterGeneratedMediatorModuleAttribute>();
+        var moduleType = attribute?.ModuleType;
+        if (moduleType is null
+            || !moduleType.IsClass
+            || moduleType.IsAbstract
+            || moduleType.ContainsGenericParameters
+            || !string.Equals(moduleType.Assembly.FullName, assembly.FullName, StringComparison.Ordinal)
+            || !typeof(IAsterGeneratedMediatorModule).IsAssignableFrom(moduleType)
+            || moduleType.GetConstructor(Type.EmptyTypes) is null)
+        {
+            return false;
+        }
+
+        var candidate = (IAsterGeneratedMediatorModule)Activator.CreateInstance(moduleType)!;
+        if (candidate.ContractVersion != 1)
+        {
+            return false;
+        }
+
+        module = candidate;
+        return true;
+    }
+
+    private static void ScanAssembly(
+        Assembly assembly,
         Dictionary<(Type RequestType, Type ResponseType), Type> requestHandlers,
         List<NotificationHandlerRegistration> notificationHandlers,
         HashSet<Type> handlerConcreteTypes)
     {
-        for (var i = 0; i < assemblies.Count; i++)
-        {
-            var types = assemblies[i].GetTypes();
-            Array.Sort(types, static (left, right) =>
-                StringComparer.Ordinal.Compare(left.FullName, right.FullName));
+        var types = assembly.GetTypes();
+        Array.Sort(types, static (left, right) =>
+            StringComparer.Ordinal.Compare(left.FullName, right.FullName));
 
-            for (var j = 0; j < types.Length; j++)
+        for (var j = 0; j < types.Length; j++)
+        {
+            var type = types[j];
+            if (!type.IsClass || type.IsAbstract || type.IsGenericTypeDefinition || type.ContainsGenericParameters)
             {
-                var type = types[j];
-                if (!type.IsClass || type.IsAbstract || type.IsGenericTypeDefinition || type.ContainsGenericParameters)
+                continue;
+            }
+
+            var interfaces = type.GetInterfaces();
+            List<Type>? declaredNotifications = null;
+
+            for (var k = 0; k < interfaces.Length; k++)
+            {
+                var iface = interfaces[k];
+                if (!iface.IsGenericType)
                 {
                     continue;
                 }
 
-                var interfaces = type.GetInterfaces();
-                List<Type>? declaredNotifications = null;
-
-                for (var k = 0; k < interfaces.Length; k++)
+                var genericDef = iface.GetGenericTypeDefinition();
+                if (genericDef == typeof(IRequestHandler<,>))
                 {
-                    var iface = interfaces[k];
-                    if (!iface.IsGenericType)
+                    var args = iface.GetGenericArguments();
+                    var key = (args[0], args[1]);
+
+                    if (requestHandlers.TryGetValue(key, out var existingHandler))
                     {
-                        continue;
+                        throw new InvalidOperationException(
+                            $"Multiple request handlers registered for request '{key.Item1.FullName ?? key.Item1.Name}' (response '{key.Item2.FullName ?? key.Item2.Name}'): '{existingHandler.FullName ?? existingHandler.Name}' and '{type.FullName ?? type.Name}'.");
                     }
 
-                    var genericDef = iface.GetGenericTypeDefinition();
-                    if (genericDef == typeof(IRequestHandler<,>))
-                    {
-                        var args = iface.GetGenericArguments();
-                        var key = (args[0], args[1]);
+                    requestHandlers.Add(key, type);
+                    handlerConcreteTypes.Add(type);
+                }
+                else if (genericDef == typeof(INotificationHandler<>))
+                {
+                    declaredNotifications ??= [];
+                    declaredNotifications.Add(iface.GetGenericArguments()[0]);
+                    handlerConcreteTypes.Add(type);
+                }
+            }
 
-                        if (requestHandlers.TryGetValue(key, out var existingHandler))
-                        {
-                            throw new InvalidOperationException(
-                                $"Multiple request handlers registered for request '{key.Item1.FullName ?? key.Item1.Name}' (response '{key.Item2.FullName ?? key.Item2.Name}'): '{existingHandler.FullName ?? existingHandler.Name}' and '{type.FullName ?? type.Name}'.");
-                        }
-
-                        requestHandlers.Add(key, type);
-                        handlerConcreteTypes.Add(type);
-                    }
-                    else if (genericDef == typeof(INotificationHandler<>))
-                    {
-                        declaredNotifications ??= [];
-                        declaredNotifications.Add(iface.GetGenericArguments()[0]);
-                        handlerConcreteTypes.Add(type);
-                    }
+            if (declaredNotifications is not null)
+            {
+                if (declaredNotifications.Count > 1)
+                {
+                    declaredNotifications.Sort(static (left, right) =>
+                        StringComparer.Ordinal.Compare(left.FullName, right.FullName));
                 }
 
-                if (declaredNotifications is not null)
-                {
-                    if (declaredNotifications.Count > 1)
-                    {
-                        declaredNotifications.Sort(static (left, right) =>
-                            StringComparer.Ordinal.Compare(left.FullName, right.FullName));
-                    }
-
-                    notificationHandlers.Add(new NotificationHandlerRegistration(type, [.. declaredNotifications]));
-                }
+                notificationHandlers.Add(new NotificationHandlerRegistration(type, [.. declaredNotifications]));
             }
         }
     }
