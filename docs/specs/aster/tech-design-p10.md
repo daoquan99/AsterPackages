@@ -71,6 +71,7 @@ Quy ước:
   5. Cổng W0 trước W2: build `SqlServer.IntegrationTests` trên 3 TFM, `FrozenPhase35Tests_Unchanged` xanh, chạy `OutboxDispatcherTests`, `CleanupAndSecretsTests`, `EndToEndRabbitMqTests` với Docker.
   - PublicAPI: các dòng `OutboxDispatcherOptions` trong `Shipped` của EFCore đánh dấu `*REMOVED*` (kèm `[TypeForwardedTo]`), thêm vào `Unshipped` của package mới.
   - R10-5 bổ sung: nếu `INFO` bị đổi tên/tắt (Redis managed) ⇒ health Degraded với lý do `eviction-policy-unknown`; không bao giờ fail Start.
+- **R10-18 (spike S2/S6, 01/12).** (a) Benchmark Wolverine thêm `WolverineFx.RuntimeCompilation` 6.67.0 (chỉ project benchmark `Frameworks`, MIT). (b) Redis: **không** bật `AllowAdmin` trên multiplexer của transport. Probe `maxmemory_policy` dùng một kết nối riêng ngắn hạn có `AllowAdmin = true` (cùng endpoint/TLS/credential, không log), dispose ngay sau `INFO memory`; lỗi/không được phép ⇒ Degraded `eviction-policy-unknown` (R10-5). Thêm test `Redis_EvictionProbe_UsesSeparateShortLivedAdminConnection`.
 
 ## 0. Package, phụ thuộc, CPM, kiến trúc
 
