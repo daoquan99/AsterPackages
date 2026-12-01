@@ -1,1 +1,14 @@
 #nullable enable
+Aster.Messaging.HealthChecks.AsterOutboxHealthCheckOptions
+Aster.Messaging.HealthChecks.AsterOutboxHealthCheckOptions.AsterOutboxHealthCheckOptions() -> void
+Aster.Messaging.HealthChecks.AsterOutboxHealthCheckOptions.DegradedOldestPendingAge.get -> System.TimeSpan
+Aster.Messaging.HealthChecks.AsterOutboxHealthCheckOptions.DegradedOldestPendingAge.set -> void
+Aster.Messaging.HealthChecks.AsterOutboxHealthCheckOptions.DegradedPendingThreshold.get -> long
+Aster.Messaging.HealthChecks.AsterOutboxHealthCheckOptions.DegradedPendingThreshold.set -> void
+Aster.Messaging.HealthChecks.AsterOutboxHealthCheckOptions.QueryTimeout.get -> System.TimeSpan
+Aster.Messaging.HealthChecks.AsterOutboxHealthCheckOptions.QueryTimeout.set -> void
+Aster.Messaging.HealthChecks.AsterOutboxHealthCheckOptions.UnhealthyDeadLetteredThreshold.get -> long
+Aster.Messaging.HealthChecks.AsterOutboxHealthCheckOptions.UnhealthyDeadLetteredThreshold.set -> void
+Microsoft.Extensions.DependencyInjection.AsterMessagingHealthChecksBuilderExtensions
+static Microsoft.Extensions.DependencyInjection.AsterMessagingHealthChecksBuilderExtensions.AddAsterMessaging(this Microsoft.Extensions.DependencyInjection.IHealthChecksBuilder! builder, string! name = "aster-messaging", Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus? failureStatus = null, System.Collections.Generic.IEnumerable<string!>? tags = null) -> Microsoft.Extensions.DependencyInjection.IHealthChecksBuilder!
+static Microsoft.Extensions.DependencyInjection.AsterMessagingHealthChecksBuilderExtensions.AddAsterOutbox(this Microsoft.Extensions.DependencyInjection.IHealthChecksBuilder! builder, System.Action<Aster.Messaging.HealthChecks.AsterOutboxHealthCheckOptions!>? configure = null, string! name = "aster-outbox", System.Collections.Generic.IEnumerable<string!>? tags = null) -> Microsoft.Extensions.DependencyInjection.IHealthChecksBuilder!

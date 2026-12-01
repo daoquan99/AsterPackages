@@ -1,1 +1,166 @@
 #nullable enable
+Aster.Messaging.AsterMessagingBuilder
+Aster.Messaging.AsterMessagingBuilder.AddConsumer<TConsumer>() -> Aster.Messaging.AsterMessagingBuilder!
+Aster.Messaging.AsterMessagingBuilder.AddDeadLetterObserver<TObserver>() -> Aster.Messaging.AsterMessagingBuilder!
+Aster.Messaging.AsterMessagingBuilder.AddMessageContract<TMessage>() -> Aster.Messaging.AsterMessagingBuilder!
+Aster.Messaging.AsterMessagingBuilder.AddRequestClient<TRequest, TResponse>(System.Action<Aster.Messaging.RequestClientOptions!>! configure) -> Aster.Messaging.AsterMessagingBuilder!
+Aster.Messaging.AsterMessagingBuilder.AddSaga<TSaga, TData>(System.Action<Aster.Messaging.Sagas.SagaConfigurator<TData!>!>! configure) -> Aster.Messaging.AsterMessagingBuilder!
+Aster.Messaging.AsterMessagingBuilder.AddTransport<TTransport>(string! name, System.Action<TTransport!>? configure = null) -> Aster.Messaging.AsterMessagingBuilder!
+Aster.Messaging.AsterMessagingBuilder.ConfigureEndpoint<TConsumer>(System.Action<Aster.Messaging.EndpointConfigurator!>! configure) -> Aster.Messaging.AsterMessagingBuilder!
+Aster.Messaging.AsterMessagingBuilder.DeadLetter.get -> Aster.Messaging.DeadLetterOptions!
+Aster.Messaging.AsterMessagingBuilder.DefaultRedelivery.get -> Aster.Messaging.RedeliveryPolicyOptions!
+Aster.Messaging.AsterMessagingBuilder.DefaultRetry.get -> Aster.Messaging.RetryPolicyOptions!
+Aster.Messaging.AsterMessagingBuilder.MaxMessageBodyBytes.get -> int
+Aster.Messaging.AsterMessagingBuilder.MaxMessageBodyBytes.set -> void
+Aster.Messaging.AsterMessagingBuilder.MaxRetryBudget.get -> System.TimeSpan
+Aster.Messaging.AsterMessagingBuilder.MaxRetryBudget.set -> void
+Aster.Messaging.AsterMessagingBuilder.Telemetry.get -> Aster.Messaging.MessagingTelemetryOptions!
+Aster.Messaging.AsterMessagingBuilder.UseConsumeMiddleware<TMiddleware>() -> Aster.Messaging.AsterMessagingBuilder!
+Aster.Messaging.AsterMessagingBuilder.UseConsumeMiddleware<TMiddleware>(Aster.Messaging.ConsumeMiddlewarePosition position) -> Aster.Messaging.AsterMessagingBuilder!
+Aster.Messaging.AsterMessagingBuilder.UseDefaultTransport(string! name) -> Aster.Messaging.AsterMessagingBuilder!
+Aster.Messaging.AsterMessagingBuilder.UseErrorClassifier(Aster.Messaging.IErrorClassifier! classifier) -> Aster.Messaging.AsterMessagingBuilder!
+Aster.Messaging.AsterMessagingBuilder.UseRedeliveryPolicy(Aster.Messaging.IRedeliveryPolicy! policy) -> Aster.Messaging.AsterMessagingBuilder!
+Aster.Messaging.AsterMessagingBuilder.UseRetryPolicy(Aster.Messaging.IRetryPolicy! policy) -> Aster.Messaging.AsterMessagingBuilder!
+Aster.Messaging.AsterMessagingBuilder.UseSerializer(Aster.Messaging.IMessageSerializer! serializer) -> Aster.Messaging.AsterMessagingBuilder!
+Aster.Messaging.AsterTelemetry
+Aster.Messaging.ConsumeMiddlewareContext
+Aster.Messaging.ConsumeMiddlewareContext.ConsumeContext.get -> Aster.Messaging.ConsumeContext!
+Aster.Messaging.ConsumeMiddlewareContext.ConsumeMiddlewareContext(Aster.Messaging.ConsumeContext! consumeContext, System.Type! consumerType, string! endpointName, string! transportName, System.IServiceProvider! services) -> void
+Aster.Messaging.ConsumeMiddlewareContext.ConsumerType.get -> System.Type!
+Aster.Messaging.ConsumeMiddlewareContext.EndpointName.get -> string!
+Aster.Messaging.ConsumeMiddlewareContext.Services.get -> System.IServiceProvider!
+Aster.Messaging.ConsumeMiddlewareContext.TransportName.get -> string!
+Aster.Messaging.ConsumeMiddlewarePosition
+Aster.Messaging.ConsumeMiddlewarePosition.Innermost = 1 -> Aster.Messaging.ConsumeMiddlewarePosition
+Aster.Messaging.ConsumeMiddlewarePosition.Outer = 0 -> Aster.Messaging.ConsumeMiddlewarePosition
+Aster.Messaging.DefaultErrorClassifier
+Aster.Messaging.DefaultErrorClassifier.Classify(System.Exception! exception) -> Aster.Messaging.ErrorDisposition
+Aster.Messaging.EndpointConfigurator
+Aster.Messaging.EndpointConfigurator.ConcurrentMessageLimit.get -> int?
+Aster.Messaging.EndpointConfigurator.ConcurrentMessageLimit.set -> void
+Aster.Messaging.EndpointConfigurator.Durable.get -> bool?
+Aster.Messaging.EndpointConfigurator.Durable.set -> void
+Aster.Messaging.EndpointConfigurator.Name.get -> string?
+Aster.Messaging.EndpointConfigurator.Name.set -> void
+Aster.Messaging.EndpointConfigurator.PrefetchCount.get -> int?
+Aster.Messaging.EndpointConfigurator.PrefetchCount.set -> void
+Aster.Messaging.EndpointConfigurator.Redelivery.get -> Aster.Messaging.RedeliveryPolicyOptions?
+Aster.Messaging.EndpointConfigurator.Redelivery.set -> void
+Aster.Messaging.EndpointConfigurator.RedeliveryPolicy.get -> Aster.Messaging.IRedeliveryPolicy?
+Aster.Messaging.EndpointConfigurator.RedeliveryPolicy.set -> void
+Aster.Messaging.EndpointConfigurator.Retry.get -> Aster.Messaging.RetryPolicyOptions?
+Aster.Messaging.EndpointConfigurator.Retry.set -> void
+Aster.Messaging.EndpointConfigurator.RetryPolicy.get -> Aster.Messaging.IRetryPolicy?
+Aster.Messaging.EndpointConfigurator.RetryPolicy.set -> void
+Aster.Messaging.EndpointConfigurator.Transport.get -> string?
+Aster.Messaging.EndpointConfigurator.Transport.set -> void
+Aster.Messaging.ExponentialBackoffRetryPolicy
+Aster.Messaging.ExponentialBackoffRetryPolicy.ExponentialBackoffRetryPolicy(Aster.Messaging.RetryPolicyOptions! options) -> void
+Aster.Messaging.ExponentialBackoffRetryPolicy.GetRetryDelay(int failedAttempt, System.Exception! exception) -> System.TimeSpan?
+Aster.Messaging.IConsumeMiddleware
+Aster.Messaging.IConsumeMiddleware.Invoke(Aster.Messaging.ConsumeMiddlewareContext! context, System.Func<System.Threading.Tasks.Task!>! next) -> System.Threading.Tasks.Task!
+Aster.Messaging.IDeadLetterAdmin
+Aster.Messaging.IDeadLetterAdmin.Inspect(string! transportName, string! endpointName, int maxMessages, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyList<Aster.Messaging.Transport.DeadLetterMessageInfo!>!>!
+Aster.Messaging.IDeadLetterAdmin.Requeue(string! transportName, string! endpointName, int maxMessages, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<int>!
+Aster.Messaging.IMessageBusState
+Aster.Messaging.IMessageBusState.GetTransportCapabilities(string! transportName) -> Aster.Messaging.Transport.ITransportCapabilities!
+Aster.Messaging.IMessageBusState.GetTransportHealth(string! transportName) -> Aster.Messaging.Transport.TransportHealth
+Aster.Messaging.IMessageBusState.IsStarted.get -> bool
+Aster.Messaging.IMessageBusState.WhenStarted(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+Aster.Messaging.IMessageEnvelopeFactory
+Aster.Messaging.IMessageEnvelopeFactory.Create(object! message, Aster.Messaging.MessageOptions? options = null) -> Aster.Messaging.MessageEnvelope!
+Aster.Messaging.IMessagingTopology
+Aster.Messaging.IMessagingTopology.DefaultTransport.get -> string!
+Aster.Messaging.IMessagingTopology.EndpointConsumers.get -> System.Collections.Generic.IReadOnlyDictionary<string!, System.Type!>!
+Aster.Messaging.IMessagingTopology.Endpoints.get -> System.Collections.Generic.IReadOnlyList<Aster.Messaging.Transport.EndpointDefinition!>!
+Aster.Messaging.IMessagingTopology.Transports.get -> System.Collections.Generic.IReadOnlyList<string!>!
+Aster.Messaging.ITransportEnvelopePublisher
+Aster.Messaging.ITransportEnvelopePublisher.Publish(string! transportName, Aster.Messaging.MessageEnvelope! envelope, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Aster.Messaging.Transport.TransportPublishResult!>!
+Aster.Messaging.ITransportEnvelopePublisher.Send(string! transportName, string! destination, Aster.Messaging.MessageEnvelope! envelope, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Aster.Messaging.Transport.TransportPublishResult!>!
+Aster.Messaging.IntervalRedeliveryPolicy
+Aster.Messaging.IntervalRedeliveryPolicy.GetRedeliveryDelay(int redeliveryCount, System.Exception! exception) -> System.TimeSpan?
+Aster.Messaging.IntervalRedeliveryPolicy.IntervalRedeliveryPolicy(Aster.Messaging.RedeliveryPolicyOptions! options) -> void
+Aster.Messaging.IntervalRedeliveryPolicy.Intervals.get -> System.Collections.Generic.IReadOnlyList<System.TimeSpan>!
+Aster.Messaging.MessagingTelemetryOptions
+Aster.Messaging.MessagingTelemetryOptions.Enabled.get -> bool
+Aster.Messaging.MessagingTelemetryOptions.Enabled.set -> void
+Aster.Messaging.MessagingTelemetryOptions.MessagingTelemetryOptions() -> void
+Aster.Messaging.RequestClientOptions
+Aster.Messaging.RequestClientOptions.DefaultTimeout.get -> System.TimeSpan
+Aster.Messaging.RequestClientOptions.DefaultTimeout.set -> void
+Aster.Messaging.RequestClientOptions.Destination.get -> string?
+Aster.Messaging.RequestClientOptions.Destination.set -> void
+Aster.Messaging.RequestClientOptions.RequestClientOptions() -> void
+Aster.Messaging.RequestClientOptions.Transport.get -> string?
+Aster.Messaging.RequestClientOptions.Transport.set -> void
+Aster.Messaging.Sagas.ISagaHandler<TData, TMessage>
+Aster.Messaging.Sagas.ISagaHandler<TData, TMessage>.Handle(Aster.Messaging.Sagas.SagaContext<TData!, TMessage>! context) -> System.Threading.Tasks.Task!
+Aster.Messaging.Sagas.ISagaStore
+Aster.Messaging.Sagas.ISagaStore.CanStore(System.Type! sagaType) -> bool
+Aster.Messaging.Sagas.ISagaStore.Insert<TData>(Aster.Messaging.Sagas.SagaInstance<TData!>! instance, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task!
+Aster.Messaging.Sagas.ISagaStore.Load<TData>(string! sagaName, string! correlationId, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task<Aster.Messaging.Sagas.SagaInstance<TData!>?>!
+Aster.Messaging.Sagas.ISagaStore.Update<TData>(Aster.Messaging.Sagas.SagaInstance<TData!>! instance, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task!
+Aster.Messaging.Sagas.InMemorySagaStoreOptions
+Aster.Messaging.Sagas.InMemorySagaStoreOptions.InMemorySagaStoreOptions() -> void
+Aster.Messaging.Sagas.InMemorySagaStoreOptions.Sagas.get -> System.Collections.Generic.ISet<System.Type!>!
+Aster.Messaging.Sagas.SagaConcurrencyException
+Aster.Messaging.Sagas.SagaConcurrencyException.SagaConcurrencyException() -> void
+Aster.Messaging.Sagas.SagaConcurrencyException.SagaConcurrencyException(string? message) -> void
+Aster.Messaging.Sagas.SagaConcurrencyException.SagaConcurrencyException(string? message, System.Exception? innerException) -> void
+Aster.Messaging.Sagas.SagaConfigurator<TData>
+Aster.Messaging.Sagas.SagaConfigurator<TData>.Event<TMessage>(System.Func<TMessage, string!>! correlationId) -> Aster.Messaging.Sagas.SagaEventConfigurator<TData!, TMessage>!
+Aster.Messaging.Sagas.SagaConfigurator<TData>.Name.get -> string?
+Aster.Messaging.Sagas.SagaConfigurator<TData>.Name.set -> void
+Aster.Messaging.Sagas.SagaContext<TData, TMessage>
+Aster.Messaging.Sagas.SagaContext<TData, TMessage>.SagaContext() -> void
+Aster.Messaging.Sagas.SagaDataTooLargeException
+Aster.Messaging.Sagas.SagaDataTooLargeException.SagaDataTooLargeException() -> void
+Aster.Messaging.Sagas.SagaDataTooLargeException.SagaDataTooLargeException(string? message) -> void
+Aster.Messaging.Sagas.SagaDataTooLargeException.SagaDataTooLargeException(string? message, System.Exception? innerException) -> void
+Aster.Messaging.Sagas.SagaEventConfigurator<TData, TMessage>
+Aster.Messaging.Sagas.SagaEventConfigurator<TData, TMessage>.InStates(params string![]! states) -> Aster.Messaging.Sagas.SagaEventConfigurator<TData!, TMessage>!
+Aster.Messaging.Sagas.SagaEventConfigurator<TData, TMessage>.OnUnexpected(Aster.Messaging.Sagas.SagaUnexpectedEventBehavior behavior) -> Aster.Messaging.Sagas.SagaEventConfigurator<TData!, TMessage>!
+Aster.Messaging.Sagas.SagaEventConfigurator<TData, TMessage>.StartsSaga() -> Aster.Messaging.Sagas.SagaEventConfigurator<TData!, TMessage>!
+Aster.Messaging.Sagas.SagaEventNotAllowedException
+Aster.Messaging.Sagas.SagaEventNotAllowedException.SagaEventNotAllowedException() -> void
+Aster.Messaging.Sagas.SagaEventNotAllowedException.SagaEventNotAllowedException(string? message) -> void
+Aster.Messaging.Sagas.SagaEventNotAllowedException.SagaEventNotAllowedException(string? message, System.Exception? innerException) -> void
+Aster.Messaging.Sagas.SagaInstance<TData>
+Aster.Messaging.Sagas.SagaInstance<TData>.CompletedAtUtc.get -> System.DateTimeOffset?
+Aster.Messaging.Sagas.SagaInstance<TData>.CompletedAtUtc.set -> void
+Aster.Messaging.Sagas.SagaInstance<TData>.ConcurrencyToken.get -> object?
+Aster.Messaging.Sagas.SagaInstance<TData>.CorrelationId.get -> string!
+Aster.Messaging.Sagas.SagaInstance<TData>.Data.get -> TData!
+Aster.Messaging.Sagas.SagaInstance<TData>.SagaInstance(string! sagaName, string! correlationId, string! state, TData! data, System.DateTimeOffset? completedAtUtc, object? concurrencyToken, string? tenantId = null) -> void
+Aster.Messaging.Sagas.SagaInstance<TData>.SagaName.get -> string!
+Aster.Messaging.Sagas.SagaInstance<TData>.State.get -> string!
+Aster.Messaging.Sagas.SagaInstance<TData>.State.set -> void
+Aster.Messaging.Sagas.SagaInstance<TData>.TenantId.get -> string?
+Aster.Messaging.Sagas.SagaStates
+Aster.Messaging.Sagas.SagaUnexpectedEventBehavior
+Aster.Messaging.Sagas.SagaUnexpectedEventBehavior.Fault = 0 -> Aster.Messaging.Sagas.SagaUnexpectedEventBehavior
+Aster.Messaging.Sagas.SagaUnexpectedEventBehavior.Ignore = 1 -> Aster.Messaging.Sagas.SagaUnexpectedEventBehavior
+Aster.Messaging.SystemTextJsonMessageSerializer
+Aster.Messaging.SystemTextJsonMessageSerializer.ContentType.get -> string!
+Aster.Messaging.SystemTextJsonMessageSerializer.Deserialize(System.ReadOnlyMemory<byte> body, System.Type! messageType) -> object!
+Aster.Messaging.SystemTextJsonMessageSerializer.Serialize(object! message, System.Type! messageType) -> System.ReadOnlyMemory<byte>
+Aster.Messaging.SystemTextJsonMessageSerializer.SystemTextJsonMessageSerializer(System.Text.Json.JsonSerializerOptions? options = null) -> void
+Microsoft.Extensions.DependencyInjection.AsterInMemorySagaStoreServiceCollectionExtensions
+Microsoft.Extensions.DependencyInjection.AsterMessagingServiceCollectionExtensions
+abstract Aster.Messaging.Sagas.SagaContext<TData, TMessage>.Complete() -> void
+abstract Aster.Messaging.Sagas.SagaContext<TData, TMessage>.ConsumeContext.get -> Aster.Messaging.ConsumeContext<TMessage>!
+abstract Aster.Messaging.Sagas.SagaContext<TData, TMessage>.CorrelationId.get -> string!
+abstract Aster.Messaging.Sagas.SagaContext<TData, TMessage>.CurrentState.get -> string!
+abstract Aster.Messaging.Sagas.SagaContext<TData, TMessage>.Data.get -> TData!
+abstract Aster.Messaging.Sagas.SagaContext<TData, TMessage>.IsNew.get -> bool
+abstract Aster.Messaging.Sagas.SagaContext<TData, TMessage>.SagaName.get -> string!
+abstract Aster.Messaging.Sagas.SagaContext<TData, TMessage>.TenantId.get -> string?
+abstract Aster.Messaging.Sagas.SagaContext<TData, TMessage>.TransitionTo(string! state) -> void
+const Aster.Messaging.AsterTelemetry.MessagingSourceName = "Aster.Messaging" -> string!
+const Aster.Messaging.AsterTelemetry.PersistenceSourceName = "Aster.Messaging.Persistence" -> string!
+const Aster.Messaging.Sagas.SagaStates.Completed = "completed" -> string!
+const Aster.Messaging.Sagas.SagaStates.Initial = "initial" -> string!
+static Aster.Messaging.DefaultErrorClassifier.Instance.get -> Aster.Messaging.DefaultErrorClassifier!
+static Microsoft.Extensions.DependencyInjection.AsterInMemorySagaStoreServiceCollectionExtensions.AddAsterInMemorySagaStore(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services, System.Action<Aster.Messaging.Sagas.InMemorySagaStoreOptions!>? configure = null) -> Microsoft.Extensions.DependencyInjection.IServiceCollection!
+static Microsoft.Extensions.DependencyInjection.AsterMessagingServiceCollectionExtensions.AddAsterConsumeMiddleware<TMiddleware>(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services, Aster.Messaging.ConsumeMiddlewarePosition position = Aster.Messaging.ConsumeMiddlewarePosition.Outer) -> Microsoft.Extensions.DependencyInjection.IServiceCollection!
+static Microsoft.Extensions.DependencyInjection.AsterMessagingServiceCollectionExtensions.AddAsterMessaging(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services, System.Action<Aster.Messaging.AsterMessagingBuilder!>! configure) -> Microsoft.Extensions.DependencyInjection.IServiceCollection!

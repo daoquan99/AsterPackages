@@ -1,6 +1,4 @@
-# Proposed workflow for .github/workflows/sign.yml (Coordinator reviews and applies to .github/workflows/)
-# Implements tech-design-p6-p9 §6.3 and ADR-023: placeholder signing workflow until real code-signing secrets are provisioned.
-# NOTE: Replace each placeholder 40-char commit SHA below with the verified release commit SHA before enabling.
+# Placeholder package-signing workflow (tech-design-p6-p9 §6.3, ADR-023) until real code-signing secrets are provisioned.
 
 name: sign
 
@@ -41,7 +39,7 @@ jobs:
       #      via actions/upload-artifact) and update `release.yml`'s `publish` job to download the signed artifact.
       #   3. You MUST recompute `SHA256SUMS` and regenerate the SBOM (`manifest.spdx.json`) over the signed
       #      packages (or execute signing BEFORE SHA256SUMS + SBOM generation in the release pipeline).
-      - uses: actions/download-artifact@0000000000000000000000000000000000000000 # PLACEHOLDER SHA — replace with verified SHA for actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: ${{ inputs.artifact_name || 'release-packages' }}
           path: artifacts

@@ -24,8 +24,8 @@ jobs:
       DOTNET_NOLOGO: true
       DOTNET_CLI_TELEMETRY_OPTOUT: true
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
           dotnet-version: |
             8.0.x
@@ -34,9 +34,128 @@ jobs:
       - run: dotnet restore Aster.slnx
       - run: dotnet build Aster.slnx -c Release --no-restore
       - name: test (net8.0, net10.0, net11.0)
-        run: dotnet test Aster.slnx -c Release --no-build
+        run: dotnet test Aster.slnx -c Release --no-build --filter "FullyQualifiedName!~IntegrationTests"
       - run: dotnet pack Aster.slnx -c Release --no-build -o artifacts
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: packages-${{ matrix.os }}
           path: artifacts/*.*nupkg
+
+  generators:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      DOTNET_NOLOGO: true
+      DOTNET_CLI_TELEMETRY_OPTOUT: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.300
+            10.0.x
+            11.0.100
+      - run: dotnet restore Aster.slnx
+      - run: dotnet test tests/Unit/Aster.Mediator.SourceGenerator.Tests -c Release
+      - run: dotnet test tests/Unit/Aster.Mapping.SourceGenerator.Tests -c Release
+      - run: dotnet test tests/Parity/Aster.Generators.ParityTests -c Release
+      - name: Package smoke (SDK 9.0.300 / net8.0 and SDK 11.0.100 / net10.0)
+        shell: pwsh
+        run: eng/scripts/package-smoke.ps1
+
+  benchmark-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      DOTNET_NOLOGO: true
+      DOTNET_CLI_TELEMETRY_OPTOUT: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+      - run: dotnet run -c Release --project tests/Benchmarks/Aster.Benchmarks.Comparison -- --filter '*' --job dry
+
+  integration-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        tfm: [net8.0, net10.0, net11.0]
+    env:
+      DOTNET_NOLOGO: true
+      DOTNET_CLI_TELEMETRY_OPTOUT: true
+      MSSQL_MEMORY_LIMIT_MB: 2048
+      TARGET_TFM: ${{ matrix.tfm }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+            11.0.x
+      - name: Run integration suites sequentially (Category!=Disruptive)
+        shell: pwsh
+        run: eng/scripts/test-integration.ps1 -TargetFrameworks $env:TARGET_TFM
+
+  integration-disruptive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        tfm: [net8.0, net10.0, net11.0]
+    env:
+      DOTNET_NOLOGO: true
+      DOTNET_CLI_TELEMETRY_OPTOUT: true
+      MSSQL_MEMORY_LIMIT_MB: 2048
+      TARGET_TFM: ${{ matrix.tfm }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+            11.0.x
+      - name: Run disruptive integration tests sequentially (Category=Disruptive)
+        shell: pwsh
+        run: eng/scripts/test-integration.ps1 -TargetFrameworks $env:TARGET_TFM -Disruptive
+
+  sbom-licenses-docs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      DOTNET_NOLOGO: true
+      DOTNET_CLI_TELEMETRY_OPTOUT: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+            11.0.x
+      - run: dotnet tool restore
+      - run: dotnet restore Aster.slnx
+      - shell: pwsh
+        run: eng/scripts/licenses.ps1
+      - shell: pwsh
+        run: eng/scripts/sbom.ps1
+      - name: Build DocFX docs site
+        run: dotnet tool run docfx docs/site/docfx.json --warningsAsErrors

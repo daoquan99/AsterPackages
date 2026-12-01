@@ -2,7 +2,7 @@
 
 All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and Semantic Versioning (`0.x` = pre-release API).
 
-## [Unreleased] — Phases 6–9 (on `0.1.0-preview.1` branch toward `1.0.0-rc.1`)
+## [Unreleased] — Phases 6–9 (`1.0.0-rc.1` API baseline)
 
 ### Added
 - **Reliability & DLQ administration (`Aster.Messaging.Abstractions`, `Aster.Messaging.Transport.Abstractions`, `Aster.Messaging`):**
