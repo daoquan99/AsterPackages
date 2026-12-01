@@ -16,6 +16,22 @@ namespace Aster.LoadHarness.Reporting;
 /// </summary>
 public static class LoadCapabilities
 {
+    /// <summary>
+    /// Centralized reflection target names used by capability preflight checks and runtime discovery.
+    /// </summary>
+    internal static class TargetNames
+    {
+        public const string BatchPublishEndpoint = "Aster.Messaging.IBatchPublishEndpoint";
+        public const string TransportEnvelopeBatchPublisher = "Aster.Messaging.ITransportEnvelopeBatchPublisher";
+        public const string TransportBatchPublisher = "Aster.Messaging.Transport.ITransportBatchPublisher";
+        public const string OutboxBatchStore = "Aster.Messaging.Persistence.IOutboxBatchStore";
+        public const string InboxOptionsHolder = "Aster.Messaging.Persistence.EntityFrameworkCore.InboxOptionsHolder`1";
+        public const string InboxConsumeMiddleware = "Aster.Messaging.Persistence.EntityFrameworkCore.InboxConsumeMiddleware`1";
+        public const string KafkaTransport = "Aster.Messaging.Transport.Kafka.KafkaTransport";
+        public const string ProducerLingerProperty = nameof(Aster.Messaging.Transport.Kafka.KafkaTransport.ProducerLinger);
+        public const string OutboxDispatcher = "Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcher";
+    }
+
     public static void EnsurePublishModeSupported(
         PublishMode publishMode,
         bool requireNativeRabbitMqBatch = false,
@@ -95,23 +111,26 @@ public static class LoadCapabilities
         }
 
         var efCoreAssembly = typeof(AsterInboxOptions).Assembly;
-        var holderType = efCoreAssembly.GetType("Aster.Messaging.Persistence.EntityFrameworkCore.InboxOptionsHolder`1");
-        var middlewareType = efCoreAssembly.GetType("Aster.Messaging.Persistence.EntityFrameworkCore.InboxConsumeMiddleware`1");
+        var holderType = efCoreAssembly.GetType(TargetNames.InboxOptionsHolder);
+        var middlewareType = efCoreAssembly.GetType(TargetNames.InboxConsumeMiddleware);
 
-        const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static;
-        var holderKnowsDuplicateCheck = holderType is not null
-            && (holderType.GetProperties(flags).Any(p => p.PropertyType == typeof(InboxDuplicateCheck) || p.PropertyType == typeof(AsterInboxOptions))
-                || holderType.GetFields(flags).Any(f => f.FieldType == typeof(InboxDuplicateCheck) || f.FieldType == typeof(AsterInboxOptions)));
-
-        var middlewareKnowsDuplicateCheck = middlewareType is not null
-            && (middlewareType.GetProperties(flags).Any(p => p.PropertyType == typeof(InboxDuplicateCheck) || p.PropertyType == typeof(AsterInboxOptions))
-                || middlewareType.GetFields(flags).Any(f => f.FieldType == typeof(InboxDuplicateCheck) || f.FieldType == typeof(AsterInboxOptions)));
-
-        if (!holderKnowsDuplicateCheck && !middlewareKnowsDuplicateCheck)
+        if (!HasInboxDuplicateCheckMember(holderType) && !HasInboxDuplicateCheckMember(middlewareType))
         {
             throw new NotImplementedException(
                 "Inbox check mode 'check-first' is not implemented on this commit.");
         }
+    }
+
+    internal static bool HasInboxDuplicateCheckMember(Type? type)
+    {
+        if (type is null)
+        {
+            return false;
+        }
+
+        const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static;
+        return type.GetProperties(flags).Any(p => p.PropertyType == typeof(InboxDuplicateCheck) || p.PropertyType == typeof(AsterInboxOptions))
+            || type.GetFields(flags).Any(f => f.FieldType == typeof(InboxDuplicateCheck) || f.FieldType == typeof(AsterInboxOptions));
     }
 
     public static void EnsureKafkaTuningSupported(LoadOptions options)
@@ -126,6 +145,15 @@ public static class LoadCapabilities
         }
 
         // On base commits before w2-throughput-core, ProducerLinger setter is an unvalidated stub (R10-19g).
+        var lingerProperty = typeof(KafkaTransport).GetProperty(
+            TargetNames.ProducerLingerProperty,
+            BindingFlags.Public | BindingFlags.Instance);
+        if (lingerProperty is null || lingerProperty.SetMethod is null)
+        {
+            throw new NotImplementedException(
+                "Kafka producer tuning flags (--kafka-linger-ms / --kafka-batch-bytes / --kafka-compression) are not implemented on this commit.");
+        }
+
         var probe = new KafkaTransport();
         try
         {

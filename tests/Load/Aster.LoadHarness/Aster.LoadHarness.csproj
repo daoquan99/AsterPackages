@@ -28,4 +28,7 @@
     <PackageReference Include="Microsoft.Extensions.Hosting" />
     <PackageReference Include="Microsoft.Extensions.Logging" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Aster.LoadHarness.Tests" />
+  </ItemGroup>
 </Project>

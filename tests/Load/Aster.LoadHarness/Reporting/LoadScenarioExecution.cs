@@ -261,5 +261,5 @@ public static class LoadScenarioExecution
     }
 
     private static bool IsOutboxDispatcher(IHostedService service) =>
-        string.Equals(service.GetType().Name, "OutboxDispatcher", StringComparison.Ordinal);
+        string.Equals(service.GetType().FullName, LoadCapabilities.TargetNames.OutboxDispatcher, StringComparison.Ordinal);
 }
