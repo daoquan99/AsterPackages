@@ -273,3 +273,4 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
     | Kafka unit | 192 | 192 | 192 |
 
   - **Ghi chú để W5:** fallback `SagaMinimumAttemptsRetryPolicy` chưa kiểm `MaxRetryBudget`.
+- **07:45, 01/12.** Quota Claude reset; đã resume 3 reviewer của `w3-saga-store` (security, QA, migration). `w4-docs` xong ở `c40aec6` (agy) và đang được QA (sonnet) review, kèm spot-check độ chính xác với code. Đã mở `w4-release-p6` trên agy; workflow GitHub viết dưới dạng đề xuất trong `docs/release/proposed/`, Coordinator sẽ áp vào `.github/`.
