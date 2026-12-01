@@ -1523,7 +1523,17 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
 
             if (publishTopics.Count > 0)
             {
-                await EnsureTopicsReadyAsync(admin, [.. publishTopics], checkMaxMessageBytes: false, cancellationToken).ConfigureAwait(false);
+                var topicErrors = await EnsureBatchPublishTopicsReadyAsync(admin, [.. publishTopics], cancellationToken).ConfigureAwait(false);
+                if (topicErrors.Count > 0)
+                {
+                    for (var i = 0; i < count; i++)
+                    {
+                        if (results[i] is null && !isSend[i] && topics[i] is { } topic && topicErrors.TryGetValue(topic, out var topicErr))
+                        {
+                            results[i] = new TransportBatchResult(topicErr);
+                        }
+                    }
+                }
             }
 
             using var timeoutCts = new CancellationTokenSource(publishTimeout, TimeProvider);
@@ -1853,6 +1863,225 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
         return EnsureTopicsReadyAsync(admin, topicsNeeded, checkMaxMessageBytes: true, cancellationToken);
     }
 
+    private async Task<Dictionary<string, Exception>> EnsureBatchPublishTopicsReadyAsync(
+        IKafkaAdminPort admin,
+        List<string> topicNames,
+        CancellationToken cancellationToken)
+    {
+        var topicErrors = new Dictionary<string, Exception>(StringComparer.Ordinal);
+        if (topicNames.Count == 0)
+        {
+            return topicErrors;
+        }
+
+        Dictionary<string, TopicDescription> descriptions;
+        try
+        {
+            descriptions = await DescribeTopicsSafeAsync(admin, topicNames, MetadataRequestTimeout, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (TransportUnavailableException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            foreach (var topic in topicNames)
+            {
+                topicErrors[topic] = ex;
+            }
+
+            return topicErrors;
+        }
+
+        var missing = new List<string>();
+        var readyCandidates = new List<string>();
+
+        foreach (var topic in topicNames)
+        {
+            if (!descriptions.TryGetValue(topic, out var desc) || desc.Error.Code == ErrorCode.UnknownTopicOrPart)
+            {
+                missing.Add(topic);
+            }
+            else if (desc.Error.Code != ErrorCode.NoError)
+            {
+                topicErrors[topic] = KafkaErrorMapper.ToException(desc.Error);
+            }
+            else
+            {
+                readyCandidates.Add(topic);
+            }
+        }
+
+        if (missing.Count > 0)
+        {
+            if (!_createTopics)
+            {
+                foreach (var topic in missing)
+                {
+                    topicErrors[topic] = new MessagingConfigurationException(
+                        [$"Required Kafka topic '{topic}' does not exist and CreateTopics is false."]);
+                }
+            }
+            else
+            {
+                var specs = BuildTopicSpecifications(missing);
+
+                try
+                {
+                    await admin.CreateTopicsAsync(specs, new CreateTopicsOptions { RequestTimeout = LeaderWaitTimeout })
+                        .WaitAsync(cancellationToken)
+                        .ConfigureAwait(false);
+                    readyCandidates.AddRange(missing);
+                }
+                catch (CreateTopicsException ex)
+                {
+                    var handled = new HashSet<string>(StringComparer.Ordinal);
+                    if (ex.Results is not null)
+                    {
+                        foreach (var report in ex.Results)
+                        {
+                            if (string.IsNullOrEmpty(report.Topic))
+                            {
+                                continue;
+                            }
+
+                            handled.Add(report.Topic);
+                            if (report.Error.Code is ErrorCode.NoError or ErrorCode.TopicAlreadyExists)
+                            {
+                                readyCandidates.Add(report.Topic);
+                            }
+                            else
+                            {
+                                topicErrors[report.Topic] = KafkaErrorMapper.ToException(report.Error);
+                            }
+                        }
+                    }
+
+                    foreach (var topic in missing)
+                    {
+                        if (!handled.Contains(topic))
+                        {
+                            topicErrors[topic] = KafkaErrorMapper.ToException(ex.Error);
+                        }
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    var mapped = ex is KafkaException ke ? KafkaErrorMapper.ToException(ke.Error) : ex;
+                    if (mapped is TransportUnavailableException)
+                    {
+                        throw mapped;
+                    }
+
+                    foreach (var topic in missing)
+                    {
+                        topicErrors[topic] = mapped;
+                    }
+                }
+            }
+        }
+
+        if (readyCandidates.Count > 0)
+        {
+            var pending = new List<string>(readyCandidates);
+            var deadline = TimeProvider.GetUtcNow() + LeaderWaitTimeout;
+
+            while (pending.Count > 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                Dictionary<string, TopicDescription> leaderDescriptions;
+                try
+                {
+                    leaderDescriptions = await DescribeTopicsSafeAsync(admin, pending, MetadataRequestTimeout, cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (TransportUnavailableException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    foreach (var topic in pending)
+                    {
+                        topicErrors[topic] = ex;
+                    }
+
+                    pending.Clear();
+                    break;
+                }
+
+                for (var i = pending.Count - 1; i >= 0; i--)
+                {
+                    var topic = pending[i];
+                    if (!leaderDescriptions.TryGetValue(topic, out var desc))
+                    {
+                        continue;
+                    }
+
+                    if (desc.Error.Code == ErrorCode.NoError)
+                    {
+                        if (desc.Partitions.Count > 0 && desc.Partitions.All(static p => p.Leader is not null && p.Leader.Id >= 0))
+                        {
+                            _knownTopics[topic] = 0;
+                            CachePositiveSend(topic);
+                            pending.RemoveAt(i);
+                        }
+                    }
+                    else if (desc.Error.Code is not (ErrorCode.UnknownTopicOrPart or ErrorCode.LeaderNotAvailable))
+                    {
+                        topicErrors[topic] = KafkaErrorMapper.ToException(desc.Error);
+                        pending.RemoveAt(i);
+                    }
+                }
+
+                if (pending.Count == 0)
+                {
+                    break;
+                }
+
+                if (TimeProvider.GetUtcNow() >= deadline)
+                {
+                    foreach (var topic in pending)
+                    {
+                        topicErrors[topic] = new TransportUnavailableException("Timed out waiting for Kafka partition leaders to become ready.");
+                    }
+
+                    break;
+                }
+
+                await Task.Delay(LeaderPollInterval, TimeProvider, cancellationToken).ConfigureAwait(false);
+            }
+
+            RecordHealthyTraffic();
+        }
+
+        return topicErrors;
+    }
+
+    private TopicSpecification[] BuildTopicSpecifications(List<string> topics) =>
+        topics.Select(topic => new TopicSpecification
+        {
+            Name = topic,
+            NumPartitions = _defaultPartitionCount,
+            ReplicationFactor = _replicationFactor,
+            Configs = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["max.message.bytes"] = _maxMessageBytes.ToString(CultureInfo.InvariantCulture),
+            },
+        }).ToArray();
+
     private async Task EnsureTopicsReadyAsync(
         IKafkaAdminPort admin,
         List<string> topicNames,
@@ -1892,16 +2121,7 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
                     [$"Required Kafka topic '{missing[0]}' does not exist and CreateTopics is false."]);
             }
 
-            var specs = missing.Select(topic => new TopicSpecification
-            {
-                Name = topic,
-                NumPartitions = _defaultPartitionCount,
-                ReplicationFactor = _replicationFactor,
-                Configs = new Dictionary<string, string>(StringComparer.Ordinal)
-                {
-                    ["max.message.bytes"] = _maxMessageBytes.ToString(CultureInfo.InvariantCulture),
-                },
-            }).ToArray();
+            var specs = BuildTopicSpecifications(missing);
 
             try
             {

@@ -1,10 +1,13 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Text;
 using Aster.Messaging;
 using Aster.Messaging.Persistence;
 using Aster.Messaging.Persistence.EntityFrameworkCore;
 using Aster.Messaging.Transport;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Time.Testing;
@@ -13,7 +16,7 @@ namespace Aster.Messaging.Persistence.EFCore.Tests;
 
 public sealed class DispatcherConcurrencyUnitTests
 {
-    private sealed class CapturingLogger<T> : ILogger<T>
+    private sealed class CapturingLogger<T>(Action<(LogLevel Level, EventId EventId, string Message)>? onLog = null) : ILogger<T>
     {
         public ConcurrentQueue<(LogLevel Level, EventId EventId, string Message)> Entries { get; } = new();
 
@@ -27,7 +30,9 @@ public sealed class DispatcherConcurrencyUnitTests
             Exception? exception,
             Func<TState, Exception?, string> formatter)
         {
-            Entries.Enqueue((logLevel, eventId, formatter(state, exception)));
+            var entry = (logLevel, eventId, formatter(state, exception));
+            Entries.Enqueue(entry);
+            onLog?.Invoke(entry);
         }
     }
 
@@ -391,6 +396,9 @@ public sealed class DispatcherConcurrencyUnitTests
         var markedIds = store.BatchMarks.SelectMany(b => b).Select(r => r.DeliveryId).ToArray();
         Assert.Contains(d0.DeliveryId, markedIds);
         Assert.Contains(other.DeliveryId, markedIds);
+        Assert.DoesNotContain(d1.DeliveryId, markedIds);
+        Assert.DoesNotContain(d2.DeliveryId, markedIds);
+        Assert.DoesNotContain(d3.DeliveryId, markedIds);
 
         Assert.Equal(d1.DeliveryId, Assert.Single(store.Reschedules).Id);
         Assert.Equal(new[] { d2.DeliveryId, d3.DeliveryId }.OrderBy(g => g), store.Releases.Select(r => r.Id).OrderBy(g => g));
@@ -656,6 +664,7 @@ public sealed class DispatcherConcurrencyUnitTests
 
         var d1Started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var allowD1Finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var transportUnavailableLogged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var startedIds = new ConcurrentQueue<string>();
 
         var pub = new FakePublisher
@@ -679,17 +688,26 @@ public sealed class DispatcherConcurrencyUnitTests
             },
         };
 
+        var logger = new CapturingLogger<OutboxDispatcher>(entry =>
+        {
+            if (entry.EventId.Id == 2006)
+            {
+                transportUnavailableLogged.TrySetResult();
+            }
+        });
+
         using var dispatcher = new OutboxDispatcher(
             store,
             pub,
             new SimpleTopology("rmq"),
             new SimpleBusState(),
             Options.Create(new OutboxDispatcherOptions { MaxPublishConcurrency = 2 }),
-            new CapturingLogger<OutboxDispatcher>(),
+            logger,
             new FakeTimeProvider());
 
         var runTask = dispatcher.RunOnceAsync(CancellationToken.None);
-        await d1Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        // Wait until tu-0 has thrown TransportUnavailableException and the dispatcher set halt (logged 2006) while tu-1 is still in-flight.
+        await transportUnavailableLogged.Task.WaitAsync(TimeSpan.FromSeconds(5));
         allowD1Finish.SetResult();
 
         var processed = await runTask.WaitAsync(TimeSpan.FromSeconds(5));
@@ -792,6 +810,95 @@ public sealed class DispatcherConcurrencyUnitTests
         await dispatcher.RunOnceAsync(CancellationToken.None);
 
         Assert.Equal(expectedOutcome, Assert.Single(metrics));
+        if (expectedOutcome != "published")
+        {
+            Assert.Empty(store.BatchMarks);
+            Assert.Empty(store.SingleMarks);
+        }
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public async Task Dispatcher_PerItemOutcome_MixedBatch_OnlySucceededMarked(int concurrency)
+    {
+        var store = new BatchCapableFakeStore();
+        var telemetry = new OutboxDispatcherTelemetry(enabled: true);
+        var outcomes = new ConcurrentQueue<string>();
+        using var listener = new MeterListener
+        {
+            InstrumentPublished = (inst, l) =>
+            {
+                if (ReferenceEquals(inst.Meter, telemetry.Meter))
+                {
+                    l.EnableMeasurementEvents(inst);
+                }
+            },
+        };
+        listener.SetMeasurementEventCallback<long>((inst, _, tags, _) =>
+        {
+            if (inst.Name == "aster.messaging.outbox.dispatched")
+            {
+                foreach (var t in tags)
+                {
+                    if (t.Key == "outcome")
+                    {
+                        outcomes.Enqueue((string)t.Value!);
+                    }
+                }
+            }
+        });
+        listener.Start();
+
+        var dOk1 = MakeDelivery("mix-ok-1", partitionKey: "k0");
+        var dUnroutable = MakeDelivery("mix-unroutable", partitionKey: "k1");
+        var dArg = MakeDelivery("mix-arg", partitionKey: "k2");
+        var dOk2 = MakeDelivery("mix-ok-2", partitionKey: "k3");
+        store.OnClaim = (_, _, _, _) => Task.FromResult<IReadOnlyList<ClaimedOutboxDelivery>>([dOk1, dUnroutable, dArg, dOk2]);
+
+        var pub = new FakePublisher
+        {
+            OnPublish = (_, env, _) => env.MessageId switch
+            {
+                "mix-unroutable" => Task.FromResult(new TransportPublishResult(true, false, "no route")),
+                "mix-arg" => throw new ArgumentException("bad envelope"),
+                _ => Task.FromResult(new TransportPublishResult(true, true)),
+            },
+        };
+
+        using var dispatcher = new OutboxDispatcher(
+            store,
+            pub,
+            new SimpleTopology("rmq"),
+            new SimpleBusState(),
+            Options.Create(new OutboxDispatcherOptions { MaxPublishConcurrency = concurrency }),
+            new CapturingLogger<OutboxDispatcher>(),
+            new FakeTimeProvider(),
+            telemetry: telemetry);
+
+        var processed = await dispatcher.RunOnceAsync(CancellationToken.None);
+        Assert.Equal(4, processed);
+
+        if (concurrency == 1)
+        {
+            Assert.Empty(store.BatchMarks);
+            var singleMarked = store.SingleMarks.Select(m => m.Id).ToHashSet();
+            Assert.Equal([dOk1.DeliveryId, dOk2.DeliveryId], singleMarked);
+        }
+        else
+        {
+            Assert.Empty(store.SingleMarks);
+            var batchMarked = store.BatchMarks.SelectMany(b => b).Select(r => r.DeliveryId).ToHashSet();
+            Assert.Equal([dOk1.DeliveryId, dOk2.DeliveryId], batchMarked);
+            Assert.DoesNotContain(dUnroutable.DeliveryId, batchMarked);
+            Assert.DoesNotContain(dArg.DeliveryId, batchMarked);
+        }
+
+        Assert.Equal(dUnroutable.DeliveryId, Assert.Single(store.Reschedules).Id);
+        Assert.Equal(dArg.DeliveryId, Assert.Single(store.DeadLetters).Id);
+        Assert.Equal(2, outcomes.Count(o => o == "published"));
+        Assert.Equal(1, outcomes.Count(o => o == "rescheduled"));
+        Assert.Equal(1, outcomes.Count(o => o == "dead_lettered"));
     }
 
     [Fact]
@@ -1072,6 +1179,443 @@ public sealed class DispatcherConcurrencyUnitTests
         Assert.Equal("dispatch", hist.Tags["messaging.operation.name"]);
         Assert.Equal("kafka", hist.Tags["aster.transport.name"]);
         Assert.Equal("kafka", hist.Tags["messaging.system"]);
+    }
+
+    [Fact]
+    public async Task Dispatcher_NativeBatch_OneItemExceedsTransportMaxHeaders_DeadLettersOnlyInvalid_PublishesRest()
+    {
+        var store = new BatchCapableFakeStore();
+        var telemetry = new OutboxDispatcherTelemetry(enabled: true);
+        var outcomes = new ConcurrentQueue<string>();
+        using var listener = new MeterListener
+        {
+            InstrumentPublished = (inst, l) =>
+            {
+                if (ReferenceEquals(inst.Meter, telemetry.Meter))
+                {
+                    l.EnableMeasurementEvents(inst);
+                }
+            },
+        };
+        listener.SetMeasurementEventCallback<long>((inst, _, tags, _) =>
+        {
+            if (inst.Name == "aster.messaging.outbox.dispatched")
+            {
+                foreach (var t in tags)
+                {
+                    if (t.Key == "outcome")
+                    {
+                        outcomes.Enqueue((string)t.Value!);
+                    }
+                }
+            }
+        });
+        listener.Start();
+
+        LimitedHeaderNativeTransport? transport = null;
+        using var host = Host.CreateDefaultBuilder()
+            .ConfigureServices(s =>
+            {
+                s.AddAsterMessaging(m =>
+                {
+                    m.AddTransport<LimitedHeaderNativeTransport>("limited-kafka", t => transport = t);
+                });
+            })
+            .Build();
+
+        await host.StartAsync();
+        try
+        {
+            var deliveries = Enumerable.Range(0, 8)
+                .Select(i =>
+                {
+                    var d = MakeDelivery($"hdr-{i}", transport: "limited-kafka");
+                    if (i == 3)
+                    {
+                        var tooManyHeaders = new Dictionary<string, string>(StringComparer.Ordinal);
+                        for (var h = 0; h < 5; h++)
+                        {
+                            tooManyHeaders[$"h-{h}"] = "v";
+                        }
+
+                        d = d with { Envelope = d.Envelope with { Headers = tooManyHeaders } };
+                    }
+
+                    return d;
+                })
+                .ToArray();
+
+            store.OnClaim = (_, _, _, _) => Task.FromResult<IReadOnlyList<ClaimedOutboxDelivery>>(deliveries);
+
+            var runtimePublisher = host.Services.GetRequiredService<ITransportEnvelopePublisher>();
+            var topology = host.Services.GetRequiredService<IMessagingTopology>();
+            var busState = host.Services.GetRequiredService<IMessageBusState>();
+
+            using var dispatcher = new OutboxDispatcher(
+                store,
+                runtimePublisher,
+                topology,
+                busState,
+                Options.Create(new OutboxDispatcherOptions { MaxPublishConcurrency = 8 }),
+                new CapturingLogger<OutboxDispatcher>(),
+                new FakeTimeProvider(),
+                telemetry: telemetry);
+
+            var processed = await dispatcher.RunOnceAsync(CancellationToken.None);
+            Assert.Equal(8, processed);
+
+            Assert.Equal(deliveries[3].DeliveryId, Assert.Single(store.DeadLetters).Id);
+            Assert.Empty(store.Reschedules);
+            Assert.Empty(store.Releases);
+
+            var marked = store.BatchMarks.SelectMany(b => b).Select(r => r.DeliveryId).ToHashSet();
+            Assert.Equal(7, marked.Count);
+            Assert.DoesNotContain(deliveries[3].DeliveryId, marked);
+            for (var i = 0; i < 8; i++)
+            {
+                if (i != 3)
+                {
+                    Assert.Contains(deliveries[i].DeliveryId, marked);
+                }
+            }
+
+            Assert.Equal(7, outcomes.Count(o => o == "published"));
+            Assert.Equal(1, outcomes.Count(o => o == "dead_lettered"));
+            var sent = Assert.Single(transport!.Batches);
+            Assert.Equal(7, sent.Count);
+        }
+        finally
+        {
+            await host.StopAsync();
+        }
+    }
+
+    [Fact]
+    public async Task Dispatcher_WorkerFaultInReschedule_HaltsOtherWorkers_ReleasesUnstarted()
+    {
+        var store = new BatchCapableFakeStore();
+        var d0 = MakeDelivery("wf-0", partitionKey: "k0");
+        var d1 = MakeDelivery("wf-1", partitionKey: "k1");
+        var d2 = MakeDelivery("wf-2", partitionKey: "k2");
+        var d3 = MakeDelivery("wf-3", partitionKey: "k3");
+        store.OnClaim = (_, _, _, _) => Task.FromResult<IReadOnlyList<ClaimedOutboxDelivery>>([d0, d1, d2, d3]);
+
+        var d1Started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var rescheduleThrowing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowD1Finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var publishedIds = new ConcurrentQueue<string>();
+
+        store.OnReschedule = async (_, _, _, _, _) =>
+        {
+            await d1Started.Task.ConfigureAwait(false);
+            rescheduleThrowing.TrySetResult();
+            throw new InvalidOperationException("ASTER-SECRET-SENTINEL store failure");
+        };
+
+        var pub = new FakePublisher
+        {
+            OnPublish = async (_, env, _) =>
+            {
+                publishedIds.Enqueue(env.MessageId);
+                if (env.MessageId == "wf-0")
+                {
+                    return new TransportPublishResult(true, false, "unroutable");
+                }
+
+                if (env.MessageId == "wf-1")
+                {
+                    d1Started.TrySetResult();
+                    await allowD1Finish.Task.ConfigureAwait(false);
+                }
+
+                return new TransportPublishResult(true, true);
+            },
+        };
+
+        using var dispatcher = new OutboxDispatcher(
+            store,
+            pub,
+            new SimpleTopology("rmq"),
+            new SimpleBusState(),
+            Options.Create(new OutboxDispatcherOptions { MaxPublishConcurrency = 2 }),
+            new CapturingLogger<OutboxDispatcher>(),
+            new FakeTimeProvider());
+
+        var runTask = dispatcher.RunOnceAsync(CancellationToken.None);
+        await rescheduleThrowing.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        // Allow worker fault catch to cancel HaltCts before d1 returns its permit, verifying other lanes halt cleanly.
+        await Task.Delay(25);
+        allowD1Finish.SetResult();
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => runTask.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        Assert.DoesNotContain("wf-2", publishedIds);
+        Assert.DoesNotContain("wf-3", publishedIds);
+        Assert.Equal(
+            new[] { d2.DeliveryId, d3.DeliveryId }.OrderBy(g => g),
+            store.Releases.Select(r => r.Id).OrderBy(g => g));
+    }
+
+    [Fact]
+    public async Task Dispatcher_NativeBatch_OutcomeLoopThrows_DisposesRemainingActivityScopes()
+    {
+        var store = new BatchCapableFakeStore();
+        var telemetry = new OutboxDispatcherTelemetry(enabled: true);
+        var startedCount = 0;
+        var stoppedCount = 0;
+
+        using var activityListener = new ActivityListener
+        {
+            ShouldListenTo = src => ReferenceEquals(src, telemetry.Source),
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStarted = _ => Interlocked.Increment(ref startedCount),
+            ActivityStopped = _ => Interlocked.Increment(ref stoppedCount),
+        };
+        ActivitySource.AddActivityListener(activityListener);
+
+        var deliveries = new[]
+        {
+            MakeDelivery("sc-0", transport: "kafka"),
+            MakeDelivery("sc-1", transport: "kafka"),
+            MakeDelivery("sc-2", transport: "kafka"),
+        };
+        store.OnClaim = (_, _, _, _) => Task.FromResult<IReadOnlyList<ClaimedOutboxDelivery>>(deliveries);
+        store.OnReschedule = (_, _, _, _, _) => throw new InvalidOperationException("reschedule failed on item 0");
+
+        var pub = new FakePublisher();
+        pub.NativeTransports.Add("kafka");
+        pub.OnPublishBatch = (_, items, _) => Task.FromResult<IReadOnlyList<TransportBatchResult>>(
+        [
+            new TransportBatchResult(new TransportPublishResult(true, false, "unroutable")),
+            new TransportBatchResult(new TransportPublishResult(true, true)),
+            new TransportBatchResult(new TransportPublishResult(true, true)),
+        ]);
+
+        using var dispatcher = new OutboxDispatcher(
+            store,
+            pub,
+            new SimpleTopology("kafka"),
+            new SimpleBusState(nativeBatch: true),
+            Options.Create(new OutboxDispatcherOptions { MaxPublishConcurrency = 4 }),
+            new CapturingLogger<OutboxDispatcher>(),
+            new FakeTimeProvider(),
+            telemetry: telemetry);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => dispatcher.RunOnceAsync(CancellationToken.None));
+
+        Assert.Equal(3, startedCount);
+        Assert.Equal(3, stoppedCount);
+        Assert.Null(Activity.Current);
+    }
+
+    [Fact]
+    public async Task Dispatcher_NativeBatch_ResultCountMismatch_ReleasesChunkWithoutAttemptPenalty_LogsWarning()
+    {
+        var store = new BatchCapableFakeStore();
+        var logger = new CapturingLogger<OutboxDispatcher>();
+        var deliveries = Enumerable.Range(0, 3)
+            .Select(i => MakeDelivery($"mm-{i}", transport: "kafka"))
+            .ToArray();
+        store.OnClaim = (_, _, _, _) => Task.FromResult<IReadOnlyList<ClaimedOutboxDelivery>>(deliveries);
+
+        var pub = new FakePublisher();
+        pub.NativeTransports.Add("kafka");
+        pub.OnPublishBatch = (_, _, _) => Task.FromResult<IReadOnlyList<TransportBatchResult>>(
+        [
+            new TransportBatchResult(new TransportPublishResult(true, true)),
+            new TransportBatchResult(new TransportPublishResult(true, true)),
+        ]);
+
+        using var dispatcher = new OutboxDispatcher(
+            store,
+            pub,
+            new SimpleTopology("kafka"),
+            new SimpleBusState(nativeBatch: true),
+            Options.Create(new OutboxDispatcherOptions { MaxPublishConcurrency = 4 }),
+            logger,
+            new FakeTimeProvider());
+
+        var processed = await dispatcher.RunOnceAsync(CancellationToken.None);
+
+        Assert.Equal(0, processed);
+        Assert.True(dispatcher.LastRunHitTransportUnavailable);
+        Assert.Empty(store.DeadLetters);
+        Assert.Empty(store.Reschedules);
+        Assert.Empty(store.BatchMarks);
+        Assert.Equal(deliveries.Select(d => d.DeliveryId).OrderBy(g => g), store.Releases.Select(r => r.Id).OrderBy(g => g));
+
+        var warn = Assert.Single(logger.Entries, e => e.Level == LogLevel.Warning && e.EventId.Id == 3064);
+        Assert.Contains("3", warn.Message, StringComparison.Ordinal);
+        Assert.Contains("2", warn.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Dispatcher_MultiKey_InterleavedClaimOrderPreserved_PerKey()
+    {
+        var store = new BatchCapableFakeStore();
+        var deliveries = new List<ClaimedOutboxDelivery>(16);
+        for (var i = 0; i < 8; i++)
+        {
+            deliveries.Add(MakeDelivery($"A-{i}", partitionKey: "A"));
+            deliveries.Add(MakeDelivery($"B-{i}", partitionKey: "B"));
+        }
+
+        store.OnClaim = (_, _, _, _) => Task.FromResult<IReadOnlyList<ClaimedOutboxDelivery>>(deliveries);
+
+        var rng = new Random(20261201);
+        var rngGate = new object();
+        var publishedPerKey = new ConcurrentDictionary<string, List<string>>(StringComparer.Ordinal);
+        var activePerKey = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+        var keyOverlap = false;
+
+        var pub = new FakePublisher
+        {
+            OnPublish = async (_, env, ct) =>
+            {
+                var key = env.PartitionKey!;
+                if (activePerKey.AddOrUpdate(key, 1, static (_, c) => c + 1) > 1)
+                {
+                    keyOverlap = true;
+                }
+
+                int delayMs;
+                lock (rngGate)
+                {
+                    delayMs = rng.Next(1, 15);
+                }
+
+                await Task.Delay(delayMs, ct).ConfigureAwait(false);
+
+                var list = publishedPerKey.GetOrAdd(key, static _ => []);
+                lock (list)
+                {
+                    list.Add(env.MessageId);
+                }
+
+                activePerKey.AddOrUpdate(key, 0, static (_, c) => c - 1);
+                return new TransportPublishResult(true, true);
+            },
+        };
+
+        using var dispatcher = new OutboxDispatcher(
+            store,
+            pub,
+            new SimpleTopology("rmq"),
+            new SimpleBusState(),
+            Options.Create(new OutboxDispatcherOptions { MaxPublishConcurrency = 4 }),
+            new CapturingLogger<OutboxDispatcher>(),
+            new FakeTimeProvider());
+
+        var processed = await dispatcher.RunOnceAsync(CancellationToken.None);
+
+        Assert.Equal(16, processed);
+        Assert.False(keyOverlap);
+        Assert.Equal(Enumerable.Range(0, 8).Select(i => $"A-{i}").ToArray(), publishedPerKey["A"].ToArray());
+        Assert.Equal(Enumerable.Range(0, 8).Select(i => $"B-{i}").ToArray(), publishedPerKey["B"].ToArray());
+    }
+
+    [Fact]
+    public async Task Dispatcher_NativeBatch_MultipleTransports_GlobalInFlightNeverExceedsC()
+    {
+        var store = new BatchCapableFakeStore();
+        var claimed = new[]
+        {
+            MakeDelivery("t1-0", transport: "t1"),
+            MakeDelivery("t1-1", transport: "t1"),
+            MakeDelivery("t2-0", transport: "t2"),
+            MakeDelivery("t2-1", transport: "t2"),
+            MakeDelivery("t3-0", transport: "t3"),
+            MakeDelivery("t3-1", transport: "t3"),
+            MakeDelivery("t4-0", transport: "t4"),
+            MakeDelivery("t4-1", transport: "t4"),
+        };
+        store.OnClaim = (_, _, _, _) => Task.FromResult<IReadOnlyList<ClaimedOutboxDelivery>>(claimed);
+
+        var inFlight = 0;
+        var peakInFlight = 0;
+        var twoTransportsConcurrent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseHold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var pub = new FakePublisher();
+        pub.NativeTransports.Add("t1");
+        pub.NativeTransports.Add("t2");
+        pub.NativeTransports.Add("t3");
+        pub.NativeTransports.Add("t4");
+        pub.OnPublishBatch = async (_, items, _) =>
+        {
+            var current = Interlocked.Add(ref inFlight, items.Count);
+            UpdateMax(ref peakInFlight, current);
+            if (current >= 4)
+            {
+                twoTransportsConcurrent.TrySetResult();
+            }
+
+            await releaseHold.Task.ConfigureAwait(false);
+            Interlocked.Add(ref inFlight, -items.Count);
+            return items.Select(static _ => new TransportBatchResult(new TransportPublishResult(true, true))).ToArray();
+        };
+
+        using var dispatcher = new OutboxDispatcher(
+            store,
+            pub,
+            new SimpleTopology("t1", "t2", "t3", "t4"),
+            new SimpleBusState(nativeBatch: true),
+            Options.Create(new OutboxDispatcherOptions { MaxPublishConcurrency = 4 }),
+            new CapturingLogger<OutboxDispatcher>(),
+            new FakeTimeProvider());
+
+        var runTask = dispatcher.RunOnceAsync(CancellationToken.None);
+        await twoTransportsConcurrent.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        releaseHold.SetResult();
+
+        var processed = await runTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(8, processed);
+        Assert.Equal(4, peakInFlight);
+    }
+
+    private sealed class LimitedHeaderNativeTransport : IMessageTransport
+    {
+        private readonly LimitedPublisher _publisher = new();
+
+        public ITransportCapabilities Capabilities { get; } = new TransportCapabilities
+        {
+            PublisherConfirms = true,
+            MessagingSystem = "kafka",
+            MaxHeaderCount = 4,
+        };
+
+        public ITransportPublisher Publisher => _publisher;
+        public IEndpointProvisioner Provisioner { get; } = new NoOpProvisioner();
+        public ConcurrentQueue<IReadOnlyList<TransportBatchItem>> Batches => _publisher.Batches;
+
+        public Task Start(string transportName, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task Stop(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public ITransportConsumer CreateConsumer(EndpointDefinition endpoint, TransportMessageHandler handler) =>
+            throw new NotSupportedException();
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+
+        private sealed class LimitedPublisher : ITransportPublisher, ITransportBatchPublisher
+        {
+            public ConcurrentQueue<IReadOnlyList<TransportBatchItem>> Batches { get; } = new();
+
+            public Task<TransportPublishResult> Publish(MessageEnvelope envelope, CancellationToken cancellationToken = default) =>
+                Task.FromResult(new TransportPublishResult(true, true));
+
+            public Task<TransportPublishResult> Send(MessageEnvelope envelope, string destination, CancellationToken cancellationToken = default) =>
+                Task.FromResult(new TransportPublishResult(true, true));
+
+            public Task<IReadOnlyList<TransportBatchResult>> PublishBatch(IReadOnlyList<TransportBatchItem> items, CancellationToken cancellationToken = default)
+            {
+                Batches.Enqueue(items);
+                return Task.FromResult<IReadOnlyList<TransportBatchResult>>(
+                    items.Select(static _ => new TransportBatchResult(new TransportPublishResult(true, true))).ToArray());
+            }
+        }
+
+        private sealed class NoOpProvisioner : IEndpointProvisioner
+        {
+            public Task Provision(EndpointDefinition endpoint, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        }
     }
 
     private static void UpdateMax(ref int location, int value)

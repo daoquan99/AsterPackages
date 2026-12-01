@@ -463,4 +463,138 @@ public sealed class BatchPublishTests
             host.Dispose();
         }
     }
+
+    [Fact]
+    public async Task EnvelopeBatchPublisher_InvalidItem_FailsOnlyInvalidIndex_ValidItemsPublished()
+    {
+        var (host, transport, _) = await StartNativeBatchHostAsync();
+        try
+        {
+            var batchPublisher = host.Services.GetRequiredService<ITransportEnvelopeBatchPublisher>();
+            var now = DateTimeOffset.UtcNow;
+
+            MessageEnvelope MakeRawEnvelope(string id, int headerCount)
+            {
+                var headers = new Dictionary<string, string>(headerCount, StringComparer.Ordinal);
+                for (var h = 0; h < headerCount; h++)
+                {
+                    headers[$"h-{h}"] = "v";
+                }
+
+                return new MessageEnvelope(
+                    MessageId: id,
+                    MessageType: "orders.created",
+                    SchemaVersion: 1,
+                    ContentType: "application/json",
+                    CreatedAtUtc: now,
+                    CorrelationId: null,
+                    CausationId: null,
+                    TraceParent: null,
+                    TenantId: null,
+                    PartitionKey: null,
+                    Headers: headers,
+                    Body: "{}"u8.ToArray());
+            }
+
+            // BatchCapableTransport has MaxHeaderCount = 16; item 1 has 17 headers, item 2 has invalid destination.
+            var items = new TransportBatchItem[]
+            {
+                new(MakeRawEnvelope("env-ok-0", 1), Destination: null),
+                new(MakeRawEnvelope("env-bad-headers-1", 17), Destination: null),
+                new(MakeRawEnvelope("env-bad-dest-2", 1), Destination: "   "),
+                new(MakeRawEnvelope("env-ok-3", 2), Destination: "valid-endpoint"),
+            };
+
+            var results = await batchPublisher.PublishBatch("native", items);
+
+            Assert.Equal(4, results.Count);
+            Assert.Null(results[0].Error);
+            Assert.True(results[0].Result is { Confirmed: true, Routed: true });
+
+            Assert.IsType<ArgumentException>(results[1].Error);
+            Assert.Null(results[1].Result);
+
+            Assert.IsType<ArgumentException>(results[2].Error);
+            Assert.Null(results[2].Result);
+
+            Assert.Null(results[3].Error);
+            Assert.True(results[3].Result is { Confirmed: true, Routed: true });
+
+            // Only the 2 valid items (indices 0 and 3) are forwarded to the native transport.
+            var sentBatch = Assert.Single(transport.NativeBatches);
+            Assert.Equal(2, sentBatch.Count);
+            Assert.Equal("env-ok-0", sentBatch[0].Envelope.MessageId);
+            Assert.Equal("env-ok-3", sentBatch[1].Envelope.MessageId);
+
+            // When every item is invalid, nothing is forwarded and per-index validation errors are returned.
+            var allInvalid = await batchPublisher.PublishBatch(
+                "native",
+                [
+                    new TransportBatchItem(null!, Destination: null),
+                    new TransportBatchItem(MakeRawEnvelope("env-bad-all", 17), Destination: null),
+                ]);
+
+            Assert.Equal(2, allInvalid.Count);
+            Assert.IsType<ArgumentNullException>(allInvalid[0].Error);
+            Assert.IsType<ArgumentException>(allInvalid[1].Error);
+            Assert.Single(transport.NativeBatches);
+        }
+        finally
+        {
+            await host.StopAsync();
+            host.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task BatchPublish_DecoratedPublishEndpoint_DoesNotBreakBatchEndpointResolution()
+    {
+        BatchCapableTransport? captured = null;
+        using var host = Host.CreateDefaultBuilder()
+            .ConfigureServices(s =>
+            {
+                s.AddAsterMessaging(m =>
+                {
+                    m.AddMessageContract<OrderCreated>();
+                    m.AddTransport<BatchCapableTransport>("native", t => captured = t);
+                });
+
+                // Simulate a user replacing/decorating IPublishEndpoint with a wrapper that does NOT implement IBatchPublishEndpoint.
+                var original = s.Last(d => d.ServiceType == typeof(IPublishEndpoint));
+                s.Remove(original);
+                s.AddSingleton<IPublishEndpoint>(sp =>
+                {
+                    var inner = original.ImplementationFactory is not null
+                        ? (IPublishEndpoint)original.ImplementationFactory(sp)
+                        : (IPublishEndpoint)sp.GetRequiredService(original.ImplementationType!);
+                    return new DecoratedPublishEndpoint(inner);
+                });
+            })
+            .Build();
+
+        await host.StartAsync();
+        try
+        {
+            var publishEndpoint = host.Services.GetRequiredService<IPublishEndpoint>();
+            Assert.IsType<DecoratedPublishEndpoint>(publishEndpoint);
+
+            var batchEndpoint = host.Services.GetRequiredService<IBatchPublishEndpoint>();
+            await batchEndpoint.PublishBatch([new OrderCreated("dec-1", 10m), new OrderCreated("dec-2", 20m)]);
+
+            var batch = Assert.Single(captured!.NativeBatches);
+            Assert.Equal(2, batch.Count);
+        }
+        finally
+        {
+            await host.StopAsync();
+            host.Dispose();
+        }
+    }
+
+    private sealed class DecoratedPublishEndpoint(IPublishEndpoint inner) : IPublishEndpoint
+    {
+        public Task Publish<TMessage>(TMessage message, PublishOptions? options = null, CancellationToken cancellationToken = default)
+            where TMessage : notnull =>
+            inner.Publish(message, options, cancellationToken);
+    }
 }

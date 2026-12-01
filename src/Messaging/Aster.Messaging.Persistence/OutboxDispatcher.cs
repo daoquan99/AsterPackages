@@ -571,10 +571,23 @@ internal sealed class OutboxDispatcher : BackgroundService
                         else
                         {
                             var lanes = GroupIntoLanes(items);
-                            foreach (var lane in lanes)
+                            var workerCount = Math.Min(concurrency, lanes.Count);
+                            var nextLaneIndex = -1;
+                            for (var w = 0; w < workerCount; w++)
                             {
-                                var capturedLane = lane;
-                                workers.Add(Task.Run(() => RunKeyLaneAsync(capturedLane, ctx), CancellationToken.None));
+                                workers.Add(Task.Run(async () =>
+                                {
+                                    while (!ctx.HaltCts.IsCancellationRequested)
+                                    {
+                                        var idx = Interlocked.Increment(ref nextLaneIndex);
+                                        if (idx >= lanes.Count)
+                                        {
+                                            break;
+                                        }
+
+                                        await RunKeyLaneAsync(lanes[idx], ctx).ConfigureAwait(false);
+                                    }
+                                }, CancellationToken.None));
                             }
                         }
                     }
@@ -608,253 +621,305 @@ internal sealed class OutboxDispatcher : BackgroundService
         var failedKeys = new HashSet<string>(StringComparer.Ordinal);
         var offset = 0;
 
-        while (offset < items.Count && !ctx.HaltCts.IsCancellationRequested)
+        try
         {
-            var chunk = new List<DeliveryEntry>(Math.Min(chunkLimit, items.Count - offset));
-            while (offset < items.Count && chunk.Count < chunkLimit)
+            while (offset < items.Count && !ctx.HaltCts.IsCancellationRequested)
             {
-                var candidate = items[offset++];
-                if (candidate.Delivery.Envelope.PartitionKey is { } pk && failedKeys.Contains(pk))
+                var chunk = new List<DeliveryEntry>(Math.Min(chunkLimit, items.Count - offset));
+                while (offset < items.Count && chunk.Count < chunkLimit)
                 {
-                    // Prior item on this PartitionKey failed; leave subsequent ones unstarted to be released cleanly (R10-1).
+                    var candidate = items[offset++];
+                    if (candidate.Delivery.Envelope.PartitionKey is { } pk && failedKeys.Contains(pk))
+                    {
+                        // Prior item on this PartitionKey failed; leave subsequent ones unstarted to be released cleanly (R10-1).
+                        continue;
+                    }
+
+                    chunk.Add(candidate);
+                }
+
+                if (chunk.Count == 0)
+                {
                     continue;
                 }
 
-                chunk.Add(candidate);
-            }
-
-            if (chunk.Count == 0)
-            {
-                continue;
-            }
-
-            var permitsAcquired = await TryAcquirePermitsAsync(chunk.Count, ctx.PermitReservationGate, ctx.InFlightPermits, ctx.HaltCts.Token).ConfigureAwait(false);
-            if (permitsAcquired == 0)
-            {
-                break;
-            }
-
-            try
-            {
-                if (ctx.HaltCts.IsCancellationRequested)
+                var permitsAcquired = await TryAcquirePermitsAsync(chunk.Count, ctx.PermitReservationGate, ctx.InFlightPermits, ctx.HaltCts.Token).ConfigureAwait(false);
+                if (permitsAcquired == 0)
                 {
                     break;
                 }
 
-                var elapsed = _timeProvider.GetElapsedTime(ctx.BatchStartTimestamp);
-                if (elapsed + _options.PublishTimeout >= _options.LeaseDuration - ctx.SafetyMargin)
+                try
                 {
-                    ctx.LogLeaseBudgetExhaustedOnce(_logger, (long)elapsed.TotalMilliseconds, items.Count - offset + chunk.Count);
-                    CancelHaltSafe(ctx.HaltCts);
-                    break;
-                }
-
-                var transportItems = new TransportBatchItem[chunk.Count];
-                var scopes = new OutboxDispatcherTelemetry.DispatchActivityScope[chunk.Count];
-                for (var k = 0; k < chunk.Count; k++)
-                {
-                    var entry = chunk[k];
-                    _testHooks?.OnItemStarted?.Invoke(entry.Delivery.DeliveryId);
-                    transportItems[k] = new TransportBatchItem(entry.Delivery.Envelope, entry.IsSend ? entry.TargetEndpoint : null);
-
-                    var prevActivity = Activity.Current;
-                    if (prevActivity is not null)
+                    if (ctx.HaltCts.IsCancellationRequested)
                     {
-                        Activity.Current = null;
+                        break;
                     }
+
+                    var elapsed = _timeProvider.GetElapsedTime(ctx.BatchStartTimestamp);
+                    if (elapsed + _options.PublishTimeout >= _options.LeaseDuration - ctx.SafetyMargin)
+                    {
+                        ctx.LogLeaseBudgetExhaustedOnce(_logger, (long)elapsed.TotalMilliseconds, items.Count - offset + chunk.Count);
+                        CancelHaltSafe(ctx.HaltCts);
+                        break;
+                    }
+
+                    var transportItems = new TransportBatchItem[chunk.Count];
+                    var scopes = new OutboxDispatcherTelemetry.DispatchActivityScope[chunk.Count];
+                    var scopeDisposeStartIndex = 0;
 
                     try
                     {
-                        scopes[k] = _telemetry.StartDispatch(
-                            entry.Delivery,
-                            entry.Tags.TransportTag,
-                            entry.Tags.DestinationTag,
-                            entry.Tags.ContractTag,
-                            entry.Tags.EndpointTag,
-                            entry.Tags.MessagingSystem);
+                        for (var k = 0; k < chunk.Count; k++)
+                        {
+                            var entry = chunk[k];
+                            _testHooks?.OnItemStarted?.Invoke(entry.Delivery.DeliveryId);
+                            transportItems[k] = new TransportBatchItem(entry.Delivery.Envelope, entry.IsSend ? entry.TargetEndpoint : null);
+
+                            var prevActivity = Activity.Current;
+                            if (prevActivity is not null)
+                            {
+                                Activity.Current = null;
+                            }
+
+                            try
+                            {
+                                scopes[k] = _telemetry.StartDispatch(
+                                    entry.Delivery,
+                                    entry.Tags.TransportTag,
+                                    entry.Tags.DestinationTag,
+                                    entry.Tags.ContractTag,
+                                    entry.Tags.EndpointTag,
+                                    entry.Tags.MessagingSystem);
+                            }
+                            finally
+                            {
+                                if (prevActivity is not null)
+                                {
+                                    Activity.Current = prevActivity;
+                                }
+                            }
+                        }
+
+                        IReadOnlyList<TransportBatchResult>? batchResults = null;
+                        Exception? batchFailure = null;
+                        var cancelledByHost = false;
+                        var timedOut = false;
+
+                        using var timeoutCts = new CancellationTokenSource(_options.PublishTimeout, _timeProvider);
+                        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.HostCancellationToken, timeoutCts.Token);
+                        try
+                        {
+                            batchResults = await batchPublisher.PublishBatch(transportName, transportItems, linkedCts.Token).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (ctx.HostCancellationToken.IsCancellationRequested)
+                        {
+                            cancelledByHost = true;
+                        }
+                        catch (OperationCanceledException ex) when (timeoutCts.IsCancellationRequested)
+                        {
+                            timedOut = true;
+                            batchFailure = ex;
+                        }
+                        catch (Exception ex)
+                        {
+                            batchFailure = ex;
+                        }
+                        finally
+                        {
+                            _telemetry.RecordBatchSize(chunk.Count, chunk[0].Tags.TransportTag, chunk[0].Tags.MessagingSystem);
+                        }
+
+                        if (cancelledByHost)
+                        {
+                            CancelHaltSafe(ctx.HaltCts);
+                            break;
+                        }
+
+                        if (timedOut || (batchFailure is not null && IsTransportUnavailableError(batchFailure)))
+                        {
+                            _lastRunHitTransportUnavailable = true;
+                            CancelHaltSafe(ctx.HaltCts);
+                            var errorCode = timedOut ? "PublishTimeout" : FormatSafeError(batchFailure!);
+                            OutboxDispatcherLog.TransportUnavailable(_logger, transportName, errorCode, items.Count - offset + chunk.Count, (long)CircuitInitialBackoff.TotalMilliseconds);
+                            for (var k = 0; k < scopes.Length; k++)
+                            {
+                                OutboxDispatcherTelemetry.SetError(scopes[k].Activity, batchFailure);
+                            }
+
+                            break;
+                        }
+
+                        if (batchFailure is not null)
+                        {
+                            for (var k = 0; k < chunk.Count; k++)
+                            {
+                                using var scope = scopes[k];
+                                scopeDisposeStartIndex = k + 1;
+                                await HandleClassifiedOutcomeAsync(chunk[k], result: null, error: batchFailure, scope, ctx, failedKeys).ConfigureAwait(false);
+                            }
+
+                            continue;
+                        }
+
+                        var actualCount = batchResults?.Count ?? 0;
+                        if (actualCount != chunk.Count)
+                        {
+                            _lastRunHitTransportUnavailable = true;
+                            CancelHaltSafe(ctx.HaltCts);
+                            OutboxDispatcherLog.BatchResultCountMismatch(_logger, transportName, chunk.Count, actualCount);
+                            for (var k = 0; k < scopes.Length; k++)
+                            {
+                                OutboxDispatcherTelemetry.SetError(scopes[k].Activity);
+                            }
+
+                            break;
+                        }
+
+                        for (var k = 0; k < actualCount; k++)
+                        {
+                            if (batchResults![k].Error is { } itemErr && IsTransportUnavailableError(itemErr))
+                            {
+                                _lastRunHitTransportUnavailable = true;
+                                CancelHaltSafe(ctx.HaltCts);
+                                break;
+                            }
+                        }
+
+                        for (var k = 0; k < chunk.Count; k++)
+                        {
+                            using var scope = scopes[k];
+                            scopeDisposeStartIndex = k + 1;
+                            var itemResult = batchResults![k];
+                            await HandleClassifiedOutcomeAsync(chunk[k], itemResult.Result, itemResult.Error, scope, ctx, failedKeys).ConfigureAwait(false);
+                        }
                     }
                     finally
                     {
-                        if (prevActivity is not null)
+                        for (var s = scopeDisposeStartIndex; s < scopes.Length; s++)
                         {
-                            Activity.Current = prevActivity;
+                            scopes[s].Dispose();
                         }
                     }
                 }
-
-                IReadOnlyList<TransportBatchResult>? batchResults = null;
-                Exception? batchFailure = null;
-                var cancelledByHost = false;
-                var timedOut = false;
-
-                using var timeoutCts = new CancellationTokenSource(_options.PublishTimeout, _timeProvider);
-                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.HostCancellationToken, timeoutCts.Token);
-                try
-                {
-                    batchResults = await batchPublisher.PublishBatch(transportName, transportItems, linkedCts.Token).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (ctx.HostCancellationToken.IsCancellationRequested)
-                {
-                    cancelledByHost = true;
-                }
-                catch (OperationCanceledException ex) when (timeoutCts.IsCancellationRequested)
-                {
-                    timedOut = true;
-                    batchFailure = ex;
-                }
-                catch (Exception ex)
-                {
-                    batchFailure = ex;
-                }
                 finally
                 {
-                    _telemetry.RecordBatchSize(chunk.Count, chunk[0].Tags.TransportTag, chunk[0].Tags.MessagingSystem);
-                }
-
-                if (cancelledByHost)
-                {
-                    DisposeScopes(scopes);
-                    CancelHaltSafe(ctx.HaltCts);
-                    break;
-                }
-
-                if (timedOut || (batchFailure is not null && IsTransportUnavailable(batchFailure)))
-                {
-                    _lastRunHitTransportUnavailable = true;
-                    var errorCode = timedOut ? "PublishTimeout" : FormatSafeError(batchFailure!);
-                    OutboxDispatcherLog.TransportUnavailable(_logger, transportName, errorCode, items.Count - offset + chunk.Count, (long)CircuitInitialBackoff.TotalMilliseconds);
-                    for (var k = 0; k < scopes.Length; k++)
-                    {
-                        OutboxDispatcherTelemetry.SetError(scopes[k].Activity, batchFailure);
-                        scopes[k].Dispose();
-                    }
-
-                    CancelHaltSafe(ctx.HaltCts);
-                    break;
-                }
-
-                if (batchFailure is not null)
-                {
-                    for (var k = 0; k < chunk.Count; k++)
-                    {
-                        using var scope = scopes[k];
-                        await HandleClassifiedOutcomeAsync(chunk[k], result: null, error: batchFailure, scope, ctx, failedKeys).ConfigureAwait(false);
-                    }
-
-                    continue;
-                }
-
-                for (var k = 0; k < chunk.Count; k++)
-                {
-                    using var scope = scopes[k];
-                    var itemResult = batchResults![k];
-                    await HandleClassifiedOutcomeAsync(chunk[k], itemResult.Result, itemResult.Error, scope, ctx, failedKeys).ConfigureAwait(false);
+                    ctx.InFlightPermits.Release(permitsAcquired);
                 }
             }
-            finally
-            {
-                ctx.InFlightPermits.Release(permitsAcquired);
-            }
+        }
+        catch
+        {
+            CancelHaltSafe(ctx.HaltCts);
+            throw;
         }
     }
 
     private async Task RunKeyLaneAsync(List<DeliveryEntry> lane, ConcurrentRunContext ctx)
     {
-        for (var i = 0; i < lane.Count; i++)
+        try
         {
-            if (ctx.HaltCts.IsCancellationRequested)
-            {
-                break;
-            }
-
-            var permitsAcquired = await TryAcquirePermitsAsync(1, ctx.PermitReservationGate, ctx.InFlightPermits, ctx.HaltCts.Token).ConfigureAwait(false);
-            if (permitsAcquired == 0)
-            {
-                break;
-            }
-
-            var keepLaneGoing = false;
-            try
+            for (var i = 0; i < lane.Count; i++)
             {
                 if (ctx.HaltCts.IsCancellationRequested)
                 {
                     break;
                 }
 
-                var entry = lane[i];
-                var elapsed = _timeProvider.GetElapsedTime(ctx.BatchStartTimestamp);
-                if (elapsed + _options.PublishTimeout >= _options.LeaseDuration - ctx.SafetyMargin)
+                var permitsAcquired = await TryAcquirePermitsAsync(1, ctx.PermitReservationGate, ctx.InFlightPermits, ctx.HaltCts.Token).ConfigureAwait(false);
+                if (permitsAcquired == 0)
                 {
-                    ctx.LogLeaseBudgetExhaustedOnce(_logger, (long)elapsed.TotalMilliseconds, lane.Count - i);
-                    CancelHaltSafe(ctx.HaltCts);
                     break;
                 }
 
-                _testHooks?.OnItemStarted?.Invoke(entry.Delivery.DeliveryId);
-
-                using var scope = _telemetry.StartDispatch(
-                    entry.Delivery,
-                    entry.Tags.TransportTag,
-                    entry.Tags.DestinationTag,
-                    entry.Tags.ContractTag,
-                    entry.Tags.EndpointTag,
-                    entry.Tags.MessagingSystem);
-
-                using var timeoutCts = new CancellationTokenSource(_options.PublishTimeout, _timeProvider);
-                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.HostCancellationToken, timeoutCts.Token);
-
-                TransportPublishResult? result = null;
-                Exception? failure = null;
-                var cancelledByHost = false;
-                var timedOut = false;
-
+                var keepLaneGoing = false;
                 try
                 {
-                    result = entry.IsSend
-                        ? await _publisher.Send(entry.Delivery.TransportName, entry.TargetEndpoint!, entry.Delivery.Envelope, linkedCts.Token).ConfigureAwait(false)
-                        : await _publisher.Publish(entry.Delivery.TransportName, entry.Delivery.Envelope, linkedCts.Token).ConfigureAwait(false);
+                    if (ctx.HaltCts.IsCancellationRequested)
+                    {
+                        break;
+                    }
+
+                    var entry = lane[i];
+                    var elapsed = _timeProvider.GetElapsedTime(ctx.BatchStartTimestamp);
+                    if (elapsed + _options.PublishTimeout >= _options.LeaseDuration - ctx.SafetyMargin)
+                    {
+                        ctx.LogLeaseBudgetExhaustedOnce(_logger, (long)elapsed.TotalMilliseconds, lane.Count - i);
+                        CancelHaltSafe(ctx.HaltCts);
+                        break;
+                    }
+
+                    _testHooks?.OnItemStarted?.Invoke(entry.Delivery.DeliveryId);
+
+                    using var scope = _telemetry.StartDispatch(
+                        entry.Delivery,
+                        entry.Tags.TransportTag,
+                        entry.Tags.DestinationTag,
+                        entry.Tags.ContractTag,
+                        entry.Tags.EndpointTag,
+                        entry.Tags.MessagingSystem);
+
+                    using var timeoutCts = new CancellationTokenSource(_options.PublishTimeout, _timeProvider);
+                    using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.HostCancellationToken, timeoutCts.Token);
+
+                    TransportPublishResult? result = null;
+                    Exception? failure = null;
+                    var cancelledByHost = false;
+                    var timedOut = false;
+
+                    try
+                    {
+                        result = entry.IsSend
+                            ? await _publisher.Send(entry.Delivery.TransportName, entry.TargetEndpoint!, entry.Delivery.Envelope, linkedCts.Token).ConfigureAwait(false)
+                            : await _publisher.Publish(entry.Delivery.TransportName, entry.Delivery.Envelope, linkedCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (ctx.HostCancellationToken.IsCancellationRequested)
+                    {
+                        cancelledByHost = true;
+                    }
+                    catch (OperationCanceledException ex) when (timeoutCts.IsCancellationRequested)
+                    {
+                        timedOut = true;
+                        failure = ex;
+                    }
+                    catch (Exception ex)
+                    {
+                        failure = ex;
+                    }
+
+                    if (cancelledByHost)
+                    {
+                        CancelHaltSafe(ctx.HaltCts);
+                        break;
+                    }
+
+                    if (timedOut)
+                    {
+                        _lastRunHitTransportUnavailable = true;
+                        CancelHaltSafe(ctx.HaltCts);
+                        OutboxDispatcherTelemetry.SetError(scope.Activity, failure);
+                        OutboxDispatcherLog.TransportUnavailable(_logger, entry.Delivery.TransportName, "PublishTimeout", lane.Count - i, (long)CircuitInitialBackoff.TotalMilliseconds);
+                        break;
+                    }
+
+                    keepLaneGoing = await HandleClassifiedOutcomeAsync(entry, result, failure, scope, ctx, failedKeys: null).ConfigureAwait(false);
                 }
-                catch (OperationCanceledException) when (ctx.HostCancellationToken.IsCancellationRequested)
+                finally
                 {
-                    cancelledByHost = true;
-                }
-                catch (OperationCanceledException ex) when (timeoutCts.IsCancellationRequested)
-                {
-                    timedOut = true;
-                    failure = ex;
-                }
-                catch (Exception ex)
-                {
-                    failure = ex;
+                    ctx.InFlightPermits.Release(permitsAcquired);
                 }
 
-                if (cancelledByHost)
+                if (!keepLaneGoing)
                 {
-                    CancelHaltSafe(ctx.HaltCts);
+                    // R10-1: Mid-lane failure stops advancing the lane so remaining unstarted items for this key are released without attempt penalty.
                     break;
                 }
-
-                if (timedOut)
-                {
-                    _lastRunHitTransportUnavailable = true;
-                    OutboxDispatcherTelemetry.SetError(scope.Activity, failure);
-                    OutboxDispatcherLog.TransportUnavailable(_logger, entry.Delivery.TransportName, "PublishTimeout", lane.Count - i, (long)CircuitInitialBackoff.TotalMilliseconds);
-                    CancelHaltSafe(ctx.HaltCts);
-                    break;
-                }
-
-                keepLaneGoing = await HandleClassifiedOutcomeAsync(entry, result, failure, scope, ctx, failedKeys: null).ConfigureAwait(false);
             }
-            finally
-            {
-                ctx.InFlightPermits.Release(permitsAcquired);
-            }
-
-            if (!keepLaneGoing)
-            {
-                // R10-1: Mid-lane failure stops advancing the lane so remaining unstarted items for this key are released without attempt penalty.
-                break;
-            }
+        }
+        catch
+        {
+            CancelHaltSafe(ctx.HaltCts);
+            throw;
         }
     }
 
@@ -870,14 +935,14 @@ internal sealed class OutboxDispatcher : BackgroundService
 
         if (error is not null)
         {
-            if (error is TimeoutException || (error is OperationCanceledException && IsTransportUnavailable(error)) || IsTransportUnavailable(error))
+            if (IsTransportUnavailableError(error))
             {
                 _lastRunHitTransportUnavailable = true;
+                CancelHaltSafe(ctx.HaltCts);
                 OutboxDispatcherTelemetry.SetError(scope.Activity, error);
                 var code = error is TimeoutException or OperationCanceledException ? "PublishTimeout" : FormatSafeError(error);
                 OutboxDispatcherLog.TransportUnavailable(_logger, delivery.TransportName, code, 1, (long)CircuitInitialBackoff.TotalMilliseconds);
                 RecordFailedKey(failedKeys, delivery);
-                CancelHaltSafe(ctx.HaltCts);
                 return false;
             }
 
@@ -1105,6 +1170,16 @@ internal sealed class OutboxDispatcher : BackgroundService
                 acquired++;
             }
 
+            if (haltToken.IsCancellationRequested)
+            {
+                if (acquired > 0)
+                {
+                    inFlightPermits.Release(acquired);
+                }
+
+                return 0;
+            }
+
             return acquired;
         }
         catch (OperationCanceledException)
@@ -1141,13 +1216,8 @@ internal sealed class OutboxDispatcher : BackgroundService
         }
     }
 
-    private static void DisposeScopes(OutboxDispatcherTelemetry.DispatchActivityScope[] scopes)
-    {
-        for (var i = 0; i < scopes.Length; i++)
-        {
-            scopes[i].Dispose();
-        }
-    }
+    private static bool IsTransportUnavailableError(Exception error) =>
+        error is TimeoutException || IsTransportUnavailable(error);
 
     private static TimeSpan ComputeBatchLeaseSafetyMargin(TimeSpan leaseDuration)
     {

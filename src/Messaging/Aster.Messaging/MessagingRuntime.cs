@@ -648,7 +648,10 @@ internal sealed partial class MessagingRuntime
         telemetry.RecordUnconfirmed(operation, transportName, destinationTag, contractTag, system, elapsed);
     }
 
-    public IPublishEndpoint GetPublishEndpoint(string transportName)
+    public IPublishEndpoint GetPublishEndpoint(string transportName) =>
+        CreateDefaultPublishEndpoint(transportName);
+
+    internal RuntimePublishEndpoint CreateDefaultPublishEndpoint(string transportName)
     {
         var canonical = ResolveTransportName(transportName);
         return new RuntimePublishEndpoint(this, canonical);
@@ -2170,7 +2173,7 @@ internal sealed partial class MessagingRuntime
         }
     }
 
-    private sealed class RuntimePublishEndpoint(MessagingRuntime runtime, string transportName) : IPublishEndpoint, IBatchPublishEndpoint
+    internal sealed class RuntimePublishEndpoint(MessagingRuntime runtime, string transportName) : IPublishEndpoint, IBatchPublishEndpoint
     {
         public Task Publish<TMessage>(TMessage message, PublishOptions? options = null, CancellationToken cancellationToken = default)
             where TMessage : notnull =>

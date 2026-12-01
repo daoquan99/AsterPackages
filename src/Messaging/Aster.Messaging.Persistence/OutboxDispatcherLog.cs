@@ -89,6 +89,12 @@ internal static partial class OutboxDispatcherLog
     public static partial void MissingBatchStoreFallback(ILogger logger, int concurrency);
 
     [LoggerMessage(
+        EventId = 3064,
+        Level = LogLevel.Warning,
+        Message = "Outbox dispatcher received {ActualCount} batch result(s) for transport '{TransportName}' when {ExpectedCount} were expected; releasing chunk without attempt penalty.")]
+    public static partial void BatchResultCountMismatch(ILogger logger, string transportName, int expectedCount, int actualCount);
+
+    [LoggerMessage(
         EventId = 3204,
         Level = LogLevel.Warning,
         Message = "Outbox dispatcher failed to refresh outbox statistics snapshot with {ExceptionType}.")]

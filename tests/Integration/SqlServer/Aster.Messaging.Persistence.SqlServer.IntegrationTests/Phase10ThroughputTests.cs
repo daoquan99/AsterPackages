@@ -327,20 +327,7 @@ public sealed class Phase10ThroughputTests(SqlServerContainerFixture fixture)
                 new OrderCreatedEvent(Guid.NewGuid(), "ORD-CF-1", 10m),
                 new PublishOptions { MessageId = duplicateMessageId });
 
-            // Wait until InMemory finishes delivering both messages to endpoints.
-            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
-            while (memTransport!.GetDeadLetters("inbox-cf-dup").Count > 0 || txInterceptor.TransactionStartingCount > 0)
-            {
-                if (DateTime.UtcNow >= deadline)
-                {
-                    break;
-                }
-
-                await Task.Yield();
-            }
-
-            // Wait briefly via deterministic double-check barrier: publish a distinct second message so we know the first was processed sequentially/in queue!
-            var secondDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            // Publish a distinct second message so we know the duplicate ahead of it in the sequential queue was processed.
             await publisher.Publish(
                 new OrderCreatedEvent(Guid.NewGuid(), "ORD-CF-2", 20m),
                 new PublishOptions { MessageId = "cf-msg-2" });
@@ -357,6 +344,7 @@ public sealed class Phase10ThroughputTests(SqlServerContainerFixture fixture)
             }
 
             // Second distinct message opened exactly 1 transaction; the duplicate opened 0!
+            Assert.Empty(memTransport!.GetDeadLetters("inbox-cf-dup"));
             Assert.Equal(2, consumerRuns);
             Assert.Equal(1, txInterceptor.TransactionStartingCount);
             Assert.Equal(1, txInterceptor.TransactionStartedCount);

@@ -29,32 +29,106 @@ internal sealed partial class MessagingRuntime
                 $"PublishBatch accepts between 1 and {TransportBatch.MaxItems} items.");
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
+
         var canonical = ResolveTransportName(transportName);
         var transport = GetTransportForPublish(canonical, allowWhileStopping: false);
         var maxHeaders = transport.Capabilities.MaxHeaderCount;
 
+        TransportBatchResult?[]? results = null;
+        List<TransportBatchItem>? validItems = null;
+        List<int>? validIndices = null;
+
         for (var i = 0; i < items.Count; i++)
         {
             var item = items[i];
+            Exception? validationError = null;
             if (item.Envelope is null)
             {
-                throw new ArgumentNullException(nameof(items), $"Batch item at index {i} has a null envelope.");
+                validationError = new ArgumentNullException(nameof(items), $"Batch item at index {i} has a null envelope.");
+            }
+            else
+            {
+                try
+                {
+                    EnvelopeValidation.ValidateOutgoing(item.Envelope, _config.MaxMessageBodyBytes, maxHeaders);
+                    if (item.Destination is not null)
+                    {
+                        _ = new EndpointAddress(item.Destination);
+                    }
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    validationError = ex;
+                }
             }
 
-            EnvelopeValidation.ValidateOutgoing(item.Envelope, _config.MaxMessageBodyBytes, maxHeaders);
-            if (item.Destination is not null)
+            if (validationError is not null)
             {
-                _ = new EndpointAddress(item.Destination);
+                if (results is null)
+                {
+                    results = new TransportBatchResult?[items.Count];
+                    validItems = new List<TransportBatchItem>(items.Count - 1);
+                    validIndices = new List<int>(items.Count - 1);
+                    for (var j = 0; j < i; j++)
+                    {
+                        validItems.Add(items[j]);
+                        validIndices.Add(j);
+                    }
+                }
+
+                results[i] = new TransportBatchResult(validationError);
+                continue;
+            }
+
+            if (validItems is not null)
+            {
+                validItems.Add(item);
+                validIndices!.Add(i);
             }
         }
 
-        return ExecuteEnvelopeBatchAsync(
+        if (results is null)
+        {
+            return ExecuteEnvelopeBatchAsync(
+                canonical,
+                transport,
+                items,
+                rethrowTransportUnavailable: true,
+                requireRoutedForPublish: false,
+                cancellationToken);
+        }
+
+        if (validItems!.Count == 0)
+        {
+            return Task.FromResult<IReadOnlyList<TransportBatchResult>>(Array.ConvertAll(results, static r => r!));
+        }
+
+        return ExecuteFilteredEnvelopeBatchAsync(canonical, transport, validItems, validIndices!, results, cancellationToken);
+    }
+
+    private async Task<IReadOnlyList<TransportBatchResult>> ExecuteFilteredEnvelopeBatchAsync(
+        string canonical,
+        IMessageTransport transport,
+        List<TransportBatchItem> validItems,
+        List<int> validIndices,
+        TransportBatchResult?[] results,
+        CancellationToken cancellationToken)
+    {
+        var validResults = await ExecuteEnvelopeBatchAsync(
             canonical,
             transport,
-            items,
+            validItems,
             rethrowTransportUnavailable: true,
             requireRoutedForPublish: false,
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
+
+        for (var k = 0; k < validIndices.Count; k++)
+        {
+            results[validIndices[k]] = validResults[k];
+        }
+
+        return Array.ConvertAll(results, static r => r!);
     }
 
     internal async Task PublishBatchAsync<TMessage>(
@@ -315,6 +389,12 @@ internal sealed partial class MessagingRuntime
                     FinishRemainingTelemetryWithException(telemetry, items, activities, startTimestamps, transportName, system, fromIndex: 0, ex);
                     throw;
                 }
+                catch (InvalidOperationException ex) when (rethrowTransportUnavailable)
+                {
+                    var wrapped = new TransportUnavailableException($"Transport '{transportName}' is not currently ready to accept publish operations.", ex);
+                    FinishRemainingTelemetryWithException(telemetry, items, activities, startTimestamps, transportName, system, fromIndex: 0, wrapped);
+                    throw wrapped;
+                }
                 catch (Exception ex)
                 {
                     var wrapped = ex is InvalidOperationException
@@ -331,6 +411,19 @@ internal sealed partial class MessagingRuntime
                 finally
                 {
                     telemetry.RecordBatchSize(count, transportName, system);
+                }
+
+                if (nativeResults is null || nativeResults.Count != count)
+                {
+                    var mismatch = new TransportUnavailableException(
+                        $"Transport '{transportName}' returned {nativeResults?.Count ?? 0} batch result(s) when {count} were expected.");
+                    for (var i = 0; i < count; i++)
+                    {
+                        results[i] = new TransportBatchResult(mismatch);
+                    }
+
+                    FinalizeBatchItemTelemetry(telemetry, items, results, activities, startTimestamps, transportName, system, requireRoutedForPublish);
+                    return results;
                 }
 
                 for (var i = 0; i < count; i++)

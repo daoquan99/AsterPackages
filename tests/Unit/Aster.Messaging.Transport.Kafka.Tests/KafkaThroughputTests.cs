@@ -2,6 +2,7 @@ using Aster.Messaging;
 using Aster.Messaging.Transport;
 using Aster.Messaging.Transport.Kafka;
 using Confluent.Kafka;
+using Confluent.Kafka.Admin;
 
 namespace Aster.Messaging.Transport.Kafka.Tests;
 
@@ -213,5 +214,148 @@ public sealed class KafkaThroughputTests
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => publisher.PublishBatch(oversizedBatch));
 
         await transport.Stop();
+    }
+
+    [Fact]
+    public async Task KafkaBatch_PerTopicMetadataOrCreateFailure_FailsOnlyAffectedTopic()
+    {
+        // 1. DescribeTopics returns per-topic authorization error for topic A while topic B succeeds.
+        var ports1 = new FakeKafkaPortFactory();
+        ports1.DefaultAdmin.ExistingTopics["aster.orders.ok.v1"] = FakeKafkaAdminPort.CreateHealthyDescription("aster.orders.ok.v1");
+        ports1.DefaultAdmin.ExistingTopics["aster.orders.denied.v1"] = new TopicDescription
+        {
+            Name = "aster.orders.denied.v1",
+            Error = new Error(ErrorCode.TopicAuthorizationFailed, "topic acl denied"),
+            Partitions = [],
+        };
+        ports1.DefaultProducer.ProduceHandler = (topic, msg, _) => Task.FromResult(new DeliveryResult<byte[]?, byte[]>
+        {
+            Topic = topic,
+            Partition = new Partition(0),
+            Offset = new Offset(1),
+            Status = PersistenceStatus.Persisted,
+            Message = msg,
+        });
+
+        await using (var transport1 = new KafkaTransport().BootstrapServers("127.0.0.1:9092"))
+        {
+            transport1.PortFactory = ports1;
+            await transport1.Start("kafka");
+
+            var publisher1 = Assert.IsAssignableFrom<ITransportBatchPublisher>(transport1.Publisher);
+            var results1 = await publisher1.PublishBatch(
+            [
+                new TransportBatchItem(Envelope("ok-1", "orders.ok"), null),
+                new TransportBatchItem(Envelope("bad-1", "orders.denied"), null),
+                new TransportBatchItem(Envelope("ok-2", "orders.ok"), null),
+            ]);
+
+            Assert.Equal(3, results1.Count);
+            Assert.True(results1[0].Result is { Confirmed: true, Routed: true });
+            Assert.IsAssignableFrom<MessagingException>(results1[1].Error);
+            Assert.Null(results1[1].Result);
+            Assert.True(results1[2].Result is { Confirmed: true, Routed: true });
+
+            await transport1.Stop();
+        }
+
+        // 2. CreateTopics = false: producing to a missing publish topic fails with UnknownTopicOrPart only for that topic; existing topic succeeds.
+        var ports2 = new FakeKafkaPortFactory();
+        ports2.DefaultAdmin.ExistingTopics["aster.orders.ok.v1"] = FakeKafkaAdminPort.CreateHealthyDescription("aster.orders.ok.v1");
+        ports2.DefaultProducer.ProduceHandler = (topic, msg, _) =>
+        {
+            if (topic == "aster.orders.missing.v1")
+            {
+                return Task.FromException<DeliveryResult<byte[]?, byte[]>>(
+                    new ProduceException<byte[]?, byte[]>(
+                        new Error(ErrorCode.UnknownTopicOrPart, "Unknown topic"),
+                        new DeliveryResult<byte[]?, byte[]>()));
+            }
+
+            return Task.FromResult(new DeliveryResult<byte[]?, byte[]>
+            {
+                Topic = topic,
+                Partition = new Partition(0),
+                Offset = new Offset(1),
+                Status = PersistenceStatus.Persisted,
+                Message = msg,
+            });
+        };
+
+        await using (var transport2 = new KafkaTransport().BootstrapServers("127.0.0.1:9092"))
+        {
+            transport2.PortFactory = ports2;
+            transport2.CreateTopics = false;
+            await transport2.Start("kafka");
+
+            var publisher2 = Assert.IsAssignableFrom<ITransportBatchPublisher>(transport2.Publisher);
+            var results2 = await publisher2.PublishBatch(
+            [
+                new TransportBatchItem(Envelope("missing-1", "orders.missing"), null),
+                new TransportBatchItem(Envelope("ok-3", "orders.ok"), null),
+            ]);
+
+            Assert.Equal(2, results2.Count);
+            Assert.IsAssignableFrom<MessagingException>(results2[0].Error);
+            Assert.True(results2[1].Result is { Confirmed: true, Routed: true });
+
+            await transport2.Stop();
+        }
+
+        // 3. CreateTopicsException fails only the failing topic report while healthy topic succeeds.
+        var ports3 = new FakeKafkaPortFactory();
+        ports3.DefaultAdmin.CreateTopicsHandler = (specs, _) =>
+        {
+            var reports = new List<CreateTopicReport>();
+            foreach (var spec in specs)
+            {
+                if (spec.Name == "aster.orders.createfail.v1")
+                {
+                    reports.Add(new CreateTopicReport
+                    {
+                        Topic = spec.Name,
+                        Error = new Error(ErrorCode.TopicAuthorizationFailed, "cannot create"),
+                    });
+                }
+                else
+                {
+                    ports3.DefaultAdmin.ExistingTopics.TryAdd(spec.Name, FakeKafkaAdminPort.CreateHealthyDescription(spec.Name, spec.NumPartitions));
+                    reports.Add(new CreateTopicReport
+                    {
+                        Topic = spec.Name,
+                        Error = new Error(ErrorCode.NoError),
+                    });
+                }
+            }
+
+            return Task.FromException(new CreateTopicsException(reports));
+        };
+        ports3.DefaultProducer.ProduceHandler = (topic, msg, _) => Task.FromResult(new DeliveryResult<byte[]?, byte[]>
+        {
+            Topic = topic,
+            Partition = new Partition(0),
+            Offset = new Offset(1),
+            Status = PersistenceStatus.Persisted,
+            Message = msg,
+        });
+
+        await using (var transport3 = new KafkaTransport().BootstrapServers("127.0.0.1:9092"))
+        {
+            transport3.PortFactory = ports3;
+            await transport3.Start("kafka");
+
+            var publisher3 = Assert.IsAssignableFrom<ITransportBatchPublisher>(transport3.Publisher);
+            var results3 = await publisher3.PublishBatch(
+            [
+                new TransportBatchItem(Envelope("ok-create", "orders.created"), null),
+                new TransportBatchItem(Envelope("bad-create", "orders.createfail"), null),
+            ]);
+
+            Assert.Equal(2, results3.Count);
+            Assert.True(results3[0].Result is { Confirmed: true, Routed: true });
+            Assert.IsAssignableFrom<MessagingException>(results3[1].Error);
+
+            await transport3.Stop();
+        }
     }
 }

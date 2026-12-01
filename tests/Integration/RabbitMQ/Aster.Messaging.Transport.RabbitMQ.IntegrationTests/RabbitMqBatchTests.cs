@@ -290,6 +290,153 @@ public sealed class RabbitMqBatchTests(RabbitMqContainerFixture fixture)
 
         await transport.Stop();
     }
+
+    [Fact]
+    public async Task RabbitMq_PublishBatch_ExchangeDeletedOutOfBand_NoFalseConfirmAndRecovers()
+    {
+        var (uri, _) = await fixture.CreateIsolatedVhostAsync();
+        await using var transport = new RabbitMqTransport().ConnectionString(uri);
+        transport.PublisherChannelCount = 1;
+        await transport.Start("rmq");
+
+        var contractXName = UniqueName("evt.exx");
+        var contractYName = UniqueName("evt.exy");
+        var exchangeX = $"aster.{contractXName}.v1";
+        var queueX = UniqueName("exx-q");
+        var queueY = UniqueName("exy-q");
+
+        var epX = new EndpointDefinition(queueX, "rmq", [new MessageContractId(contractXName, 1)], null, 1, true);
+        var epY = new EndpointDefinition(queueY, "rmq", [new MessageContractId(contractYName, 1)], null, 1, true);
+        await transport.Provisioner.Provision(epX);
+        await transport.Provisioner.Provision(epY);
+
+        var receivedX = new ConcurrentQueue<string>();
+        var receivedY = new ConcurrentQueue<string>();
+        var xBatch1Received = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var xBatch3Received = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var consumerX = transport.CreateConsumer(epX, (m, _) =>
+        {
+            receivedX.Enqueue(m.Envelope.MessageId);
+            if (m.Envelope.MessageId == "x-1")
+            {
+                xBatch1Received.TrySetResult();
+            }
+            else if (m.Envelope.MessageId == "x-3")
+            {
+                xBatch3Received.TrySetResult();
+            }
+
+            return Task.CompletedTask;
+        });
+        await using var consumerY = transport.CreateConsumer(epY, (m, _) =>
+        {
+            receivedY.Enqueue(m.Envelope.MessageId);
+            return Task.CompletedTask;
+        });
+        await consumerX.Start();
+        await consumerY.Start();
+
+        var batchPublisher = Assert.IsAssignableFrom<ITransportBatchPublisher>(transport.Publisher);
+
+        // 1. Batch 1 declares and caches exchange X.
+        var batch1 = await batchPublisher.PublishBatch([new TransportBatchItem(Envelope("x-1", contractXName, 1), Destination: null)]);
+        Assert.True(Assert.Single(batch1).Result is { Confirmed: true, Routed: true });
+        await xBatch1Received.Task.WaitAsync(SafetyTimeout);
+
+        // 2. Delete exchange X out-of-band via a separate channel.
+        var factory = new ConnectionFactory { Uri = new Uri(uri) };
+        await using (var conn = await factory.CreateConnectionAsync())
+        await using (var ch = await conn.CreateChannelAsync())
+        {
+            await ch.ExchangeDeleteAsync(exchangeX);
+        }
+
+        // 3. Batch 2 contains items targeting deleted exchange X and healthy exchange Y.
+        //    No item may report Confirmed unless actually delivered; single-path recovery re-declares X and retries once.
+        var batch2 = await batchPublisher.PublishBatch(
+        [
+            new TransportBatchItem(Envelope("x-2", contractXName, 2), Destination: null),
+            new TransportBatchItem(Envelope("y-2", contractYName, 3), Destination: null),
+        ]);
+
+        Assert.Equal(2, batch2.Count);
+        foreach (var r in batch2)
+        {
+            Assert.Null(r.Error);
+            Assert.True(r.Result is { Confirmed: true, Routed: true });
+        }
+
+        // 4. Batch 3 targeting X succeeds (X is re-declared and rebound).
+        var batch3 = await batchPublisher.PublishBatch([new TransportBatchItem(Envelope("x-3", contractXName, 4), Destination: null)]);
+        Assert.True(Assert.Single(batch3).Result is { Confirmed: true, Routed: true });
+
+        await xBatch3Received.Task.WaitAsync(SafetyTimeout);
+        var waitDeadline = DateTime.UtcNow + SafetyTimeout;
+        while ((!receivedX.Contains("x-2") || !receivedY.Contains("y-2")) && DateTime.UtcNow < waitDeadline)
+        {
+            await Task.Delay(25);
+        }
+
+        Assert.Contains("x-2", receivedX);
+        Assert.Contains("x-3", receivedX);
+        Assert.Contains("y-2", receivedY);
+
+        await consumerX.Stop();
+        await consumerY.Stop();
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task RabbitMq_PublishBatch_TimeoutDuringGateAcquire_MapsTimeoutWithoutRawOperationCanceled()
+    {
+        var (uri, _) = await fixture.CreateIsolatedVhostAsync();
+        var okQueue = UniqueName("acq-ok-q");
+        var factory = new ConnectionFactory { Uri = new Uri(uri) };
+        await using (var conn = await factory.CreateConnectionAsync())
+        await using (var ch = await conn.CreateChannelAsync())
+        {
+            await ch.QueueDeclareAsync(okQueue, durable: true, exclusive: false, autoDelete: false);
+        }
+
+        await using var transport = new RabbitMqTransport().ConnectionString(uri);
+        transport.PublisherChannelCount = 1;
+        transport.PublishTimeout = TimeSpan.FromMilliseconds(400);
+
+        var holderEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseHolder = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        transport.TestHooks = new RabbitMqTestHooks
+        {
+            BeforeBasicPublish = async _ =>
+            {
+                if (holderEntered.TrySetResult())
+                {
+                    await releaseHolder.Task.WaitAsync(SafetyTimeout, CancellationToken.None).ConfigureAwait(false);
+                }
+            },
+        };
+
+        await transport.Start("rmq");
+        var contractName = UniqueName("evt.acqto");
+        var holderTask = transport.Publisher.Send(Envelope("hold-0", contractName, 0), okQueue);
+        await holderEntered.Task.WaitAsync(SafetyTimeout);
+
+        var batchPublisher = Assert.IsAssignableFrom<ITransportBatchPublisher>(transport.Publisher);
+        var batchResults = await batchPublisher.PublishBatch(
+        [
+            new TransportBatchItem(Envelope("wait-1", contractName, 1), okQueue),
+            new TransportBatchItem(Envelope("wait-2", contractName, 2), okQueue),
+        ]);
+
+        Assert.Equal(2, batchResults.Count);
+        Assert.All(batchResults, r => Assert.IsType<TransportUnavailableException>(r.Error));
+        Assert.All(batchResults, r => Assert.IsType<TimeoutException>(r.Error!.InnerException));
+
+        releaseHolder.TrySetResult();
+        await Assert.ThrowsAnyAsync<Exception>(() => holderTask);
+        await transport.Stop();
+    }
 }
 
 [Collection(RabbitMqDisruptiveFixtures.Name)]

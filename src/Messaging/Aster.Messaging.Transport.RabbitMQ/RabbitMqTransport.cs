@@ -1799,9 +1799,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
             {
-                var timeoutEx = new TransportUnavailableException(
-                    "RabbitMQ publish confirm timed out.",
-                    new TimeoutException("RabbitMQ publish confirm timed out."));
+                var timeoutEx = CreateBatchTimeoutException();
                 for (var i = 0; i < count; i++)
                 {
                     results[i] ??= new TransportBatchResult(timeoutEx);
@@ -1810,190 +1808,289 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                 return Array.ConvertAll(results, static r => r!);
             }
 
-            var needsChannelReset = false;
             try
             {
                 using var guard = slot.Guard.Enter();
-                IChannel channel;
 
-                // Acquire channel and declare missing exchanges cleanly before emitting any items (allows 1 pre-emit recovery retry).
-                var exchangeList = publishExchanges.ToArray();
-                channel = await GetChannelAndDeclareExchangesForBatchAsync(
-                    slot,
-                    exchangeList,
-                    results,
-                    exchanges,
-                    isSend,
-                    ct).ConfigureAwait(false);
-
-                var publishTasks = new Task?[count];
-                for (var i = 0; i < count; i++)
+                for (var attempt = 0; attempt < 2; attempt++)
                 {
-                    if (results[i] is not null)
+                    var hasRemaining = false;
+                    publishExchanges.Clear();
+                    for (var i = 0; i < count; i++)
                     {
-                        continue;
+                        if (results[i] is not null)
+                        {
+                            continue;
+                        }
+
+                        hasRemaining = true;
+                        if (!isSend[i] && !_declaredExchanges.ContainsKey(exchanges[i]))
+                        {
+                            publishExchanges.TryAdd(exchanges[i], new MessageContractId(items[i].Envelope.MessageType, items[i].Envelope.SchemaVersion));
+                        }
                     }
 
-                    if (ct.IsCancellationRequested)
+                    if (!hasRemaining)
                     {
                         break;
                     }
 
-                    if (TestHooks?.BeforeBasicPublish is { } beforePub)
+                    // Acquire channel and declare missing exchanges cleanly before emitting remaining items.
+                    var exchangeList = publishExchanges.ToArray();
+                    IChannel? channel;
+                    bool declareRetryNeeded;
+                    try
                     {
+                        (channel, declareRetryNeeded) = await GetChannelAndDeclareExchangesForBatchAsync(
+                            slot,
+                            exchangeList,
+                            results,
+                            exchanges,
+                            isSend,
+                            attempt,
+                            cancellationToken,
+                            timeoutCts.Token,
+                            ct).ConfigureAwait(false);
+                    }
+                    catch (TransportUnavailableException ex) when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
+                    {
+                        await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
+                        for (var i = 0; i < count; i++)
+                        {
+                            results[i] ??= new TransportBatchResult(ex);
+                        }
+
+                        return Array.ConvertAll(results, static r => r!);
+                    }
+
+                    if (declareRetryNeeded)
+                    {
+                        // Channel-level refusal during exchange declaration on attempt 0: retry once on a fresh channel.
+                        continue;
+                    }
+
+                    var publishTasks = new Task?[count];
+                    for (var i = 0; i < count; i++)
+                    {
+                        if (results[i] is not null)
+                        {
+                            continue;
+                        }
+
+                        if (ct.IsCancellationRequested)
+                        {
+                            break;
+                        }
+
+                        if (TestHooks?.BeforeBasicPublish is { } beforePub)
+                        {
+                            try
+                            {
+                                await beforePub(ct).ConfigureAwait(false);
+                            }
+                            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                            {
+                                publishTasks[i] = Task.FromCanceled(ct);
+                                break;
+                            }
+                            catch (Exception hookEx)
+                            {
+                                publishTasks[i] = Task.FromException(hookEx);
+                                if (!channel!.IsOpen)
+                                {
+                                    break;
+                                }
+
+                                continue;
+                            }
+                        }
+
                         try
                         {
-                            await beforePub(ct).ConfigureAwait(false);
+                            publishTasks[i] = channel!.BasicPublishAsync(
+                                exchange: exchanges[i],
+                                routingKey: routingKeys[i],
+                                mandatory: mandatory[i],
+                                basicProperties: props[i]!,
+                                body: items[i].Envelope.Body,
+                                cancellationToken: ct).AsTask();
                         }
                         catch (OperationCanceledException) when (ct.IsCancellationRequested)
                         {
                             publishTasks[i] = Task.FromCanceled(ct);
                             break;
                         }
-                        catch (Exception hookEx)
+                        catch (Exception syncEx)
                         {
-                            publishTasks[i] = Task.FromException(hookEx);
-                            if (!channel.IsOpen)
+                            publishTasks[i] = Task.FromException(syncEx);
+                        }
+                    }
+
+                    // Observe every pending task cleanly before channel reset/retry/gate release (Spike S4 & R10-6).
+                    var callerCancelled = false;
+                    var needsChannelReset = false;
+                    var sawChannelLevelRefusal = false;
+                    var nullTaskIndices = new List<int>();
+
+                    for (var i = 0; i < count; i++)
+                    {
+                        if (results[i] is not null)
+                        {
+                            continue;
+                        }
+
+                        var task = publishTasks[i];
+                        if (task is null)
+                        {
+                            if (cancellationToken.IsCancellationRequested)
                             {
-                                break;
+                                callerCancelled = true;
+                                needsChannelReset = true;
+                            }
+                            else if (timeoutCts.IsCancellationRequested)
+                            {
+                                needsChannelReset = true;
+                                results[i] = new TransportBatchResult(CreateBatchTimeoutException());
+                            }
+                            else
+                            {
+                                needsChannelReset = true;
+                                nullTaskIndices.Add(i);
                             }
 
                             continue;
                         }
-                    }
 
-                    try
-                    {
-                        publishTasks[i] = channel.BasicPublishAsync(
-                            exchange: exchanges[i],
-                            routingKey: routingKeys[i],
-                            mandatory: mandatory[i],
-                            basicProperties: props[i]!,
-                            body: items[i].Envelope.Body,
-                            cancellationToken: ct).AsTask();
-                    }
-                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                    {
-                        publishTasks[i] = Task.FromCanceled(ct);
-                        break;
-                    }
-                    catch (Exception syncEx)
-                    {
-                        publishTasks[i] = Task.FromException(syncEx);
-                    }
-                }
+                        if (callerCancelled)
+                        {
+                            try
+                            {
+                                await task.ConfigureAwait(false);
+                            }
+                            catch
+                            {
+                                // Observed while unwinding caller cancellation.
+                            }
 
-                // Observe every pending task cleanly before channel reset/gate release (Spike S4 & R10-6).
-                var callerCancelled = false;
-                for (var i = 0; i < count; i++)
-                {
-                    if (results[i] is not null)
-                    {
-                        continue;
-                    }
+                            continue;
+                        }
 
-                    var task = publishTasks[i];
-                    if (task is null)
-                    {
-                        if (cancellationToken.IsCancellationRequested)
+                        try
+                        {
+                            await task.ConfigureAwait(false);
+                            results[i] = new TransportBatchResult(_publisherConfirms
+                                ? new TransportPublishResult(Confirmed: true, Routed: true)
+                                : new TransportPublishResult(Confirmed: false, Routed: true, Reason: "Publisher confirms are disabled."));
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                         {
                             callerCancelled = true;
                             needsChannelReset = true;
                         }
-                        else if (timeoutCts.IsCancellationRequested)
+                        catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested)
                         {
                             needsChannelReset = true;
-                            results[i] = new TransportBatchResult(new TransportUnavailableException(
-                                "RabbitMQ publish confirm timed out.",
-                                new TimeoutException("RabbitMQ publish confirm timed out.")));
+                            results[i] = new TransportBatchResult(CreateBatchTimeoutException());
                         }
-                        else
+                        catch (PublishException ex) when (ex.IsReturn)
+                        {
+                            results[i] = new TransportBatchResult(new TransportPublishResult(
+                                Confirmed: _publisherConfirms,
+                                Routed: false,
+                                Reason: "Destination endpoint is unroutable."));
+                        }
+                        catch (PublishException)
+                        {
+                            results[i] = new TransportBatchResult(new TransportPublishResult(
+                                Confirmed: false,
+                                Routed: true,
+                                Reason: isSend[i] ? "Broker negatively acknowledged the send." : "Broker negatively acknowledged the publish."));
+                        }
+                        catch (OperationInterruptedException ex)
                         {
                             needsChannelReset = true;
-                            results[i] = new TransportBatchResult(new TransportUnavailableException(
+                            if (IsStoppingOrStopped())
+                            {
+                                results[i] = new TransportBatchResult(new TransportUnavailableException("RabbitMqTransport is stopping or stopped."));
+                                continue;
+                            }
+
+                            var openConnection = TryGetOpenConnection();
+                            var isRefusal = IsChannelLevelRefusal(ex, openConnection);
+                            if (isRefusal)
+                            {
+                                sawChannelLevelRefusal = true;
+                            }
+
+                            // On attempt 0, retry unfinished items on a fresh channel after evicting stale exchange cache entries (matches single path).
+                            if (attempt == 0 && (isRefusal || (ex is AlreadyClosedException && sawChannelLevelRefusal && openConnection is { IsOpen: true })))
+                            {
+                                if (!isSend[i])
+                                {
+                                    _declaredExchanges.TryRemove(exchanges[i], out _);
+                                }
+
+                                // Leave results[i] == null so attempt 1 re-declares and republishes this unconfirmed item.
+                                continue;
+                            }
+
+                            results[i] = new TransportBatchResult(MapChannelInterruptedException(ex, isSend[i], exchanges[i]));
+                        }
+                        catch (Exception ex) when (ex is BrokerUnreachableException or ConnectFailureException or IOException or SocketException)
+                        {
+                            needsChannelReset = true;
+                            _declaredExchanges.Clear();
+                            results[i] = new TransportBatchResult(
+                                new TransportUnavailableException($"RabbitMQ transport I/O or connectivity failure ({ex.GetType().Name})."));
+                        }
+                        catch (Exception ex)
+                        {
+                            results[i] = new TransportBatchResult(ex);
+                        }
+                    }
+
+                    var canRetryRefusal = attempt == 0
+                        && sawChannelLevelRefusal
+                        && !callerCancelled
+                        && !timeoutCts.IsCancellationRequested
+                        && !IsStoppingOrStopped();
+
+                    if (canRetryRefusal)
+                    {
+                        // Evict all unfinished publish exchanges so any deleted exchange is re-declared on retry.
+                        for (var i = 0; i < count; i++)
+                        {
+                            if (results[i] is null && !isSend[i])
+                            {
+                                _declaredExchanges.TryRemove(exchanges[i], out _);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        foreach (var idx in nullTaskIndices)
+                        {
+                            results[idx] ??= new TransportBatchResult(new TransportUnavailableException(
                                 "RabbitMQ batch publish aborted due to transport channel or connection interruption."));
                         }
+                    }
 
-                        continue;
+                    if (needsChannelReset)
+                    {
+                        await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
                     }
 
                     if (callerCancelled)
                     {
-                        try
-                        {
-                            await task.ConfigureAwait(false);
-                        }
-                        catch
-                        {
-                            // Observed while unwinding caller cancellation.
-                        }
+                        throw new OperationCanceledException(cancellationToken);
+                    }
 
+                    if (canRetryRefusal)
+                    {
                         continue;
                     }
 
-                    try
-                    {
-                        await task.ConfigureAwait(false);
-                        results[i] = new TransportBatchResult(_publisherConfirms
-                            ? new TransportPublishResult(Confirmed: true, Routed: true)
-                            : new TransportPublishResult(Confirmed: false, Routed: true, Reason: "Publisher confirms are disabled."));
-                    }
-                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                    {
-                        callerCancelled = true;
-                        needsChannelReset = true;
-                    }
-                    catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested)
-                    {
-                        needsChannelReset = true;
-                        results[i] = new TransportBatchResult(new TransportUnavailableException(
-                            "RabbitMQ publish confirm timed out.",
-                            new TimeoutException("RabbitMQ publish confirm timed out.")));
-                    }
-                    catch (PublishException ex) when (ex.IsReturn)
-                    {
-                        results[i] = new TransportBatchResult(new TransportPublishResult(
-                            Confirmed: _publisherConfirms,
-                            Routed: false,
-                            Reason: "Destination endpoint is unroutable."));
-                    }
-                    catch (PublishException)
-                    {
-                        results[i] = new TransportBatchResult(new TransportPublishResult(
-                            Confirmed: false,
-                            Routed: true,
-                            Reason: isSend[i] ? "Broker negatively acknowledged the send." : "Broker negatively acknowledged the publish."));
-                    }
-                    catch (AlreadyClosedException ex)
-                    {
-                        needsChannelReset = true;
-                        results[i] = new TransportBatchResult(MapChannelInterruptedException(ex, isSend[i]));
-                    }
-                    catch (OperationInterruptedException ex)
-                    {
-                        needsChannelReset = true;
-                        results[i] = new TransportBatchResult(MapChannelInterruptedException(ex, isSend[i]));
-                    }
-                    catch (Exception ex) when (ex is BrokerUnreachableException or ConnectFailureException or IOException or SocketException)
-                    {
-                        needsChannelReset = true;
-                        results[i] = new TransportBatchResult(
-                            new TransportUnavailableException($"RabbitMQ transport I/O or connectivity failure ({ex.GetType().Name})."));
-                    }
-                    catch (Exception ex)
-                    {
-                        results[i] = new TransportBatchResult(ex);
-                    }
-                }
-
-                if (needsChannelReset)
-                {
-                    await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
-                }
-
-                if (callerCancelled)
-                {
-                    throw new OperationCanceledException(cancellationToken);
+                    break;
                 }
 
                 return Array.ConvertAll(results, static r => r!);
@@ -2014,24 +2111,113 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         }
     }
 
-    private async Task<IChannel> GetChannelAndDeclareExchangesForBatchAsync(
+    private async Task<(IChannel? Channel, bool RetryNeeded)> GetChannelAndDeclareExchangesForBatchAsync(
         PublisherChannelSlot slot,
         KeyValuePair<string, MessageContractId>[] missingExchanges,
         TransportBatchResult?[] results,
         string[] itemExchanges,
         bool[] itemIsSend,
+        int attempt,
+        CancellationToken callerCancellationToken,
+        CancellationToken timeoutToken,
+        CancellationToken ct)
+    {
+        var channel = await AcquireBatchChannelSafeAsync(slot, callerCancellationToken, timeoutToken, ct).ConfigureAwait(false);
+
+        if (missingExchanges.Length == 0)
+        {
+            return (channel, false);
+        }
+
+        foreach (var kvp in missingExchanges)
+        {
+            var exchangeName = kvp.Key;
+            if (_declaredExchanges.ContainsKey(exchangeName))
+            {
+                continue;
+            }
+
+            try
+            {
+                await DeclareExchangeAndRebindEndpointsAsync(channel, exchangeName, kvp.Value, ct).ConfigureAwait(false);
+            }
+            catch (OperationInterruptedException ex) when (ex.ShutdownReason?.ReplyCode == Constants.PreconditionFailed)
+            {
+                _declaredExchanges.TryRemove(exchangeName, out _);
+                await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
+                var cfgEx = new MessagingConfigurationException(
+                    [$"RabbitMQ exchange declaration failed with PRECONDITION_FAILED (406) for exchange '{exchangeName}'. An existing exchange has incompatible type or arguments."]);
+                for (var i = 0; i < results.Length; i++)
+                {
+                    if (results[i] is null && !itemIsSend[i] && string.Equals(itemExchanges[i], exchangeName, StringComparison.Ordinal))
+                    {
+                        results[i] = new TransportBatchResult(cfgEx);
+                    }
+                }
+
+                // Channel was reset due to 406; reopen fresh channel once so non-conflicting batch items can proceed.
+                channel = await AcquireBatchChannelSafeAsync(slot, callerCancellationToken, timeoutToken, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (callerCancellationToken.IsCancellationRequested)
+            {
+                throw new OperationCanceledException(callerCancellationToken);
+            }
+            catch (OperationCanceledException) when (timeoutToken.IsCancellationRequested)
+            {
+                throw CreateBatchTimeoutException();
+            }
+            catch (Exception ex) when (attempt == 0 && !IsStoppingOrStopped()
+                && (ex is AlreadyClosedException || (ex is OperationInterruptedException oie && IsChannelLevelRefusal(oie, TryGetOpenConnection()))))
+            {
+                _declaredExchanges.TryRemove(exchangeName, out _);
+                await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
+                return (null, true);
+            }
+            catch (OperationInterruptedException ex) when (!IsStoppingOrStopped() && IsChannelLevelRefusal(ex, TryGetOpenConnection()))
+            {
+                _declaredExchanges.TryRemove(exchangeName, out _);
+                await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
+                var refusalEx = new MessagingException($"RabbitMQ refused the operation (replyCode={ex.ShutdownReason?.ReplyCode ?? 0}).");
+                for (var i = 0; i < results.Length; i++)
+                {
+                    if (results[i] is null && !itemIsSend[i] && string.Equals(itemExchanges[i], exchangeName, StringComparison.Ordinal))
+                    {
+                        results[i] = new TransportBatchResult(refusalEx);
+                    }
+                }
+
+                channel = await AcquireBatchChannelSafeAsync(slot, callerCancellationToken, timeoutToken, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is OperationInterruptedException or BrokerUnreachableException or ConnectFailureException or IOException or SocketException)
+            {
+                _declaredExchanges.Clear();
+                await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
+                throw new TransportUnavailableException($"RabbitMQ connection was interrupted during exchange declaration ({ex.GetType().Name}).");
+            }
+        }
+
+        return (channel, false);
+    }
+
+    private async Task<IChannel> AcquireBatchChannelSafeAsync(
+        PublisherChannelSlot slot,
+        CancellationToken callerCancellationToken,
+        CancellationToken timeoutToken,
         CancellationToken ct)
     {
         for (var attempt = 0; attempt < 2; attempt++)
         {
-            IChannel channel;
             try
             {
-                channel = await slot.GetOrCreateChannelAsync(this, ct).ConfigureAwait(false);
+                return await slot.GetOrCreateChannelAsync(this, ct).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            catch (OperationCanceledException) when (callerCancellationToken.IsCancellationRequested)
             {
-                throw;
+                throw new OperationCanceledException(callerCancellationToken);
+            }
+            catch (OperationCanceledException) when (timeoutToken.IsCancellationRequested)
+            {
+                throw CreateBatchTimeoutException();
             }
             catch (TransportUnavailableException)
             {
@@ -2040,79 +2226,18 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
             catch (Exception ex) when (attempt == 0 && !IsStoppingOrStopped() && ex is OperationInterruptedException or IOException or SocketException)
             {
                 await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
-                continue;
             }
             catch (Exception ex) when (ex is OperationInterruptedException or BrokerUnreachableException or ConnectFailureException or IOException or SocketException)
             {
                 await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
                 throw new TransportUnavailableException($"RabbitMQ broker connection unavailable ({ex.GetType().Name}).");
             }
-
-            if (missingExchanges.Length == 0)
-            {
-                return channel;
-            }
-
-            var retryNeeded = false;
-            foreach (var kvp in missingExchanges)
-            {
-                var exchangeName = kvp.Key;
-                if (_declaredExchanges.ContainsKey(exchangeName))
-                {
-                    continue;
-                }
-
-                try
-                {
-                    await DeclareExchangeAndRebindEndpointsAsync(channel, exchangeName, kvp.Value, ct).ConfigureAwait(false);
-                }
-                catch (OperationInterruptedException ex) when (ex.ShutdownReason?.ReplyCode == Constants.PreconditionFailed)
-                {
-                    _declaredExchanges.TryRemove(exchangeName, out _);
-                    await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
-                    var cfgEx = new MessagingConfigurationException(
-                        [$"RabbitMQ exchange declaration failed with PRECONDITION_FAILED (406) for exchange '{exchangeName}'. An existing exchange has incompatible type or arguments."]);
-                    for (var i = 0; i < results.Length; i++)
-                    {
-                        if (!itemIsSend[i] && string.Equals(itemExchanges[i], exchangeName, StringComparison.Ordinal))
-                        {
-                            results[i] = new TransportBatchResult(cfgEx);
-                        }
-                    }
-
-                    // Channel was reset due to 406; reopen fresh channel once so non-conflicting batch items can proceed.
-                    channel = await slot.GetOrCreateChannelAsync(this, ct).ConfigureAwait(false);
-                }
-                catch (Exception ex) when (attempt == 0 && !IsStoppingOrStopped()
-                    && (ex is AlreadyClosedException || (ex is OperationInterruptedException oie && IsChannelLevelRefusal(oie, TryGetOpenConnection()))))
-                {
-                    _declaredExchanges.TryRemove(exchangeName, out _);
-                    await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
-                    retryNeeded = true;
-                    break;
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception ex) when (ex is OperationInterruptedException or BrokerUnreachableException or ConnectFailureException or IOException or SocketException)
-                {
-                    _declaredExchanges.Clear();
-                    await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
-                    throw new TransportUnavailableException($"RabbitMQ connection was interrupted during exchange declaration ({ex.GetType().Name}).");
-                }
-            }
-
-            if (!retryNeeded)
-            {
-                return channel;
-            }
         }
 
         throw new TransportUnavailableException("RabbitMQ batch channel recovery failed.");
     }
 
-    private Exception MapChannelInterruptedException(OperationInterruptedException ex, bool isSend)
+    private Exception MapChannelInterruptedException(OperationInterruptedException ex, bool isSend, string? exchangeName = null)
     {
         if (IsStoppingOrStopped())
         {
@@ -2121,6 +2246,15 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
 
         if (IsChannelLevelRefusal(ex, TryGetOpenConnection()))
         {
+            if (!isSend && !string.IsNullOrEmpty(exchangeName))
+            {
+                _declaredExchanges.TryRemove(exchangeName, out _);
+            }
+            else
+            {
+                _declaredExchanges.Clear();
+            }
+
             return new MessagingException($"RabbitMQ refused the operation (replyCode={ex.ShutdownReason?.ReplyCode ?? 0}).");
         }
 
@@ -2152,6 +2286,9 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
     }
 
     private static MessagingException CreatePublishTimeoutException() =>
+        new("RabbitMQ publish confirm timed out.", new TimeoutException("RabbitMQ publish confirm timed out."));
+
+    private static TransportUnavailableException CreateBatchTimeoutException() =>
         new("RabbitMQ publish confirm timed out.", new TimeoutException("RabbitMQ publish confirm timed out."));
 
     private void EnterInFlightPublish()
