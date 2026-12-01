@@ -1,0 +1,464 @@
+﻿#requires -Version 7.0
+<#
+.SYNOPSIS
+    Runs ASTER LoadHarness scenarios sequentially and generates Markdown/JSON reports (tech-design-p10 §3, ADR-025).
+.DESCRIPTION
+    Builds tests/Load/Aster.LoadHarness in Release, executes the selected scenario(s) one at a time
+    (avoiding Docker resource contention), collects host/Docker/WSL2 environment metadata, computes
+    per-scenario median and min-max metrics across runs, and writes the consolidated Markdown report to
+    docs/benchmarks/load-<label>-<sha>.md (or -OutputPath).
+.PARAMETER Scenario
+    Scenario ID(s), 'all' (every implemented scenario reported by --help), or 'w2-load' (8 W2 scenarios).
+.PARAMETER Label
+    Report label used in docs/benchmarks/load-<label>-<sha>.md (e.g. 'before', 'after', 'smoke'). Defaults to 'before'.
+.PARAMETER Smoke
+    Applies short smoke defaults (Messages=50, Warmup=10, Repeat=1, MaxDuration=45s, Producers=4, ConsumerConcurrency=4,
+    Prefetch=16, OutboxBatch=25) when not explicitly provided, and writes the Markdown report under ArtifactsDir unless
+    -OutputPath is specified (preventing accidental creation of official docs/benchmarks/load-before-<sha>.md per R10-21).
+.PARAMETER OutputPath
+    Explicit Markdown output path. Defaults to docs/benchmarks/load-<label>-<sha>.md (or inside ArtifactsDir under -Smoke).
+.PARAMETER ArtifactsDir
+    Directory for raw JSONL and per-scenario summary files. Defaults to artifacts/load/<sha> (or artifacts/load/smoke-<sha> under -Smoke).
+.PARAMETER NoBuild
+    Skips the initial dotnet build of Aster.LoadHarness.
+#>
+[CmdletBinding()]
+param(
+    [ValidatePattern('^[a-z0-9][a-z0-9.,-]*$')]
+    [string[]] $Scenario = @('all'),
+
+    [ValidatePattern('^[a-z0-9][a-z0-9-]*$')]
+    [string] $Label = 'before',
+
+    [int] $Messages = 100000,
+    [int] $Warmup = 5000,
+    [int] $PayloadBytes = 512,
+    [int] $Producers = 16,
+    [int] $ConsumerConcurrency = 16,
+    [int] $Prefetch = 64,
+    [int] $Repeat = 3,
+    [string] $MaxDuration = '600s',
+
+    [ValidateSet('single', 'batch')]
+    [string] $PublishMode = 'single',
+
+    [int] $BatchSize = 100,
+    [int] $OutboxConcurrency = 1,
+    [int] $OutboxBatch = 50,
+    [Nullable[int]] $KafkaLingerMs,
+    [Nullable[int]] $KafkaBatchBytes,
+
+    [ValidateSet('none', 'lz4', 'zstd', 'gzip', 'snappy')]
+    [string] $KafkaCompression = 'none',
+
+    [double] $InboxDuplicates = 0.0,
+
+    [ValidateSet('insert-first', 'check-first')]
+    [string] $InboxCheck = 'insert-first',
+
+    [string] $ArtifactsDir,
+    [string] $OutputPath,
+    [switch] $Smoke,
+    [switch] $NoBuild
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+if ($Smoke) {
+    if (-not $PSBoundParameters.ContainsKey('Messages')) { $Messages = 50 }
+    if (-not $PSBoundParameters.ContainsKey('Warmup')) { $Warmup = 10 }
+    if (-not $PSBoundParameters.ContainsKey('Repeat')) { $Repeat = 1 }
+    if (-not $PSBoundParameters.ContainsKey('MaxDuration')) { $MaxDuration = '120s' }
+    if (-not $PSBoundParameters.ContainsKey('Producers')) { $Producers = 4 }
+    if (-not $PSBoundParameters.ContainsKey('ConsumerConcurrency')) { $ConsumerConcurrency = 4 }
+    if (-not $PSBoundParameters.ContainsKey('Prefetch')) { $Prefetch = 16 }
+    if (-not $PSBoundParameters.ContainsKey('OutboxBatch')) { $OutboxBatch = 25 }
+    if (-not $PSBoundParameters.ContainsKey('Label')) { $Label = 'smoke' }
+}
+
+function Get-Median {
+    param([double[]] $Values)
+    if (-not $Values -or $Values.Count -eq 0) { return 0.0 }
+    $sorted = @($Values | Sort-Object)
+    $mid = [int][Math]::Floor($sorted.Count / 2)
+    if ($sorted.Count % 2 -eq 0) {
+        return ($sorted[$mid - 1] + $sorted[$mid]) / 2.0
+    }
+    return $sorted[$mid]
+}
+
+function Scrub-LocalPaths {
+    param([string] $Text, [string] $RepoRoot)
+    if ([string]::IsNullOrEmpty($Text)) { return $Text }
+    $scrubbed = $Text.Replace($RepoRoot, '.')
+    if ($HOME) { $scrubbed = $scrubbed.Replace($HOME, '~') }
+    if ($env:USERPROFILE -and $env:USERPROFILE -ne $HOME) {
+        $scrubbed = $scrubbed.Replace($env:USERPROFILE, '~')
+    }
+    return $scrubbed
+}
+
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..' '..')).Path
+$harnessProject = 'tests/Load/Aster.LoadHarness/Aster.LoadHarness.csproj'
+$inv = [System.Globalization.CultureInfo]::InvariantCulture
+
+Push-Location $repoRoot
+try {
+    $sha = (git rev-parse --short=7 HEAD).Trim()
+    $fullSha = (git rev-parse HEAD).Trim()
+    $dirty = [bool](git status --porcelain -- src tests/Load eng/scripts/load.ps1)
+
+    $globalJsonPath = Join-Path $repoRoot 'global.json'
+    $pinnedSdk = if (Test-Path $globalJsonPath) {
+        (Get-Content $globalJsonPath -Raw | ConvertFrom-Json).sdk.version
+    }
+    else {
+        'unknown'
+    }
+    $sdkVersion = (& dotnet --version).Trim()
+
+    if (-not $ArtifactsDir) {
+        $folderName = if ($Smoke) { "smoke-$sha" } else { $sha }
+        $ArtifactsDir = Join-Path $repoRoot (Join-Path 'artifacts' (Join-Path 'load' $folderName))
+    }
+    elseif (-not [IO.Path]::IsPathRooted($ArtifactsDir)) {
+        $ArtifactsDir = Join-Path $repoRoot $ArtifactsDir
+    }
+    New-Item -ItemType Directory -Force -Path $ArtifactsDir | Out-Null
+
+    if (-not $OutputPath) {
+        if ($Smoke) {
+            $OutputPath = Join-Path $ArtifactsDir "load-$Label-$sha.md"
+        }
+        else {
+            $OutputPath = Join-Path $repoRoot (Join-Path 'docs' (Join-Path 'benchmarks' "load-$Label-$sha.md"))
+        }
+    }
+    elseif (-not [IO.Path]::IsPathRooted($OutputPath)) {
+        $OutputPath = Join-Path $repoRoot $OutputPath
+    }
+    $outputParent = Split-Path -Parent $OutputPath
+    if ($outputParent) {
+        New-Item -ItemType Directory -Force -Path $outputParent | Out-Null
+    }
+
+    if (-not $NoBuild) {
+        Write-Host "=== Building $harnessProject (Release) ==="
+        & dotnet build $harnessProject -c Release
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to build $harnessProject (exit code $LASTEXITCODE)."
+        }
+    }
+
+    $w2Scenarios = @(
+        'rabbitmq.publish',
+        'rabbitmq.e2e',
+        'kafka.publish',
+        'kafka.e2e',
+        'outbox.sqlserver.enqueue',
+        'outbox.sqlserver.rabbitmq',
+        'outbox.sqlserver.kafka',
+        'inbox.sqlserver'
+    )
+
+    $selectedScenarios = [System.Collections.Generic.List[string]]::new()
+    $expandedItems = @($Scenario | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    foreach ($item in $expandedItems) {
+        if ($item -eq 'all') {
+            $helpLines = & dotnet run -c Release --no-build --project $harnessProject -- --help
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed to query implemented scenarios via --help (exit code $LASTEXITCODE)."
+            }
+            $implLine = $helpLines | Where-Object { $_ -match '^Implemented scenarios \(\d+\):\s*(.+)$' } | Select-Object -First 1
+            if (-not $implLine) {
+                throw "Could not parse implemented scenarios from --help output."
+            }
+            $rawList = ($Matches[1]).Trim()
+            if ($rawList -eq '(none)') {
+                throw "No implemented load scenarios were discovered."
+            }
+            foreach ($s in ($rawList -split ',')) {
+                $trimmed = $s.Trim()
+                if ($trimmed -and -not $selectedScenarios.Contains($trimmed)) {
+                    $selectedScenarios.Add($trimmed)
+                }
+            }
+        }
+        elseif ($item -eq 'w2-load') {
+            foreach ($s in $w2Scenarios) {
+                if (-not $selectedScenarios.Contains($s)) {
+                    $selectedScenarios.Add($s)
+                }
+            }
+        }
+        else {
+            if (-not $selectedScenarios.Contains($item)) {
+                $selectedScenarios.Add($item)
+            }
+        }
+    }
+
+    # --- Collect host, Docker, and WSL2 environment ---
+    $osDesc = [System.Runtime.InteropServices.RuntimeInformation]::OSDescription
+    $osArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+    $frameworkDesc = [System.Runtime.InteropServices.RuntimeInformation]::FrameworkDescription
+    $cpu = 'unknown'
+    $ram = 'unknown'
+    if ($IsWindows -or $env:OS -eq 'Windows_NT') {
+        $proc = Get-CimInstance -ClassName Win32_Processor | Select-Object -First 1
+        $cpu = "$($proc.Name.Trim()) ($($proc.NumberOfCores) cores / $($proc.NumberOfLogicalProcessors) logical, max $($proc.MaxClockSpeed) MHz)"
+        $ram = '{0:N1} GiB' -f ((Get-CimInstance -ClassName Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
+    }
+    elseif (Test-Path '/proc/cpuinfo') {
+        $cpu = ((Get-Content '/proc/cpuinfo' | Where-Object { $_ -like 'model name*' } | Select-Object -First 1) -replace '^model name\s*:\s*', '') +
+            " ($([Environment]::ProcessorCount) logical)"
+        $ram = ((Get-Content '/proc/meminfo' | Select-Object -First 1) -replace '^MemTotal:\s*', '')
+    }
+
+    $dockerVersion = 'unknown'
+    $wslKernel = 'unknown'
+    try {
+        $dv = (& docker version --format '{{.Server.Version}}' 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $dv) { $dockerVersion = ($dv -join '').Trim() }
+        $wk = (& docker info --format '{{.KernelVersion}}' 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $wk) { $wslKernel = ($wk -join '').Trim() }
+    }
+    catch {
+        # Keep unknown fallback if docker metadata lookup fails.
+    }
+
+    $allRuns = [System.Collections.Generic.List[object]]::new()
+    $scenarioExitFailure = 0
+    $runCommands = [System.Collections.Generic.List[string]]::new()
+
+    foreach ($sc in $selectedScenarios) {
+        $scOutDir = Join-Path $ArtifactsDir $sc
+        New-Item -ItemType Directory -Force -Path $scOutDir | Out-Null
+
+        $cliArgs = [System.Collections.Generic.List[string]]@(
+            '--scenario', $sc,
+            '--messages', $Messages.ToString($inv),
+            '--warmup', $Warmup.ToString($inv),
+            '--payload-bytes', $PayloadBytes.ToString($inv),
+            '--producers', $Producers.ToString($inv),
+            '--consumer-concurrency', $ConsumerConcurrency.ToString($inv),
+            '--prefetch', $Prefetch.ToString($inv),
+            '--repeat', $Repeat.ToString($inv),
+            '--max-duration', $MaxDuration,
+            '--publish-mode', $PublishMode,
+            '--batch-size', $BatchSize.ToString($inv),
+            '--outbox-concurrency', $OutboxConcurrency.ToString($inv),
+            '--outbox-batch', $OutboxBatch.ToString($inv),
+            '--kafka-compression', $KafkaCompression,
+            '--inbox-duplicates', $InboxDuplicates.ToString('0.###', $inv),
+            '--inbox-check', $InboxCheck,
+            '--out', $scOutDir
+        )
+
+        if ($null -ne $KafkaLingerMs) {
+            $cliArgs.Add('--kafka-linger-ms')
+            $cliArgs.Add($KafkaLingerMs.Value.ToString($inv))
+        }
+        if ($null -ne $KafkaBatchBytes) {
+            $cliArgs.Add('--kafka-batch-bytes')
+            $cliArgs.Add($KafkaBatchBytes.Value.ToString($inv))
+        }
+
+        $displayCmd = Scrub-LocalPaths ("dotnet run -c Release --project $harnessProject -- " + ($cliArgs -join ' ')) $repoRoot
+        $runCommands.Add($displayCmd)
+
+        Write-Host "=== Running scenario [$sc] ($Repeat run(s)) ==="
+        & dotnet run -c Release --no-build --project $harnessProject -- @cliArgs
+        $exitCode = $LASTEXITCODE
+
+        if ($exitCode -eq 2 -or $exitCode -eq 3) {
+            Write-Error "Scenario '$sc' exited with code $exitCode."
+            exit $exitCode
+        }
+        if ($exitCode -ne 0) {
+            $scenarioExitFailure = $exitCode
+        }
+
+        $jsonlPath = Join-Path $scOutDir "$sc.jsonl"
+        if (-not (Test-Path $jsonlPath)) {
+            throw "Expected JSONL output not found: $jsonlPath"
+        }
+
+        foreach ($line in (Get-Content $jsonlPath)) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            $allRuns.Add(($line | ConvertFrom-Json))
+        }
+    }
+
+    $images = @($allRuns | ForEach-Object { $_.containerImage } | Where-Object { $_ } | Select-Object -Unique)
+    $reproArgs = @("pwsh eng/scripts/load.ps1 -Scenario $($selectedScenarios -join ',') -Label $Label -Messages $Messages -Warmup $Warmup -PayloadBytes $PayloadBytes -Producers $Producers -ConsumerConcurrency $ConsumerConcurrency -Prefetch $Prefetch -Repeat $Repeat -MaxDuration $MaxDuration -PublishMode $PublishMode -BatchSize $BatchSize -OutboxConcurrency $OutboxConcurrency -OutboxBatch $OutboxBatch -KafkaCompression $KafkaCompression -InboxDuplicates $($InboxDuplicates.ToString('0.###', $inv)) -InboxCheck $InboxCheck")
+    if ($null -ne $KafkaLingerMs) { $reproArgs += "-KafkaLingerMs $($KafkaLingerMs.Value)" }
+    if ($null -ne $KafkaBatchBytes) { $reproArgs += "-KafkaBatchBytes $($KafkaBatchBytes.Value)" }
+    $reproCmd = $reproArgs -join ' '
+
+    $lingerDisplay = if ($null -ne $KafkaLingerMs) { $KafkaLingerMs.Value.ToString($inv) } else { 'default' }
+    $batchBytesDisplay = if ($null -ne $KafkaBatchBytes) { $KafkaBatchBytes.Value.ToString($inv) } else { 'default' }
+    $dirtyNote = if ($dirty) { ' (working tree has uncommitted changes)' } else { '' }
+
+    $sb = [System.Text.StringBuilder]::new()
+    [void]$sb.AppendLine("# ASTER Load Harness Report ($Label - $sha)")
+    [void]$sb.AppendLine()
+    [void]$sb.AppendLine("## Environment")
+    [void]$sb.AppendLine()
+    [void]$sb.AppendLine("- **Commit:** ``$fullSha``$dirtyNote")
+    [void]$sb.AppendLine("- **CPU:** $cpu")
+    [void]$sb.AppendLine("- **RAM:** $ram")
+    [void]$sb.AppendLine("- **OS:** $osDesc ($osArch)")
+    [void]$sb.AppendLine("- **.NET SDK / Runtime:** $sdkVersion (pinned: $pinnedSdk) / $frameworkDesc")
+    [void]$sb.AppendLine("- **Docker Engine / Desktop:** $dockerVersion")
+    [void]$sb.AppendLine("- **WSL2 Kernel:** $wslKernel")
+    [void]$sb.AppendLine("- **Container limits:** 2 CPU (``NanoCPUs=2000000000``), 2 GiB RAM (``Memory=2147483648``; ``MSSQL_MEMORY_LIMIT_MB=2048`` for SQL Server); Ryuk enabled")
+    [void]$sb.AppendLine("- **Knobs:** ``messages=$Messages``, ``warmup=$Warmup``, ``payload-bytes=$PayloadBytes``, ``producers=$Producers``, ``consumer-concurrency=$ConsumerConcurrency``, ``prefetch=$Prefetch``, ``repeat=$Repeat``, ``publish-mode=$PublishMode``, ``batch-size=$BatchSize``, ``outbox-concurrency=$OutboxConcurrency``, ``outbox-batch=$OutboxBatch``, ``kafka-linger-ms=$lingerDisplay``, ``kafka-batch-bytes=$batchBytesDisplay``, ``kafka-compression=$KafkaCompression``, ``inbox-duplicates=$($InboxDuplicates.ToString('0.###', $inv))``, ``inbox-check=$InboxCheck``")
+    if ($images.Count -gt 0) {
+        [void]$sb.AppendLine("- **Container images (with digests):**")
+        foreach ($img in $images) {
+            [void]$sb.AppendLine("  - ``$img``")
+        }
+    }
+
+    [void]$sb.AppendLine()
+    [void]$sb.AppendLine("## Results Summary (Median and Min-Max)")
+    [void]$sb.AppendLine()
+    [void]$sb.AppendLine("| Scenario | Status | Passed | Msg/s median (min-max) | p50 ms (min-max) | p90 ms | p99 ms (min-max) | Max ms | Client CPU% | Alloc B/msg | Duplicates | Missing |")
+    [void]$sb.AppendLine("|---|---|---:|---|---:|---:|---|---:|---:|---:|---:|---:|")
+
+    $summaries = [System.Collections.Generic.List[object]]::new()
+    $anyFailed = $false
+
+    foreach ($sc in $selectedScenarios) {
+        $scRuns = @($allRuns | Where-Object { $_.scenario -eq $sc })
+        $validRuns = @($scRuns | Where-Object { $_.status -eq 'PASSED' -and [int64]$_.missingMessages -eq 0 })
+        $allPassed = ($scRuns.Count -gt 0) -and ($validRuns.Count -eq $scRuns.Count)
+        if (-not $allPassed) { $anyFailed = $true }
+
+        $tpsVals = @($scRuns | ForEach-Object { [double]$_.messagesPerSecond })
+        $p50Vals = @($scRuns | ForEach-Object { [double]$_.latencyP50Ms })
+        $p90Vals = @($scRuns | ForEach-Object { [double]$_.latencyP90Ms })
+        $p99Vals = @($scRuns | ForEach-Object { [double]$_.latencyP99Ms })
+        $maxLat = if ($scRuns.Count -gt 0) { ($scRuns | ForEach-Object { [double]$_.latencyMaxMs } | Measure-Object -Maximum).Maximum } else { 0.0 }
+        $cpuVals = @($scRuns | ForEach-Object { [double]$_.clientCpuPercent })
+        $allocVals = @($scRuns | ForEach-Object { [double]$_.allocBytesPerMessage })
+        $dupTotal = ($scRuns | ForEach-Object { [int64]$_.duplicateMessages } | Measure-Object -Sum).Sum
+        $missTotal = ($scRuns | ForEach-Object { [int64]$_.missingMessages } | Measure-Object -Sum).Sum
+
+        $tpsMed = if ($allPassed) { Get-Median $tpsVals } else { 0.0 }
+        $tpsMin = if ($tpsVals.Count -gt 0) { ($tpsVals | Measure-Object -Minimum).Minimum } else { 0.0 }
+        $tpsMax = if ($tpsVals.Count -gt 0) { ($tpsVals | Measure-Object -Maximum).Maximum } else { 0.0 }
+        $p50Med = Get-Median $p50Vals
+        $p50Min = if ($p50Vals.Count -gt 0) { ($p50Vals | Measure-Object -Minimum).Minimum } else { 0.0 }
+        $p50Max = if ($p50Vals.Count -gt 0) { ($p50Vals | Measure-Object -Maximum).Maximum } else { 0.0 }
+        $p90Med = Get-Median $p90Vals
+        $p99Med = Get-Median $p99Vals
+        $p99Min = if ($p99Vals.Count -gt 0) { ($p99Vals | Measure-Object -Minimum).Minimum } else { 0.0 }
+        $p99Max = if ($p99Vals.Count -gt 0) { ($p99Vals | Measure-Object -Maximum).Maximum } else { 0.0 }
+        $cpuMed = Get-Median $cpuVals
+        $allocMed = Get-Median $allocVals
+
+        $statusText = if ($allPassed) { 'PASSED' } else { 'FAILED' }
+        $tpsCell = if ($allPassed) {
+            [string]::Format($inv, "{0:F1} ({1:F1}-{2:F1})", $tpsMed, $tpsMin, $tpsMax)
+        }
+        else { 'n/a' }
+
+        [void]$sb.AppendLine([string]::Format(
+            $inv,
+            "| ``{0}`` | {1} | {2}/{3} | {4} | {5:F2} ({6:F2}-{7:F2}) | {8:F2} | {9:F2} ({10:F2}-{11:F2}) | {12:F2} | {13:F1} | {14:F0} | {15} | {16} |",
+            $sc, $statusText, $validRuns.Count, $scRuns.Count, $tpsCell,
+            $p50Med, $p50Min, $p50Max, $p90Med, $p99Med, $p99Min, $p99Max,
+            $maxLat, $cpuMed, $allocMed, $dupTotal, $missTotal))
+
+        $summaries.Add([ordered]@{
+            scenario = $sc
+            status = $statusText
+            passedRuns = $validRuns.Count
+            totalRuns = $scRuns.Count
+            medianMsgPerSec = $tpsMed
+            minMsgPerSec = $tpsMin
+            maxMsgPerSec = $tpsMax
+            medianP50Ms = $p50Med
+            medianP90Ms = $p90Med
+            medianP99Ms = $p99Med
+            maxLatencyMs = $maxLat
+            medianClientCpuPercent = $cpuMed
+            medianAllocBytesPerMessage = $allocMed
+            totalDuplicates = $dupTotal
+            totalMissing = $missTotal
+        })
+    }
+
+    [void]$sb.AppendLine()
+    [void]$sb.AppendLine("## Per-Run Results")
+    [void]$sb.AppendLine()
+    [void]$sb.AppendLine("| Scenario | Run | Status | Expected | Received | Duplicates | Missing | Msg/s | p50 (ms) | p90 (ms) | p99 (ms) | Max (ms) | Client CPU% | Alloc (B/msg) |")
+    [void]$sb.AppendLine("|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+
+    foreach ($r in $allRuns) {
+        $rOk = ($r.status -eq 'PASSED') -and ([int64]$r.missingMessages -eq 0)
+        $rStatus = if ($rOk) { 'PASSED' } else { 'FAILED' }
+        $rTps = if ($rOk) { [string]::Format($inv, "{0:F1}", [double]$r.messagesPerSecond) } else { 'n/a' }
+        [void]$sb.AppendLine([string]::Format(
+            $inv,
+            "| ``{0}`` | {1} | {2} | {3} | {4} | {5} | {6} | {7} | {8:F2} | {9:F2} | {10:F2} | {11:F2} | {12:F1} | {13:F0} |",
+            $r.scenario, $r.runIndex, $rStatus, $r.expectedMessages, $r.uniqueReceivedMessages,
+            $r.duplicateMessages, $r.missingMessages, $rTps,
+            [double]$r.latencyP50Ms, [double]$r.latencyP90Ms, [double]$r.latencyP99Ms,
+            [double]$r.latencyMaxMs, [double]$r.clientCpuPercent, [double]$r.allocBytesPerMessage))
+    }
+
+    [void]$sb.AppendLine()
+    [void]$sb.AppendLine("## Limits")
+    [void]$sb.AppendLine()
+    [void]$sb.AppendLine("- Measured on a single laptop with Docker Desktop (VM/WSL2); client and broker share the same host and virtual network.")
+    [void]$sb.AppendLine("- Broker and database container CPU usage is not reported by Testcontainers (client process CPU% only).")
+    [void]$sb.AppendLine("- Numbers are not production capacity claims; compare only before/after runs on the same machine and configuration.")
+    [void]$sb.AppendLine()
+    [void]$sb.AppendLine("## Reproduce")
+    [void]$sb.AppendLine()
+    [void]$sb.AppendLine("``````powershell")
+    [void]$sb.AppendLine($reproCmd)
+    [void]$sb.AppendLine("``````")
+    [void]$sb.AppendLine()
+    [void]$sb.AppendLine("Underlying scenario commands:")
+    [void]$sb.AppendLine()
+    [void]$sb.AppendLine("``````powershell")
+    foreach ($rc in $runCommands) {
+        [void]$sb.AppendLine($rc)
+    }
+    [void]$sb.AppendLine("``````")
+
+    Set-Content -Path $OutputPath -Value $sb.ToString() -Encoding utf8NoBOM
+
+    $jsonSummary = [ordered]@{
+        commit = $fullSha
+        label = $Label
+        environment = [ordered]@{
+            cpu = $cpu
+            ram = $ram
+            os = "$osDesc ($osArch)"
+            dotnetSdk = $sdkVersion
+            runtime = $frameworkDesc
+            dockerVersion = $dockerVersion
+            wsl2Kernel = $wslKernel
+            images = $images
+        }
+        summaries = $summaries
+        runs = $allRuns
+    } | ConvertTo-Json -Depth 6
+    Set-Content -Path (Join-Path $ArtifactsDir 'summary.json') -Value $jsonSummary -Encoding utf8NoBOM
+
+    Write-Host "Load Markdown report: $OutputPath"
+    Write-Host "Load raw artifacts:   $ArtifactsDir"
+
+    if ($anyFailed -or $scenarioExitFailure -ne 0) {
+        exit 1
+    }
+}
+finally {
+    Pop-Location
+}
