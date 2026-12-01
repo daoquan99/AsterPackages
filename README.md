@@ -79,6 +79,7 @@ Single-machine micro-benchmark methodology, fairness setup, and comparison resul
 
 ## Documentation
 
+- **Vietnamese User Guide (Hướng dẫn tiếng Việt):** [docs/guide/README.md](docs/guide/README.md) — step-by-step local build, project integration, usage examples, packaging, and benchmarks.
 - **Docs site (DocFX):** [docs/site/index.md](docs/site/index.md) — build locally with `dotnet tool run docfx docs/site/docfx.json --warningsAsErrors`.
 - **Support policy:** [docs/site/articles/support-policy.md](docs/site/articles/support-policy.md)
 - **Migration guide:** [docs/site/articles/migration-guide.md](docs/site/articles/migration-guide.md)
