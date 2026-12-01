@@ -173,6 +173,91 @@ public sealed class AsterMessagingOpenTelemetryTests
         }
     }
 
+    [Fact]
+    public async Task OTelExtension_TelemetryDisabled_SuppressesBothDispatcherAndEfCoreSourcesAndMeters()
+    {
+        var activities = new ConcurrentQueue<Activity>();
+        var metrics = new ConcurrentQueue<(string Name, double Value, KeyValuePair<string, object?>[] Tags)>();
+
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddAsterMessagingInstrumentation()
+            .AddProcessor(new SimpleActivityExportProcessor(new InMemoryActivityExporter(activities)))
+            .Build();
+
+        using var meterProvider = Sdk.CreateMeterProviderBuilder()
+            .AddAsterMessagingInstrumentation()
+            .AddReader(new PeriodicExportingMetricReader(new InMemoryMetricExporter(metrics)))
+            .Build();
+
+        var outboxStore = new SingleShotOutboxStore(new ClaimedOutboxDelivery(
+            DeliveryId: Guid.NewGuid(),
+            LeaseToken: Guid.NewGuid(),
+            AttemptCount: 1,
+            TransportName: "mem",
+            Destination: "publish:otel.ping/v1",
+            RoutingKey: null,
+            Envelope: new MessageEnvelope(
+                MessageId: Guid.NewGuid().ToString("N"),
+                MessageType: "otel.ping",
+                SchemaVersion: 1,
+                ContentType: "application/json",
+                CreatedAtUtc: DateTimeOffset.UtcNow,
+                CorrelationId: null,
+                CausationId: null,
+                TraceParent: null,
+                TenantId: null,
+                PartitionKey: null,
+                Headers: new Dictionary<string, string>(StringComparer.Ordinal),
+                Body: "{}"u8.ToArray())));
+        var cleanupStore = new FixedCleanupStore(outboxDeleted: 1, inboxDeleted: 1);
+
+        using var host = Host.CreateDefaultBuilder()
+            .ConfigureServices(services =>
+            {
+                services.AddAsterMessaging(m =>
+                {
+                    m.AddTransport<InMemoryTransport>("mem");
+                    m.AddMessageContract<PingMessage>();
+                    m.Telemetry.Enabled = false;
+                });
+                services.AddSingleton<IOutboxStore>(outboxStore);
+                services.AddSingleton<IOutboxAdmin>(outboxStore);
+                services.AddAsterOutboxDispatcher(o =>
+                {
+                    o.Enabled = false;
+                    o.StatisticsInterval = TimeSpan.FromSeconds(5);
+                });
+                services.AddSingleton<IMessagingCleanupStore>(cleanupStore);
+                services.AddAsterMessagingCleanup(o => o.Enabled = false);
+            })
+            .Build();
+
+        await host.StartAsync();
+        try
+        {
+            var dispatcher = host.Services.GetServices<IHostedService>()
+                .Single(s => s.GetType().Name == "OutboxDispatcher");
+            var runDispatcher = dispatcher.GetType().GetMethod("RunOnceAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            Assert.Equal(1, await (Task<int>)runDispatcher.Invoke(dispatcher, [CancellationToken.None])!);
+
+            var cleanup = host.Services.GetServices<IHostedService>()
+                .Single(s => s.GetType().Name == "MessagingCleanupService");
+            var runCleanup = cleanup.GetType().GetMethod("RunOnceAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            Assert.Equal(2, await (Task<int>)runCleanup.Invoke(cleanup, [CancellationToken.None])!);
+
+            tracerProvider.ForceFlush();
+            meterProvider.ForceFlush();
+        }
+        finally
+        {
+            await host.StopAsync();
+        }
+
+        Assert.DoesNotContain(activities, a => a.Source.Name == AsterTelemetry.PersistenceSourceName);
+        Assert.DoesNotContain(metrics, m => m.Name.StartsWith("aster.messaging.outbox.", StringComparison.Ordinal)
+            || m.Name.StartsWith("aster.messaging.cleanup.", StringComparison.Ordinal));
+    }
+
     [AsterMessage("otel.ping", 1)]
     public sealed record PingMessage(string Text);
 

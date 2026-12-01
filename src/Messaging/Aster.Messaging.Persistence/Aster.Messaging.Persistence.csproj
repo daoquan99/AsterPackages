@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageId>Aster.Messaging.Persistence</PackageId>
+    <RootNamespace>Aster.Messaging.Persistence</RootNamespace>
+    <Description>Provider-neutral outbox dispatcher for ASTER Messaging: lease-based claim, backoff, circuit breaker, telemetry and DI extensions.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Aster.Messaging.Abstractions\Aster.Messaging.Abstractions.csproj" />
+    <ProjectReference Include="..\Aster.Messaging.Transport.Abstractions\Aster.Messaging.Transport.Abstractions.csproj" />
+    <ProjectReference Include="..\Aster.Messaging\Aster.Messaging.csproj" />
+    <ProjectReference Include="..\Aster.Messaging.Persistence.Abstractions\Aster.Messaging.Persistence.Abstractions.csproj" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.Options" />
+    <InternalsVisibleTo Include="Aster.Messaging.Persistence.SqlServer.IntegrationTests" />
+  </ItemGroup>
+</Project>

@@ -33,8 +33,27 @@ public sealed class ProjectDependencyTests
             ["Aster.Messaging.Abstractions", "Aster.Messaging.Transport.Abstractions"],
             ["RabbitMQ.Client", "Microsoft.Extensions.Logging.Abstractions", "Microsoft.CodeAnalysis.PublicApiAnalyzers"]),
         ["Aster.Messaging.Persistence.Abstractions"] = (["Aster.Messaging.Abstractions"], ["Microsoft.CodeAnalysis.PublicApiAnalyzers"]),
+        ["Aster.Messaging.Persistence"] = (
+            [
+                "Aster.Messaging.Abstractions",
+                "Aster.Messaging.Transport.Abstractions",
+                "Aster.Messaging",
+                "Aster.Messaging.Persistence.Abstractions",
+            ],
+            [
+                "Microsoft.Extensions.Hosting.Abstractions",
+                "Microsoft.Extensions.Logging.Abstractions",
+                "Microsoft.Extensions.Options",
+                "Microsoft.CodeAnalysis.PublicApiAnalyzers",
+            ]),
         ["Aster.Messaging.Persistence.EFCore"] = (
-            ["Aster.Messaging.Abstractions", "Aster.Messaging.Transport.Abstractions", "Aster.Messaging", "Aster.Messaging.Persistence.Abstractions"],
+            [
+                "Aster.Messaging.Abstractions",
+                "Aster.Messaging.Transport.Abstractions",
+                "Aster.Messaging",
+                "Aster.Messaging.Persistence.Abstractions",
+                "Aster.Messaging.Persistence",
+            ],
             [
                 "Microsoft.EntityFrameworkCore.Relational",
                 "Microsoft.Extensions.DependencyInjection.Abstractions",

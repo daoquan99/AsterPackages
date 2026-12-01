@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Xml.Linq;
 
 namespace Aster.Architecture.Tests;
 
@@ -106,6 +107,53 @@ public sealed class PackageBoundaryTests
             Assert.DoesNotContain(refs, r => r.StartsWith("Aster.Messaging", StringComparison.Ordinal));
             Assert.DoesNotContain(refs, r => r is "Aster.Mediator" or "Aster.Mapping");
         }
+    }
+
+    [Fact]
+    public void MessagingPersistence_DoesNotReferenceEfCore()
+    {
+        const string packageName = "Aster.Messaging.Persistence";
+
+        var csprojPath = ProjectDependencyTests.SrcProjects()
+            .Single(p => Path.GetFileNameWithoutExtension(p) == packageName);
+        var doc = XDocument.Load(csprojPath);
+        var projectRefs = doc.Descendants("ProjectReference")
+            .Select(e => Path.GetFileNameWithoutExtension(e.Attribute("Include")!.Value.Replace('\\', '/')))
+            .ToArray();
+        var packageRefs = doc.Descendants("PackageReference")
+            .Select(e => e.Attribute("Include")?.Value)
+            .OfType<string>()
+            .ToArray();
+
+        Assert.DoesNotContain("Aster.Messaging.Persistence.EFCore", projectRefs, StringComparer.Ordinal);
+        Assert.DoesNotContain(packageRefs, p => p.StartsWith("Microsoft.EntityFrameworkCore", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(
+            "Aster.Messaging.Persistence.EFCore",
+            ProjectDependencyTests.AllowedProjectClosure(packageName),
+            StringComparer.Ordinal);
+
+        var assembly = Assembly.Load(packageName);
+        var assemblyRefs = assembly.GetReferencedAssemblies().Select(r => r.Name!).ToArray();
+        Assert.DoesNotContain(assemblyRefs, r => r.StartsWith("Microsoft.EntityFrameworkCore", StringComparison.Ordinal));
+        Assert.DoesNotContain(assemblyRefs, r => string.Equals(r, "Aster.Messaging.Persistence.EFCore", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void OutboxDispatcherOptions_ForwardedFromEfCore()
+    {
+        var persistenceAssembly = Assembly.Load("Aster.Messaging.Persistence");
+        var efCoreAssembly = Assembly.Load("Aster.Messaging.Persistence.EFCore");
+        var optionsType = typeof(Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions);
+
+        Assert.Equal(persistenceAssembly, optionsType.Assembly);
+        Assert.DoesNotContain(efCoreAssembly.GetExportedTypes(), t => t.FullName == optionsType.FullName);
+        Assert.Contains(efCoreAssembly.GetForwardedTypes(), t => t == optionsType);
+        Assert.Equal(optionsType, efCoreAssembly.GetType(optionsType.FullName!, throwOnError: true));
+
+        Assert.Null(typeof(Microsoft.Extensions.DependencyInjection.AsterOutboxServiceCollectionExtensions).GetMethod("AddAsterOutboxDispatcher"));
+        var newExtension = typeof(Microsoft.Extensions.DependencyInjection.AsterOutboxDispatcherServiceCollectionExtensions).GetMethod("AddAsterOutboxDispatcher");
+        Assert.NotNull(newExtension);
+        Assert.Equal(persistenceAssembly, newExtension!.DeclaringType!.Assembly);
     }
 
     /// <summary>

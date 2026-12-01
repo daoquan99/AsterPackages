@@ -653,7 +653,7 @@ public sealed class Phase6SchedulingAndAdminTests(SqlServerContainerFixture fixt
         await db.EnsureBusinessTablesAsync();
 
         var activities = new ConcurrentQueue<Activity>();
-        using var persistenceTelemetry = new PersistenceTelemetry();
+        using var persistenceTelemetry = new OutboxDispatcherTelemetry();
         using var listener = new ActivityListener
         {
             ShouldListenTo = s => ReferenceEquals(s, persistenceTelemetry.Source),
