@@ -26,6 +26,5 @@
     <PackageReference Include="WolverineFx" />
     <PackageReference Include="WolverineFx.RuntimeCompilation" />
     <PackageReference Include="Mapster" />
-    <PackageReference Include="Mapster.DependencyInjection" />
   </ItemGroup>
 </Project>

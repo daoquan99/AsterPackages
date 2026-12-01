@@ -1,5 +1,7 @@
 using System.Reflection;
 using Aster.Benchmarks.Comparison.Mapping;
+using Aster.Benchmarks.MappingModels;
+using Aster.Benchmarks.MappingModels.MapsterGenerated;
 using Aster.Mapping;
 using AutoMapper;
 using BenchmarkDotNet.Attributes;
@@ -9,7 +11,7 @@ namespace Aster.Benchmarks.Comparison;
 /// <summary>
 /// Cross-library 3-level nested DTO + 10-item collection mapping comparison: ASTER runtime (inline off),
 /// ASTER inline (inline on), ASTER generated (IMapper + direct), AutoMapper 14.0.0, Mapperly 4.3.1,
-/// and hand-written baseline (tech-design-p6-p9 §5.5, §R1.12).
+/// Mapster 10.0.14 (runtime + Mapster.Tool), and hand-written baseline (tech-design-p10 §2.3, ADR-024).
 /// </summary>
 [MemoryDiagnoser]
 public class MappingNestedComparisonBenchmarks
@@ -19,6 +21,8 @@ public class MappingNestedComparisonBenchmarks
     private Aster.Mapping.IMapper _asterGenerated = null!;
     private global::AutoMapper.IMapper _autoMapper = null!;
     private MapperlyComparisonMapper _mapperly = null!;
+    private MapsterMapper.IMapper _mapster = null!;
+    private BenchmarkMapsterMapper _mapsterGenerated = null!;
     private NestedOrderSourceDto _source = null!;
 
     [GlobalSetup]
@@ -43,7 +47,9 @@ public class MappingNestedComparisonBenchmarks
         _autoMapper = autoMapperConfig.CreateMapper();
 
         _mapperly = new MapperlyComparisonMapper();
-        _source = MappingFixtureData.CreateNestedSource();
+        _mapster = MapsterBenchmarkConfigFactory.CreateRuntimeMapper();
+        _mapsterGenerated = new BenchmarkMapsterMapper();
+        _source = MappingBenchmarkFixtures.CreateNestedSource();
 
         var expected = HandWritten();
         ParityAssertions.Require(expected.Lines.Count == 10, "Nested fixture must contain 10 order lines.");
@@ -57,6 +63,8 @@ public class MappingNestedComparisonBenchmarks
         ParityAssertions.AssertEqualJson(expected, AsterGeneratedDirect(), "Nested", nameof(AsterGeneratedDirect));
         ParityAssertions.AssertEqualJson(expected, AutoMapper(), "Nested", nameof(AutoMapper));
         ParityAssertions.AssertEqualJson(expected, Mapperly(), "Nested", nameof(Mapperly));
+        ParityAssertions.AssertEqualJson(expected, Mapster(), "Nested", nameof(Mapster));
+        ParityAssertions.AssertEqualJson(expected, MapsterGenerated(), "Nested", nameof(MapsterGenerated));
     }
 
     [Benchmark]
@@ -76,6 +84,12 @@ public class MappingNestedComparisonBenchmarks
 
     [Benchmark]
     public NestedOrderDestDto Mapperly() => _mapperly.MapNested(_source);
+
+    [Benchmark]
+    public NestedOrderDestDto Mapster() => _mapster.Map<NestedOrderSourceDto, NestedOrderDestDto>(_source);
+
+    [Benchmark]
+    public NestedOrderDestDto MapsterGenerated() => _mapsterGenerated.MapNested(_source);
 
     [Benchmark(Baseline = true)]
     public NestedOrderDestDto HandWritten() => HandWrittenComparisonMapper.MapNested(_source);
