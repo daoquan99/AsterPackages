@@ -1,0 +1,67 @@
+# Proposed workflow for .github/workflows/sign.yml (Coordinator reviews and applies to .github/workflows/)
+# Implements tech-design-p6-p9 §6.3 and ADR-023: placeholder signing workflow until real code-signing secrets are provisioned.
+# NOTE: Replace each placeholder 40-char commit SHA below with the verified release commit SHA before enabling.
+
+name: sign
+
+on:
+  workflow_call:
+    inputs:
+      artifact_name:
+        description: 'Name of the workflow artifact containing packed NuGet packages'
+        required: false
+        type: string
+        default: release-packages
+    secrets:
+      ASTER_SIGNING_CERT_BASE64:
+        required: false
+      ASTER_SIGNING_CERT_PASSWORD:
+        required: false
+  workflow_dispatch:
+    inputs:
+      artifact_name:
+        description: 'Name of the workflow artifact containing packed NuGet packages'
+        required: false
+        type: string
+        default: release-packages
+
+permissions:
+  contents: read
+
+jobs:
+  sign:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@0000000000000000000000000000000000000000 # PLACEHOLDER SHA — replace with verified SHA for actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name || 'release-packages' }}
+          path: artifacts
+
+      # Placeholder signing step (if: false per §6.3 and ADR-023).
+      # IMPORTANT: Author signing mutates .nupkg/.snupkg archives and changes SHA-256 checksums.
+      # When enabling real author signing, run signing BEFORE generating SHA256SUMS and SBOM
+      # (or regenerate SHA256SUMS + manifest.spdx.json over the signed packages) and upload the signed artifact.
+      - name: Sign NuGet packages (placeholder — disabled until signing certificate is provisioned)
+        if: false
+        shell: bash
+        env:
+          ASTER_SIGNING_CERT_BASE64: ${{ secrets.ASTER_SIGNING_CERT_BASE64 }}
+          ASTER_SIGNING_CERT_PASSWORD: ${{ secrets.ASTER_SIGNING_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          # Example steps when ASTER_SIGNING_CERT_BASE64 and ASTER_SIGNING_CERT_PASSWORD are configured:
+          # CERT_PATH="$(mktemp /tmp/aster-sign-XXXXXX.pfx)"
+          # trap 'rm -f "$CERT_PATH"' EXIT
+          # printf '%s' "$ASTER_SIGNING_CERT_BASE64" | base64 --decode > "$CERT_PATH"
+          # dotnet nuget sign "artifacts/*.nupkg" \
+          #   --certificate-path "$CERT_PATH" \
+          #   --certificate-password "$ASTER_SIGNING_CERT_PASSWORD" \
+          #   --timestamper "http://timestamp.digicert.com"
+          # dotnet nuget verify --all "artifacts/*.nupkg"
+
+      - name: Report signing placeholder status
+        shell: bash
+        run: echo "Signing step is disabled (placeholder workflow per ADR-023); no packages were modified."
