@@ -17,6 +17,8 @@
                       OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\..\..\src\Mapping\Aster.Mapping.SourceGenerator\Aster.Mapping.SourceGenerator.csproj"
                       OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\Aster.Benchmarks.Comparison.Foundatio\Aster.Benchmarks.Comparison.Foundatio.csproj" />
+    <ProjectReference Include="..\Aster.Benchmarks.MappingModels\Aster.Benchmarks.MappingModels.csproj" />
     <PackageReference Include="BenchmarkDotNet" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
     <PackageReference Include="MediatR" />
@@ -24,5 +26,8 @@
     <PackageReference Include="Mediator.SourceGenerator" PrivateAssets="all" />
     <PackageReference Include="Mediator.Abstractions" />
     <PackageReference Include="Riok.Mapperly" />
+    <PackageReference Include="MassTransit" />
+    <PackageReference Include="Mapster" />
+    <PackageReference Include="Mapster.DependencyInjection" />
   </ItemGroup>
 </Project>

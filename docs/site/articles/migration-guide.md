@@ -8,7 +8,7 @@ This guide covers upgrading between ASTER versions and migrating cleanly from Me
 
 `OutboxDispatcher`, `OutboxDispatcherOptions`, and `AddAsterOutboxDispatcher` have been extracted from `Aster.Messaging.Persistence.EFCore` into the new provider-neutral package **`Aster.Messaging.Persistence`** (which has no EF Core dependency):
 
-- **Add `PackageReference` to `Aster.Messaging.Persistence`:** If your application or worker host calls `AddAsterOutboxDispatcher(...)`, add an explicit `<PackageReference Include="Aster.Messaging.Persistence" />` (required when using the dispatcher without EF Core, and recommended for EF Core worker hosts).
+- **When to add `PackageReference` to `Aster.Messaging.Persistence`:** An explicit `<PackageReference Include="Aster.Messaging.Persistence" />` is **only required when you do not use `Aster.Messaging.Persistence.EFCore`** (for example with `Aster.Messaging.Persistence.MongoDb` or a custom `IOutboxStore`), because `Aster.Messaging.Persistence.EFCore` already pulls `Aster.Messaging.Persistence` transitively.
 - **Removed EF Core extension method:** `AsterOutboxServiceCollectionExtensions.AddAsterOutboxDispatcher` was removed from `Aster.Messaging.Persistence.EFCore` and replaced by `AsterOutboxDispatcherServiceCollectionExtensions.AddAsterOutboxDispatcher` (still in namespace `Microsoft.Extensions.DependencyInjection`).
 - **Source vs. binary compatibility:** `OutboxDispatcherOptions` remains in namespace `Aster.Messaging.Persistence.EntityFrameworkCore` and is type-forwarded from `Aster.Messaging.Persistence.EFCore` via `[TypeForwardedTo]`. Existing source code using `Aster.Messaging.Persistence.EFCore` compiles without `using` changes, whereas precompiled `1.0.0-rc.1` binaries calling `AsterOutboxServiceCollectionExtensions.AddAsterOutboxDispatcher` must be recompiled against `1.0.0-rc.2`.
 
@@ -36,6 +36,7 @@ builder.Services.AddAsterOutboxDispatcher(options =>
 ```xml
 <ItemGroup>
   <PackageReference Include="Aster.Messaging" Version="1.0.0-rc.2" />
+  <!-- Optional when Aster.Messaging.Persistence.EFCore is referenced (pulled transitively); required when not using EFCore -->
   <PackageReference Include="Aster.Messaging.Persistence" Version="1.0.0-rc.2" />
   <PackageReference Include="Aster.Messaging.Persistence.EFCore" Version="1.0.0-rc.2" />
   <PackageReference Include="Aster.Messaging.Persistence.SqlServer" Version="1.0.0-rc.2" />

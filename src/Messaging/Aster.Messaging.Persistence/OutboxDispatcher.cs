@@ -14,6 +14,10 @@ namespace Aster.Messaging.Persistence.EntityFrameworkCore;
 internal sealed class OutboxDispatcherTestHooks
 {
     public Func<ClaimedOutboxDelivery, CancellationToken, Task>? BeforeMarkPublished { get; set; }
+
+    public Func<IReadOnlyList<OutboxLeaseRef>, Task>? BeforeBatchMark { get; set; }
+
+    public Action<Guid>? OnItemStarted { get; set; }
 }
 
 internal sealed class OutboxDispatcher : BackgroundService
@@ -518,6 +522,11 @@ internal sealed class OutboxDispatcher : BackgroundService
             || (options.StatisticsInterval > TimeSpan.Zero && options.StatisticsInterval < MinStatisticsInterval))
         {
             errors.Add($"OutboxDispatcherOptions.StatisticsInterval must be TimeSpan.Zero or at least 5 seconds (actual: {options.StatisticsInterval}).");
+        }
+
+        if (options.MaxPublishConcurrency is < 1 or > 256)
+        {
+            errors.Add($"OutboxDispatcherOptions.MaxPublishConcurrency must be between 1 and 256 (actual: {options.MaxPublishConcurrency}).");
         }
 
         if (errors.Count > 0)

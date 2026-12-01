@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageId>Aster.Messaging.Persistence.PostgreSql</PackageId>
+    <RootNamespace>Aster.Messaging.Persistence.PostgreSql</RootNamespace>
+    <Description>PostgreSQL store for the ASTER outbox/inbox/sagas: messaging schema migrations, SKIP LOCKED atomic claim and cleanup.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Aster.Messaging.Abstractions\Aster.Messaging.Abstractions.csproj" />
+    <ProjectReference Include="..\Aster.Messaging.Persistence.Abstractions\Aster.Messaging.Persistence.Abstractions.csproj" />
+    <ProjectReference Include="..\Aster.Messaging.Persistence.EFCore\Aster.Messaging.Persistence.EFCore.csproj" />
+    <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" />
+    <InternalsVisibleTo Include="Aster.Messaging.Persistence.PostgreSql.Tests" />
+    <InternalsVisibleTo Include="Aster.Messaging.Persistence.PostgreSql.IntegrationTests" />
+  </ItemGroup>
+</Project>

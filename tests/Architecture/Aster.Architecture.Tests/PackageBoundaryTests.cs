@@ -12,6 +12,7 @@ public sealed class PackageBoundaryTests
     [
         "RabbitMQ", "Microsoft.EntityFrameworkCore", "Microsoft.Data.SqlClient", "Autofac",
         "Confluent", "OpenTelemetry", "Microsoft.Extensions.Diagnostics.HealthChecks", "Microsoft.CodeAnalysis",
+        "Npgsql", "MongoDB", "StackExchange.Redis",
     ];
 
     /// <summary>Allowed Aster.* references per assembly: derived from the single source of truth in <see cref="ProjectDependencyTests.Allowed"/>.</summary>
@@ -31,6 +32,11 @@ public sealed class PackageBoundaryTests
         ["Aster.Messaging.Transport.Kafka"] = (["Confluent"], []),
         ["Aster.Messaging.OpenTelemetry"] = (["OpenTelemetry"], ["OpenTelemetry"]),
         ["Aster.Messaging.HealthChecks"] = (["Microsoft.Extensions.Diagnostics.HealthChecks"], ["Microsoft.Extensions.Diagnostics.HealthChecks"]),
+
+        // Phase 10 (tech-design-p10 §0.4): PostgreSql exposes EF Core only (no Npgsql); MongoDb exposes only IClientSessionHandle; Redis exposes nothing.
+        ["Aster.Messaging.Persistence.PostgreSql"] = (["Microsoft.EntityFrameworkCore", "Npgsql"], ["Microsoft.EntityFrameworkCore"]),
+        ["Aster.Messaging.Persistence.MongoDb"] = (["MongoDB"], ["MongoDB"]),
+        ["Aster.Messaging.Transport.Redis"] = (["StackExchange.Redis"], []),
     };
 
     private static string[] ForbiddenReferencesFor(string assembly) =>
@@ -113,6 +119,35 @@ public sealed class PackageBoundaryTests
     public void MessagingPersistence_DoesNotReferenceEfCore()
     {
         const string packageName = "Aster.Messaging.Persistence";
+
+        var csprojPath = ProjectDependencyTests.SrcProjects()
+            .Single(p => Path.GetFileNameWithoutExtension(p) == packageName);
+        var doc = XDocument.Load(csprojPath);
+        var projectRefs = doc.Descendants("ProjectReference")
+            .Select(e => Path.GetFileNameWithoutExtension(e.Attribute("Include")!.Value.Replace('\\', '/')))
+            .ToArray();
+        var packageRefs = doc.Descendants("PackageReference")
+            .Select(e => e.Attribute("Include")?.Value)
+            .OfType<string>()
+            .ToArray();
+
+        Assert.DoesNotContain("Aster.Messaging.Persistence.EFCore", projectRefs, StringComparer.Ordinal);
+        Assert.DoesNotContain(packageRefs, p => p.StartsWith("Microsoft.EntityFrameworkCore", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(
+            "Aster.Messaging.Persistence.EFCore",
+            ProjectDependencyTests.AllowedProjectClosure(packageName),
+            StringComparer.Ordinal);
+
+        var assembly = Assembly.Load(packageName);
+        var assemblyRefs = assembly.GetReferencedAssemblies().Select(r => r.Name!).ToArray();
+        Assert.DoesNotContain(assemblyRefs, r => r.StartsWith("Microsoft.EntityFrameworkCore", StringComparison.Ordinal));
+        Assert.DoesNotContain(assemblyRefs, r => string.Equals(r, "Aster.Messaging.Persistence.EFCore", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void MongoDb_DoesNotReferenceEfCore()
+    {
+        const string packageName = "Aster.Messaging.Persistence.MongoDb";
 
         var csprojPath = ProjectDependencyTests.SrcProjects()
             .Single(p => Path.GetFileNameWithoutExtension(p) == packageName);

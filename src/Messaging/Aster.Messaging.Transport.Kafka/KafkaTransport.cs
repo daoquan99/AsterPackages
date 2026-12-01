@@ -66,6 +66,9 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
     private bool _createTopics = true;
     private TimeSpan _commitInterval = TimeSpan.FromSeconds(5);
     private TimeSpan _healthInterval = TimeSpan.FromSeconds(30);
+    private TimeSpan? _producerLinger;
+    private int? _producerBatchSizeBytes;
+    private KafkaCompression _producerCompression = KafkaCompression.None;
 
     private TransportState _state = TransportState.Created;
     private string _transportName = "kafka";
@@ -382,6 +385,74 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
     /// Gets the dictionary of advanced librdkafka properties merged into underlying clients, excluding protected properties.
     /// </summary>
     public IDictionary<string, string> ClientProperties => _clientProperties;
+
+    /// <summary>
+    /// Gets or sets the optional producer linger duration (<c>linger.ms</c>, 0 to 1000 whole milliseconds).
+    /// When <see langword="null"/> (default), librdkafka uses its default value.
+    /// </summary>
+    public TimeSpan? ProducerLinger
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _producerLinger;
+            }
+        }
+        set
+        {
+            lock (_gate)
+            {
+                EnsureCreatedLocked();
+                _producerLinger = value;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Gets or sets the optional producer batch size in bytes (<c>batch.size</c>, 1024 to <see cref="MaxMessageBytes"/>).
+    /// When <see langword="null"/> (default), librdkafka uses its default value.
+    /// </summary>
+    public int? ProducerBatchSizeBytes
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _producerBatchSizeBytes;
+            }
+        }
+        set
+        {
+            lock (_gate)
+            {
+                EnsureCreatedLocked();
+                _producerBatchSizeBytes = value;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Gets or sets the producer compression codec (<c>compression.type</c>). Defaults to <see cref="KafkaCompression.None"/>.
+    /// </summary>
+    public KafkaCompression ProducerCompression
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _producerCompression;
+            }
+        }
+        set
+        {
+            lock (_gate)
+            {
+                EnsureCreatedLocked();
+                _producerCompression = value;
+            }
+        }
+    }
 
     internal KafkaTestHooks? TestHooks { get; set; }
 

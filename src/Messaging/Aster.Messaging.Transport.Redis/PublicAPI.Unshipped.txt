@@ -1,0 +1,64 @@
+#nullable enable
+Aster.Messaging.Transport.Redis.RedisSecurityOptions
+Aster.Messaging.Transport.Redis.RedisSecurityOptions.AllowPlaintextCredentials.get -> bool
+Aster.Messaging.Transport.Redis.RedisSecurityOptions.AllowPlaintextCredentials.set -> void
+Aster.Messaging.Transport.Redis.RedisSecurityOptions.CaCertificatePath.get -> string?
+Aster.Messaging.Transport.Redis.RedisSecurityOptions.CaCertificatePath.set -> void
+Aster.Messaging.Transport.Redis.RedisSecurityOptions.ClientCertificatePasswordProvider.get -> System.Func<string?>?
+Aster.Messaging.Transport.Redis.RedisSecurityOptions.ClientCertificatePasswordProvider.set -> void
+Aster.Messaging.Transport.Redis.RedisSecurityOptions.ClientCertificatePath.get -> string?
+Aster.Messaging.Transport.Redis.RedisSecurityOptions.ClientCertificatePath.set -> void
+Aster.Messaging.Transport.Redis.RedisSecurityOptions.PasswordProvider.get -> System.Func<string?>?
+Aster.Messaging.Transport.Redis.RedisSecurityOptions.PasswordProvider.set -> void
+Aster.Messaging.Transport.Redis.RedisSecurityOptions.RedisSecurityOptions() -> void
+Aster.Messaging.Transport.Redis.RedisSecurityOptions.TlsHost.get -> string?
+Aster.Messaging.Transport.Redis.RedisSecurityOptions.TlsHost.set -> void
+Aster.Messaging.Transport.Redis.RedisSecurityOptions.UseTls.get -> bool
+Aster.Messaging.Transport.Redis.RedisSecurityOptions.UseTls.set -> void
+Aster.Messaging.Transport.Redis.RedisSecurityOptions.User.get -> string?
+Aster.Messaging.Transport.Redis.RedisSecurityOptions.User.set -> void
+Aster.Messaging.Transport.Redis.RedisStartupConnectMode
+Aster.Messaging.Transport.Redis.RedisStartupConnectMode.Background = 1 -> Aster.Messaging.Transport.Redis.RedisStartupConnectMode
+Aster.Messaging.Transport.Redis.RedisStartupConnectMode.Block = 0 -> Aster.Messaging.Transport.Redis.RedisStartupConnectMode
+Aster.Messaging.Transport.Redis.RedisTransport
+Aster.Messaging.Transport.Redis.RedisTransport.Capabilities.get -> Aster.Messaging.Transport.ITransportCapabilities!
+Aster.Messaging.Transport.Redis.RedisTransport.ClaimIdleTime.get -> System.TimeSpan
+Aster.Messaging.Transport.Redis.RedisTransport.ClaimIdleTime.set -> void
+Aster.Messaging.Transport.Redis.RedisTransport.ClaimInterval.get -> System.TimeSpan
+Aster.Messaging.Transport.Redis.RedisTransport.ClaimInterval.set -> void
+Aster.Messaging.Transport.Redis.RedisTransport.ClientName.get -> string?
+Aster.Messaging.Transport.Redis.RedisTransport.ClientName.set -> void
+Aster.Messaging.Transport.Redis.RedisTransport.ConfigureSecurity(System.Action<Aster.Messaging.Transport.Redis.RedisSecurityOptions!>! configure) -> Aster.Messaging.Transport.Redis.RedisTransport!
+Aster.Messaging.Transport.Redis.RedisTransport.ConnectTimeout.get -> System.TimeSpan
+Aster.Messaging.Transport.Redis.RedisTransport.ConnectTimeout.set -> void
+Aster.Messaging.Transport.Redis.RedisTransport.CreateConsumer(Aster.Messaging.Transport.EndpointDefinition! endpoint, Aster.Messaging.Transport.TransportMessageHandler! handler) -> Aster.Messaging.Transport.ITransportConsumer!
+Aster.Messaging.Transport.Redis.RedisTransport.Database.get -> int
+Aster.Messaging.Transport.Redis.RedisTransport.Database.set -> void
+Aster.Messaging.Transport.Redis.RedisTransport.DeadLetterMaxLength.get -> long?
+Aster.Messaging.Transport.Redis.RedisTransport.DeadLetterMaxLength.set -> void
+Aster.Messaging.Transport.Redis.RedisTransport.DisposeAsync() -> System.Threading.Tasks.ValueTask
+Aster.Messaging.Transport.Redis.RedisTransport.EndPoints(string! endpoints) -> Aster.Messaging.Transport.Redis.RedisTransport!
+Aster.Messaging.Transport.Redis.RedisTransport.GetHealth() -> Aster.Messaging.Transport.TransportHealth
+Aster.Messaging.Transport.Redis.RedisTransport.HealthInterval.get -> System.TimeSpan
+Aster.Messaging.Transport.Redis.RedisTransport.HealthInterval.set -> void
+Aster.Messaging.Transport.Redis.RedisTransport.Inspect(string! endpointName, int maxMessages, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyList<Aster.Messaging.Transport.DeadLetterMessageInfo!>!>!
+Aster.Messaging.Transport.Redis.RedisTransport.KeyPrefix.get -> string!
+Aster.Messaging.Transport.Redis.RedisTransport.KeyPrefix.set -> void
+Aster.Messaging.Transport.Redis.RedisTransport.MaxDeliveryCount.get -> int
+Aster.Messaging.Transport.Redis.RedisTransport.MaxDeliveryCount.set -> void
+Aster.Messaging.Transport.Redis.RedisTransport.MaxMessageBytes.get -> int
+Aster.Messaging.Transport.Redis.RedisTransport.MaxMessageBytes.set -> void
+Aster.Messaging.Transport.Redis.RedisTransport.MaxPollInterval.get -> System.TimeSpan
+Aster.Messaging.Transport.Redis.RedisTransport.MaxPollInterval.set -> void
+Aster.Messaging.Transport.Redis.RedisTransport.Provisioner.get -> Aster.Messaging.Transport.IEndpointProvisioner!
+Aster.Messaging.Transport.Redis.RedisTransport.PublishTimeout.get -> System.TimeSpan
+Aster.Messaging.Transport.Redis.RedisTransport.PublishTimeout.set -> void
+Aster.Messaging.Transport.Redis.RedisTransport.Publisher.get -> Aster.Messaging.Transport.ITransportPublisher!
+Aster.Messaging.Transport.Redis.RedisTransport.RedisTransport(Microsoft.Extensions.Logging.ILogger<Aster.Messaging.Transport.Redis.RedisTransport!>? logger = null) -> void
+Aster.Messaging.Transport.Redis.RedisTransport.Requeue(string! endpointName, int maxMessages, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<int>!
+Aster.Messaging.Transport.Redis.RedisTransport.Start(string! transportName, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+Aster.Messaging.Transport.Redis.RedisTransport.StartupConnectMode.get -> Aster.Messaging.Transport.Redis.RedisStartupConnectMode
+Aster.Messaging.Transport.Redis.RedisTransport.StartupConnectMode.set -> void
+Aster.Messaging.Transport.Redis.RedisTransport.Stop(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+Aster.Messaging.Transport.Redis.RedisTransport.TrimInterval.get -> System.TimeSpan
+Aster.Messaging.Transport.Redis.RedisTransport.TrimInterval.set -> void

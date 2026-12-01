@@ -14,6 +14,15 @@ public sealed class Phase6To9BoundaryTests
 
     private const string ComparisonProject = "Aster.Benchmarks.Comparison";
 
+    private static readonly HashSet<string> AllowedComparisonProjects = new(StringComparer.Ordinal)
+    {
+        "Aster.Benchmarks.Comparison",
+        "Aster.Benchmarks.Comparison.Foundatio",
+        "Aster.Benchmarks.Frameworks",
+        "Aster.Benchmarks.MappingModels",
+        "Aster.Benchmarks.ColdStart",
+    };
+
     [Fact]
     public void TargetFrameworks_OnlyRoslynComponentsUseNetStandard20()
     {
@@ -120,7 +129,7 @@ public sealed class Phase6To9BoundaryTests
         foreach (var path in AllProjects())
         {
             var name = Path.GetFileNameWithoutExtension(path);
-            if (name == ComparisonProject)
+            if (AllowedComparisonProjects.Contains(name))
             {
                 continue;
             }

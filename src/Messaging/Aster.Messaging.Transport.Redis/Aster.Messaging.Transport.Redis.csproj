@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageId>Aster.Messaging.Transport.Redis</PackageId>
+    <RootNamespace>Aster.Messaging.Transport.Redis</RootNamespace>
+    <Description>Redis Streams transport for ASTER Messaging (StackExchange.Redis): consumer groups, PEL claim/heartbeat, safe MINID trimming, explicit DLQ, and health probe.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Aster.Messaging.Abstractions\Aster.Messaging.Abstractions.csproj" />
+    <ProjectReference Include="..\Aster.Messaging.Transport.Abstractions\Aster.Messaging.Transport.Abstractions.csproj" />
+    <PackageReference Include="StackExchange.Redis" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
+    <InternalsVisibleTo Include="Aster.Messaging.Transport.Redis.Tests" />
+    <InternalsVisibleTo Include="Aster.Messaging.Transport.Redis.IntegrationTests" />
+  </ItemGroup>
+</Project>

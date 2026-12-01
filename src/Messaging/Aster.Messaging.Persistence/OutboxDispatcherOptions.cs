@@ -71,4 +71,11 @@ public sealed class OutboxDispatcherOptions
     /// Defaults to 30 seconds.
     /// </summary>
     public TimeSpan StatisticsInterval { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Gets or sets the maximum number of concurrent publish operations per dispatcher run (1 to 256).
+    /// Defaults to 1 (sequential baseline dispatch). Values greater than 1 require an <see cref="IOutboxBatchStore"/>
+    /// and preserve claim order only per consecutive success within a <c>(transport, PartitionKey)</c> lane.
+    /// </summary>
+    public int MaxPublishConcurrency { get; set; } = 1;
 }

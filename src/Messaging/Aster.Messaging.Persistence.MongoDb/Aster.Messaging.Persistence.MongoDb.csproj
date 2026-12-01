@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageId>Aster.Messaging.Persistence.MongoDb</PackageId>
+    <RootNamespace>Aster.Messaging.Persistence.MongoDb</RootNamespace>
+    <Description>MongoDB persistence provider for the ASTER transactional outbox, inbox, and saga store using multi-document replica-set transactions without EF Core.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Aster.Messaging.Abstractions\Aster.Messaging.Abstractions.csproj" />
+    <ProjectReference Include="..\Aster.Messaging\Aster.Messaging.csproj" />
+    <ProjectReference Include="..\Aster.Messaging.Persistence.Abstractions\Aster.Messaging.Persistence.Abstractions.csproj" />
+    <ProjectReference Include="..\Aster.Messaging.Persistence\Aster.Messaging.Persistence.csproj" />
+    <PackageReference Include="MongoDB.Driver" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.Options" />
+    <InternalsVisibleTo Include="Aster.Messaging.Persistence.MongoDb.Tests" />
+    <InternalsVisibleTo Include="Aster.Messaging.Persistence.MongoDb.IntegrationTests" />
+  </ItemGroup>
+</Project>

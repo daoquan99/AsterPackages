@@ -11,7 +11,7 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
 - **`Aster.Messaging.Persistence.EFCore` (outbox dispatcher extraction):**
   - Removed `AsterOutboxServiceCollectionExtensions.AddAsterOutboxDispatcher` from `Aster.Messaging.Persistence.EFCore` (replaced by `AsterOutboxDispatcherServiceCollectionExtensions.AddAsterOutboxDispatcher` in `Aster.Messaging.Persistence`).
   - Moved `OutboxDispatcherOptions` to `Aster.Messaging.Persistence` (retaining namespace `Aster.Messaging.Persistence.EntityFrameworkCore`) with `[TypeForwardedTo]` in `Aster.Messaging.Persistence.EFCore`.
-  - Source callers referencing `Aster.Messaging.Persistence.EFCore` continue to compile because `Aster.Messaging.Persistence.EFCore` references `Aster.Messaging.Persistence` (add an explicit `<PackageReference Include="Aster.Messaging.Persistence" />` when calling `AddAsterOutboxDispatcher`, or when using the dispatcher without EF Core). Precompiled `1.0.0-rc.1` binaries calling the removed `AsterOutboxServiceCollectionExtensions.AddAsterOutboxDispatcher` method must recompile against `1.0.0-rc.2`.
+  - Source callers referencing `Aster.Messaging.Persistence.EFCore` continue to compile because `Aster.Messaging.Persistence.EFCore` already brings in `Aster.Messaging.Persistence` transitively; an explicit `<PackageReference Include="Aster.Messaging.Persistence" />` is only required when not using `Aster.Messaging.Persistence.EFCore` (for example with `Aster.Messaging.Persistence.MongoDb` or a custom `IOutboxStore`). Precompiled `1.0.0-rc.1` binaries calling the removed `AsterOutboxServiceCollectionExtensions.AddAsterOutboxDispatcher` method must recompile against `1.0.0-rc.2`.
 
 ## [Unreleased] — Phases 6–9 (`1.0.0-rc.1` API baseline)
 
