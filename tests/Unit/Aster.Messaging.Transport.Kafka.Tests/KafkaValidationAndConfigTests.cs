@@ -204,7 +204,7 @@ public sealed class KafkaValidationAndConfigTests
             {
                 t.ConsumerGroupPrefix = "svc.";
                 t.ClientProperties["debug"] = Sentinel;
-                t.ClientProperties["compression.type"] = "gzip";
+                t.ClientProperties["socket.timeout.ms"] = "5000";
             });
 
         var warning = Assert.Single(logger.Entries, e => e.EventId.Id == 2411);

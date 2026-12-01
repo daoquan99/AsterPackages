@@ -1,0 +1,387 @@
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.Text;
+using Aster.Messaging.Transport;
+using Aster.Messaging.Transport.RabbitMQ;
+using RabbitMQ.Client;
+using Testcontainers.RabbitMq;
+
+namespace Aster.Messaging.Transport.RabbitMQ.IntegrationTests;
+
+[Collection(RabbitMqSharedFixtures.Name)]
+public sealed class RabbitMqBatchTests(RabbitMqContainerFixture fixture)
+{
+    private static readonly TimeSpan SafetyTimeout = TimeSpan.FromSeconds(30);
+
+    private static string UniqueName(string prefix) => $"{prefix}-{Guid.NewGuid():N}";
+
+    private static MessageEnvelope Envelope(string id, string messageType, int seq) =>
+        new(
+            MessageId: id,
+            MessageType: messageType,
+            SchemaVersion: 1,
+            ContentType: "application/json",
+            CreatedAtUtc: DateTimeOffset.UtcNow,
+            CorrelationId: null,
+            CausationId: null,
+            TraceParent: null,
+            TenantId: null,
+            PartitionKey: null,
+            Headers: new Dictionary<string, string>(StringComparer.Ordinal),
+            Body: Encoding.UTF8.GetBytes(seq.ToString(CultureInfo.InvariantCulture)));
+
+    [Fact]
+    public async Task RabbitMq_PublishBatch_AllConfirmed_QueueOrderPreserved()
+    {
+        var (uri, _) = await fixture.CreateIsolatedVhostAsync();
+        await using var transport = new RabbitMqTransport().ConnectionString(uri);
+        await transport.Start("rmq");
+
+        var contractName = UniqueName("evt.batchorder");
+        var contract = new MessageContractId(contractName, 1);
+        var queueName = UniqueName("batch-order-q");
+        var ep = new EndpointDefinition(queueName, "rmq", [contract], null, ConcurrentMessageLimit: 1, Durable: true);
+        await transport.Provisioner.Provision(ep);
+
+        var received = new ConcurrentQueue<int>();
+        var allDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var consumer = transport.CreateConsumer(ep, (msg, _) =>
+        {
+            received.Enqueue(int.Parse(Encoding.UTF8.GetString(msg.Envelope.Body.Span), CultureInfo.InvariantCulture));
+            if (received.Count == 25)
+            {
+                allDone.TrySetResult();
+            }
+
+            return Task.CompletedTask;
+        });
+        await consumer.Start();
+
+        var batchPublisher = Assert.IsAssignableFrom<ITransportBatchPublisher>(transport.Publisher);
+        var items = Enumerable.Range(0, 25)
+            .Select(i => new TransportBatchItem(Envelope($"rmq-b-{i}", contractName, i), Destination: null))
+            .ToArray();
+
+        var results = await batchPublisher.PublishBatch(items);
+
+        Assert.Equal(25, results.Count);
+        Assert.All(results, r => Assert.True(r.Result is { Confirmed: true, Routed: true }));
+
+        await allDone.Task.WaitAsync(SafetyTimeout);
+        Assert.Equal(Enumerable.Range(0, 25).ToArray(), received.ToArray());
+
+        await consumer.Stop();
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task RabbitMq_PublishBatch_SendUnroutable_ItemRoutedFalse()
+    {
+        var (uri, _) = await fixture.CreateIsolatedVhostAsync();
+        await using var transport = new RabbitMqTransport().ConnectionString(uri);
+        await transport.Start("rmq");
+
+        var contractName = UniqueName("evt.unroutable");
+        var okQueue = UniqueName("batch-ok-q");
+        var ep = new EndpointDefinition(okQueue, "rmq", [new MessageContractId(contractName, 1)], null, 1, true);
+        await transport.Provisioner.Provision(ep);
+
+        var batchPublisher = Assert.IsAssignableFrom<ITransportBatchPublisher>(transport.Publisher);
+        var missingDest = UniqueName("no-such-queue");
+
+        var results = await batchPublisher.PublishBatch(
+        [
+            new TransportBatchItem(Envelope("u-0", contractName, 0), Destination: okQueue),
+            new TransportBatchItem(Envelope("u-1", contractName, 1), Destination: missingDest),
+            new TransportBatchItem(Envelope("u-2", contractName, 2), Destination: null),
+        ]);
+
+        Assert.Equal(3, results.Count);
+        Assert.True(results[0].Result is { Confirmed: true, Routed: true });
+        Assert.NotNull(results[1].Result);
+        Assert.False(results[1].Result!.Routed);
+        Assert.True(results[2].Result is { Confirmed: true, Routed: true });
+
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task RabbitMq_PublishBatch_ConfirmsDisabled_AllNotConfirmed()
+    {
+        var (uri, _) = await fixture.CreateIsolatedVhostAsync();
+        await using var transport = new RabbitMqTransport().ConnectionString(uri);
+        transport.PublisherConfirms = false;
+        await transport.Start("rmq");
+
+        var contractName = UniqueName("evt.noconfirm");
+        var queueName = UniqueName("batch-nc-q");
+        var ep = new EndpointDefinition(queueName, "rmq", [new MessageContractId(contractName, 1)], null, 1, true);
+        await transport.Provisioner.Provision(ep);
+
+        var batchPublisher = Assert.IsAssignableFrom<ITransportBatchPublisher>(transport.Publisher);
+        var items = Enumerable.Range(0, 5)
+            .Select(i => new TransportBatchItem(Envelope($"nc-{i}", contractName, i), Destination: queueName))
+            .ToArray();
+
+        var results = await batchPublisher.PublishBatch(items);
+
+        Assert.Equal(5, results.Count);
+        Assert.All(results, r =>
+        {
+            Assert.Null(r.Error);
+            Assert.NotNull(r.Result);
+            Assert.False(r.Result!.Confirmed);
+            Assert.True(r.Result.Routed);
+        });
+
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task RabbitMq_PublishBatch_NackAndReturnAtKnownIndexes_Exact()
+    {
+        var (uri, _) = await fixture.CreateIsolatedVhostAsync();
+        var okQueue = UniqueName("ok-q");
+        var fullQueue = UniqueName("full-reject-q");
+        var missingQueue = UniqueName("missing-q");
+
+        var factory = new ConnectionFactory { Uri = new Uri(uri) };
+        await using (var conn = await factory.CreateConnectionAsync())
+        await using (var ch = await conn.CreateChannelAsync())
+        {
+            await ch.QueueDeclareAsync(okQueue, durable: true, exclusive: false, autoDelete: false);
+            await ch.QueueDeclareAsync(
+                fullQueue,
+                durable: true,
+                exclusive: false,
+                autoDelete: false,
+                arguments: new Dictionary<string, object?>
+                {
+                    ["x-max-length"] = 0,
+                    ["x-overflow"] = "reject-publish",
+                });
+        }
+
+        await using var transport = new RabbitMqTransport().ConnectionString(uri);
+        await transport.Start("rmq");
+
+        var contractName = UniqueName("cmd.mix");
+        var batchPublisher = Assert.IsAssignableFrom<ITransportBatchPublisher>(transport.Publisher);
+
+        var results = await batchPublisher.PublishBatch(
+        [
+            new TransportBatchItem(Envelope("m-0", contractName, 0), okQueue),
+            new TransportBatchItem(Envelope("m-1", contractName, 1), fullQueue),
+            new TransportBatchItem(Envelope("m-2", contractName, 2), missingQueue),
+            new TransportBatchItem(Envelope("m-3", contractName, 3), okQueue),
+            new TransportBatchItem(Envelope("m-4", contractName, 4), fullQueue),
+            new TransportBatchItem(Envelope("m-5", contractName, 5), missingQueue),
+        ]);
+
+        Assert.Equal(6, results.Count);
+
+        // Indexes 0, 3 -> okQueue (Confirmed && Routed)
+        Assert.True(results[0].Result is { Confirmed: true, Routed: true });
+        Assert.True(results[3].Result is { Confirmed: true, Routed: true });
+
+        // Indexes 1, 4 -> fullQueue x-overflow=reject-publish (Confirmed=false, Routed=true)
+        Assert.True(results[1].Result is { Confirmed: false, Routed: true });
+        Assert.True(results[4].Result is { Confirmed: false, Routed: true });
+
+        // Indexes 2, 5 -> missingQueue basic.return (Routed=false)
+        Assert.NotNull(results[2].Result);
+        Assert.False(results[2].Result!.Routed);
+        Assert.NotNull(results[5].Result);
+        Assert.False(results[5].Result!.Routed);
+
+        // Verify okQueue actually holds only messages 0 and 3.
+        await using (var conn = await factory.CreateConnectionAsync())
+        await using (var ch = await conn.CreateChannelAsync())
+        {
+            var g1 = await ch.BasicGetAsync(okQueue, true);
+            var g2 = await ch.BasicGetAsync(okQueue, true);
+            var g3 = await ch.BasicGetAsync(okQueue, true);
+            Assert.NotNull(g1);
+            Assert.NotNull(g2);
+            Assert.Null(g3);
+            Assert.Equal("m-0", g1!.BasicProperties.MessageId);
+            Assert.Equal("m-3", g2!.BasicProperties.MessageId);
+        }
+
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task RabbitMq_PublishBatch_Timeout_ChannelResetBeforeGateRelease()
+    {
+        var (uri, _) = await fixture.CreateIsolatedVhostAsync();
+        var okQueue = UniqueName("timeout-ok-q");
+        var factory = new ConnectionFactory { Uri = new Uri(uri) };
+        await using (var conn = await factory.CreateConnectionAsync())
+        await using (var ch = await conn.CreateChannelAsync())
+        {
+            await ch.QueueDeclareAsync(okQueue, durable: true, exclusive: false, autoDelete: false);
+        }
+
+        await using var transport = new RabbitMqTransport().ConnectionString(uri);
+        transport.PublisherChannelCount = 1;
+        transport.PublishTimeout = TimeSpan.FromMilliseconds(1000);
+
+        var secondItemTimedOut = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var callCount = 0;
+        long? resetCountBeforeTimeout = null;
+        long? resetCountOnNextPublish = null;
+
+        transport.TestHooks = new RabbitMqTestHooks
+        {
+            BeforeBasicPublish = async ct =>
+            {
+                var idx = Interlocked.Increment(ref callCount);
+                if (idx == 2)
+                {
+                    resetCountBeforeTimeout = transport.PublisherChannelResetCount;
+                    try
+                    {
+                        await Task.Delay(Timeout.InfiniteTimeSpan, ct).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        // Fires right when PublishBatch hits PublishTimeout, while slot.Gate is still held for observation & ResetChannelAsync.
+                        secondItemTimedOut.TrySetResult();
+                    }
+                }
+                else if (idx > 2)
+                {
+                    resetCountOnNextPublish = transport.PublisherChannelResetCount;
+                }
+            },
+        };
+
+        await transport.Start("rmq");
+        var batchPublisher = Assert.IsAssignableFrom<ITransportBatchPublisher>(transport.Publisher);
+        var contractName = UniqueName("evt.timeout");
+
+        var batchTask = batchPublisher.PublishBatch(
+        [
+            new TransportBatchItem(Envelope("to-0", contractName, 0), okQueue),
+            new TransportBatchItem(Envelope("to-1", contractName, 1), okQueue),
+            new TransportBatchItem(Envelope("to-2", contractName, 2), okQueue),
+        ]);
+
+        // Wait until batchTask actually hits timeout while holding slot.Gate, so nextSendTask receives a fresh full timeout budget.
+        await secondItemTimedOut.Task.WaitAsync(SafetyTimeout);
+
+        var nextSendTask = transport.Publisher.Send(Envelope("after-timeout", contractName, 99), okQueue);
+
+        var batchResults = await batchTask.WaitAsync(SafetyTimeout);
+        Assert.Equal(3, batchResults.Count);
+
+        // Timed-out unfinished items map to TransportUnavailableException wrapping TimeoutException (R10-6).
+        Assert.Contains(batchResults, r => r.Error is TransportUnavailableException { InnerException: TimeoutException });
+
+        var nextSendResult = await nextSendTask.WaitAsync(SafetyTimeout);
+        Assert.True(nextSendResult.Confirmed && nextSendResult.Routed);
+
+        Assert.NotNull(resetCountBeforeTimeout);
+        Assert.NotNull(resetCountOnNextPublish);
+        Assert.True(
+            resetCountOnNextPublish > resetCountBeforeTimeout,
+            $"Expected channel reset before slot.Gate release (before={resetCountBeforeTimeout}, next={resetCountOnNextPublish}).");
+
+        await transport.Stop();
+    }
+}
+
+[Collection(RabbitMqDisruptiveFixtures.Name)]
+public sealed class RabbitMqBatchDisruptiveTests
+{
+    private static readonly TimeSpan StartupTimeout = TimeSpan.FromMinutes(3);
+    private static readonly TimeSpan SafetyTimeout = TimeSpan.FromSeconds(30);
+
+    private static string UniqueName(string prefix) => $"{prefix}-{Guid.NewGuid():N}";
+
+    private static MessageEnvelope Envelope(string id, string messageType, int seq) =>
+        new(
+            MessageId: id,
+            MessageType: messageType,
+            SchemaVersion: 1,
+            ContentType: "application/json",
+            CreatedAtUtc: DateTimeOffset.UtcNow,
+            CorrelationId: null,
+            CausationId: null,
+            TraceParent: null,
+            TenantId: null,
+            PartitionKey: null,
+            Headers: new Dictionary<string, string>(StringComparer.Ordinal),
+            Body: Encoding.UTF8.GetBytes(seq.ToString(CultureInfo.InvariantCulture)));
+
+    [Fact]
+    [Trait("Category", "Disruptive")]
+    public async Task RabbitMq_PublishBatch_ConnectionDrop_UnfinishedItemsUnavailable()
+    {
+        using var cts = new CancellationTokenSource(StartupTimeout);
+        await using var container = new RabbitMqBuilder(RabbitMqContainerFixture.RabbitMqImage)
+            .WithUsername(RabbitMqContainerFixture.DefaultUsername)
+            .WithPassword(RabbitMqContainerFixture.DefaultPassword)
+            .Build();
+        await container.StartAsync(cts.Token);
+        await RabbitMqContainerFixture.ProbeBrokerReadyAsync(container.GetConnectionString(), managementClient: null, cts.Token);
+
+        var queueName = UniqueName("drop-q");
+        var factory = new ConnectionFactory { Uri = new Uri(container.GetConnectionString()) };
+        await using (var conn = await factory.CreateConnectionAsync())
+        await using (var ch = await conn.CreateChannelAsync())
+        {
+            await ch.QueueDeclareAsync(queueName, durable: true, exclusive: false, autoDelete: false);
+        }
+
+        await using var transport = new RabbitMqTransport().ConnectionString(container.GetConnectionString());
+        transport.PublisherChannelCount = 1;
+        transport.PublishTimeout = TimeSpan.FromSeconds(10);
+
+        var item2ReachedHook = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resumeAfterDrop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var emitIndex = 0;
+
+        transport.TestHooks = new RabbitMqTestHooks
+        {
+            BeforeBasicPublish = async ct =>
+            {
+                var current = Interlocked.Increment(ref emitIndex);
+                if (current == 2)
+                {
+                    item2ReachedHook.TrySetResult();
+                    await resumeAfterDrop.Task.WaitAsync(ct).ConfigureAwait(false);
+                }
+            },
+        };
+
+        await transport.Start("rmq");
+        var batchPublisher = Assert.IsAssignableFrom<ITransportBatchPublisher>(transport.Publisher);
+        var contractName = UniqueName("evt.drop");
+
+        var batchTask = batchPublisher.PublishBatch(
+        [
+            new TransportBatchItem(Envelope("d-0", contractName, 0), queueName),
+            new TransportBatchItem(Envelope("d-1", contractName, 1), queueName),
+            new TransportBatchItem(Envelope("d-2", contractName, 2), queueName),
+            new TransportBatchItem(Envelope("d-3", contractName, 3), queueName),
+        ]);
+
+        await item2ReachedHook.Task.WaitAsync(SafetyTimeout);
+
+        // Forcibly close all broker connections while batch is mid-flight, then allow item 2+ to proceed.
+        var exec = await container.ExecAsync(["rabbitmqctl", "close_all_connections", "phase10-drop-test"]);
+        Assert.Equal(0, exec.ExitCode);
+        resumeAfterDrop.TrySetResult();
+
+        var results = await batchTask.WaitAsync(SafetyTimeout);
+        Assert.Equal(4, results.Count);
+
+        // Unfinished items after the connection drop must fail as TransportUnavailableException (never silent success).
+        Assert.True(results[2].Error is TransportUnavailableException || results[3].Error is TransportUnavailableException);
+        Assert.All(results.Skip(2), r => Assert.IsAssignableFrom<TransportUnavailableException>(r.Error));
+
+        await transport.Stop();
+    }
+}

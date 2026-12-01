@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Data;
 using System.Globalization;
 using System.Text;
@@ -6,12 +7,16 @@ using Microsoft.Data.SqlClient;
 
 namespace Aster.Messaging.Persistence.SqlServer;
 
-internal sealed class SqlServerOutboxStore : IOutboxStore, IOutboxAdmin
+internal sealed class SqlServerOutboxStore : IOutboxStore, IOutboxBatchStore, IOutboxAdmin
 {
     private const int SqlDeadlockErrorNumber = 1205;
     private const int MaxReplayIds = 1_000;
     private const int MaxDeadLetterQueryCount = 1_000;
     private const int MaxMessageIdLength = 128;
+    private const int MaxBatchMarkCount = 5_000;
+    private const int MaxBatchMarkChunkSize = 500;
+
+    private static readonly int[] BatchMarkBuckets = [8, 32, 128, 500];
 
     private static readonly TimeSpan[] DeadlockBackoffs =
     [
@@ -25,6 +30,7 @@ internal sealed class SqlServerOutboxStore : IOutboxStore, IOutboxAdmin
     private readonly string _connectionString;
     private readonly string _schema;
     private readonly string _markPublishedSql;
+    private readonly FrozenDictionary<int, string> _markPublishedBatchSqls;
     private readonly string _rescheduleSql;
     private readonly string _markDeadLetteredSql;
     private readonly string _releaseLeaseSql;
@@ -49,6 +55,14 @@ internal sealed class SqlServerOutboxStore : IOutboxStore, IOutboxAdmin
                 LastError = NULL
             WHERE Id = @id AND LeaseToken = @leaseToken AND Status = 1;
             """;
+
+        var batchSqls = new Dictionary<int, string>(BatchMarkBuckets.Length);
+        foreach (var bucket in BatchMarkBuckets)
+        {
+            batchSqls[bucket] = BuildMarkPublishedBatchSql(_schema, bucket);
+        }
+
+        _markPublishedBatchSqls = batchSqls.ToFrozenDictionary();
 
         _rescheduleSql = $"""
             UPDATE [{_schema}].[OutboxDeliveries]
@@ -761,6 +775,136 @@ internal sealed class SqlServerOutboxStore : IOutboxStore, IOutboxAdmin
     }
 
     private void IncrementDeadlockRetryCount() => Interlocked.Increment(ref _deadlockRetryCount);
+
+    public async Task<IReadOnlyList<Guid>> MarkPublishedBatch(
+        IReadOnlyList<OutboxLeaseRef> deliveries,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(deliveries);
+        if (deliveries.Count > MaxBatchMarkCount)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(deliveries),
+                deliveries.Count,
+                $"MarkPublishedBatch supports at most {MaxBatchMarkCount} deliveries per call.");
+        }
+
+        if (deliveries.Count == 0)
+        {
+            return Array.Empty<Guid>();
+        }
+
+        List<Guid>? lost = null;
+        for (var offset = 0; offset < deliveries.Count; offset += MaxBatchMarkChunkSize)
+        {
+            var chunkCount = Math.Min(MaxBatchMarkChunkSize, deliveries.Count - offset);
+            var bucket = SelectBatchBucket(chunkCount);
+            var sql = _markPublishedBatchSqls[bucket];
+            var chunkOffset = offset;
+
+            var updated = await ExecuteWithDeadlockRetry(
+                ct => MarkPublishedBatchChunkAsync(sql, bucket, deliveries, chunkOffset, chunkCount, ct),
+                IsDeadlock1205,
+                TimeProvider.System,
+                jitterSource: null,
+                onRetry: IncrementDeadlockRetryCount,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+
+            for (var i = 0; i < chunkCount; i++)
+            {
+                var deliveryId = deliveries[chunkOffset + i].DeliveryId;
+                if (!updated.Contains(deliveryId))
+                {
+                    lost ??= [];
+                    lost.Add(deliveryId);
+                }
+            }
+        }
+
+        return lost is null ? Array.Empty<Guid>() : lost;
+    }
+
+    private async Task<HashSet<Guid>> MarkPublishedBatchChunkAsync(
+        string sql,
+        int bucket,
+        IReadOnlyList<OutboxLeaseRef> deliveries,
+        int offset,
+        int count,
+        CancellationToken cancellationToken)
+    {
+        var updated = new HashSet<Guid>();
+        var connection = new SqlConnection(_connectionString);
+        await using (connection.ConfigureAwait(false))
+        {
+            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+            var command = connection.CreateCommand();
+            await using (command.ConfigureAwait(false))
+            {
+                command.CommandText = sql;
+                for (var i = 0; i < bucket; i++)
+                {
+                    var idParam = command.Parameters.Add("@i" + i.ToString(CultureInfo.InvariantCulture), SqlDbType.UniqueIdentifier);
+                    var tokParam = command.Parameters.Add("@t" + i.ToString(CultureInfo.InvariantCulture), SqlDbType.UniqueIdentifier);
+                    if (i < count)
+                    {
+                        var item = deliveries[offset + i];
+                        idParam.Value = item.DeliveryId;
+                        tokParam.Value = item.LeaseToken;
+                    }
+                    else
+                    {
+                        idParam.Value = Guid.Empty;
+                        tokParam.Value = Guid.Empty;
+                    }
+                }
+
+                var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                await using (reader.ConfigureAwait(false))
+                {
+                    while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                    {
+                        updated.Add(reader.GetGuid(0));
+                    }
+                }
+            }
+        }
+
+        return updated;
+    }
+
+    private static int SelectBatchBucket(int count)
+    {
+        foreach (var bucket in BatchMarkBuckets)
+        {
+            if (count <= bucket)
+            {
+                return bucket;
+            }
+        }
+
+        return MaxBatchMarkChunkSize;
+    }
+
+    private static string BuildMarkPublishedBatchSql(string schema, int rowCount)
+    {
+        var sb = new StringBuilder(rowCount * 16 + 256);
+        sb.Append("UPDATE d SET Status = 2, PublishedAtUtc = SYSUTCDATETIME(), LeaseToken = NULL, LeaseUntilUtc = NULL, LastError = NULL ");
+        sb.Append("OUTPUT inserted.Id FROM [").Append(schema).Append("].[OutboxDeliveries] d WITH (ROWLOCK) JOIN (VALUES ");
+        for (var i = 0; i < rowCount; i++)
+        {
+            if (i > 0)
+            {
+                sb.Append(',');
+            }
+
+            var idx = i.ToString(CultureInfo.InvariantCulture);
+            sb.Append("(@i").Append(idx).Append(",@t").Append(idx).Append(')');
+        }
+
+        sb.Append(") v(Id, LeaseToken) ON d.Id = v.Id AND d.LeaseToken = v.LeaseToken ");
+        sb.Append("WHERE d.Status = 1 AND v.Id <> '00000000-0000-0000-0000-000000000000';");
+        return sb.ToString();
+    }
 
     internal static Task<T> ExecuteWithDeadlockRetry<T>(
         Func<CancellationToken, Task<T>> operation,

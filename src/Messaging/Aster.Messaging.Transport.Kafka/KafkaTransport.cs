@@ -401,6 +401,15 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
         }
         set
         {
+            if (value is { } linger
+                && (linger < TimeSpan.Zero || linger > KafkaValidation.MaxProducerLinger || linger.Ticks % TimeSpan.TicksPerMillisecond != 0))
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(value),
+                    value,
+                    "ProducerLinger must be between 0 and 1000 whole milliseconds.");
+            }
+
             lock (_gate)
             {
                 EnsureCreatedLocked();
@@ -424,6 +433,14 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
         }
         set
         {
+            if (value is < KafkaValidation.MinProducerBatchSizeBytes)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(value),
+                    value,
+                    $"ProducerBatchSizeBytes must be at least {KafkaValidation.MinProducerBatchSizeBytes} bytes.");
+            }
+
             lock (_gate)
             {
                 EnsureCreatedLocked();
@@ -446,6 +463,11 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
         }
         set
         {
+            if (!Enum.IsDefined(value))
+            {
+                throw new ArgumentOutOfRangeException(nameof(value), value, "ProducerCompression must be a valid KafkaCompression value.");
+            }
+
             lock (_gate)
             {
                 EnsureCreatedLocked();
@@ -515,6 +537,9 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
         TimeSpan healthInterval;
         KafkaSecurityOptions securitySnapshot;
         KeyValuePair<string, string>[] clientPropsSnapshot;
+        TimeSpan? producerLinger;
+        int? producerBatchSizeBytes;
+        KafkaCompression producerCompression;
 
         lock (_gate)
         {
@@ -538,6 +563,9 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
             healthInterval = _healthInterval;
             securitySnapshot = CloneSecurityOptions(_securityOptions);
             clientPropsSnapshot = _clientProperties.SnapshotLocked();
+            producerLinger = _producerLinger;
+            producerBatchSizeBytes = _producerBatchSizeBytes;
+            producerCompression = _producerCompression;
         }
 
         var propsDict = clientPropsSnapshot.ToDictionary(static kvp => kvp.Key, static kvp => kvp.Value, StringComparer.Ordinal);
@@ -561,10 +589,24 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
                 healthInterval,
                 securitySnapshot,
                 propsDict,
-                out debugEnabled);
+                out debugEnabled,
+                producerLinger,
+                producerBatchSizeBytes,
+                producerCompression);
 
             var adminCfg = BuildAdminConfig(bootstrapServers, clientId, securitySnapshot, propsDict, saslPassword, sslKeyPassword);
-            var producerCfg = BuildProducerConfig(bootstrapServers, clientId, publishTimeout, maxMessageBytes, securitySnapshot, propsDict, saslPassword, sslKeyPassword);
+            var producerCfg = BuildProducerConfig(
+                bootstrapServers,
+                clientId,
+                publishTimeout,
+                maxMessageBytes,
+                securitySnapshot,
+                propsDict,
+                saslPassword,
+                sslKeyPassword,
+                producerLinger,
+                producerBatchSizeBytes,
+                producerCompression);
             var consumerTemplate = BuildConsumerConfigTemplate(bootstrapServers, clientId, commitInterval, securitySnapshot, propsDict, saslPassword, sslKeyPassword);
 
             saslPassword = null;
@@ -1333,6 +1375,300 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
         finally
         {
             ExitInFlightPublish();
+        }
+    }
+
+    private async Task<IReadOnlyList<TransportBatchResult>> PublishBatchCoreAsync(
+        IReadOnlyList<TransportBatchItem> items,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        if (items.Count is 0 or > TransportBatch.MaxItems)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(items),
+                items.Count,
+                $"PublishBatch accepts between 1 and {TransportBatch.MaxItems} items.");
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (!TryEnterInFlightPublish(out var producer, out var admin, out var maxMessageBytes, out var publishTimeout, out var createTopics, out var loopToken))
+        {
+            throw new InvalidOperationException("Kafka transport is not started or is stopping.");
+        }
+
+        try
+        {
+            if (!IsMetadataReady)
+            {
+                throw new TransportUnavailableException("Kafka transport has not connected to broker metadata yet.");
+            }
+
+            var count = items.Count;
+            var results = new TransportBatchResult?[count];
+            var topics = new string?[count];
+            var isSend = new bool[count];
+            var kafkaMessages = new Message<byte[]?, byte[]>?[count];
+            var sendDestinations = new HashSet<string>(StringComparer.Ordinal);
+            var publishTopics = new HashSet<string>(StringComparer.Ordinal);
+            var maxPayloadBytes = maxMessageBytes - KafkaValidation.HeaderBudgetBytes;
+
+            // Validate every item upfront before producing any message (§4.6, §1.1).
+            for (var i = 0; i < count; i++)
+            {
+                var item = items[i];
+                if (item.Envelope is null)
+                {
+                    results[i] = new TransportBatchResult(new ArgumentNullException(nameof(items), $"Batch item at index {i} has a null envelope."));
+                    continue;
+                }
+
+                try
+                {
+                    KafkaValidation.ValidateOutgoingEnvelope(item.Envelope, maxMessageBytes, maxPayloadBytes);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    results[i] = new TransportBatchResult(ex);
+                    continue;
+                }
+
+                if (item.Destination is { } destination)
+                {
+                    isSend[i] = true;
+                    if (string.IsNullOrWhiteSpace(destination) || !KafkaValidation.IsValidKafkaTopicName(destination))
+                    {
+                        results[i] = new TransportBatchResult(
+                            new ArgumentException($"Destination '{destination}' is not a valid Kafka topic name.", nameof(items)));
+                        continue;
+                    }
+
+                    topics[i] = destination;
+                    sendDestinations.Add(destination);
+                }
+                else
+                {
+                    var topic = KafkaValidation.FormatContractTopicName(item.Envelope.MessageType, item.Envelope.SchemaVersion);
+                    if (!KafkaValidation.IsValidKafkaTopicName(topic))
+                    {
+                        results[i] = new TransportBatchResult(
+                            new MessagingConfigurationException([$"Contract topic '{topic}' is not a valid Kafka topic name."]));
+                        continue;
+                    }
+
+                    topics[i] = topic;
+                    if (createTopics && !_knownTopics.ContainsKey(topic))
+                    {
+                        publishTopics.Add(topic);
+                    }
+                }
+
+                kafkaMessages[i] = KafkaEnvelopeMapper.ToKafkaMessage(item.Envelope);
+            }
+
+            // Check each distinct Send destination once via existing metadata cache (§4.6).
+            if (sendDestinations.Count > 0)
+            {
+                var missingDestinations = new HashSet<string>(StringComparer.Ordinal);
+                var destinationErrors = new Dictionary<string, Exception>(StringComparer.Ordinal);
+
+                foreach (var dest in sendDestinations)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    try
+                    {
+                        var exists = await CheckDestinationExistsAsync(admin, dest, cancellationToken, loopToken).ConfigureAwait(false);
+                        if (!exists)
+                        {
+                            missingDestinations.Add(dest);
+                        }
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (TransportUnavailableException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        destinationErrors[dest] = ex;
+                    }
+                }
+
+                if (missingDestinations.Count > 0 || destinationErrors.Count > 0)
+                {
+                    for (var i = 0; i < count; i++)
+                    {
+                        if (results[i] is not null || !isSend[i])
+                        {
+                            continue;
+                        }
+
+                        var dest = topics[i]!;
+                        if (destinationErrors.TryGetValue(dest, out var destErr))
+                        {
+                            results[i] = new TransportBatchResult(destErr);
+                        }
+                        else if (missingDestinations.Contains(dest))
+                        {
+                            results[i] = new TransportBatchResult(
+                                new TransportPublishResult(Confirmed: false, Routed: false, Reason: "Destination topic not found."));
+                        }
+                    }
+                }
+            }
+
+            if (publishTopics.Count > 0)
+            {
+                await EnsureTopicsReadyAsync(admin, [.. publishTopics], checkMaxMessageBytes: false, cancellationToken).ConfigureAwait(false);
+            }
+
+            using var timeoutCts = new CancellationTokenSource(publishTimeout, TimeProvider);
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token, loopToken);
+            var produceTasks = new Task<DeliveryResult<byte[]?, byte[]>>?[count];
+
+            for (var i = 0; i < count; i++)
+            {
+                if (results[i] is not null)
+                {
+                    continue;
+                }
+
+                produceTasks[i] = StartProduceSafeAsync(producer, topics[i]!, kafkaMessages[i]!, linkedCts.Token);
+            }
+
+            var callerCancelled = false;
+            for (var i = 0; i < count; i++)
+            {
+                var task = produceTasks[i];
+                if (task is null)
+                {
+                    continue;
+                }
+
+                if (callerCancelled)
+                {
+                    // Observe all remaining pending produce tasks to avoid UnobservedTaskException before rethrowing OCE.
+                    try
+                    {
+                        await task.ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // Ignored while unwinding caller cancellation.
+                    }
+
+                    continue;
+                }
+
+                try
+                {
+                    var deliveryResult = await task.ConfigureAwait(false);
+                    var confirmed = deliveryResult.Status == PersistenceStatus.Persisted;
+                    results[i] = new TransportBatchResult(new TransportPublishResult(
+                        Confirmed: confirmed,
+                        Routed: true,
+                        Reason: confirmed ? null : "Kafka delivery was not persisted by all replicas."));
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    callerCancelled = true;
+                }
+                catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested)
+                {
+                    results[i] = new TransportBatchResult(
+                        new TransportUnavailableException(isSend[i] ? "Kafka send timed out." : "Kafka publish timed out."));
+                }
+                catch (OperationCanceledException) when (loopToken.IsCancellationRequested)
+                {
+                    results[i] = new TransportBatchResult(
+                        new TransportUnavailableException("Kafka transport is stopping or stopped."));
+                }
+                catch (ProduceException<byte[]?, byte[]> pe)
+                {
+                    if (isSend[i])
+                    {
+                        if (pe.Error.Code == ErrorCode.UnknownTopicOrPart)
+                        {
+                            _positiveSendCache.TryRemove(topics[i]!, out _);
+                        }
+
+                        results[i] = new TransportBatchResult(KafkaErrorMapper.ToException(pe.Error));
+                    }
+                    else if (createTopics && pe.Error.Code == ErrorCode.UnknownTopicOrPart)
+                    {
+                        _knownTopics.TryRemove(topics[i]!, out _);
+                        try
+                        {
+                            await EnsureTopicsReadyAsync(admin, [topics[i]!], checkMaxMessageBytes: false, cancellationToken).ConfigureAwait(false);
+                            var retryResult = await ProduceWithMissingTopicRetryAsync(
+                                producer,
+                                admin,
+                                topics[i]!,
+                                kafkaMessages[i]!,
+                                createTopics,
+                                publishTimeout,
+                                cancellationToken,
+                                loopToken).ConfigureAwait(false);
+                            var retryConfirmed = retryResult.Status == PersistenceStatus.Persisted;
+                            results[i] = new TransportBatchResult(new TransportPublishResult(
+                                Confirmed: retryConfirmed,
+                                Routed: true,
+                                Reason: retryConfirmed ? null : "Kafka delivery was not persisted by all replicas."));
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                            callerCancelled = true;
+                        }
+                        catch (Exception retryEx)
+                        {
+                            results[i] = new TransportBatchResult(retryEx);
+                        }
+                    }
+                    else
+                    {
+                        results[i] = new TransportBatchResult(KafkaErrorMapper.ToException(pe.Error));
+                    }
+                }
+                catch (KafkaException ke)
+                {
+                    results[i] = new TransportBatchResult(KafkaErrorMapper.ToException(ke.Error));
+                }
+                catch (Exception ex)
+                {
+                    results[i] = new TransportBatchResult(ex);
+                }
+            }
+
+            if (callerCancelled)
+            {
+                throw new OperationCanceledException(cancellationToken);
+            }
+
+            return Array.ConvertAll(results, static r => r!);
+        }
+        finally
+        {
+            ExitInFlightPublish();
+        }
+    }
+
+    private static Task<DeliveryResult<byte[]?, byte[]>> StartProduceSafeAsync(
+        IKafkaProducerPort producer,
+        string topic,
+        Message<byte[]?, byte[]> message,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return producer.ProduceAsync(topic, message, cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            return Task.FromException<DeliveryResult<byte[]?, byte[]>>(ex);
         }
     }
 
@@ -2256,12 +2592,33 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
         KafkaSecurityOptions security,
         Dictionary<string, string> clientProperties,
         string? saslPassword,
-        string? sslKeyPassword)
+        string? sslKeyPassword,
+        TimeSpan? producerLinger,
+        int? producerBatchSizeBytes,
+        KafkaCompression producerCompression)
     {
         var cfg = new ProducerConfig
         {
-            CompressionType = CompressionType.None,
+            CompressionType = producerCompression switch
+            {
+                KafkaCompression.None => CompressionType.None,
+                KafkaCompression.Gzip => CompressionType.Gzip,
+                KafkaCompression.Snappy => CompressionType.Snappy,
+                KafkaCompression.Lz4 => CompressionType.Lz4,
+                KafkaCompression.Zstd => CompressionType.Zstd,
+                _ => throw new ArgumentOutOfRangeException(nameof(producerCompression)),
+            },
         };
+        if (producerLinger.HasValue)
+        {
+            cfg.LingerMs = (int)producerLinger.Value.TotalMilliseconds;
+        }
+
+        if (producerBatchSizeBytes.HasValue)
+        {
+            cfg.BatchSize = producerBatchSizeBytes.Value;
+        }
+
         ApplyAllowedClientProperties(cfg, clientProperties);
         cfg.BootstrapServers = bootstrapServers;
         if (!string.IsNullOrEmpty(clientId))
@@ -2487,13 +2844,18 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
         public string MessagingSystem => "kafka";
     }
 
-    private sealed class KafkaTransportPublisher(KafkaTransport owner) : ITransportPublisher
+    private sealed class KafkaTransportPublisher(KafkaTransport owner) : ITransportPublisher, ITransportBatchPublisher
     {
         public Task<TransportPublishResult> Publish(MessageEnvelope envelope, CancellationToken cancellationToken = default) =>
             owner.PublishCoreAsync(envelope, cancellationToken);
 
         public Task<TransportPublishResult> Send(MessageEnvelope envelope, string destination, CancellationToken cancellationToken = default) =>
             owner.SendCoreAsync(envelope, destination, cancellationToken);
+
+        public Task<IReadOnlyList<TransportBatchResult>> PublishBatch(
+            IReadOnlyList<TransportBatchItem> items,
+            CancellationToken cancellationToken = default) =>
+            owner.PublishBatchCoreAsync(items, cancellationToken);
     }
 
     private sealed class KafkaEndpointProvisioner(KafkaTransport owner) : IEndpointProvisioner

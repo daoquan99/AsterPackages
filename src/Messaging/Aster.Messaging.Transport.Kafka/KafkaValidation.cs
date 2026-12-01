@@ -11,6 +11,8 @@ internal static partial class KafkaValidation
     public const int HeaderBudgetBytes = 327_680;
     public const int MinMaxMessageBytes = 1_376_256;
     public const int MaxMaxMessageBytes = 104_857_600;
+    public const int MinProducerBatchSizeBytes = 1024;
+    public static readonly TimeSpan MaxProducerLinger = TimeSpan.FromMilliseconds(1000);
     public const int MinPartitionCount = 1;
     public const int MaxPartitionCount = 1_000;
     public const int MaxTopicNameLength = 249;
@@ -59,11 +61,22 @@ internal static partial class KafkaValidation
         "ssl.engine.location",
     }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
+    private static readonly FrozenDictionary<string, string> ForbiddenTuningPropertyToTyped =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["linger.ms"] = "ProducerLinger",
+            ["queue.buffering.max.ms"] = "ProducerLinger",
+            ["batch.size"] = "ProducerBatchSizeBytes",
+            ["compression.type"] = "ProducerCompression",
+            ["compression.codec"] = "ProducerCompression",
+        }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
+
     [GeneratedRegex(@"^[a-z0-9]+([.-][a-z0-9]+)*\.?$", RegexOptions.CultureInvariant)]
     private static partial Regex PrefixRegex();
 
     public static bool IsForbiddenClientProperty(string key) =>
         ForbiddenClientPropertyKeys.Contains(key)
+        || ForbiddenTuningPropertyToTyped.ContainsKey(key)
         || key.StartsWith("sasl.", StringComparison.OrdinalIgnoreCase);
 
     public static (string? SaslPassword, string? SslKeyPassword) ValidateAndResolveSecrets(
@@ -80,7 +93,10 @@ internal static partial class KafkaValidation
         TimeSpan healthInterval,
         KafkaSecurityOptions security,
         IDictionary<string, string> clientProperties,
-        out bool debugEnabled)
+        out bool debugEnabled,
+        TimeSpan? producerLinger = null,
+        int? producerBatchSizeBytes = null,
+        KafkaCompression producerCompression = KafkaCompression.None)
     {
         var errors = new List<string>();
         debugEnabled = false;
@@ -122,6 +138,28 @@ internal static partial class KafkaValidation
             errors.Add($"MaxMessageBytes must be between {MinMaxMessageBytes} and {MaxMaxMessageBytes}.");
         }
 
+        if (producerLinger is { } linger && (linger < TimeSpan.Zero || linger > MaxProducerLinger || linger.Ticks % TimeSpan.TicksPerMillisecond != 0))
+        {
+            errors.Add("ProducerLinger must be between 0 and 1000 whole milliseconds.");
+        }
+
+        if (producerBatchSizeBytes is { } batchSize)
+        {
+            if (batchSize < MinProducerBatchSizeBytes)
+            {
+                errors.Add($"ProducerBatchSizeBytes must be at least {MinProducerBatchSizeBytes} bytes.");
+            }
+            else if (batchSize > maxMessageBytes)
+            {
+                errors.Add($"ProducerBatchSizeBytes ({batchSize}) cannot exceed MaxMessageBytes ({maxMessageBytes}).");
+            }
+        }
+
+        if (!Enum.IsDefined(producerCompression))
+        {
+            errors.Add("ProducerCompression must be a valid KafkaCompression value.");
+        }
+
         if (defaultPartitionCount is < MinPartitionCount or > MaxPartitionCount)
         {
             errors.Add($"DefaultPartitionCount must be between {MinPartitionCount} and {MaxPartitionCount}.");
@@ -153,6 +191,12 @@ internal static partial class KafkaValidation
             if (kvp.Value is null)
             {
                 errors.Add($"ClientProperties value for '{kvp.Key}' cannot be null.");
+                continue;
+            }
+
+            if (ForbiddenTuningPropertyToTyped.TryGetValue(kvp.Key, out var typedProp))
+            {
+                errors.Add($"ClientProperties key '{kvp.Key}' is prohibited by ASTER Kafka transport; use KafkaTransport.{typedProp} instead.");
                 continue;
             }
 
