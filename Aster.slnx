@@ -67,6 +67,7 @@
     <Project Path="tests/Benchmarks/Aster.Benchmarks.Frameworks/Aster.Benchmarks.Frameworks.csproj" />
     <Project Path="tests/Benchmarks/Aster.Benchmarks.MappingModels/Aster.Benchmarks.MappingModels.csproj" />
     <Project Path="tests/Benchmarks/Aster.Benchmarks.ColdStart/Aster.Benchmarks.ColdStart.csproj" />
+    <Project Path="tests/Benchmarks/Aster.Benchmarks.Messaging/Aster.Benchmarks.Messaging.csproj" />
   </Folder>
   <Folder Name="/tests/Load/">
     <Project Path="tests/Load/Aster.LoadHarness/Aster.LoadHarness.csproj" />
