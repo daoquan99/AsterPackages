@@ -565,7 +565,7 @@ public static class AsterMongoMessagingServiceCollectionExtensions
 ### 6.2 Collection và index (`{p}` = `CollectionPrefix`)
 | Collection | Document | Index |
 |---|---|---|
-| `{p}outbox` | `_id` Guid, `outboxMessageId`, `status` int, `transportName`, `destination`, `routingKey`, `attemptCount`, `nextAttemptAtUtc`, `leaseToken`, `leaseUntilUtc`, `createdAtUtc`, `publishedAtUtc`, `deadLetteredAtUtc`, `lastError` (≤ 4000), `env` {id, type, ver, ct, created, corr, cause, tp, tenant, pk, h (document), body BinData} | `ix_claim` {status,nextAttemptAtUtc,createdAtUtc} partial `status<2`; `ix_msg` {outboxMessageId}; `ix_dlq` {status,deadLetteredAtUtc}; TTL `ix_ttl_published` {publishedAtUtc} partial `status=2` (khi có retention) |
+| `{p}outbox` | `_id` Guid, `outboxMessageId`, `status` int, `transportName`, `destination`, `routingKey`, `attemptCount`, `nextAttemptAtUtc`, `leaseToken`, `leaseUntilUtc`, `createdAtUtc`, `publishedAtUtc`, `deadLetteredAtUtc`, `lastError` (≤ 4000), `env` {id, type, ver, ct, created, corr, cause, tp, tenant, pk, h (document), body BinData} | `ix_claim_v2` {nextAttemptAtUtc:1,createdAtUtc:1,transportName:1,_id:1} partial `status<2`; `ix_msg` {outboxMessageId}; `ix_env_id` {env.id}; `ix_dlq` {status,deadLetteredAtUtc}; TTL `ix_ttl_published` {publishedAtUtc} partial `status=2` (khi có retention) |
 | `{p}inbox` | `_id` {c,t,m}, `type`, `processedAtUtc` | TTL `ix_ttl_processed` (khi có retention) |
 | `{p}sagas` | `_id` {s,c}, `state`, `data` string, `tenantId`, `version` long, `createdAtUtc`, `updatedAtUtc`, `completedAtUtc` | TTL `ix_ttl_completed` (khi có retention) |
 
@@ -603,7 +603,9 @@ public static class AsterMongoMessagingServiceCollectionExtensions
 |---|---|---|
 | 3601 | Error | Topology không hỗ trợ transaction |
 | 3602 | Warning | TTL được đổi bằng `collMod` |
-| 3603 | Error | Thiếu index (`CreateIndexes=false`) |
+| 3603 | Error | Thiếu hoặc lệch index (`CreateIndexes=false`) |
+| 3606 | Error | `ix_claim_v2` đã tồn tại nhưng lệch key/partial filter (`CreateIndexes=true`) |
+| 3608 | Warning | `ix_claim` cũ còn tồn tại song song với `ix_claim_v2` (không tự drop, gợi ý drop sau khi xác nhận nâng cấp) |
 | 3610 | Debug | Inbox duplicate |
 | 3611 | Warning | Commit không rõ kết quả, đang retry |
 

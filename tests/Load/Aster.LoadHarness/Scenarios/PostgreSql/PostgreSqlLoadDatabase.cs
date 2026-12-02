@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using Aster.LoadHarness.Reporting;
 using Aster.Messaging;
@@ -341,17 +342,25 @@ internal static class PostgreSqlOutboxDrainHelper
             await LoadScenarioExecution.StartHostedServicesAsync(drainProvider, includeOutboxDispatcher: false, cancellationToken)
                 .ConfigureAwait(false);
 
+            var seedSw = Stopwatch.StartNew();
+            Console.WriteLine($"[outbox] seeding {options.Messages} messages for {scenarioId}...");
             await SeedOutboxAsync(drainProvider, options.Messages, measuredRunId, padding, partitionKeySelector, cancellationToken)
                 .ConfigureAwait(false);
+            seedSw.Stop();
+            Console.WriteLine($"[outbox] seed done ({options.Messages} messages in {seedSw.Elapsed.TotalSeconds:F2}s); drain start");
 
             var totalExpectedPublished = options.Warmup + options.Messages;
-            var snapshot = LoadRunContext.BeginMeasurement();
-
-            await LoadScenarioExecution.StartOutboxDispatcherAsync(drainProvider, cancellationToken).ConfigureAwait(false);
-            await tracker.AllUniqueReceivedTask.WaitAsync(cancellationToken).ConfigureAwait(false);
-            await WaitForAllDeliveriesPublishedAsync(db, totalExpectedPublished, cancellationToken).ConfigureAwait(false);
-
-            var delta = LoadRunContext.EndMeasurement(snapshot, options.Messages);
+            context.SetActiveTracker(tracker, options.Messages, combinedImage);
+            var (delta, drainMessagesPerSecond) = await LoadRunContext.MeasureDrainPhaseAsync(
+                options.Messages,
+                async () =>
+                {
+                    await LoadScenarioExecution.StartOutboxDispatcherAsync(drainProvider, cancellationToken).ConfigureAwait(false);
+                    await tracker.AllUniqueReceivedTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    await WaitForAllDeliveriesPublishedAsync(db, totalExpectedPublished, cancellationToken).ConfigureAwait(false);
+                }).ConfigureAwait(false);
+            context.ClearActiveTracker();
+            Console.WriteLine($"[outbox] drain done ({options.Messages} messages in {delta.ElapsedSeconds:F2}s, {drainMessagesPerSecond:F1} msg/s)");
             var latency = tracker.GetLatencySummaryMs();
 
             var publishedRows = await db.QueryCountByPrefixAsync(
@@ -369,7 +378,7 @@ internal static class PostgreSqlOutboxDrainHelper
                 ? null
                 : $"Expected {options.Messages} published OutboxDeliveries for run, found {publishedRows}.";
 
-            return LoadCorrectnessTracker.EvaluateResult(
+            var result = LoadCorrectnessTracker.EvaluateResult(
                 scenarioId,
                 1,
                 options.Messages,
@@ -380,6 +389,7 @@ internal static class PostgreSqlOutboxDrainHelper
                 combinedImage,
                 extraOk,
                 extraReason);
+            return result with { DrainMessagesPerSecond = result.Passed ? drainMessagesPerSecond : null };
         }
         finally
         {

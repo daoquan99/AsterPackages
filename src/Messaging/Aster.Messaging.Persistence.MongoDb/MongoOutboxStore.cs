@@ -9,6 +9,16 @@ namespace Aster.Messaging.Persistence.MongoDb;
 internal sealed class MongoOutboxStore : IOutboxStore, IOutboxBatchStore, IOutboxAdmin
 {
     private const int MaxClaimRounds = 3;
+    private static readonly BsonDocument Step3Projection = new()
+    {
+        ["_id"] = 1,
+        ["leaseToken"] = 1,
+        ["attemptCount"] = 1,
+        ["transportName"] = 1,
+        ["destination"] = 1,
+        ["routingKey"] = 1,
+        ["env"] = 1
+    };
     private readonly IMongoClient _client;
     private readonly AsterMongoMessagingOptions _options;
     private readonly ILogger<MongoOutboxStore> _logger;
@@ -187,6 +197,7 @@ internal sealed class MongoOutboxStore : IOutboxStore, IOutboxBatchStore, IOutbo
 
                         var claimedDocs = await collection
                             .Find(causalSession, step3Filter)
+                            .Project(Step3Projection)
                             .ToListAsync(cancellationToken)
                             .ConfigureAwait(false);
 

@@ -4,6 +4,7 @@ using Aster.Messaging.Persistence.MongoDb;
 using Aster.Messaging.Sagas;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using MongoDB.Bson;
 using MongoDB.Driver;
 using Xunit;
 
@@ -173,6 +174,89 @@ public sealed class MongoOptionsAndValidationTests
         var services = new ServiceCollection();
         Assert.Throws<MessagingConfigurationException>(() =>
             services.AddAsterMongoSagaStore(o => o.Sagas.Add(typeof(GenericUnitSagaData<>))));
+    }
+
+    [Fact]
+    public void Validator_IndexKeysMatch_AcceptsNumericEquivalence_AndPreservesKeyOrder()
+    {
+        var expectedKeys = new BsonDocument
+        {
+            ["nextAttemptAtUtc"] = 1,
+            ["createdAtUtc"] = 1,
+            ["transportName"] = 1,
+            ["_id"] = 1
+        };
+
+        var doubleKeysIndex = new BsonDocument("key", new BsonDocument
+        {
+            ["nextAttemptAtUtc"] = 1.0,
+            ["createdAtUtc"] = 1.0,
+            ["transportName"] = 1.0,
+            ["_id"] = 1.0
+        });
+        var int64KeysIndex = new BsonDocument("key", new BsonDocument
+        {
+            ["nextAttemptAtUtc"] = 1L,
+            ["createdAtUtc"] = 1L,
+            ["transportName"] = 1L,
+            ["_id"] = 1L
+        });
+        var wrongOrderIndex = new BsonDocument("key", new BsonDocument
+        {
+            ["nextAttemptAtUtc"] = 1.0,
+            ["transportName"] = 1.0,
+            ["createdAtUtc"] = 1.0,
+            ["_id"] = 1.0
+        });
+        var wrongValueIndex = new BsonDocument("key", new BsonDocument
+        {
+            ["nextAttemptAtUtc"] = 1.5,
+            ["createdAtUtc"] = 1.0,
+            ["transportName"] = 1.0,
+            ["_id"] = 1.0
+        });
+
+        Assert.True(MongoMessagingStartupValidator.IndexKeysMatch(doubleKeysIndex, expectedKeys));
+        Assert.True(MongoMessagingStartupValidator.IndexKeysMatch(int64KeysIndex, expectedKeys));
+        Assert.False(MongoMessagingStartupValidator.IndexKeysMatch(wrongOrderIndex, expectedKeys));
+        Assert.False(MongoMessagingStartupValidator.IndexKeysMatch(wrongValueIndex, expectedKeys));
+    }
+
+    [Fact]
+    public void Validator_PartialFilterMatch_AcceptsNumericEquivalence_Recursively()
+    {
+        var expectedPartial = new BsonDocument("status", new BsonDocument("$lt", 2));
+
+        var doublePartialIndex = new BsonDocument(
+            "partialFilterExpression",
+            new BsonDocument("status", new BsonDocument("$lt", 2.0)));
+        var int64PartialIndex = new BsonDocument(
+            "partialFilterExpression",
+            new BsonDocument("status", new BsonDocument("$lt", 2L)));
+        var nestedArrayDouble = new BsonDocument(
+            "partialFilterExpression",
+            new BsonDocument("$and", new BsonArray
+            {
+                new BsonDocument("status", new BsonDocument("$lt", 2.0))
+            }));
+        var expectedNestedArray = new BsonDocument(
+            "$and",
+            new BsonArray
+            {
+                new BsonDocument("status", new BsonDocument("$lt", 2))
+            });
+        var wrongNumericPartialIndex = new BsonDocument(
+            "partialFilterExpression",
+            new BsonDocument("status", new BsonDocument("$lt", 2.5)));
+        var wrongOperatorPartialIndex = new BsonDocument(
+            "partialFilterExpression",
+            new BsonDocument("status", new BsonDocument("$lte", 2.0)));
+
+        Assert.True(MongoMessagingStartupValidator.PartialFilterMatch(doublePartialIndex, expectedPartial));
+        Assert.True(MongoMessagingStartupValidator.PartialFilterMatch(int64PartialIndex, expectedPartial));
+        Assert.True(MongoMessagingStartupValidator.PartialFilterMatch(nestedArrayDouble, expectedNestedArray));
+        Assert.False(MongoMessagingStartupValidator.PartialFilterMatch(wrongNumericPartialIndex, expectedPartial));
+        Assert.False(MongoMessagingStartupValidator.PartialFilterMatch(wrongOperatorPartialIndex, expectedPartial));
     }
 
     [AsterMessage("unit.dummy.v1")]

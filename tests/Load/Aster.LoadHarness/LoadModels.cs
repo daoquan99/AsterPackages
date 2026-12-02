@@ -15,6 +15,8 @@ public sealed record LoadRunResult
     public required string Scenario { get; init; }
     public required int RunIndex { get; init; }
     public required bool Passed { get; init; }
+    public string? Status { get; init; }
+    public string EffectiveStatus => !string.IsNullOrWhiteSpace(Status) ? Status : (Passed && MissingMessages == 0 ? "PASSED" : "FAILED");
     public string? FailureReason { get; init; }
     public long ExpectedMessages { get; init; }
     public long UniqueReceivedMessages { get; init; }
@@ -22,6 +24,7 @@ public sealed record LoadRunResult
     public long MissingMessages => Math.Max(0, ExpectedMessages - UniqueReceivedMessages);
     public double ElapsedSeconds { get; init; }
     public double MessagesPerSecond { get; init; }
+    public double? DrainMessagesPerSecond { get; init; }
     public double LatencyP50Ms { get; init; }
     public double LatencyP90Ms { get; init; }
     public double LatencyP99Ms { get; init; }
@@ -41,6 +44,47 @@ public sealed class LoadRunContext : IAsyncDisposable
 
     private readonly List<IAsyncDisposable> _resources = [];
     private readonly object _gate = new();
+    private Reporting.LoadCorrectnessTracker? _activeTracker;
+    private long _activeExpectedMessages;
+    private string? _activeContainerImage;
+
+    public void SetActiveTracker(Reporting.LoadCorrectnessTracker tracker, long expectedMessages, string? containerImage = null)
+    {
+        ArgumentNullException.ThrowIfNull(tracker);
+        lock (_gate)
+        {
+            _activeTracker = tracker;
+            _activeExpectedMessages = expectedMessages;
+            _activeContainerImage = containerImage;
+        }
+    }
+
+    public void ClearActiveTracker()
+    {
+        lock (_gate)
+        {
+            _activeTracker = null;
+            _activeExpectedMessages = 0;
+            _activeContainerImage = null;
+        }
+    }
+
+    public (long ExpectedMessages, long UniqueReceivedMessages, long DuplicateMessages, string? ContainerImage) GetCancellationProgress(long defaultExpectedMessages)
+    {
+        lock (_gate)
+        {
+            if (_activeTracker is null)
+            {
+                return (defaultExpectedMessages, 0L, 0L, _activeContainerImage);
+            }
+
+            return (
+                _activeExpectedMessages > 0 ? _activeExpectedMessages : defaultExpectedMessages,
+                _activeTracker.UniqueReceived,
+                _activeTracker.DuplicateDeliveries,
+                _activeContainerImage);
+        }
+    }
 
     public void RegisterForDisposal(IAsyncDisposable resource)
     {
@@ -85,12 +129,37 @@ public sealed class LoadRunContext : IAsyncDisposable
 
         return new MeasurementDelta(
             wallSec,
-            messageCount > 0 ? messageCount / wallSec : 0.0,
+            CalculateMessagesPerSecond(messageCount, wall),
             Math.Max(0.0, cpuPct),
             allocPerMsg,
             GC.CollectionCount(0) - start.Gen0,
             GC.CollectionCount(1) - start.Gen1,
             GC.CollectionCount(2) - start.Gen2);
+    }
+
+    public static double CalculateMessagesPerSecond(long messageCount, TimeSpan elapsed)
+    {
+        if (messageCount <= 0)
+        {
+            return 0.0;
+        }
+
+        var wallSec = Math.Max(elapsed.TotalSeconds, 1e-6);
+        return messageCount / wallSec;
+    }
+
+    internal static async Task<(MeasurementDelta Delta, double DrainMessagesPerSecond)> MeasureDrainPhaseAsync(
+        long messageCount,
+        Func<Task> drainAction)
+    {
+        ArgumentNullException.ThrowIfNull(drainAction);
+        var snapshot = BeginMeasurement();
+        var drainSw = Stopwatch.StartNew();
+        await drainAction().ConfigureAwait(false);
+        drainSw.Stop();
+        var delta = EndMeasurement(snapshot, messageCount);
+        var drainMessagesPerSecond = CalculateMessagesPerSecond(messageCount, drainSw.Elapsed);
+        return (delta, drainMessagesPerSecond);
     }
 
     public async ValueTask DisposeAsync()
