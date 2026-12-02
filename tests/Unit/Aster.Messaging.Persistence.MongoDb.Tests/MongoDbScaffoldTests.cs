@@ -42,15 +42,41 @@ public sealed class MongoDbScaffoldTests
     }
 
     [Fact]
-    public void MongoDb_DiExtensions_StubsThrowPlannedW4MongoDb()
+    public void MongoDb_DiExtensions_RegisterServicesWithExpectedLifetimes()
     {
         var services = new ServiceCollection();
-        var ex1 = Assert.Throws<NotImplementedException>(() => services.AddAsterMongoMessaging(_ => { }));
-        var ex2 = Assert.Throws<NotImplementedException>(() => services.AddAsterMongoInbox(_ => { }));
-        var ex3 = Assert.Throws<NotImplementedException>(() => services.AddAsterMongoSagaStore(_ => { }));
+        services.AddAsterMongoMessaging(o =>
+        {
+            o.DatabaseName = "aster_unit_test";
+            o.DefaultTransport = "inmemory";
+        });
+        services.AddAsterMongoInbox(_ => { });
+        services.AddAsterMongoSagaStore(_ => { });
 
-        Assert.Contains("Planned: w4-mongodb", ex1.Message, StringComparison.Ordinal);
-        Assert.Contains("Planned: w4-mongodb", ex2.Message, StringComparison.Ordinal);
-        Assert.Contains("Planned: w4-mongodb", ex3.Message, StringComparison.Ordinal);
+        Assert.Contains(services, d =>
+            d.ServiceType == typeof(IMongoOutboxPublisher) &&
+            d.Lifetime == ServiceLifetime.Scoped);
+        Assert.Contains(services, d =>
+            d.ServiceType == typeof(IOutboxStore) &&
+            d.Lifetime == ServiceLifetime.Singleton);
+        Assert.Contains(services, d =>
+            d.ServiceType == typeof(IOutboxBatchStore) &&
+            d.Lifetime == ServiceLifetime.Singleton);
+        Assert.Contains(services, d =>
+            d.ServiceType == typeof(IOutboxAdmin) &&
+            d.Lifetime == ServiceLifetime.Singleton);
+        Assert.Contains(services, d =>
+            d.ServiceType == typeof(IMongoConsumeSession) &&
+            d.Lifetime == ServiceLifetime.Scoped);
+        Assert.Contains(services, d =>
+            d.ServiceType == typeof(MongoInboxConsumeMiddleware) &&
+            d.Lifetime == ServiceLifetime.Scoped);
+        Assert.Contains(services, d =>
+            string.Equals(d.ServiceType.Name, "ConsumeMiddlewareRegistration", StringComparison.Ordinal) &&
+            d.Lifetime == ServiceLifetime.Singleton);
+        Assert.Contains(services, d =>
+            d.ServiceType == typeof(global::Aster.Messaging.Sagas.ISagaStore) &&
+            d.Lifetime == ServiceLifetime.Scoped);
+        Assert.Equal(1, services.Count(d => d.ServiceType == typeof(global::Microsoft.Extensions.Hosting.IHostedService)));
     }
 }
