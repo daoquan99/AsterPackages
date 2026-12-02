@@ -165,11 +165,13 @@ try {
     $selectedScenarios = [System.Collections.Generic.List[string]]::new()
     $expandedItems = @($Scenario | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     if ($expandedItems.Count -eq 0) {
-        throw "At least one scenario must be specified."
+        Write-Error "At least one scenario must be specified." -ErrorAction Continue
+        exit 2
     }
     foreach ($item in $expandedItems) {
         if ($item -notmatch '^[a-z0-9][a-z0-9.-]*$') {
-            throw "Invalid scenario identifier '$item'."
+            Write-Error "Invalid scenario identifier '$item'." -ErrorAction Continue
+            exit 2
         }
     }
     foreach ($item in $expandedItems) {
@@ -238,7 +240,9 @@ try {
 
     $allRuns = [System.Collections.Generic.List[object]]::new()
     $scenarioExitFailure = 0
+    $hasParamError = $false
     $anyMissingJsonl = $false
+    $skippedScenarios = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
     $scenarioErrors = [System.Collections.Generic.List[string]]::new()
     $runCommands = [System.Collections.Generic.List[string]]::new()
 
@@ -279,7 +283,7 @@ try {
         $runCommands.Add($displayCmd)
 
         if (-not $PSCmdlet.ShouldProcess($sc, "Run LoadHarness ($displayCmd)")) {
-            $scenarioErrors.Add("Scenario '$sc' skipped by -WhatIf.")
+            [void]$skippedScenarios.Add($sc)
             continue
         }
 
@@ -287,8 +291,19 @@ try {
         & dotnet run -c Release --no-build --project $harnessProject -- @cliArgs
         $exitCode = $LASTEXITCODE
 
+        if ($exitCode -eq 2) {
+            $errMsg = "Scenario '$sc' exited with parameter error code 2."
+            Write-Error $errMsg -ErrorAction Continue
+            $scenarioErrors.Add($errMsg)
+            $hasParamError = $true
+            if ($scenarioExitFailure -eq 0) { $scenarioExitFailure = 2 }
+            continue
+        }
+
         if ($exitCode -ne 0) {
-            $scenarioExitFailure = $exitCode
+            if ($scenarioExitFailure -ne 2) {
+                $scenarioExitFailure = $exitCode
+            }
             Write-Warning "Scenario '$sc' exited with code $exitCode."
         }
 
@@ -298,7 +313,7 @@ try {
             Write-Error $errMsg -ErrorAction Continue
             $scenarioErrors.Add($errMsg)
             $anyMissingJsonl = $true
-            if ($scenarioExitFailure -eq 0) { $scenarioExitFailure = 1 }
+            if ($scenarioExitFailure -eq 0) { $scenarioExitFailure = 3 }
             continue
         }
 
@@ -349,6 +364,9 @@ try {
     $anyFailed = $anyMissingJsonl
 
     foreach ($sc in $selectedScenarios) {
+        if ($skippedScenarios.Contains($sc)) {
+            continue
+        }
         $scRuns = @($allRuns | Where-Object { $_.scenario -eq $sc })
         $validRuns = @($scRuns | Where-Object { $_.status -eq 'PASSED' -and [int64]$_.missingMessages -eq 0 })
         $allPassed = ($scRuns.Count -gt 0) -and ($validRuns.Count -eq $scRuns.Count)
@@ -481,9 +499,16 @@ try {
     Write-Host "Load Markdown report: $OutputPath"
     Write-Host "Load raw artifacts:   $ArtifactsDir"
 
+    if ($hasParamError -or $scenarioExitFailure -eq 2) {
+        exit 2
+    }
+    if ($anyMissingJsonl -or $scenarioExitFailure -eq 3) {
+        exit 3
+    }
     if ($anyFailed -or $scenarioExitFailure -ne 0) {
         exit 1
     }
+    exit 0
 }
 finally {
     Pop-Location

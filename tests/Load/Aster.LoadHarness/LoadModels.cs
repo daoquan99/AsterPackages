@@ -129,12 +129,37 @@ public sealed class LoadRunContext : IAsyncDisposable
 
         return new MeasurementDelta(
             wallSec,
-            messageCount > 0 ? messageCount / wallSec : 0.0,
+            CalculateMessagesPerSecond(messageCount, wall),
             Math.Max(0.0, cpuPct),
             allocPerMsg,
             GC.CollectionCount(0) - start.Gen0,
             GC.CollectionCount(1) - start.Gen1,
             GC.CollectionCount(2) - start.Gen2);
+    }
+
+    public static double CalculateMessagesPerSecond(long messageCount, TimeSpan elapsed)
+    {
+        if (messageCount <= 0)
+        {
+            return 0.0;
+        }
+
+        var wallSec = Math.Max(elapsed.TotalSeconds, 1e-6);
+        return messageCount / wallSec;
+    }
+
+    internal static async Task<(MeasurementDelta Delta, double DrainMessagesPerSecond)> MeasureDrainPhaseAsync(
+        long messageCount,
+        Func<Task> drainAction)
+    {
+        ArgumentNullException.ThrowIfNull(drainAction);
+        var snapshot = BeginMeasurement();
+        var drainSw = Stopwatch.StartNew();
+        await drainAction().ConfigureAwait(false);
+        drainSw.Stop();
+        var delta = EndMeasurement(snapshot, messageCount);
+        var drainMessagesPerSecond = CalculateMessagesPerSecond(messageCount, drainSw.Elapsed);
+        return (delta, drainMessagesPerSecond);
     }
 
     public async ValueTask DisposeAsync()

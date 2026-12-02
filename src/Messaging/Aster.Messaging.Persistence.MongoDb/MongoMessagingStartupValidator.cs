@@ -273,8 +273,11 @@ internal sealed class MongoMessagingStartupValidator : IHostedService
                 if (!options.CreateIndexes)
                 {
                     MongoLog.RequiredIndexMissing(_logger, req.Name, collectionName, options.DatabaseName!);
-                    throw new MessagingConfigurationException(
-                        [$"Required MongoDB index '{req.Name}' on collection '{collectionName}' is missing while CreateIndexes is false."]);
+                    var message = string.Equals(req.Name, OutboxClaimIndexName, StringComparison.Ordinal) &&
+                                  existingByName.ContainsKey(LegacyOutboxClaimIndexName)
+                        ? $"Required MongoDB index '{req.Name}' on collection '{collectionName}' is missing while CreateIndexes is false (legacy '{LegacyOutboxClaimIndexName}' was found; create '{req.Name}' with keys {{nextAttemptAtUtc:1,createdAtUtc:1,transportName:1,_id:1}} and partialFilterExpression {{status:{{$lt:2}}}} before startup, or set CreateIndexes = true)."
+                        : $"Required MongoDB index '{req.Name}' on collection '{collectionName}' is missing while CreateIndexes is false. Provision the required index before startup or set CreateIndexes = true.";
+                    throw new MessagingConfigurationException([message]);
                 }
 
                 var model = CreateIndexModel(req.Name, req.Keys, req.PartialFilter, expireAfter: null);
@@ -410,12 +413,12 @@ internal sealed class MongoMessagingStartupValidator : IHostedService
         return new CreateIndexModel<BsonDocument>(new BsonDocumentIndexKeysDefinition<BsonDocument>(keys), opts);
     }
 
-    private static bool IndexKeysMatch(BsonDocument existing, BsonDocument expectedKeys)
+    internal static bool IndexKeysMatch(BsonDocument existing, BsonDocument expectedKeys)
         => existing.TryGetValue("key", out var keyVal) &&
            keyVal is BsonDocument existingKeys &&
-           existingKeys.Equals(expectedKeys);
+           NormalizeBsonValue(existingKeys).Equals(NormalizeBsonValue(expectedKeys));
 
-    private static bool PartialFilterMatch(BsonDocument existing, BsonDocument? expectedPartial)
+    internal static bool PartialFilterMatch(BsonDocument existing, BsonDocument? expectedPartial)
     {
         var hasExisting = existing.TryGetValue("partialFilterExpression", out var pfVal) && pfVal is BsonDocument;
         if (expectedPartial is null)
@@ -423,8 +426,24 @@ internal sealed class MongoMessagingStartupValidator : IHostedService
             return !hasExisting;
         }
 
-        return hasExisting && ((BsonDocument)pfVal!).Equals(expectedPartial);
+        return hasExisting && NormalizeBsonValue((BsonDocument)pfVal!).Equals(NormalizeBsonValue(expectedPartial));
     }
+
+    private static BsonValue NormalizeBsonValue(BsonValue value)
+        => value switch
+        {
+            BsonInt32 i32 => new BsonInt64(i32.Value),
+            BsonInt64 i64 => i64,
+            BsonDouble dbl when !double.IsNaN(dbl.Value) &&
+                                !double.IsInfinity(dbl.Value) &&
+                                Math.Truncate(dbl.Value) == dbl.Value &&
+                                dbl.Value >= -9223372036854775808.0 &&
+                                dbl.Value < 9223372036854775808.0
+                => new BsonInt64((long)dbl.Value),
+            BsonDocument doc => new BsonDocument(doc.Select(static e => new BsonElement(e.Name, NormalizeBsonValue(e.Value)))),
+            BsonArray arr => new BsonArray(arr.Select(NormalizeBsonValue)),
+            _ => value
+        };
 
     private sealed record IndexSpec(string Name, BsonDocument Keys, BsonDocument? PartialFilter);
     private sealed record TtlSpec(string Name, BsonDocument Keys, TimeSpan? Retention, BsonDocument? PartialFilter);

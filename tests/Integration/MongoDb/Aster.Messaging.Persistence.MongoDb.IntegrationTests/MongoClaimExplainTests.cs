@@ -109,6 +109,94 @@ public sealed class MongoClaimExplainTests(MongoTestFixture fixture, ITestOutput
         }
     }
 
+    [Fact]
+    public async Task Claim_Step1Explain_BothLegacyAndV2IndexesPresent_UsesV2WithoutSort()
+    {
+        var dbName = fixture.CreateDatabaseName("aster_explain_both_");
+        using var client = fixture.CreateObservedClient(out var commands);
+
+        var outboxColl = client.GetDatabase(dbName).GetCollection<BsonDocument>("aster_outbox");
+        await client.GetDatabase(dbName).CreateCollectionAsync("aster_outbox", cancellationToken: CancellationToken.None);
+        await outboxColl.Indexes.CreateOneAsync(
+            new CreateIndexModel<BsonDocument>(
+                new BsonDocumentIndexKeysDefinition<BsonDocument>(new BsonDocument
+                {
+                    ["status"] = 1,
+                    ["nextAttemptAtUtc"] = 1,
+                    ["createdAtUtc"] = 1
+                }),
+                new CreateIndexOptions<BsonDocument>
+                {
+                    Name = "ix_claim",
+                    PartialFilterExpression = new BsonDocument("status", new BsonDocument("$lt", 2))
+                }),
+            cancellationToken: CancellationToken.None);
+
+        using var sp = fixture.BuildServiceProvider(dbName, client: client);
+        await MongoTestFixture.StartHostedServicesAsync(sp, CancellationToken.None);
+
+        try
+        {
+            await SeedOutboxInChunksAsync(client, dbName, SeedCount, DateTimeOffset.UtcNow.AddMinutes(-5), "inmemory");
+
+            while (commands.TryDequeue(out _)) { }
+
+            var store = sp.GetRequiredService<IOutboxStore>();
+            var claimed = await store.Claim(BatchSize, TimeSpan.FromMinutes(5), ["inmemory"], CancellationToken.None);
+            Assert.Equal(BatchSize, claimed.Count);
+
+            var step1Find = FindStep1Command(commands);
+            var explain = await RunExplainAsync(client, dbName, step1Find);
+            output.WriteLine("EXPLAIN (both ix_claim + ix_claim_v2): " + explain.ToJson());
+
+            var stats = explain["executionStats"].AsBsonDocument;
+            var totalKeysExamined = stats["totalKeysExamined"].ToInt64();
+            var winningStages = CollectStages(explain["queryPlanner"]["winningPlan"]);
+            var executionStages = CollectStages(explain["executionStats"]["executionStages"]);
+            var indexNames = CollectIndexNames(explain["queryPlanner"]["winningPlan"]);
+
+            Assert.DoesNotContain("SORT", winningStages, StringComparer.Ordinal);
+            Assert.DoesNotContain("SORT", executionStages, StringComparer.Ordinal);
+            Assert.DoesNotContain("COLLSCAN", winningStages, StringComparer.Ordinal);
+            Assert.Contains("ix_claim_v2", indexNames, StringComparer.Ordinal);
+            Assert.DoesNotContain("ix_claim", indexNames, StringComparer.Ordinal);
+            Assert.True(totalKeysExamined <= 2 * BatchSize, $"Expected totalKeysExamined <= {2 * BatchSize}, actual {totalKeysExamined}.");
+        }
+        finally
+        {
+            await client.DropDatabaseAsync(dbName, CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    public async Task Claim_MultiTransportBacklog_ClaimsRequestedTransportOnly()
+    {
+        var dbName = fixture.CreateDatabaseName("aster_explain_2tx_");
+        using var client = fixture.CreateClient();
+        using var sp = fixture.BuildServiceProvider(dbName, client: client);
+        await MongoTestFixture.StartHostedServicesAsync(sp, CancellationToken.None);
+
+        try
+        {
+            var earlier = DateTimeOffset.UtcNow.AddMinutes(-10);
+            var later = DateTimeOffset.UtcNow.AddMinutes(-2);
+            await SeedOutboxInChunksAsync(client, dbName, 500, earlier, "kafka");
+            await SeedOutboxInChunksAsync(client, dbName, 15, later, "inmemory");
+
+            var store = sp.GetRequiredService<IOutboxStore>();
+            var batch1 = await store.Claim(10, TimeSpan.FromMinutes(5), ["inmemory"], CancellationToken.None);
+            var batch2 = await store.Claim(10, TimeSpan.FromMinutes(5), ["inmemory"], CancellationToken.None);
+
+            Assert.Equal(10, batch1.Count);
+            Assert.Equal(5, batch2.Count);
+            Assert.All(batch1.Concat(batch2), d => Assert.Equal("inmemory", d.TransportName));
+        }
+        finally
+        {
+            await client.DropDatabaseAsync(dbName, CancellationToken.None);
+        }
+    }
+
     private static async Task SeedOutboxInChunksAsync(
         IMongoClient client,
         string dbName,

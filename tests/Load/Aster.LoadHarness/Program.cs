@@ -86,7 +86,7 @@ internal static class Program
             await error.WriteLineAsync($"Unimplemented mode or scenario: {ex.Message}").ConfigureAwait(false);
             return 3;
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (linkedCts.Token.IsCancellationRequested)
         {
             cancelled = true;
             var isUserCancel = Volatile.Read(ref cancelledByUser) != 0;
@@ -113,6 +113,30 @@ internal static class Program
             await LoadReporter.AppendJsonLineAsync(outDir, sha, options, cancelledRun).ConfigureAwait(false);
             await error.WriteLineAsync(
                 $"Load run {currentRunIndex} {cancelStatus.ToLowerInvariant()} after {elapsed:F2}s (received {progress.UniqueReceivedMessages}/{progress.ExpectedMessages}).")
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            var elapsed = Math.Max(Stopwatch.GetElapsedTime(currentRunStart).TotalSeconds, 0.0);
+            var progress = context.GetCancellationProgress(options.Messages);
+            var failedRun = new LoadRunResult
+            {
+                Scenario = options.Scenario,
+                RunIndex = currentRunIndex,
+                Passed = false,
+                Status = "FAILED",
+                FailureReason = $"{ex.GetType().Name}: {ex.Message}",
+                ExpectedMessages = progress.ExpectedMessages,
+                UniqueReceivedMessages = progress.UniqueReceivedMessages,
+                DuplicateMessages = progress.DuplicateMessages,
+                ElapsedSeconds = elapsed,
+                MessagesPerSecond = 0.0,
+                ContainerImage = progress.ContainerImage,
+            };
+            results.Add(failedRun);
+            await LoadReporter.AppendJsonLineAsync(outDir, sha, options, failedRun).ConfigureAwait(false);
+            await error.WriteLineAsync(
+                $"Load run {currentRunIndex} failed ({ex.GetType().Name}) after {elapsed:F2}s: {ex.Message}")
                 .ConfigureAwait(false);
         }
         finally

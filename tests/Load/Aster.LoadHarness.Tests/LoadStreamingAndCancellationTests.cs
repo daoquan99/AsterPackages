@@ -209,6 +209,75 @@ public sealed class LoadStreamingAndCancellationTests
         }
     }
 
+    [Fact]
+    public async Task Program_InternalOperationCanceledException_RecordsFailedWithExceptionType_NotTimeout()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"aster-load-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            using var output = new StringWriter();
+            using var error = new StringWriter();
+
+            var args = new[]
+            {
+                "--scenario", "rabbitmq.publish",
+                "--messages", "50",
+                "--warmup", "0",
+                "--repeat", "1",
+                "--max-duration", "60s",
+                "--out", tempDir,
+            };
+
+            var exitCode = await Program.RunAsync(
+                args,
+                output,
+                error,
+                static () => new Dictionary<string, Type>(StringComparer.Ordinal)
+                {
+                    ["rabbitmq.publish"] = typeof(InternalCancelScenario),
+                });
+
+            Assert.Equal(1, exitCode);
+
+            var jsonlPath = Path.Combine(tempDir, "rabbitmq.publish.jsonl");
+            Assert.True(File.Exists(jsonlPath));
+            var lines = await File.ReadAllLinesAsync(jsonlPath);
+            Assert.Single(lines);
+
+            using var doc = JsonDocument.Parse(lines[0]);
+            Assert.Equal("FAILED", doc.RootElement.GetProperty("status").GetString());
+            var reason = doc.RootElement.GetProperty("failureReason").GetString();
+            Assert.NotNull(reason);
+            Assert.Contains("TaskCanceledException", reason, StringComparison.Ordinal);
+            Assert.Contains("Simulated internal HTTP timeout", reason, StringComparison.Ordinal);
+            Assert.DoesNotContain("TIMEOUT", await File.ReadAllTextAsync(Path.Combine(tempDir, "summary.md")), StringComparison.Ordinal);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task MeasureDrainPhaseAsync_ComputesDrainMessagesPerSecond_FromDrainWindowOnly()
+    {
+        // Simulate a 250ms seed phase before drain starts; drain throughput must exclude seed time.
+        await Task.Delay(250);
+
+        var (delta, drainMsgPerSec) = await LoadRunContext.MeasureDrainPhaseAsync(
+            100,
+            static () => Task.Delay(40));
+
+        Assert.InRange(delta.ElapsedSeconds, 0.02, 0.20);
+        Assert.True(drainMsgPerSec > 100 / 0.20, $"Expected drain-only rate (>500 msg/s), got {drainMsgPerSec}.");
+        Assert.Equal(500.0, LoadRunContext.CalculateMessagesPerSecond(1000, TimeSpan.FromSeconds(2)), precision: 6);
+        Assert.Equal(0.0, LoadRunContext.CalculateMessagesPerSecond(0, TimeSpan.FromSeconds(1)));
+    }
+
     private sealed class MultiRunCancelScenario : ILoadScenario
     {
         private static string _outDir = string.Empty;
@@ -283,5 +352,11 @@ public sealed class LoadStreamingAndCancellationTests
             await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
             throw new InvalidOperationException("Unreachable");
         }
+    }
+
+    private sealed class InternalCancelScenario : ILoadScenario
+    {
+        public Task<LoadRunResult> RunAsync(LoadOptions options, LoadRunContext context, CancellationToken cancellationToken)
+            => throw new TaskCanceledException("Simulated internal HTTP timeout.");
     }
 }

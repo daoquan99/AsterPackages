@@ -25,7 +25,7 @@ internal static partial class MongoLog
     [LoggerMessage(
         EventId = 3603,
         Level = LogLevel.Error,
-        Message = "Required MongoDB index '{IndexName}' is missing or mismatched on collection '{CollectionName}' in database '{DatabaseName}' while CreateIndexes is false.")]
+        Message = "Required MongoDB index '{IndexName}' is missing or mismatched on collection '{CollectionName}' in database '{DatabaseName}' while CreateIndexes is false. Provision the required index before startup or set CreateIndexes = true.")]
     public static partial void RequiredIndexMissing(ILogger logger, string indexName, string collectionName, string databaseName);
 
     [LoggerMessage(

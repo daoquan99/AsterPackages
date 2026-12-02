@@ -163,7 +163,13 @@ MongoDB không cần hosted service dọn dẹp nền (`IMessagingCleanupStore`/
 
 - TTL outbox dùng `partialFilterExpression: { status: 2 }` nên **không bao giờ** xoá bản ghi `Pending`, `Leased` hoặc `DeadLettered`.
 - Document saga đang hoạt động không có trường `completedAtUtc` nên TTL chỉ xoá saga đã hoàn tất (`CompletedAtUtc != null`).
-- Khi thay đổi retention lúc `CreateIndexes = true`, `MongoMessagingStartupValidator` tự chạy `collMod` cập nhật `expireAfterSeconds` và ghi Warning **3602**. Khi đổi về `null`, index TTL cũ sẽ được drop (bắt qua `IndexNotFound` khi nhiều instance khởi động đồng thời). Nếu index `ix_claim_v2` có sẵn nhưng lệch key hoặc partial filter dù `CreateIndexes = true`, validator sẽ fail-fast (**3606**); các index khác hoặc TTL lệch định nghĩa sẽ ghi Warning (**3607**). Nếu còn index cũ `ix_claim` trên collection outbox, validator không tự drop mà chấp nhận và ghi Warning (**3608**) gợi ý người vận hành chạy `db.<prefix>outbox.dropIndex("ix_claim")` sau khi xác nhận nâng cấp (khi `CreateIndexes = false`, cần tạo sẵn `ix_claim_v2` trước khi triển khai). Lưu ý TTL monitor của MongoDB chạy theo chu kỳ (~60 s) nên retention là **ngưỡng tối thiểu**.
+- Khi thay đổi retention lúc `CreateIndexes = true`, `MongoMessagingStartupValidator` tự chạy `collMod` cập nhật `expireAfterSeconds` và ghi Warning **3602**. Khi đổi về `null`, index TTL cũ sẽ được drop (bắt qua `IndexNotFound` khi nhiều instance khởi động đồng thời). Nếu index `ix_claim_v2` có sẵn nhưng lệch key hoặc partial filter dù `CreateIndexes = true`, validator sẽ fail-fast (**3606**); các index khác hoặc TTL lệch định nghĩa sẽ ghi Warning (**3607**). Nếu còn index cũ `ix_claim` trên collection outbox, validator không tự drop mà chấp nhận và ghi Warning (**3608**). Lưu ý TTL monitor của MongoDB chạy theo chu kỳ (~60 s) nên retention là **ngưỡng tối thiểu**.
+- **Lưu ý nâng cấp `ix_claim` → `ix_claim_v2` (`1.0.0-rc.2`):**
+  - Với collection lớn, nên tạo trước `ix_claim_v2` ngoài giờ cao điểm trước khi rollout vì `CreateIndexes = true` chờ build index ngay trong `StartAsync` (probe liveness/startup của orchestrator có thể restart pod nếu build index lâu); khi `CreateIndexes = false`, việc tạo trước là bắt buộc (`3603`):
+    ```js
+    db.<prefix>outbox.createIndex({nextAttemptAtUtc:1,createdAtUtc:1,transportName:1,_id:1},{name:"ix_claim_v2",partialFilterExpression:{status:{$lt:2}}})
+    ```
+  - **Giữ `ix_claim` khi còn khả năng rollback:** Nếu cần rollback về `1.0.0-rc.1` với `CreateIndexes = false`, host cũ vẫn yêu cầu `ix_claim`; **đừng** chạy `db.<prefix>outbox.dropIndex("ix_claim")` cho tới khi chắc chắn không rollback.
 
 ---
 

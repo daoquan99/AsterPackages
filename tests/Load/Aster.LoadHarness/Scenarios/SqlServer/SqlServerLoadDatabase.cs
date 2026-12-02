@@ -357,15 +357,16 @@ internal static class SqlServerOutboxDrainHelper
 
             var totalExpectedPublished = options.Warmup + options.Messages;
             context.SetActiveTracker(tracker, options.Messages, combinedImage);
-            var snapshot = LoadRunContext.BeginMeasurement();
-
-            await LoadScenarioExecution.StartOutboxDispatcherAsync(drainProvider, cancellationToken).ConfigureAwait(false);
-            await tracker.AllUniqueReceivedTask.WaitAsync(cancellationToken).ConfigureAwait(false);
-            await WaitForAllDeliveriesPublishedAsync(db, totalExpectedPublished, cancellationToken).ConfigureAwait(false);
-
-            var delta = LoadRunContext.EndMeasurement(snapshot, options.Messages);
+            var (delta, drainMessagesPerSecond) = await LoadRunContext.MeasureDrainPhaseAsync(
+                options.Messages,
+                async () =>
+                {
+                    await LoadScenarioExecution.StartOutboxDispatcherAsync(drainProvider, cancellationToken).ConfigureAwait(false);
+                    await tracker.AllUniqueReceivedTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    await WaitForAllDeliveriesPublishedAsync(db, totalExpectedPublished, cancellationToken).ConfigureAwait(false);
+                }).ConfigureAwait(false);
             context.ClearActiveTracker();
-            Console.WriteLine($"[outbox] drain done ({options.Messages} messages in {delta.ElapsedSeconds:F2}s, {delta.MessagesPerSecond:F1} msg/s)");
+            Console.WriteLine($"[outbox] drain done ({options.Messages} messages in {delta.ElapsedSeconds:F2}s, {drainMessagesPerSecond:F1} msg/s)");
             var latency = tracker.GetLatencySummaryMs();
 
             var publishedRows = await db.QueryCountByPrefixAsync(
@@ -389,7 +390,7 @@ internal static class SqlServerOutboxDrainHelper
                 combinedImage,
                 extraOk,
                 extraReason);
-            return result with { DrainMessagesPerSecond = result.Passed ? delta.MessagesPerSecond : null };
+            return result with { DrainMessagesPerSecond = result.Passed ? drainMessagesPerSecond : null };
         }
         finally
         {

@@ -1576,6 +1576,152 @@ public sealed class MongoIntegrationTests(MongoTestFixture fixture)
     }
 
     [Fact]
+    public async Task Startup_ClaimIndexCreatedWithDoubles_CreateIndexesFalse_Succeeds()
+    {
+        var dbName = fixture.CreateDatabaseName();
+        var logs = new CapturingLoggerProvider();
+        using var client = fixture.CreateClient();
+        var db = client.GetDatabase(dbName);
+        await db.CreateCollectionAsync("aster_outbox", cancellationToken: CancellationToken.None);
+        var coll = db.GetCollection<BsonDocument>("aster_outbox");
+
+        await coll.Indexes.CreateManyAsync(
+            [
+                new CreateIndexModel<BsonDocument>(
+                    new BsonDocumentIndexKeysDefinition<BsonDocument>(new BsonDocument
+                    {
+                        ["nextAttemptAtUtc"] = 1.0,
+                        ["createdAtUtc"] = 1.0,
+                        ["transportName"] = 1.0,
+                        ["_id"] = 1.0
+                    }),
+                    new CreateIndexOptions<BsonDocument>
+                    {
+                        Name = "ix_claim_v2",
+                        PartialFilterExpression = new BsonDocument("status", new BsonDocument("$lt", 2.0))
+                    }),
+                new CreateIndexModel<BsonDocument>(
+                    new BsonDocumentIndexKeysDefinition<BsonDocument>(new BsonDocument("outboxMessageId", 1.0)),
+                    new CreateIndexOptions { Name = "ix_msg" }),
+                new CreateIndexModel<BsonDocument>(
+                    new BsonDocumentIndexKeysDefinition<BsonDocument>(new BsonDocument("env.id", 1.0)),
+                    new CreateIndexOptions { Name = "ix_env_id" }),
+                new CreateIndexModel<BsonDocument>(
+                    new BsonDocumentIndexKeysDefinition<BsonDocument>(new BsonDocument { ["status"] = 1.0, ["deadLetteredAtUtc"] = 1.0 }),
+                    new CreateIndexOptions { Name = "ix_dlq" })
+            ],
+            cancellationToken: CancellationToken.None);
+
+        using var sp = fixture.BuildServiceProvider(
+            dbName,
+            configureMongo: o => o.CreateIndexes = false,
+            client: client,
+            loggerProvider: logs);
+
+        await MongoTestFixture.StartHostedServicesAsync(sp, CancellationToken.None);
+        Assert.DoesNotContain(logs.Entries, e => e.Level == LogLevel.Error);
+    }
+
+    [Fact]
+    public async Task Startup_ClaimIndexWrongKeyOrder_CreateIndexesFalse_Fails3603()
+    {
+        var dbName = fixture.CreateDatabaseName();
+        var logs = new CapturingLoggerProvider();
+        using var client = fixture.CreateClient();
+        var db = client.GetDatabase(dbName);
+        await db.CreateCollectionAsync("aster_outbox", cancellationToken: CancellationToken.None);
+        var coll = db.GetCollection<BsonDocument>("aster_outbox");
+
+        await coll.Indexes.CreateManyAsync(
+            [
+                new CreateIndexModel<BsonDocument>(
+                    new BsonDocumentIndexKeysDefinition<BsonDocument>(new BsonDocument
+                    {
+                        ["nextAttemptAtUtc"] = 1.0,
+                        ["transportName"] = 1.0,
+                        ["createdAtUtc"] = 1.0,
+                        ["_id"] = 1.0
+                    }),
+                    new CreateIndexOptions<BsonDocument>
+                    {
+                        Name = "ix_claim_v2",
+                        PartialFilterExpression = new BsonDocument("status", new BsonDocument("$lt", 2.0))
+                    }),
+                new CreateIndexModel<BsonDocument>(
+                    new BsonDocumentIndexKeysDefinition<BsonDocument>(new BsonDocument("outboxMessageId", 1.0)),
+                    new CreateIndexOptions { Name = "ix_msg" }),
+                new CreateIndexModel<BsonDocument>(
+                    new BsonDocumentIndexKeysDefinition<BsonDocument>(new BsonDocument("env.id", 1.0)),
+                    new CreateIndexOptions { Name = "ix_env_id" }),
+                new CreateIndexModel<BsonDocument>(
+                    new BsonDocumentIndexKeysDefinition<BsonDocument>(new BsonDocument { ["status"] = 1.0, ["deadLetteredAtUtc"] = 1.0 }),
+                    new CreateIndexOptions { Name = "ix_dlq" })
+            ],
+            cancellationToken: CancellationToken.None);
+
+        using var sp = fixture.BuildServiceProvider(
+            dbName,
+            configureMongo: o => o.CreateIndexes = false,
+            client: client,
+            loggerProvider: logs);
+
+        var validator = sp.GetServices<IHostedService>().OfType<MongoMessagingStartupValidator>().Single();
+        await Assert.ThrowsAsync<MessagingConfigurationException>(() => validator.StartAsync(CancellationToken.None));
+        Assert.Contains(logs.Entries, e => e.Level == LogLevel.Error && e.EventId.Id == 3603);
+    }
+
+    [Fact]
+    public async Task Startup_LegacyClaimIndexOnly_CreateIndexesFalse_Fails3603WithGuidance()
+    {
+        var dbName = fixture.CreateDatabaseName();
+        var logs = new CapturingLoggerProvider();
+        using var client = fixture.CreateClient();
+        var db = client.GetDatabase(dbName);
+        await db.CreateCollectionAsync("aster_outbox", cancellationToken: CancellationToken.None);
+        var coll = db.GetCollection<BsonDocument>("aster_outbox");
+
+        await coll.Indexes.CreateManyAsync(
+            [
+                new CreateIndexModel<BsonDocument>(
+                    new BsonDocumentIndexKeysDefinition<BsonDocument>(new BsonDocument
+                    {
+                        ["status"] = 1,
+                        ["nextAttemptAtUtc"] = 1,
+                        ["createdAtUtc"] = 1
+                    }),
+                    new CreateIndexOptions<BsonDocument>
+                    {
+                        Name = "ix_claim",
+                        PartialFilterExpression = new BsonDocument("status", new BsonDocument("$lt", 2))
+                    }),
+                new CreateIndexModel<BsonDocument>(
+                    new BsonDocumentIndexKeysDefinition<BsonDocument>(new BsonDocument("outboxMessageId", 1)),
+                    new CreateIndexOptions { Name = "ix_msg" }),
+                new CreateIndexModel<BsonDocument>(
+                    new BsonDocumentIndexKeysDefinition<BsonDocument>(new BsonDocument("env.id", 1)),
+                    new CreateIndexOptions { Name = "ix_env_id" }),
+                new CreateIndexModel<BsonDocument>(
+                    new BsonDocumentIndexKeysDefinition<BsonDocument>(new BsonDocument { ["status"] = 1, ["deadLetteredAtUtc"] = 1 }),
+                    new CreateIndexOptions { Name = "ix_dlq" })
+            ],
+            cancellationToken: CancellationToken.None);
+
+        using var sp = fixture.BuildServiceProvider(
+            dbName,
+            configureMongo: o => o.CreateIndexes = false,
+            client: client,
+            loggerProvider: logs);
+
+        var validator = sp.GetServices<IHostedService>().OfType<MongoMessagingStartupValidator>().Single();
+        var ex = await Assert.ThrowsAsync<MessagingConfigurationException>(() => validator.StartAsync(CancellationToken.None));
+
+        Assert.Contains("ix_claim_v2", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("ix_claim", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("CreateIndexes", ex.Message, StringComparison.Ordinal);
+        Assert.Contains(logs.Entries, e => e.Level == LogLevel.Error && e.EventId.Id == 3603);
+    }
+
+    [Fact]
     public async Task Startup_MismatchedTtlOrSecondaryIndex_CreateIndexesTrue_LogsWarning3607()
     {
         var dbName = fixture.CreateDatabaseName();
