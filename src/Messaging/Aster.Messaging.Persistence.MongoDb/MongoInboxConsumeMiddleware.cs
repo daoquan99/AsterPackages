@@ -132,7 +132,10 @@ internal sealed class MongoInboxConsumeMiddleware : IConsumeMiddleware
                 await beforeCommit().ConfigureAwait(false);
             }
 
-            await MongoTransactionHelper.CommitWithUnknownResultRetryAsync(session, _logger).ConfigureAwait(false);
+            await MongoTransactionHelper.CommitWithUnknownResultRetryAsync(
+                session,
+                _logger,
+                static (l, attempt, max) => MongoLog.InboxCommitRetry(l, attempt, max)).ConfigureAwait(false);
         }
         catch
         {

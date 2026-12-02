@@ -136,6 +136,125 @@ public sealed class MongoDocumentAndPublisherUnitTests
     }
 
     [Fact]
+    public void BuildOutboxUpsertSetDocument_NextAttemptAtUtc_UsesServerMaxExpression()
+    {
+        var envelope = new MessageEnvelope(
+            MessageId: "msg-nb-1",
+            MessageType: "orders.created.v1",
+            SchemaVersion: 1,
+            ContentType: "application/json",
+            CreatedAtUtc: DateTimeOffset.UtcNow,
+            CorrelationId: null,
+            CausationId: null,
+            TraceParent: null,
+            TenantId: null,
+            PartitionKey: null,
+            Headers: new Dictionary<string, string>(StringComparer.Ordinal),
+            Body: Array.Empty<byte>());
+
+        var immediateDoc = MongoDocumentMapper.BuildOutboxUpsertSetDocument(
+            Guid.NewGuid(),
+            Guid.NewGuid(),
+            "inmemory",
+            "publish:orders.created.v1/v1",
+            null,
+            envelope,
+            notBeforeUtc: null);
+        Assert.Equal(BsonType.String, immediateDoc["nextAttemptAtUtc"].BsonType);
+        Assert.Equal("$$NOW", immediateDoc["nextAttemptAtUtc"].AsString);
+
+        var scheduledTs = new DateTimeOffset(2026, 12, 2, 14, 0, 0, TimeSpan.Zero);
+        var scheduledDoc = MongoDocumentMapper.BuildOutboxUpsertSetDocument(
+            Guid.NewGuid(),
+            Guid.NewGuid(),
+            "inmemory",
+            "publish:orders.created.v1/v1",
+            null,
+            envelope,
+            notBeforeUtc: scheduledTs);
+        Assert.True(scheduledDoc["nextAttemptAtUtc"].IsBsonDocument);
+        var maxArr = scheduledDoc["nextAttemptAtUtc"].AsBsonDocument["$max"].AsBsonArray;
+        Assert.Equal("$$NOW", maxArr[0].AsString);
+        Assert.Equal(scheduledTs.UtcDateTime, maxArr[1].ToUniversalTime());
+    }
+
+    [Fact]
+    public void ReadClaimedDelivery_CorruptOrMissingOuterFields_ReturnsSentinelWithoutThrowing()
+    {
+        var validEnv = MongoDocumentMapper.ToBsonEnvelope(new MessageEnvelope(
+            MessageId: "m1",
+            MessageType: "t1",
+            SchemaVersion: 1,
+            ContentType: "application/json",
+            CreatedAtUtc: DateTimeOffset.UtcNow,
+            CorrelationId: null,
+            CausationId: null,
+            TraceParent: null,
+            TenantId: null,
+            PartitionKey: null,
+            Headers: new Dictionary<string, string>(StringComparer.Ordinal),
+            Body: new byte[] { 1, 2 }));
+
+        var missingAll = new BsonDocument();
+        var d1 = MongoDocumentMapper.ReadClaimedDelivery(missingAll);
+        Assert.Equal(Guid.Empty, d1.DeliveryId);
+        Assert.Equal(Guid.Empty, d1.LeaseToken);
+        Assert.Equal(string.Empty, d1.TransportName);
+        Assert.Equal(string.Empty, d1.Destination);
+        Assert.Equal(string.Empty, d1.Envelope.MessageId);
+        Assert.Equal(0, d1.Envelope.SchemaVersion);
+
+        var wrongTypes = new BsonDocument
+        {
+            ["_id"] = "not-a-guid",
+            ["leaseToken"] = 42,
+            ["attemptCount"] = "oops",
+            ["transportName"] = new BsonArray { "inmemory" },
+            ["destination"] = 123,
+            ["routingKey"] = 456,
+            ["env"] = "not-a-doc"
+        };
+        var d2 = MongoDocumentMapper.ReadClaimedDelivery(wrongTypes);
+        Assert.Equal(Guid.Empty, d2.DeliveryId);
+        Assert.Equal(Guid.Empty, d2.LeaseToken);
+        Assert.Equal(string.Empty, d2.TransportName);
+        Assert.Equal(string.Empty, d2.Destination);
+        Assert.Null(d2.RoutingKey);
+        Assert.Equal(string.Empty, d2.Envelope.MessageId);
+        Assert.Equal(0, d2.Envelope.SchemaVersion);
+
+        var badDestValidTransport = new BsonDocument
+        {
+            ["_id"] = MongoDocumentMapper.GuidToBson(Guid.NewGuid()),
+            ["leaseToken"] = MongoDocumentMapper.GuidToBson(Guid.NewGuid()),
+            ["attemptCount"] = 1,
+            ["transportName"] = "inmemory",
+            ["destination"] = 999,
+            ["env"] = validEnv
+        };
+        var d3 = MongoDocumentMapper.ReadClaimedDelivery(badDestValidTransport);
+        Assert.Equal("inmemory", d3.TransportName);
+        Assert.Equal(string.Empty, d3.Destination);
+        Assert.Equal(string.Empty, d3.Envelope.MessageId);
+        Assert.Equal(0, d3.Envelope.SchemaVersion);
+    }
+
+    [Fact]
+    public void ReadDeadLetteredDelivery_MissingOrCorruptId_ReturnsEmptyGuidWithoutThrowing()
+    {
+        var doc = new BsonDocument
+        {
+            ["_id"] = "invalid",
+            ["transportName"] = 123,
+            ["destination"] = BsonNull.Value
+        };
+        var dlq = MongoDocumentMapper.ReadDeadLetteredDelivery(doc);
+        Assert.Equal(Guid.Empty, dlq.DeliveryId);
+        Assert.Equal(string.Empty, dlq.TransportName);
+        Assert.Equal(string.Empty, dlq.Destination);
+    }
+
+    [Fact]
     public async Task Enqueue_NoTransaction_Throws()
     {
         using var client = new MongoClient("mongodb://localhost:27017");

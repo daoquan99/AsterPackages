@@ -280,7 +280,10 @@ internal static class MongoTransactionHelper
 {
     private const int MaxCommitRetries = 3;
 
-    public static async Task CommitWithUnknownResultRetryAsync(IClientSessionHandle session, ILogger logger)
+    public static async Task CommitWithUnknownResultRetryAsync(
+        IClientSessionHandle session,
+        ILogger logger,
+        Action<ILogger, int, int> logRetry)
     {
         for (var retry = 0; ; retry++)
         {
@@ -291,7 +294,7 @@ internal static class MongoTransactionHelper
             }
             catch (MongoException ex) when (ex.HasErrorLabel("UnknownTransactionCommitResult") && retry < MaxCommitRetries)
             {
-                MongoLog.InboxCommitRetry(logger, retry + 1, MaxCommitRetries);
+                logRetry(logger, retry + 1, MaxCommitRetries);
             }
         }
     }

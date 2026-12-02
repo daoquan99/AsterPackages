@@ -650,6 +650,10 @@ public sealed class MongoIntegrationTests(MongoTestFixture fixture)
         var claimIdx = outboxIndexes.Single(i => i["name"] == "ix_claim");
         Assert.Equal(new BsonDocument("status", new BsonDocument("$lt", 2)), claimIdx["partialFilterExpression"].AsBsonDocument);
 
+        var envIdIdx = outboxIndexes.Single(i => i["name"] == "ix_env_id");
+        Assert.Equal(1, envIdIdx["key"].AsBsonDocument["env.id"].AsInt32);
+        Assert.False(envIdIdx.Contains("partialFilterExpression"));
+
         var inboxIndexes = await (await db.GetCollection<BsonDocument>("aster_inbox").Indexes.ListAsync(CancellationToken.None))
             .ToListAsync(CancellationToken.None);
         var ttlInbox = inboxIndexes.Single(i => i["name"] == "ix_ttl_processed");
@@ -997,6 +1001,638 @@ public sealed class MongoIntegrationTests(MongoTestFixture fixture)
         Assert.Null(replayed.DeadLetteredAtUtc);
     }
 
+    [Fact]
+    public async Task MarkPublishedBatch_ConcurrentReclaimAndPublish_ExactLostIndependentOfTime()
+    {
+        var dbName = fixture.CreateDatabaseName();
+        using var client = fixture.CreateClient();
+        using var sp = fixture.BuildServiceProvider(dbName, client: client);
+        await MongoTestFixture.StartHostedServicesAsync(sp, CancellationToken.None);
+
+        var store = sp.GetRequiredService<IOutboxStore>();
+        var batchStore = sp.GetRequiredService<IOutboxBatchStore>();
+        var outboxColl = client.GetDatabase(dbName).GetCollection<BsonDocument>("aster_outbox")
+            .WithReadConcern(ReadConcern.Majority)
+            .WithWriteConcern(WriteConcern.WMajority)
+            .WithReadPreference(ReadPreference.Primary);
+
+        // Case A: A claims X, Y (TA) -> lease expires -> B claims X (TB) -> A MarkPublishedBatch([X, Y]) -> B MarkPublished(X).
+        var t0 = DateTime.UtcNow.AddMinutes(-30);
+        var seedX = new Aster.Messaging.Persistence.ConformanceTests.OutboxSeed
+        {
+            MessageId = $"mpb-x-{Guid.NewGuid():N}",
+            TransportName = "inmemory",
+            NextAttemptAtUtc = t0,
+            CreatedAtUtc = t0
+        };
+        var seedY = new Aster.Messaging.Persistence.ConformanceTests.OutboxSeed
+        {
+            MessageId = $"mpb-y-{Guid.NewGuid():N}",
+            TransportName = "inmemory",
+            NextAttemptAtUtc = t0,
+            CreatedAtUtc = t0.AddSeconds(1)
+        };
+        await MongoTestFixture.SeedOutboxAsync(client, dbName, "aster_", [seedX, seedY], CancellationToken.None);
+
+        var claimA = await store.Claim(2, TimeSpan.FromMinutes(5), ["inmemory"], CancellationToken.None);
+        Assert.Equal(2, claimA.Count);
+        var tokenA = claimA[0].LeaseToken;
+
+        await MongoTestFixture.AdvanceClockAsync(client, dbName, "aster_", TimeSpan.FromMinutes(10), [seedX.DeliveryId, seedY.DeliveryId], CancellationToken.None);
+
+        var claimB = await store.Claim(1, TimeSpan.FromMinutes(5), ["inmemory"], CancellationToken.None);
+        var bItem = Assert.Single(claimB);
+        Assert.Equal(seedX.DeliveryId, bItem.DeliveryId);
+        Assert.NotEqual(tokenA, bItem.LeaseToken);
+
+        var lostA = await batchStore.MarkPublishedBatch(
+            [new OutboxLeaseRef(seedX.DeliveryId, tokenA), new OutboxLeaseRef(seedY.DeliveryId, tokenA)],
+            CancellationToken.None);
+        Assert.Equal([seedX.DeliveryId], lostA.ToArray());
+
+        Assert.True(await store.MarkPublished(seedX.DeliveryId, bItem.LeaseToken, CancellationToken.None));
+
+        var docX = await outboxColl.Find(new BsonDocument("_id", new BsonBinaryData(seedX.DeliveryId, GuidRepresentation.Standard)))
+            .SingleAsync(CancellationToken.None);
+        var docY = await outboxColl.Find(new BsonDocument("_id", new BsonBinaryData(seedY.DeliveryId, GuidRepresentation.Standard)))
+            .SingleAsync(CancellationToken.None);
+        Assert.Equal((int)OutboxDeliveryStatus.Published, docX["status"].AsInt32);
+        Assert.Equal((int)OutboxDeliveryStatus.Published, docY["status"].AsInt32);
+        Assert.Equal(bItem.LeaseToken, docX["publishedLeaseToken"].AsBsonBinaryData.ToGuid(GuidRepresentation.Standard));
+        Assert.Equal(tokenA, docY["publishedLeaseToken"].AsBsonBinaryData.ToGuid(GuidRepresentation.Standard));
+
+        // Case B: B finishes publishing X2 (with newer publishedAtUtc) before A calls MarkPublishedBatch([X2, Y2]).
+        // Timestamp-based guessing would pick X2 as newer and falsely report Y2 as lost; publishedLeaseToken identifies Y2 accurately.
+        var seedX2 = new Aster.Messaging.Persistence.ConformanceTests.OutboxSeed
+        {
+            MessageId = $"mpb-x2-{Guid.NewGuid():N}",
+            TransportName = "inmemory",
+            NextAttemptAtUtc = t0,
+            CreatedAtUtc = t0
+        };
+        var seedY2 = new Aster.Messaging.Persistence.ConformanceTests.OutboxSeed
+        {
+            MessageId = $"mpb-y2-{Guid.NewGuid():N}",
+            TransportName = "inmemory",
+            NextAttemptAtUtc = t0,
+            CreatedAtUtc = t0.AddSeconds(1)
+        };
+        await MongoTestFixture.SeedOutboxAsync(client, dbName, "aster_", [seedX2, seedY2], CancellationToken.None);
+
+        var claimA2 = await store.Claim(2, TimeSpan.FromMinutes(5), ["inmemory"], CancellationToken.None);
+        Assert.Equal(2, claimA2.Count);
+        var tokenA2 = claimA2[0].LeaseToken;
+
+        await MongoTestFixture.AdvanceClockAsync(client, dbName, "aster_", TimeSpan.FromMinutes(10), [seedX2.DeliveryId, seedY2.DeliveryId], CancellationToken.None);
+
+        var claimB2 = await store.Claim(1, TimeSpan.FromMinutes(5), ["inmemory"], CancellationToken.None);
+        var bItem2 = Assert.Single(claimB2);
+        Assert.Equal(seedX2.DeliveryId, bItem2.DeliveryId);
+
+        Assert.True(await store.MarkPublished(seedX2.DeliveryId, bItem2.LeaseToken, CancellationToken.None));
+        await outboxColl.UpdateOneAsync(
+            new BsonDocument("_id", new BsonBinaryData(seedX2.DeliveryId, GuidRepresentation.Standard)),
+            new BsonDocument("$set", new BsonDocument("publishedAtUtc", new BsonDateTime(DateTime.UtcNow.AddMinutes(5)))),
+            cancellationToken: CancellationToken.None);
+
+        var lostA2 = await batchStore.MarkPublishedBatch(
+            [new OutboxLeaseRef(seedX2.DeliveryId, tokenA2), new OutboxLeaseRef(seedY2.DeliveryId, tokenA2)],
+            CancellationToken.None);
+        Assert.Equal([seedX2.DeliveryId], lostA2.ToArray());
+
+        var snapY2 = await MongoTestFixture.ReadDeliveryAsync(client, dbName, "aster_", seedY2.DeliveryId, CancellationToken.None);
+        Assert.NotNull(snapY2);
+        Assert.Equal(OutboxDeliveryStatus.Published, snapY2.Status);
+    }
+
+    [Fact]
+    public async Task Claim_Step2AndStep3_UseCausalConsistentSessionAndMajorityRead()
+    {
+        var dbName = fixture.CreateDatabaseName();
+        using var observedClient = fixture.CreateObservedClient(out var commands);
+        using var sp = fixture.BuildServiceProvider(dbName, client: observedClient);
+        await MongoTestFixture.StartHostedServicesAsync(sp, CancellationToken.None);
+
+        var seeds = new[]
+        {
+            new Aster.Messaging.Persistence.ConformanceTests.OutboxSeed
+            {
+                MessageId = $"causal-1-{Guid.NewGuid():N}",
+                TransportName = "inmemory",
+                NextAttemptAtUtc = DateTime.UtcNow.AddSeconds(-5)
+            },
+            new Aster.Messaging.Persistence.ConformanceTests.OutboxSeed
+            {
+                MessageId = $"causal-2-{Guid.NewGuid():N}",
+                TransportName = "inmemory",
+                NextAttemptAtUtc = DateTime.UtcNow.AddSeconds(-5)
+            }
+        };
+        await MongoTestFixture.SeedOutboxAsync(observedClient, dbName, "aster_", seeds, CancellationToken.None);
+
+        while (commands.TryDequeue(out _)) { }
+
+        var store = sp.GetRequiredService<IOutboxStore>();
+        var claimed = await store.Claim(10, TimeSpan.FromMinutes(5), ["inmemory"], CancellationToken.None);
+        Assert.Equal(2, claimed.Count);
+
+        var captured = commands.ToList();
+        var updateCmd = captured.FirstOrDefault(c => c.Contains("update") && c["update"].AsString == "aster_outbox");
+        var step3FindCmd = captured.FirstOrDefault(c =>
+            c.Contains("find") &&
+            c["find"].AsString == "aster_outbox" &&
+            c.TryGetValue("filter", out var f) &&
+            f is BsonDocument fd &&
+            fd.Contains("leaseToken"));
+
+        Assert.NotNull(updateCmd);
+        Assert.NotNull(step3FindCmd);
+        Assert.True(updateCmd.TryGetValue("lsid", out var updateLsid));
+        Assert.True(step3FindCmd.TryGetValue("lsid", out var findLsid));
+        Assert.Equal(updateLsid, findLsid);
+
+        Assert.True(step3FindCmd.TryGetValue("readConcern", out var rc));
+        var rcDoc = rc.AsBsonDocument;
+        Assert.Equal("majority", rcDoc["level"].AsString);
+        Assert.True(rcDoc.Contains("afterClusterTime"));
+    }
+
+    [Fact]
+    public async Task Claim_PoisonPill_DoesNotBreakBatchAndDeadLetters()
+    {
+        var dbName = fixture.CreateDatabaseName();
+        using var client = fixture.CreateClient();
+        var counter = new AtomicCounter();
+        var allDelivered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton(client);
+        services.AddSingleton(counter);
+        services.AddSingleton(allDelivered);
+        services.AddAsterMessaging(m =>
+        {
+            m.AddTransport<InMemoryTransport>("inmemory");
+            m.AddMessageContract<ItOrderCreated>();
+            m.AddConsumer<PoisonPillValidConsumer>();
+            m.ConfigureEndpoint<PoisonPillValidConsumer>(e => e.Name = "poison-pill-ep");
+        });
+        services.AddAsterMongoMessaging(o =>
+        {
+            o.DatabaseName = dbName;
+            o.DefaultTransport = "inmemory";
+        });
+        services.AddAsterOutboxDispatcher(o =>
+        {
+            o.BatchSize = 20;
+            o.PollInterval = TimeSpan.FromMilliseconds(20);
+        });
+
+        using (var spSetup = fixture.BuildServiceProvider(
+            dbName,
+            client: client,
+            configureMessaging: m => m.AddMessageContract<ItOrderCreated>()))
+        {
+            await MongoTestFixture.StartHostedServicesAsync(spSetup, CancellationToken.None);
+
+            var outboxColl = client.GetDatabase(dbName)
+                .GetCollection<RawBsonDocument>("aster_outbox")
+                .WithWriteConcern(WriteConcern.WMajority);
+
+            var now = DateTime.UtcNow.AddSeconds(-30);
+            var idMissingTransport = Guid.NewGuid();
+            var idIntTransport = Guid.NewGuid();
+            var idArrayTransport = Guid.NewGuid();
+            var idBadDest = Guid.NewGuid();
+
+            var poisonDocs = new[]
+            {
+                new BsonDocument
+                {
+                    ["_id"] = new BsonBinaryData(idMissingTransport, GuidRepresentation.Standard),
+                    ["outboxMessageId"] = new BsonBinaryData(Guid.NewGuid(), GuidRepresentation.Standard),
+                    ["status"] = 0,
+                    ["destination"] = "publish:it.order.created.v1/v1",
+                    ["attemptCount"] = 0,
+                    ["nextAttemptAtUtc"] = new BsonDateTime(now.AddSeconds(-4)),
+                    ["createdAtUtc"] = new BsonDateTime(now.AddSeconds(-4))
+                },
+                new BsonDocument
+                {
+                    ["_id"] = new BsonBinaryData(idIntTransport, GuidRepresentation.Standard),
+                    ["outboxMessageId"] = new BsonBinaryData(Guid.NewGuid(), GuidRepresentation.Standard),
+                    ["status"] = 0,
+                    ["transportName"] = 123,
+                    ["destination"] = "publish:it.order.created.v1/v1",
+                    ["attemptCount"] = 0,
+                    ["nextAttemptAtUtc"] = new BsonDateTime(now.AddSeconds(-3)),
+                    ["createdAtUtc"] = new BsonDateTime(now.AddSeconds(-3))
+                },
+                new BsonDocument
+                {
+                    ["_id"] = new BsonBinaryData(idArrayTransport, GuidRepresentation.Standard),
+                    ["outboxMessageId"] = new BsonBinaryData(Guid.NewGuid(), GuidRepresentation.Standard),
+                    ["status"] = 0,
+                    ["transportName"] = new BsonArray { "inmemory" },
+                    ["destination"] = "publish:it.order.created.v1/v1",
+                    ["attemptCount"] = 0,
+                    ["nextAttemptAtUtc"] = new BsonDateTime(now.AddSeconds(-2)),
+                    ["createdAtUtc"] = new BsonDateTime(now.AddSeconds(-2))
+                },
+                new BsonDocument
+                {
+                    ["_id"] = new BsonBinaryData(idBadDest, GuidRepresentation.Standard),
+                    ["outboxMessageId"] = new BsonBinaryData(Guid.NewGuid(), GuidRepresentation.Standard),
+                    ["status"] = 0,
+                    ["transportName"] = "inmemory",
+                    ["destination"] = 456,
+                    ["attemptCount"] = "bad",
+                    ["nextAttemptAtUtc"] = new BsonDateTime(now.AddSeconds(-1)),
+                    ["createdAtUtc"] = new BsonDateTime(now.AddSeconds(-1)),
+                    ["env"] = "not-a-document"
+                }
+            };
+
+            var rawDocs = poisonDocs.Select(d => new RawBsonDocument(d.ToBson())).ToList();
+            try
+            {
+                await outboxColl.InsertManyAsync(rawDocs, cancellationToken: CancellationToken.None);
+            }
+            finally
+            {
+                foreach (var raw in rawDocs)
+                {
+                    raw.Dispose();
+                }
+            }
+
+            using (var scope = spSetup.CreateScope())
+            {
+                var publisher = scope.ServiceProvider.GetRequiredService<IMongoOutboxPublisher>();
+                using var session = await client.StartSessionAsync(cancellationToken: CancellationToken.None);
+                session.StartTransaction();
+                await publisher.EnqueueAsync(session, new ItOrderCreated("valid-after-poison"), cancellationToken: CancellationToken.None);
+                await session.CommitTransactionAsync(CancellationToken.None);
+            }
+
+            // Direct Claim must not throw and must return the valid doc alongside the corrupt-destination doc (as sentinel).
+            var store = spSetup.GetRequiredService<IOutboxStore>();
+            var claimed = await store.Claim(10, TimeSpan.FromSeconds(30), ["inmemory"], CancellationToken.None);
+            Assert.Contains(claimed, c => c.Envelope.MessageType == "it.order.created.v1");
+            var poisonClaim = claimed.Single(c => c.DeliveryId == idBadDest);
+            Assert.Equal(string.Empty, poisonClaim.Destination);
+            Assert.Equal(string.Empty, poisonClaim.Envelope.MessageId);
+
+            foreach (var c in claimed)
+            {
+                Assert.True(await store.ReleaseLease(c.DeliveryId, c.LeaseToken, CancellationToken.None));
+            }
+
+            await MongoTestFixture.StopHostedServicesAsync(spSetup, CancellationToken.None);
+
+            // End-to-end dispatcher dead-letters poison doc and publishes valid doc without blocking.
+            await using var sp = services.BuildServiceProvider();
+            await MongoTestFixture.StartHostedServicesAsync(sp, CancellationToken.None);
+            try
+            {
+                await allDelivered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                Assert.Equal(1, counter.Value);
+
+                var deadline = DateTime.UtcNow.AddSeconds(10);
+                Aster.Messaging.Persistence.ConformanceTests.DeliverySnapshot? badDestSnap = null;
+                while (DateTime.UtcNow < deadline)
+                {
+                    badDestSnap = await MongoTestFixture.ReadDeliveryAsync(client, dbName, "aster_", idBadDest, CancellationToken.None);
+                    if (badDestSnap?.Status == OutboxDeliveryStatus.DeadLettered)
+                    {
+                        break;
+                    }
+                    await Task.Delay(25);
+                }
+
+                Assert.NotNull(badDestSnap);
+                Assert.Equal(OutboxDeliveryStatus.DeadLettered, badDestSnap.Status);
+                Assert.Equal("invalid-envelope", badDestSnap.LastError);
+
+                var validSnap = await client.GetDatabase(dbName).GetCollection<BsonDocument>("aster_outbox")
+                    .Find(new BsonDocument { ["env.type"] = "it.order.created.v1", ["status"] = (int)OutboxDeliveryStatus.Published })
+                    .FirstOrDefaultAsync(CancellationToken.None);
+                Assert.NotNull(validSnap);
+            }
+            finally
+            {
+                await MongoTestFixture.StopHostedServicesAsync(sp, CancellationToken.None);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task CancelScheduled_UsesIxEnvId_NoCollScan()
+    {
+        var dbName = fixture.CreateDatabaseName();
+        using var observedClient = fixture.CreateObservedClient(out var commands);
+        using var sp = fixture.BuildServiceProvider(
+            dbName,
+            client: observedClient,
+            configureMessaging: m => m.AddMessageContract<ItOrderCreated>());
+        await MongoTestFixture.StartHostedServicesAsync(sp, CancellationToken.None);
+
+        var targetMsgId = $"cancel-ix-{Guid.NewGuid():N}";
+        using (var scope = sp.CreateScope())
+        {
+            var publisher = scope.ServiceProvider.GetRequiredService<IMongoOutboxPublisher>();
+            using var session = await observedClient.StartSessionAsync(cancellationToken: CancellationToken.None);
+            session.StartTransaction();
+            await publisher.EnqueueAsync(
+                session,
+                new ItOrderCreated("sched-1"),
+                new MongoOutboxPublishOptions
+                {
+                    MessageId = targetMsgId,
+                    NotBefore = DateTimeOffset.UtcNow.AddMinutes(10)
+                },
+                CancellationToken.None);
+            for (var i = 0; i < 25; i++)
+            {
+                await publisher.EnqueueAsync(
+                    session,
+                    new ItOrderCreated($"other-{i}"),
+                    new MongoOutboxPublishOptions { NotBefore = DateTimeOffset.UtcNow.AddMinutes(10) },
+                    CancellationToken.None);
+            }
+            await session.CommitTransactionAsync(CancellationToken.None);
+        }
+
+        while (commands.TryDequeue(out _)) { }
+
+        var admin = sp.GetRequiredService<IOutboxAdmin>();
+        Assert.True(await admin.CancelScheduled(targetMsgId, CancellationToken.None));
+
+        var findByEnvIdCmd = commands.FirstOrDefault(c =>
+            c.Contains("find") &&
+            c["find"].AsString == "aster_outbox" &&
+            c.TryGetValue("filter", out var f) &&
+            f is BsonDocument fd &&
+            fd.Contains("env.id"));
+        Assert.NotNull(findByEnvIdCmd);
+
+        var explainable = new BsonDocument(findByEnvIdCmd);
+        explainable.Remove("$db");
+        explainable.Remove("lsid");
+        explainable.Remove("$clusterTime");
+        explainable.Remove("readConcern");
+        explainable.Remove("$readPreference");
+        explainable.Remove("txnNumber");
+        explainable.Remove("startTransaction");
+        explainable.Remove("autocommit");
+
+        var explainRes = await observedClient.GetDatabase(dbName).RunCommandAsync<BsonDocument>(
+            new BsonDocument { ["explain"] = explainable, ["verbosity"] = "executionStats" },
+            cancellationToken: CancellationToken.None);
+        var explainJson = explainRes.ToJson();
+        Assert.DoesNotContain("\"COLLSCAN\"", explainJson, StringComparison.Ordinal);
+        Assert.Contains("ix_env_id", explainJson, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CancelScheduled_CommitUnknownResult_LogsEventId3612()
+    {
+        var dbName = fixture.CreateDatabaseName();
+        var logs = new CapturingLoggerProvider();
+        using var client = fixture.CreateClient();
+        using var sp = fixture.BuildServiceProvider(
+            dbName,
+            client: client,
+            loggerProvider: logs,
+            configureMessaging: m => m.AddMessageContract<ItOrderCreated>());
+        await MongoTestFixture.StartHostedServicesAsync(sp, CancellationToken.None);
+
+        var msgId = $"cancel-retry-{Guid.NewGuid():N}";
+        using (var scope = sp.CreateScope())
+        {
+            var publisher = scope.ServiceProvider.GetRequiredService<IMongoOutboxPublisher>();
+            using var session = await client.StartSessionAsync(cancellationToken: CancellationToken.None);
+            session.StartTransaction();
+            await publisher.EnqueueAsync(
+                session,
+                new ItOrderCreated("sched-retry"),
+                new MongoOutboxPublishOptions
+                {
+                    MessageId = msgId,
+                    NotBefore = DateTimeOffset.UtcNow.AddMinutes(10)
+                },
+                CancellationToken.None);
+            await session.CommitTransactionAsync(CancellationToken.None);
+        }
+
+        var adminDb = client.GetDatabase("admin");
+        var enableFailPoint = new BsonDocument
+        {
+            ["configureFailPoint"] = "failCommand",
+            ["mode"] = new BsonDocument("times", 2),
+            ["data"] = new BsonDocument
+            {
+                ["failCommands"] = new BsonArray { "commitTransaction" },
+                ["errorCode"] = 91,
+                ["errorLabels"] = new BsonArray { "UnknownTransactionCommitResult" }
+            }
+        };
+
+        await adminDb.RunCommandAsync<BsonDocument>(enableFailPoint, cancellationToken: CancellationToken.None);
+        try
+        {
+            var admin = sp.GetRequiredService<IOutboxAdmin>();
+            Assert.True(await admin.CancelScheduled(msgId, CancellationToken.None));
+        }
+        finally
+        {
+            await adminDb.RunCommandAsync<BsonDocument>(
+                new BsonDocument { ["configureFailPoint"] = "failCommand", ["mode"] = "off" },
+                cancellationToken: CancellationToken.None);
+        }
+
+        Assert.Equal(2, logs.Entries.Count(e => e.Level == LogLevel.Warning && e.EventId.Id == 3612));
+        Assert.DoesNotContain(logs.Entries, e => e.EventId.Id == 3611);
+    }
+
+    [Fact]
+    public async Task Startup_MismatchedClaimIndex_CreateIndexesTrue_FailsFast()
+    {
+        var dbName = fixture.CreateDatabaseName();
+        var logs = new CapturingLoggerProvider();
+        using var client = fixture.CreateClient();
+        var db = client.GetDatabase(dbName);
+        await db.CreateCollectionAsync("aster_outbox", cancellationToken: CancellationToken.None);
+        await db.GetCollection<BsonDocument>("aster_outbox").Indexes.CreateOneAsync(
+            new CreateIndexModel<BsonDocument>(
+                new BsonDocumentIndexKeysDefinition<BsonDocument>(new BsonDocument("status", 1)),
+                new CreateIndexOptions { Name = "ix_claim" }),
+            cancellationToken: CancellationToken.None);
+
+        using var sp = fixture.BuildServiceProvider(
+            dbName,
+            configureMongo: o => o.CreateIndexes = true,
+            client: client,
+            loggerProvider: logs);
+
+        var validator = sp.GetServices<IHostedService>().OfType<MongoMessagingStartupValidator>().Single();
+        await Assert.ThrowsAsync<MessagingConfigurationException>(() =>
+            validator.StartAsync(CancellationToken.None));
+
+        Assert.Contains(logs.Entries, e => e.Level == LogLevel.Error && e.EventId.Id == 3606 && e.Message.Contains("ix_claim", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Startup_MismatchedTtlOrSecondaryIndex_CreateIndexesTrue_LogsWarning3607()
+    {
+        var dbName = fixture.CreateDatabaseName();
+        var logs = new CapturingLoggerProvider();
+        using var client = fixture.CreateClient();
+
+        using (var spInit = fixture.BuildServiceProvider(dbName, client: client))
+        {
+            await MongoTestFixture.StartHostedServicesAsync(spInit, CancellationToken.None);
+        }
+
+        var coll = client.GetDatabase(dbName).GetCollection<BsonDocument>("aster_outbox");
+        await coll.Indexes.CreateOneAsync(
+            new CreateIndexModel<BsonDocument>(
+                new BsonDocumentIndexKeysDefinition<BsonDocument>(new BsonDocument("publishedAtUtc", 1)),
+                new CreateIndexOptions { Name = "ix_ttl_published", ExpireAfter = TimeSpan.FromHours(2) }),
+            cancellationToken: CancellationToken.None);
+
+        // Now verify both mismatched TTL index (ix_ttl_published) and mismatched secondary index (ix_dlq) warn 3607.
+        await coll.Indexes.DropOneAsync("ix_dlq", CancellationToken.None);
+        await coll.Indexes.CreateOneAsync(
+            new CreateIndexModel<BsonDocument>(
+                new BsonDocumentIndexKeysDefinition<BsonDocument>(new BsonDocument("deadLetteredAtUtc", 1)),
+                new CreateIndexOptions { Name = "ix_dlq" }),
+            cancellationToken: CancellationToken.None);
+
+        using var sp = fixture.BuildServiceProvider(
+            dbName,
+            configureMongo: o =>
+            {
+                o.CreateIndexes = true;
+                o.PublishedOutboxRetention = TimeSpan.FromHours(2);
+            },
+            client: client,
+            loggerProvider: logs);
+
+        await MongoTestFixture.StartHostedServicesAsync(sp, CancellationToken.None);
+
+        Assert.Contains(logs.Entries, e => e.Level == LogLevel.Warning && e.EventId.Id == 3607 && e.Message.Contains("ix_ttl_published", StringComparison.Ordinal));
+        Assert.Contains(logs.Entries, e => e.Level == LogLevel.Warning && e.EventId.Id == 3607 && e.Message.Contains("ix_dlq", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Startup_ConcurrentDropTtlIndex_IgnoresIndexNotFound()
+    {
+        var dbName = fixture.CreateDatabaseName();
+        using var client = fixture.CreateClient();
+
+        using (var spInit = fixture.BuildServiceProvider(
+            dbName,
+            configureMongo: o =>
+            {
+                o.PublishedOutboxRetention = TimeSpan.FromHours(2);
+                o.ProcessedInboxRetention = TimeSpan.FromHours(2);
+                o.CompletedSagaRetention = TimeSpan.FromHours(2);
+                o.ReplayHorizon = TimeSpan.FromHours(1);
+            },
+            client: client))
+        {
+            await MongoTestFixture.StartHostedServicesAsync(spInit, CancellationToken.None);
+        }
+
+        using var sp1 = fixture.BuildServiceProvider(dbName, configureMongo: o => o.CreateIndexes = true, client: client);
+        using var sp2 = fixture.BuildServiceProvider(dbName, configureMongo: o => o.CreateIndexes = true, client: client);
+
+        var v1 = sp1.GetServices<IHostedService>().OfType<MongoMessagingStartupValidator>().Single();
+        var v2 = sp2.GetServices<IHostedService>().OfType<MongoMessagingStartupValidator>().Single();
+
+        using var barrier = new Barrier(2);
+        await Task.WhenAll(
+            Task.Run(async () =>
+            {
+                barrier.SignalAndWait();
+                await v1.StartAsync(CancellationToken.None);
+            }),
+            Task.Run(async () =>
+            {
+                barrier.SignalAndWait();
+                await v2.StartAsync(CancellationToken.None);
+            }));
+
+        var outboxIndexes = await (await client.GetDatabase(dbName).GetCollection<BsonDocument>("aster_outbox").Indexes.ListAsync(CancellationToken.None))
+            .ToListAsync(CancellationToken.None);
+        Assert.DoesNotContain(outboxIndexes, i => i["name"] == "ix_ttl_published");
+    }
+
+    [Fact]
+    public async Task Startup_RetentionShorterThanDoubleRedelivery_LogsWarning3201()
+    {
+        var dbName = fixture.CreateDatabaseName();
+        var logs = new CapturingLoggerProvider();
+        using var client = fixture.CreateClient();
+
+        using var sp = fixture.BuildServiceProvider(
+            dbName,
+            configureMongo: o =>
+            {
+                o.ReplayHorizon = TimeSpan.FromHours(1);
+                o.ProcessedInboxRetention = TimeSpan.FromHours(4); // > ReplayHorizon (1h), < 2 * (1h + 2h) = 6h
+            },
+            configureServices: s => s.AddAsterMongoInbox(o => o.Consumers.Add(typeof(CountingOrderConsumer))),
+            client: client,
+            loggerProvider: logs,
+            configureMessaging: m =>
+            {
+                m.AddConsumer<CountingOrderConsumer>();
+                m.ConfigureEndpoint<CountingOrderConsumer>(e =>
+                    e.Redelivery = new RedeliveryPolicyOptions
+                    {
+                        Intervals = { TimeSpan.FromHours(1), TimeSpan.FromHours(2) }
+                    });
+            });
+        await MongoTestFixture.StartHostedServicesAsync(sp, CancellationToken.None);
+
+        Assert.Contains(logs.Entries, e => e.Level == LogLevel.Warning && e.EventId.Id == 3201);
+    }
+
+    [Fact]
+    public async Task Enqueue_PastNotBefore_UsesServerMaxNow()
+    {
+        var dbName = fixture.CreateDatabaseName();
+        using var client = fixture.CreateClient();
+        using var sp = fixture.BuildServiceProvider(
+            dbName,
+            client: client,
+            configureMessaging: m => m.AddMessageContract<ItOrderCreated>());
+        await MongoTestFixture.StartHostedServicesAsync(sp, CancellationToken.None);
+
+        using (var scope = sp.CreateScope())
+        {
+            var publisher = scope.ServiceProvider.GetRequiredService<IMongoOutboxPublisher>();
+            using var session = await client.StartSessionAsync(cancellationToken: CancellationToken.None);
+            session.StartTransaction();
+            await publisher.EnqueueAsync(
+                session,
+                new ItOrderCreated("past-not-before"),
+                new MongoOutboxPublishOptions { NotBefore = DateTimeOffset.UtcNow.AddMinutes(-15) },
+                CancellationToken.None);
+            await session.CommitTransactionAsync(CancellationToken.None);
+        }
+
+        var doc = await client.GetDatabase(dbName).GetCollection<BsonDocument>("aster_outbox")
+            .Find(FilterDefinition<BsonDocument>.Empty)
+            .SingleAsync(CancellationToken.None);
+
+        var created = doc["createdAtUtc"].ToUniversalTime();
+        var nextAttempt = doc["nextAttemptAtUtc"].ToUniversalTime();
+        Assert.True(nextAttempt >= created.AddMilliseconds(-5), $"Expected server $$NOW ({created:O}) rather than past NotBefore ({nextAttempt:O}).");
+    }
+
     private static async Task InvokeInboxMiddlewareAsync(
         IServiceProvider rootServices,
         Type consumerType,
@@ -1089,6 +1725,15 @@ public sealed class MongoIntegrationTests(MongoTestFixture fixture)
     private sealed class CountingOrderConsumer : IConsumer<ItOrderCreated>
     {
         public Task Consume(ConsumeContext<ItOrderCreated> context) => Task.CompletedTask;
+    }
+
+    private sealed class PoisonPillValidConsumer(AtomicCounter counter, TaskCompletionSource allDelivered) : IConsumer<ItOrderCreated>
+    {
+        public async Task Consume(ConsumeContext<ItOrderCreated> context)
+        {
+            await counter.IncrementAsync();
+            allDelivered.TrySetResult();
+        }
     }
 
     private sealed class ThrowingOrderConsumer(

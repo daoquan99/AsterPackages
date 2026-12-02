@@ -61,6 +61,8 @@ public sealed class MongoOutboxStoreConformanceTests(MongoTestFixture fixture)
     private IMongoClient? _client;
     private ServiceProvider? _sp;
 
+    protected override bool LeaseTokenIsPerDelivery => false;
+
     public async Task InitializeAsync()
         => (_client, _sp) = await MongoConformanceHelper.CreateStoreProviderAsync(fixture, _dbName);
 

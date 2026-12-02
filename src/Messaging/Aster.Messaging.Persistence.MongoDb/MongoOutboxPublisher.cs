@@ -70,7 +70,6 @@ internal sealed class MongoOutboxPublisher : IMongoOutboxPublisher
         var destination = sendTo is not null
             ? OutboxDestinations.SendPrefix + sendTo
             : $"{OutboxDestinations.PublishPrefix}{envelope.MessageType}/v{envelope.SchemaVersion}";
-        var isImmediate = notBeforeUtc is null || notBeforeUtc.Value <= nowUtc;
 
         var outboxMessageId = MongoValidation.NewSequentialGuid();
         var models = new List<WriteModel<BsonDocument>>(targets.Count);
@@ -85,8 +84,7 @@ internal sealed class MongoOutboxPublisher : IMongoOutboxPublisher
                 destination,
                 routingKey: null,
                 envelope,
-                notBeforeUtc,
-                isImmediate);
+                notBeforeUtc);
 
             var pipeline = new EmptyPipelineDefinition<BsonDocument>()
                 .AppendStage<BsonDocument, BsonDocument, BsonDocument>(new BsonDocument("$set", setDoc));

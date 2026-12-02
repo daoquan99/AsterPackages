@@ -41,6 +41,18 @@ internal static partial class MongoLog
     public static partial void MissingMongoMessagingRegistration(ILogger logger, string featureName);
 
     [LoggerMessage(
+        EventId = 3606,
+        Level = LogLevel.Error,
+        Message = "Required MongoDB claim index '{IndexName}' does not match the expected key or partial filter definition.")]
+    public static partial void ClaimIndexDefinitionMismatch(ILogger logger, string indexName);
+
+    [LoggerMessage(
+        EventId = 3607,
+        Level = LogLevel.Warning,
+        Message = "Existing MongoDB index '{IndexName}' does not match the expected key or partial filter definition.")]
+    public static partial void IndexDefinitionMismatchWarning(ILogger logger, string indexName);
+
+    [LoggerMessage(
         EventId = 3610,
         Level = LogLevel.Debug,
         Message = "Duplicate delivery suppressed by MongoDB inbox for consumer '{ConsumerType}'.")]
@@ -51,4 +63,10 @@ internal static partial class MongoLog
         Level = LogLevel.Warning,
         Message = "Retrying MongoDB inbox CommitTransaction after UnknownTransactionCommitResult (attempt {Attempt}/{MaxAttempts}).")]
     public static partial void InboxCommitRetry(ILogger logger, int attempt, int maxAttempts);
+
+    [LoggerMessage(
+        EventId = 3612,
+        Level = LogLevel.Warning,
+        Message = "Retrying MongoDB outbox CancelScheduled CommitTransaction after UnknownTransactionCommitResult (attempt {Attempt}/{MaxAttempts}).")]
+    public static partial void OutboxCancelCommitRetry(ILogger logger, int attempt, int maxAttempts);
 }

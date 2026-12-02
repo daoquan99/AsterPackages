@@ -19,6 +19,7 @@ internal sealed class MongoMessagingStartupValidator : IHostedService
 {
     private const string OutboxClaimIndexName = "ix_claim";
     private const string OutboxMsgIndexName = "ix_msg";
+    private const string OutboxEnvIdIndexName = "ix_env_id";
     private const string OutboxDlqIndexName = "ix_dlq";
     private const string OutboxTtlIndexName = "ix_ttl_published";
     private const string InboxTtlIndexName = "ix_ttl_processed";
@@ -164,6 +165,10 @@ internal sealed class MongoMessagingStartupValidator : IHostedService
                 new BsonDocument("outboxMessageId", 1),
                 PartialFilter: null),
             new(
+                OutboxEnvIdIndexName,
+                new BsonDocument("env.id", 1),
+                PartialFilter: null),
+            new(
                 OutboxDlqIndexName,
                 new BsonDocument { ["status"] = 1, ["deadLetteredAtUtc"] = 1 },
                 PartialFilter: null)
@@ -268,11 +273,23 @@ internal sealed class MongoMessagingStartupValidator : IHostedService
                 var model = CreateIndexModel(req.Name, req.Keys, req.PartialFilter, expireAfter: null);
                 await coll.Indexes.CreateOneAsync(model, cancellationToken: cancellationToken).ConfigureAwait(false);
             }
-            else if ((!IndexKeysMatch(existing, req.Keys) || !PartialFilterMatch(existing, req.PartialFilter)) && !options.CreateIndexes)
+            else if (!IndexKeysMatch(existing, req.Keys) || !PartialFilterMatch(existing, req.PartialFilter))
             {
-                MongoLog.RequiredIndexMissing(_logger, req.Name, collectionName, options.DatabaseName!);
-                throw new MessagingConfigurationException(
-                    [$"MongoDB index '{req.Name}' on collection '{collectionName}' has mismatched definition while CreateIndexes is false."]);
+                if (!options.CreateIndexes)
+                {
+                    MongoLog.RequiredIndexMissing(_logger, req.Name, collectionName, options.DatabaseName!);
+                    throw new MessagingConfigurationException(
+                        [$"MongoDB index '{req.Name}' on collection '{collectionName}' has mismatched definition while CreateIndexes is false."]);
+                }
+
+                if (string.Equals(req.Name, OutboxClaimIndexName, StringComparison.Ordinal))
+                {
+                    MongoLog.ClaimIndexDefinitionMismatch(_logger, req.Name);
+                    throw new MessagingConfigurationException(
+                        [$"MongoDB index '{req.Name}' on collection '{collectionName}' does not match the expected key or partial filter definition."]);
+                }
+
+                MongoLog.IndexDefinitionMismatchWarning(_logger, req.Name);
             }
         }
 
@@ -307,11 +324,16 @@ internal sealed class MongoMessagingStartupValidator : IHostedService
                 return;
             }
 
-            if ((!IndexKeysMatch(existingDoc!, ttl.Keys) || !PartialFilterMatch(existingDoc!, ttl.PartialFilter)) && !options.CreateIndexes)
+            if (!IndexKeysMatch(existingDoc!, ttl.Keys) || !PartialFilterMatch(existingDoc!, ttl.PartialFilter))
             {
-                MongoLog.RequiredIndexMissing(_logger, ttl.Name, collectionName, options.DatabaseName!);
-                throw new MessagingConfigurationException(
-                    [$"MongoDB TTL index '{ttl.Name}' on collection '{collectionName}' has mismatched definition while CreateIndexes is false."]);
+                if (!options.CreateIndexes)
+                {
+                    MongoLog.RequiredIndexMissing(_logger, ttl.Name, collectionName, options.DatabaseName!);
+                    throw new MessagingConfigurationException(
+                        [$"MongoDB TTL index '{ttl.Name}' on collection '{collectionName}' has mismatched definition while CreateIndexes is false."]);
+                }
+
+                MongoLog.IndexDefinitionMismatchWarning(_logger, ttl.Name);
             }
 
             var currentSeconds = existingDoc!.TryGetValue("expireAfterSeconds", out var expVal)
@@ -344,7 +366,14 @@ internal sealed class MongoMessagingStartupValidator : IHostedService
         }
         else if (hasExisting && options.CreateIndexes)
         {
-            await coll.Indexes.DropOneAsync(ttl.Name, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await coll.Indexes.DropOneAsync(ttl.Name, cancellationToken).ConfigureAwait(false);
+            }
+            catch (MongoCommandException ex) when (ex.Code == 27)
+            {
+                // IndexNotFound under concurrent startup.
+            }
         }
     }
 

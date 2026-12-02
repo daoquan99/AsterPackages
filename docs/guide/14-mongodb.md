@@ -147,7 +147,7 @@ public sealed class PlaceOrderHandler(
 - `session == null` ⇒ ném `ArgumentNullException`.
 - `!session.IsInTransaction` ⇒ ném `InvalidOperationException`.
 - `session.Client` không cùng tham chiếu với `IMongoClient` trong DI ⇒ ném `ArgumentException`.
-- `NotBefore > now + 365 ngày` ⇒ ném `ArgumentOutOfRangeException`. Khi `NotBefore <= now` hoặc `null`, trường `nextAttemptAtUtc` được gán bằng đồng hồ server MongoDB `$$NOW` (mọi phép so sánh thời gian hiện tại trong `Claim`, `MarkPublished`, `Reschedule`, `Replay`, `GetStatistics` đều dùng `$$NOW` và `$expr`).
+- `NotBefore > now + 365 ngày` ⇒ ném `ArgumentOutOfRangeException`. Khi `NotBefore` là `null`, `nextAttemptAtUtc` dùng `$$NOW`; khi có `NotBefore`, server quyết định bằng `{ $max: ["$$NOW", notBefore] }` ngay trong pipeline `$set` (không phụ thuộc đồng hồ client; mọi phép so sánh thời gian hiện tại trong `Claim`, `MarkPublished`, `Reschedule`, `Replay`, `GetStatistics` đều dùng `$$NOW` và `$expr`).
 
 ---
 
@@ -157,13 +157,13 @@ MongoDB không cần hosted service dọn dẹp nền (`IMessagingCleanupStore`/
 
 | Collection | Trường chính | Index |
 |---|---|---|
-| `{p}outbox` | `_id` (UUID Standard), `outboxMessageId`, `status`, `transportName`, `destination`, `attemptCount`, `nextAttemptAtUtc`, `leaseToken`, `leaseUntilUtc`, `createdAtUtc`, `publishedAtUtc`, `deadLetteredAtUtc`, `lastError` (≤ 4000), `env` | `ix_claim` `{status:1, nextAttemptAtUtc:1, createdAtUtc:1}` partial `status < 2`; `ix_msg` `{outboxMessageId:1}`; `ix_dlq` `{status:1, deadLetteredAtUtc:1}`; TTL `ix_ttl_published` `{publishedAtUtc:1}` partial `status = 2` |
+| `{p}outbox` | `_id` (UUID Standard), `outboxMessageId`, `status`, `transportName`, `destination`, `attemptCount`, `nextAttemptAtUtc`, `leaseToken`, `leaseUntilUtc`, `publishedLeaseToken`, `createdAtUtc`, `publishedAtUtc`, `deadLetteredAtUtc`, `lastError` (≤ 4000), `env` | `ix_claim` `{status:1, nextAttemptAtUtc:1, createdAtUtc:1}` partial `status < 2`; `ix_msg` `{outboxMessageId:1}`; `ix_env_id` `{env.id:1}`; `ix_dlq` `{status:1, deadLetteredAtUtc:1}`; TTL `ix_ttl_published` `{publishedAtUtc:1}` partial `status = 2` |
 | `{p}inbox` | `_id` `{c, t, m}`, `type`, `processedAtUtc` | TTL `ix_ttl_processed` `{processedAtUtc:1}` (khi cấu hình `ProcessedInboxRetention`) |
 | `{p}sagas` | `_id` `{s, c}`, `state`, `data` (JSON string), `tenantId`, `version` (`long`), `createdAtUtc`, `updatedAtUtc`, `completedAtUtc` | TTL `ix_ttl_completed` `{completedAtUtc:1}` (khi cấu hình `CompletedSagaRetention`) |
 
 - TTL outbox dùng `partialFilterExpression: { status: 2 }` nên **không bao giờ** xoá bản ghi `Pending`, `Leased` hoặc `DeadLettered`.
 - Document saga đang hoạt động không có trường `completedAtUtc` nên TTL chỉ xoá saga đã hoàn tất (`CompletedAtUtc != null`).
-- Khi thay đổi retention lúc `CreateIndexes = true`, `MongoMessagingStartupValidator` tự chạy `collMod` cập nhật `expireAfterSeconds` và ghi Warning **3602**. Khi đổi về `null`, index TTL cũ sẽ được drop. Lưu ý TTL monitor của MongoDB chạy theo chu kỳ (~60 s) nên retention là **ngưỡng tối thiểu**.
+- Khi thay đổi retention lúc `CreateIndexes = true`, `MongoMessagingStartupValidator` tự chạy `collMod` cập nhật `expireAfterSeconds` và ghi Warning **3602**. Khi đổi về `null`, index TTL cũ sẽ được drop (bắt qua `IndexNotFound` khi nhiều instance khởi động đồng thời). Nếu index `ix_claim` có sẵn nhưng lệch key hoặc partial filter dù `CreateIndexes = true`, validator sẽ fail-fast (**3606**); các index khác hoặc TTL lệch định nghĩa sẽ ghi Warning (**3607**). Lưu ý TTL monitor của MongoDB chạy theo chu kỳ (~60 s) nên retention là **ngưỡng tối thiểu**.
 
 ---
 
@@ -197,7 +197,17 @@ MongoDB không cần hosted service dọn dẹp nền (`IMessagingCleanupStore`/
 
 ---
 
-## 8. Bảng EventId & Lỗi thường gặp
+## 8. Cơ chế Claim, Failover & Giới hạn đã biết (Known Limitations)
+
+- **Claim 3 bước & trường hợp process chết giữa bước 2 và bước 3:** `MongoOutboxStore.Claim` chạy bước 2 (`updateMany` gắn `leaseToken`, tăng `attemptCount` thêm 1) và bước 3 (`find` theo `leaseToken`) trong cùng một **causally-consistent session** (`CausalConsistency = true`) với `ReadConcern.Majority` + `ReadPreference.Primary`, bảo đảm đọc thấy bản ghi vừa lease ngay cả khi replica set failover. Vì hai bước không nằm trong multi-document transaction (tránh `WriteConflict` giữa nhiều worker), nếu process bị tắt/crash **giữa bước 2 và bước 3**, các delivery vừa được bước 2 cập nhật sẽ **kẹt ở trạng thái `Leased` với `attemptCount + 1` cho tới khi hết hạn lease (`leaseUntilUtc` / `nextAttemptAtUtc`)**, sau đó worker khác sẽ claim lại được (hoặc đưa vào DLQ nếu vượt `MaxAttempts`).
+- **Batch `LeaseToken` & `MarkPublishedBatch`:** `Claim` cấp một `LeaseToken` chung cho mỗi batch claim; `MarkPublished` và `MarkPublishedBatch` ghi `publishedLeaseToken: token` và xác định các delivery thành công qua `find({ _id ∈ ids, status: 2, publishedLeaseToken: token })` (phần còn lại là lost, chính xác không phụ thuộc đồng hồ/thời gian).
+- **Known Limitations:**
+  - **`AsterMongoInboxOptions.DuplicateCheck` áp dụng toàn cục:** `DuplicateCheck` là tuỳ chọn toàn cục trên `AsterMongoInboxOptions` áp dụng cho mọi consumer trong `AddAsterMongoInbox` (không cấu hình riêng theo từng consumer; gọi `AddAsterMongoInbox` nhiều lần sẽ ghi đè bằng giá trị cấu hình sau cùng).
+  - **Không hỗ trợ MongoDB standalone:** bắt buộc Replica Set hoặc `mongos`.
+
+---
+
+## 9. Bảng EventId & Lỗi thường gặp
 
 | EventId / Lỗi | Mức | Nguyên nhân & Cách xử lý |
 |---|---|---|
@@ -207,8 +217,10 @@ MongoDB không cần hosted service dọn dẹp nền (`IMessagingCleanupStore`/
 | **3603** | `Error` | Thiếu collection, thiếu index hoặc index lệch cấu hình khi `CreateIndexes = false`. Chạy provisioning index trước hoặc bật `CreateIndexes = true`. |
 | **3604** | `Warning` | Endpoint có inbox cấu hình `AttemptTimeout > 50 s`, có nguy cơ chạm giới hạn transaction 60 s của MongoDB. |
 | **3605** | `Error` | Gọi `AddAsterMongoInbox` hoặc `AddAsterMongoSagaStore` mà thiếu `AddAsterMongoMessaging`. |
+| **3606** | `Error` | Index `ix_claim` có sẵn nhưng khác key hoặc `partialFilterExpression` dù `CreateIndexes = true`. Sửa hoặc xoá index `ix_claim` sai để validator tạo lại đúng định nghĩa. |
+| **3607** | `Warning` | Index phụ (`ix_msg`, `ix_env_id`, `ix_dlq`) hoặc index TTL có sẵn nhưng lệch key / `partialFilterExpression` khi `CreateIndexes = true`. |
 | **3610** | `Debug` | Inbox đã chặn thành công một delivery trùng lặp. |
-| **3611** | `Warning` | `CommitTransaction` trả về `UnknownTransactionCommitResult` và đang được retry tự động (tối đa 3 lần). |
+| **3611** | `Warning` | `CommitTransaction` của Inbox trả về `UnknownTransactionCommitResult` và đang được retry tự động (tối đa 3 lần). |
+| **3612** | `Warning` | `CommitTransaction` của `IOutboxAdmin.CancelScheduled` trả về `UnknownTransactionCommitResult` và đang được retry tự động (tối đa 3 lần). |
 | `InvalidOperationException` ở `EnqueueAsync` | Runtime | `session.IsInTransaction` là `false`. Luôn bọc thao tác trong `session.WithTransactionAsync(...)` hoặc `StartTransaction()`. |
 | `ArgumentException` ở `EnqueueAsync` | Runtime | `IClientSessionHandle` tạo từ một `IMongoClient` khác với instance đã đăng ký trong DI. |
-| `Claim` dùng chung `LeaseToken` cho cả batch | Thiết kế | Theo ADR-028 §5, `MongoOutboxStore.Claim` cấp một `LeaseToken` chung cho mỗi batch claim; `MarkPublishedBatch` nhóm theo token và dùng `find({_id ∈ ids, leaseToken ≠ token})` để xác định delivery mất lease. |

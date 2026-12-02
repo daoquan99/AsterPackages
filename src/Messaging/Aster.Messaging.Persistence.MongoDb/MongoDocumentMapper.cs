@@ -87,7 +87,7 @@ internal static class MongoDocumentMapper
     {
         if (!envDoc.TryGetValue("id", out var idVal) || !idVal.IsString ||
             !envDoc.TryGetValue("type", out var typeVal) || !typeVal.IsString ||
-            !envDoc.TryGetValue("ver", out var verVal) || !(verVal.IsInt32 || verVal.IsInt64) ||
+            !TryGetInt32(envDoc, "ver", out var schemaVersion) ||
             !envDoc.TryGetValue("ct", out var ctVal) || !ctVal.IsString ||
             !envDoc.TryGetValue("created", out var createdVal) || !createdVal.IsValidDateTime ||
             !envDoc.TryGetValue("body", out var bodyVal) || bodyVal is not BsonBinaryData bodyBin)
@@ -119,7 +119,7 @@ internal static class MongoDocumentMapper
         return new MessageEnvelope(
             MessageId: idVal.AsString,
             MessageType: typeVal.AsString,
-            SchemaVersion: verVal.ToInt32(),
+            SchemaVersion: schemaVersion,
             ContentType: ctVal.AsString,
             CreatedAtUtc: createdAt,
             CorrelationId: GetNullableString(envDoc, "corr"),
@@ -138,12 +138,15 @@ internal static class MongoDocumentMapper
         string destination,
         string? routingKey,
         MessageEnvelope envelope,
-        DateTimeOffset? notBeforeUtc,
-        bool isImmediate = false)
+        DateTimeOffset? notBeforeUtc)
     {
-        var nextAttempt = isImmediate || notBeforeUtc is null
+        var nextAttempt = notBeforeUtc is null
             ? (BsonValue)"$$NOW"
-            : new BsonDateTime(notBeforeUtc.Value.UtcDateTime);
+            : new BsonDocument("$max", new BsonArray
+            {
+                "$$NOW",
+                new BsonDateTime(notBeforeUtc.Value.UtcDateTime)
+            });
 
         var envDoc = ToBsonEnvelope(envelope);
 
@@ -169,13 +172,22 @@ internal static class MongoDocumentMapper
 
     public static ClaimedOutboxDelivery ReadClaimedDelivery(BsonDocument doc)
     {
-        var deliveryId = BsonToGuid(doc["_id"]);
-        var leaseToken = BsonToGuid(doc["leaseToken"]);
-        var attemptCount = doc["attemptCount"].ToInt32();
-        var transportName = doc["transportName"].AsString;
-        var destination = doc["destination"].AsString;
+        var deliveryId = TryBsonToGuid(doc.GetValue("_id", BsonNull.Value), out var id) ? id : Guid.Empty;
+        var leaseToken = TryBsonToGuid(doc.GetValue("leaseToken", BsonNull.Value), out var lt) ? lt : Guid.Empty;
+        var hasValidAttempt = TryGetInt32(doc, "attemptCount", out var attemptCount);
+        if (!hasValidAttempt)
+        {
+            attemptCount = 1;
+        }
+
+        var rawTransport = GetNullableString(doc, "transportName");
+        var rawDestination = GetNullableString(doc, "destination");
         var routingKey = GetNullableString(doc, "routingKey");
-        var envelope = doc.TryGetValue("env", out var envVal) && envVal is BsonDocument envDoc
+
+        var hasValidOuter = rawTransport is not null && rawDestination is not null && hasValidAttempt;
+        var transportName = rawTransport ?? string.Empty;
+        var destination = hasValidOuter ? rawDestination! : string.Empty;
+        var envelope = hasValidOuter && doc.TryGetValue("env", out var envVal) && envVal is BsonDocument envDoc
             ? ReadEnvelope(envDoc)
             : CreateInvalidEnvelopeSentinel();
 
@@ -192,13 +204,13 @@ internal static class MongoDocumentMapper
     public static OutboxDeadLetteredDelivery ReadDeadLetteredDelivery(BsonDocument doc)
     {
         var envDoc = doc.TryGetValue("env", out var ev) && ev is BsonDocument ed ? ed : new BsonDocument();
-        var deliveryId = BsonToGuid(doc["_id"]);
+        var deliveryId = TryBsonToGuid(doc.GetValue("_id", BsonNull.Value), out var id) ? id : Guid.Empty;
         var messageId = GetNullableString(envDoc, "id") ?? string.Empty;
         var messageType = GetNullableString(envDoc, "type") ?? string.Empty;
-        var schemaVersion = envDoc.TryGetValue("ver", out var sv) && (sv.IsInt32 || sv.IsInt64) ? sv.ToInt32() : 0;
+        var schemaVersion = TryGetInt32(envDoc, "ver", out var sv) ? sv : 0;
         var transportName = GetNullableString(doc, "transportName") ?? string.Empty;
         var destination = GetNullableString(doc, "destination") ?? string.Empty;
-        var attemptCount = doc.TryGetValue("attemptCount", out var ac) && (ac.IsInt32 || ac.IsInt64) ? ac.ToInt32() : 0;
+        var attemptCount = TryGetInt32(doc, "attemptCount", out var ac) ? ac : 0;
         DateTime? deadLetteredAtUtc = doc.TryGetValue("deadLetteredAtUtc", out var dlqAt) && dlqAt.IsValidDateTime
             ? DateTime.SpecifyKind(dlqAt.ToUniversalTime(), DateTimeKind.Utc)
             : null;
@@ -233,6 +245,27 @@ internal static class MongoDocumentMapper
 
     public static string? GetNullableString(BsonDocument doc, string fieldName)
         => doc.TryGetValue(fieldName, out var val) && val.IsString ? val.AsString : null;
+
+    private static bool TryGetInt32(BsonDocument doc, string fieldName, out int value)
+    {
+        if (doc.TryGetValue(fieldName, out var val))
+        {
+            if (val.IsInt32)
+            {
+                value = val.AsInt32;
+                return true;
+            }
+
+            if (val.IsInt64 && val.AsInt64 is >= int.MinValue and <= int.MaxValue)
+            {
+                value = (int)val.AsInt64;
+                return true;
+            }
+        }
+
+        value = 0;
+        return false;
+    }
 
     public static MessageEnvelope CreateInvalidEnvelopeSentinel() =>
         new(

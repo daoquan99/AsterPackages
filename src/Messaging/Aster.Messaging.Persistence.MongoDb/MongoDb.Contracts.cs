@@ -18,6 +18,7 @@ public sealed class AsterMongoMessagingOptions
     /// <summary>
     /// Gets or sets the required MongoDB database name matching <c>^[A-Za-z0-9_-]{1,63}$</c>.
     /// </summary>
+    /// <exception cref="ArgumentException">Thrown when the assigned value is <see langword="null"/>, whitespace, or does not match <c>^[A-Za-z0-9_-]{1,63}$</c>.</exception>
     public string? DatabaseName
     {
         get => _databaseName;

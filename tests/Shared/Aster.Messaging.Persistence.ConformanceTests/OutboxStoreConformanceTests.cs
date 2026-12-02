@@ -19,6 +19,8 @@ public abstract class OutboxStoreConformanceTests
         IReadOnlyCollection<Guid>? deliveryIds = null,
         CancellationToken cancellationToken = default);
 
+    protected virtual bool LeaseTokenIsPerDelivery => true;
+
     [Fact]
     public async Task Claim_SkipsLocked_NoDoubleClaim_Concurrent8()
     {
@@ -37,7 +39,8 @@ public abstract class OutboxStoreConformanceTests
         await SeedAsync(seeds);
 
         var store = await CreateStoreAsync();
-        var claimed = new System.Collections.Concurrent.ConcurrentBag<(Guid DeliveryId, Guid LeaseToken)>();
+        var claimed = new System.Collections.Concurrent.ConcurrentBag<(Guid DeliveryId, Guid LeaseToken, int BatchIndex)>();
+        var batchCounter = 0;
         using var barrier = new Barrier(workerCount);
 
         var workers = Enumerable.Range(0, workerCount).Select(_ => Task.Run(async () =>
@@ -52,9 +55,10 @@ public abstract class OutboxStoreConformanceTests
                     break;
                 }
 
+                var batchIndex = Interlocked.Increment(ref batchCounter);
                 foreach (var item in batch)
                 {
-                    claimed.Add((item.DeliveryId, item.LeaseToken));
+                    claimed.Add((item.DeliveryId, item.LeaseToken, batchIndex));
                 }
             }
         }));
@@ -63,9 +67,19 @@ public abstract class OutboxStoreConformanceTests
 
         Assert.Equal(totalRows, claimed.Count);
         Assert.Equal(totalRows, claimed.Select(x => x.DeliveryId).Distinct().Count());
-        Assert.Equal(totalRows, claimed.Select(x => x.LeaseToken).Distinct().Count());
+        if (LeaseTokenIsPerDelivery)
+        {
+            Assert.Equal(totalRows, claimed.Select(x => x.LeaseToken).Distinct().Count());
+        }
+        else
+        {
+            var batches = claimed.GroupBy(x => x.BatchIndex).ToList();
+            Assert.All(batches, g => Assert.Single(g.Select(x => x.LeaseToken).Distinct()));
+            var batchTokenSets = batches.Select(g => g.Select(x => x.LeaseToken).Distinct().Single()).ToList();
+            Assert.Equal(batches.Count, batchTokenSets.Distinct().Count());
+        }
 
-        foreach (var (deliveryId, leaseToken) in claimed)
+        foreach (var (deliveryId, leaseToken, _) in claimed)
         {
             var snap = await ReadDeliveryAsync(deliveryId);
             Assert.NotNull(snap);
