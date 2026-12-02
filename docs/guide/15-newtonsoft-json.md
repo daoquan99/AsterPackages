@@ -58,7 +58,7 @@ builder.Services.AddAsterMessaging(m =>
 - **`DefaultContractResolver` (PascalCase):** Tên property C# giữ nguyên chữ hoa đầu (`OrderId`, `TotalAmount`) trừ khi có `[JsonProperty]`.
 - **`[JsonProperty("legacy_name")]`:** Giữ nguyên tên trường trên wire JSON cho cả serialize và deserialize.
 - **`[JsonConverter]` và `settings.Converters`:** Cả converter gắn bằng attribute trên property/class lẫn converter đăng ký trong `JsonSerializerSettings.Converters` đều được chạy đúng như khi gọi `JsonSerializer` trực tiếp.
-- **Khóa cấu hình sau khởi tạo:** Constructor gọi `JsonSerializer.Create(settings)` một lần (không đọc `JsonConvert.DefaultSettings` toàn cục). Mọi thay đổi trên object `JsonSerializerSettings` sau khi tạo serializer không làm thay đổi hành vi runtime.
+- **Khóa cấu hình sau khởi tạo (bản sao nông):** Constructor gọi `JsonSerializer.Create(settings)` một lần (không đọc `JsonConvert.DefaultSettings` toàn cục). Các thiết lập giá trị và danh sách `Converters` được snapshot khỏi các thay đổi tiếp theo trên `settings`, tuy nhiên đây là **bản sao nông**: các instance dùng chung truyền vào như `ContractResolver` hoặc từng `JsonConverter` vẫn chia sẻ tham chiếu nếu bạn tự thay đổi trạng thái bên trong chúng.
 
 Ví dụ contract legacy:
 
@@ -85,7 +85,7 @@ public sealed class LegacyOrderCreated
 Khi đọc message cũ còn tồn trong queue/outbox:
 
 1. Đăng ký consumer hoặc gọi `m.AddMessageContract<LegacyOrderCreated>()` để contract `[AsterMessage(Name, Version)]` khớp với metadata của envelope cũ nằm trong allow-list của `IMessageContractRegistry`.
-2. Mặc định `MissingMemberHandling.Ignore` và `TypeNameHandling.None` của `NewtonsoftJsonMessageSerializer` sẽ đọc được payload PascalCase cũ, bỏ qua các field thừa hoặc `$type` dư thừa trong payload cũ một cách an toàn.
+2. Mặc định `MissingMemberHandling.Ignore` và `TypeNameHandling.None` cùng `DenyAllSerializationBinder` của `NewtonsoftJsonMessageSerializer` sẽ đọc được payload PascalCase cũ và bỏ qua field thừa hoặc `$type` không kích hoạt trên contract không gắn attribute type-handling. Nếu contract/property gắn `[JsonProperty(TypeNameHandling=...)]` hoặc `[JsonObject(ItemTypeNameHandling=...)]`, mọi `$type` đều bị từ chối mặc định trừ khi cấu hình `AllowListSerializationBinder`.
 3. Định dạng xuất của `Serialize` luôn là UTF-8 **không BOM**, không thụt lề (`Formatting.None` trừ khi `settings.Formatting` đặt khác).
 
 ---
@@ -97,7 +97,7 @@ Khi đọc message cũ còn tồn trong queue/outbox:
 | Đặt tên field mặc định | `camelCase` (`JsonSerializerDefaults.Web`) | `PascalCase` (`DefaultContractResolver`) |
 | Attribute đổi tên field | `[JsonPropertyName("...")]` | `[JsonProperty("...")]` |
 | Converter | `System.Text.Json.Serialization.JsonConverter` | `Newtonsoft.Json.JsonConverter` |
-| Đa hình `$type` | Không hỗ trợ đọc CLR type từ wire | Tắt mặc định (`None`); nếu bật **bắt buộc** binder allow-list |
+| Đa hình `$type` | Không hỗ trợ đọc CLR type từ wire | Mặc định deny-all (`DenyAllSerializationBinder`); mọi `$type` (settings hay attribute) chỉ resolve qua custom binder (allow-list) |
 | Trailing content | Từ chối mặc định | Từ chối (kiểm tra hết reader sau giá trị gốc) |
 | Thông điệp lỗi deserialize | Cố định `"Message payload could not be deserialized."` | Cố định `"Message payload could not be deserialized."` |
 
@@ -113,8 +113,9 @@ Khi đọc message cũ còn tồn trong queue/outbox:
 
 `NewtonsoftJsonMessageSerializer` ép các chốt chặn bảo mật sau ngay lúc khởi tạo:
 
-1. **Chặn `TypeNameHandling != None` không có allow-list binder:**
-   - Khi `settings.TypeNameHandling != TypeNameHandling.None`, `settings.SerializationBinder` **bắt buộc** phải được gán và **không** được là `DefaultSerializationBinder`; nếu thiếu hoặc dùng `DefaultSerializationBinder`, constructor sẽ ném `ArgumentException` ngay lúc cấu hình (`AddAsterMessaging`).
+1. **Mặc định deny-all cho mọi `$type` (settings, attribute và `IContractResolver`):**
+   - Khi `settings.TypeNameHandling != TypeNameHandling.None`, `settings.SerializationBinder` **bắt buộc** phải là custom binder an toàn — từ chối `null`, `DefaultSerializationBinder`, mọi lớp con kế thừa `DefaultSerializationBinder`, và adaptor legacy `JsonSerializerSettings.Binder` khi bọc `DefaultSerializationBinder`; vi phạm ném `ArgumentException` ngay lúc cấu hình (`AddAsterMessaging`). (Lưu ý: không tự viết wrapper `ISerializationBinder` tùy biến ủy quyền về `DefaultSerializationBinder`, vì runtime không thể phát hiện chắc chắn mọi wrapper tùy biến.)
+   - Khi không có custom binder (kể cả mặc định `TypeNameHandling.None`), serializer tự gán binder nội bộ deny-all (`DenyAllSerializationBinder`). Nhờ đó, **mọi** `$type` — dù bật qua `settings`, `[JsonProperty(TypeNameHandling=...)]`, `[JsonProperty(ItemTypeNameHandling=...)]`, `[JsonObject(ItemTypeNameHandling=...)]`, `[JsonArray]`/`[JsonDictionary]`, hay `IContractResolver` — đều bị từ chối và chỉ có thể resolve thông qua binder người dùng cung cấp.
    - Package cung cấp sẵn **`AllowListSerializationBinder`** để dùng an toàn khi hệ thống legacy cần `$type`:
 
    ```csharp
@@ -129,15 +130,15 @@ Khi đọc message cũ còn tồn trong queue/outbox:
    });
    ```
 
-   - `AllowListSerializationBinder` chỉ resolve đúng các kiểu closed đã khai báo trong danh sách theo cặp `(AssemblyName, Type.FullName)`; mọi kiểu khác hoặc `$type` thiếu assembly name đều bị từ chối và chuyển thành `MessageRejectedException` (dead-letter ngay, không retry).
-   - Khi `TypeNameHandling == TypeNameHandling.None` (mặc định), `MetadataPropertyHandling` giữ mặc định và mọi trường `$type` trong payload đều bị bỏ qua an toàn.
+   - `AllowListSerializationBinder` chuẩn hoá bỏ `Version`/`Culture`/`PublicKeyToken` (ở cả tên ngoài lẫn bên trong `[[...]]` của generic đóng như `Wrapper<Inner>`) cho cả `BindToName` và `BindToType`, và chỉ resolve đúng các kiểu closed đã khai báo trong danh sách; mọi kiểu khác hoặc `$type` thiếu assembly name đều bị từ chối và chuyển thành `MessageRejectedException` (dead-letter ngay, không retry).
+   - Khi `TypeNameHandling == TypeNameHandling.None` và contract không dùng attribute/resolver type-handling, `$type` không được kích hoạt và bị bỏ qua; nếu attribute/resolver kích hoạt `$type` mà không có binder allow-list, payload bị từ chối bằng `MessageRejectedException`.
 
 2. **Giới hạn độ sâu `MaxDepth = 64`:**
    - Nếu `settings` không đặt hoặc đặt `MaxDepth = null`, serializer tự gán `MaxDepth = 64` để ngăn tấn công DoS lồng JSON sâu quá mức.
 
-3. **Từ chối trailing content và lỗi đồng nhất:**
-   - `Deserialize` dùng `MemoryMarshal.TryGetArray` tránh copy mảng khi `ReadOnlyMemory<byte>` trỏ tới mảng, và tiếp tục gọi `reader.Read()` sau khi đọc xong object để từ chối dữ liệu thừa hoặc JSON ghép nối (`{...}{...}`).
-   - Mọi payload rỗng, whitespace, `null`, kết quả không gán được cho `messageType`, `JsonException` (`JsonReaderException`, `JsonSerializationException`), `NotSupportedException`, `InvalidCastException` từ converter hay byte UTF-8 lỗi đều ném `MessageRejectedException("Message payload could not be deserialized.")` với `InnerException = null`, không bao giờ đưa nội dung payload hay exception gốc ra ngoài.
+3. **UTF-8 nghiêm ngặt, từ chối trailing content và lỗi đồng nhất:**
+   - `Deserialize` dùng `MemoryMarshal.TryGetArray` tránh copy mảng khi `ReadOnlyMemory<byte>` trỏ tới mảng, chỉ tự bóc BOM UTF-8 (`EF BB BF`) nếu có và giải mã UTF-8 nghiêm ngặt (`detectEncodingFromByteOrderMarks: false`, `throwOnInvalidBytes: true`) để từ chối BOM UTF-16/UTF-32 cũng như byte UTF-8 lỗi, đồng thời tiếp tục gọi `reader.Read()` sau khi đọc xong object để từ chối dữ liệu thừa hoặc JSON ghép nối (`{...}{...}`).
+   - Mọi payload rỗng, chỉ có BOM, whitespace, `null`, kết quả không gán được cho `messageType`, `JsonException` (`JsonReaderException`, `JsonSerializationException`), `NotSupportedException`, `InvalidCastException`, `FormatException`, `OverflowException` từ converter hay byte UTF-8 lỗi / non-UTF-8 (`DecoderFallbackException`) đều ném `MessageRejectedException("Message payload could not be deserialized.")` với `InnerException = null`, không bao giờ đưa nội dung payload hay exception gốc ra ngoài.
 
 ---
 

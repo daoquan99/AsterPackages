@@ -1,4 +1,5 @@
 using System.Collections.Frozen;
+using System.Text;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Serialization;
 
@@ -6,7 +7,8 @@ namespace Aster.Messaging.Serialization.NewtonsoftJson;
 
 /// <summary>
 /// An <see cref="ISerializationBinder"/> that restricts polymorphic type resolution (<c>$type</c>)
-/// to an explicit allow-list of closed CLR types matched by full type name and assembly name.
+/// to an explicit allow-list of closed CLR types matched by normalized assembly name and full type name
+/// (ignoring <c>Version</c>, <c>Culture</c>, and <c>PublicKeyToken</c> in both outer names and generic arguments).
 /// </summary>
 public sealed class AllowListSerializationBinder : ISerializationBinder
 {
@@ -47,12 +49,9 @@ public sealed class AllowListSerializationBinder : ISerializationBinder
                     nameof(allowedTypes));
             }
 
-            map[(simpleAssemblyName, type.FullName)] = type;
-
-            if (!string.IsNullOrEmpty(type.Assembly.FullName))
-            {
-                map[(type.Assembly.FullName, type.FullName)] = type;
-            }
+            var normalizedAssembly = NormalizeAssemblyName(simpleAssemblyName);
+            var normalizedType = NormalizeTypeName(type.FullName);
+            map[(normalizedAssembly, normalizedType)] = type;
         }
 
         _allowedTypes = map.ToFrozenDictionary();
@@ -64,12 +63,19 @@ public sealed class AllowListSerializationBinder : ISerializationBinder
     /// </exception>
     public Type BindToType(string? assemblyName, string typeName)
     {
-        if (string.IsNullOrWhiteSpace(assemblyName) || typeName is null || string.IsNullOrWhiteSpace(typeName))
+        if (string.IsNullOrWhiteSpace(assemblyName) || string.IsNullOrWhiteSpace(typeName))
         {
             throw new JsonSerializationException("Type resolution requires an allow-listed type name and assembly name.");
         }
 
-        if (_allowedTypes.TryGetValue((assemblyName, typeName), out var resolved))
+        var normalizedAssembly = NormalizeAssemblyName(assemblyName);
+        var normalizedType = NormalizeTypeName(typeName);
+        if (string.IsNullOrEmpty(normalizedAssembly) || string.IsNullOrEmpty(normalizedType))
+        {
+            throw new JsonSerializationException("Type resolution requires an allow-listed type name and assembly name.");
+        }
+
+        if (_allowedTypes.TryGetValue((normalizedAssembly, normalizedType), out var resolved))
         {
             return resolved;
         }
@@ -83,7 +89,165 @@ public sealed class AllowListSerializationBinder : ISerializationBinder
     {
         ArgumentNullException.ThrowIfNull(serializedType);
 
-        assemblyName = serializedType.Assembly.FullName;
-        typeName = serializedType.FullName;
+        var simpleAssemblyName = serializedType.Assembly.GetName().Name;
+        assemblyName = string.IsNullOrEmpty(simpleAssemblyName)
+            ? serializedType.Assembly.FullName
+            : NormalizeAssemblyName(simpleAssemblyName);
+        typeName = serializedType.FullName is null
+            ? null
+            : NormalizeTypeName(serializedType.FullName);
+    }
+
+    private static string NormalizeAssemblyName(string assemblyName)
+    {
+        var commaIndex = assemblyName.IndexOf(',');
+        var span = commaIndex >= 0 ? assemblyName.AsSpan(0, commaIndex) : assemblyName.AsSpan();
+        return span.Trim().ToString();
+    }
+
+    private static string NormalizeTypeName(string typeName)
+    {
+        var trimmed = typeName.Trim();
+        if (!trimmed.Contains(',', StringComparison.Ordinal) && !trimmed.Contains('[', StringComparison.Ordinal))
+        {
+            return trimmed;
+        }
+
+        var sb = new StringBuilder(trimmed.Length);
+        var stack = new Stack<BracketFrame>();
+        var topCommaCount = 0;
+        var topSkipping = false;
+
+        for (var i = 0; i < trimmed.Length; i++)
+        {
+            var ch = trimmed[i];
+            var inStack = stack.Count > 0;
+            var current = inStack ? stack.Peek() : default;
+
+            if (ch == '[')
+            {
+                if ((inStack && (current.Kind == BracketKind.Array || current.Skipping))
+                    || (!inStack && topSkipping))
+                {
+                    if (inStack && current.Kind == BracketKind.Array)
+                    {
+                        sb.Append(ch);
+                    }
+
+                    continue;
+                }
+
+                var next = i + 1 < trimmed.Length ? trimmed[i + 1] : '\0';
+                if (next is ']' or ',' or '*')
+                {
+                    stack.Push(new BracketFrame(BracketKind.Array));
+                }
+                else if (inStack && current.Kind == BracketKind.ArgList)
+                {
+                    stack.Push(new BracketFrame(BracketKind.TypeArg));
+                }
+                else
+                {
+                    stack.Push(new BracketFrame(BracketKind.ArgList));
+                }
+
+                sb.Append(ch);
+            }
+            else if (ch == ']')
+            {
+                if (inStack)
+                {
+                    stack.Pop();
+                }
+
+                if (inStack && current.Kind == BracketKind.Array)
+                {
+                    sb.Append(ch);
+                    continue;
+                }
+
+                if (!inStack && topSkipping)
+                {
+                    continue;
+                }
+
+                sb.Append(ch);
+            }
+            else if (ch == ',')
+            {
+                if (inStack)
+                {
+                    if (current.Kind == BracketKind.Array)
+                    {
+                        sb.Append(ch);
+                        continue;
+                    }
+
+                    if (current.Kind == BracketKind.ArgList)
+                    {
+                        sb.Append(ch);
+                        while (i + 1 < trimmed.Length && trimmed[i + 1] == ' ')
+                        {
+                            i++;
+                        }
+
+                        continue;
+                    }
+
+                    var updated = stack.Pop();
+                    updated.CommaCount++;
+                    if (updated.CommaCount == 1)
+                    {
+                        sb.Append(", ");
+                        while (i + 1 < trimmed.Length && trimmed[i + 1] == ' ')
+                        {
+                            i++;
+                        }
+                    }
+                    else
+                    {
+                        updated.Skipping = true;
+                    }
+
+                    stack.Push(updated);
+                }
+                else
+                {
+                    topCommaCount++;
+                    if (topCommaCount == 1)
+                    {
+                        sb.Append(", ");
+                        while (i + 1 < trimmed.Length && trimmed[i + 1] == ' ')
+                        {
+                            i++;
+                        }
+                    }
+                    else
+                    {
+                        topSkipping = true;
+                    }
+                }
+            }
+            else if (inStack ? !current.Skipping : !topSkipping)
+            {
+                sb.Append(ch);
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    private enum BracketKind
+    {
+        ArgList,
+        TypeArg,
+        Array,
+    }
+
+    private struct BracketFrame(BracketKind kind)
+    {
+        public BracketKind Kind = kind;
+        public int CommaCount;
+        public bool Skipping;
     }
 }

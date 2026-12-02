@@ -10,6 +10,33 @@ public sealed class AllowListSerializationBinderTests
 
     public sealed class DisallowedGamma;
 
+    public sealed class InnerItem
+    {
+        public string Name { get; init; } = string.Empty;
+    }
+
+    public sealed class NotAllowedItem
+    {
+        public string Secret { get; init; } = string.Empty;
+    }
+
+    public sealed class GenericWrapper<T>
+    {
+        public T? Value { get; init; }
+    }
+
+    public sealed class GenericPair<TFirst, TSecond>
+    {
+        public TFirst? First { get; init; }
+
+        public TSecond? Second { get; init; }
+    }
+
+    public sealed class GenericEnvelope
+    {
+        public object? Payload { get; init; }
+    }
+
     [Fact]
     public void Ctor_NullAllowedTypes_ThrowsArgumentNullException()
     {
@@ -123,13 +150,112 @@ public sealed class AllowListSerializationBinderTests
     }
 
     [Fact]
-    public void BindToName_ValidType_ReturnsAssemblyAndFullTypeName()
+    public void BindToName_ValidType_ReturnsNormalizedSimpleAssemblyAndTypeName()
     {
         var binder = new AllowListSerializationBinder([typeof(AllowedAlpha)]);
 
         binder.BindToName(typeof(AllowedAlpha), out var assemblyName, out var typeName);
 
-        Assert.Equal(typeof(AllowedAlpha).Assembly.FullName, assemblyName);
+        Assert.Equal(typeof(AllowedAlpha).Assembly.GetName().Name, assemblyName);
         Assert.Equal(typeof(AllowedAlpha).FullName, typeName);
+    }
+
+    [Fact]
+    public void ClosedGeneric_BindToNameAndBindToType_NormalizeAssemblyDetailsInOuterAndTypeArguments()
+    {
+        var binder = new AllowListSerializationBinder(
+        [
+            typeof(GenericWrapper<InnerItem>),
+            typeof(GenericPair<GenericWrapper<InnerItem>, int[,]>),
+        ]);
+
+        binder.BindToName(typeof(GenericWrapper<InnerItem>), out var simpleAsm, out var normalizedTypeName);
+        var expectedAsm = typeof(GenericWrapper<InnerItem>).Assembly.GetName().Name!;
+        var expectedSimpleInner = $"{typeof(InnerItem).FullName}, {typeof(InnerItem).Assembly.GetName().Name}";
+        var expectedTypeName = $"{typeof(GenericWrapper<>).FullName}[[{expectedSimpleInner}]]";
+
+        Assert.Equal(expectedAsm, simpleAsm);
+        Assert.Equal(expectedTypeName, normalizedTypeName);
+        Assert.DoesNotContain("Version=", normalizedTypeName!, StringComparison.Ordinal);
+        Assert.DoesNotContain("Culture=", normalizedTypeName!, StringComparison.Ordinal);
+        Assert.DoesNotContain("PublicKeyToken=", normalizedTypeName!, StringComparison.Ordinal);
+
+        // Simple format (default Newtonsoft TypeNameAssemblyFormatHandling.Simple)
+        Assert.Equal(typeof(GenericWrapper<InnerItem>), binder.BindToType(simpleAsm, normalizedTypeName!));
+
+        // Full format (CLR FullName with Version/Culture/PublicKeyToken)
+        Assert.Equal(
+            typeof(GenericWrapper<InnerItem>),
+            binder.BindToType(
+                typeof(GenericWrapper<InnerItem>).Assembly.FullName,
+                typeof(GenericWrapper<InnerItem>).FullName!));
+
+        // Nested generic + multi-dimensional array type argument
+        binder.BindToName(
+            typeof(GenericPair<GenericWrapper<InnerItem>, int[,]>),
+            out var pairAsm,
+            out var pairTypeName);
+        Assert.DoesNotContain("Version=", pairTypeName!, StringComparison.Ordinal);
+        Assert.Equal(
+            typeof(GenericPair<GenericWrapper<InnerItem>, int[,]>),
+            binder.BindToType(pairAsm, pairTypeName!));
+        Assert.Equal(
+            typeof(GenericPair<GenericWrapper<InnerItem>, int[,]>),
+            binder.BindToType(
+                typeof(GenericPair<GenericWrapper<InnerItem>, int[,]>).Assembly.FullName,
+                typeof(GenericPair<GenericWrapper<InnerItem>, int[,]>).FullName!));
+
+        // Disallowed closed generic with unlisted type argument must be rejected
+        var disallowedSimpleTypeName =
+            $"{typeof(GenericWrapper<>).FullName}[[{typeof(NotAllowedItem).FullName}, {typeof(NotAllowedItem).Assembly.GetName().Name}]]";
+        Assert.Throws<JsonSerializationException>(() =>
+            binder.BindToType(expectedAsm, disallowedSimpleTypeName));
+        Assert.Throws<JsonSerializationException>(() =>
+            binder.BindToType(
+                typeof(GenericWrapper<NotAllowedItem>).Assembly.FullName,
+                typeof(GenericWrapper<NotAllowedItem>).FullName!));
+    }
+
+    [Theory]
+    [InlineData(TypeNameAssemblyFormatHandling.Simple)]
+    [InlineData(TypeNameAssemblyFormatHandling.Full)]
+    public void ClosedGeneric_SerializerRoundTrip_AllowsListedWrapper_AndRejectsUnlistedWrapper(
+        TypeNameAssemblyFormatHandling assemblyFormat)
+    {
+        var settings = new JsonSerializerSettings
+        {
+            TypeNameHandling = TypeNameHandling.Auto,
+            TypeNameAssemblyFormatHandling = assemblyFormat,
+            SerializationBinder = new AllowListSerializationBinder([typeof(GenericWrapper<InnerItem>)]),
+        };
+        var serializer = new NewtonsoftJsonMessageSerializer(settings);
+
+        var envelope = new GenericEnvelope
+        {
+            Payload = new GenericWrapper<InnerItem>
+            {
+                Value = new InnerItem { Name = "allowed-generic" },
+            },
+        };
+
+        var bytes = serializer.Serialize(envelope, typeof(GenericEnvelope));
+        var roundTripped = Assert.IsType<GenericEnvelope>(
+            serializer.Deserialize(bytes, typeof(GenericEnvelope)));
+        var wrapper = Assert.IsType<GenericWrapper<InnerItem>>(roundTripped.Payload);
+        Assert.Equal("allowed-generic", wrapper.Value?.Name);
+
+        var disallowedJson = $$"""
+            {
+              "Payload": {
+                "$type": "{{typeof(GenericWrapper<>).FullName}}[[{{typeof(NotAllowedItem).FullName}}, {{typeof(NotAllowedItem).Assembly.GetName().Name}}]], {{typeof(GenericWrapper<>).Assembly.GetName().Name}}",
+                "Value": { "Secret": "DO-NOT-RESOLVE" }
+              }
+            }
+            """;
+
+        var ex = Assert.Throws<MessageRejectedException>(() =>
+            serializer.Deserialize(System.Text.Encoding.UTF8.GetBytes(disallowedJson), typeof(GenericEnvelope)));
+        Assert.Equal("Message payload could not be deserialized.", ex.Message);
+        Assert.Null(ex.InnerException);
     }
 }

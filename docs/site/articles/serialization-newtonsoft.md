@@ -48,16 +48,17 @@ builder.Services.AddAsterMessaging(m =>
 | Property naming | `camelCase` (`JsonSerializerDefaults.Web`) | `PascalCase` (`DefaultContractResolver`) |
 | Rename attribute | `[JsonPropertyName("...")]` | `[JsonProperty("...")]` |
 | Converters | `System.Text.Json.Serialization.JsonConverter` | `Newtonsoft.Json.JsonConverter` |
-| Polymorphic `$type` | Not supported | Disabled by default (`None`); requires custom non-default `ISerializationBinder` when enabled |
+| Polymorphic `$type` | Not supported | Deny-all by default (`DenyAllSerializationBinder`); any `$type` (settings or attributes) resolves only through a user-supplied custom `ISerializationBinder` |
 | Trailing data | Rejected by default | Rejected (`JsonTextReader` drained after root token) |
 | Rejection exception | Fixed `MessageRejectedException` | Fixed `MessageRejectedException` (`"Message payload could not be deserialized."`) |
 
-Serialized output is always UTF-8 without BOM and uses `settings.Formatting` (default `Formatting.None`). Construction snapshots settings once via `JsonSerializer.Create(settings)` (never reading `JsonConvert.DefaultSettings`), so subsequent mutations to `JsonSerializerSettings` have no effect.
+Serialized output is always UTF-8 without BOM and uses `settings.Formatting` (default `Formatting.None`). Construction snapshots settings once via `JsonSerializer.Create(settings)` (never reading `JsonConvert.DefaultSettings`). Note that this snapshot is **shallow**: primitive settings and the `Converters` list are isolated from later mutations to `settings`, whereas shared mutable reference instances such as a custom `ContractResolver` or individual `JsonConverter` instances remain shared with the caller.
 
 ## Security Guardrails
 
-1. **`TypeNameHandling` requires an explicit non-default `ISerializationBinder`:**
-   - Any `TypeNameHandling` value other than `TypeNameHandling.None` with a `null` binder or `DefaultSerializationBinder` is rejected at serializer construction with an `ArgumentException`.
+1. **Deny-all `$type` resolution by default (settings, attributes, and `IContractResolver`):**
+   - Any `TypeNameHandling` value other than `TypeNameHandling.None` with a `null` binder, `DefaultSerializationBinder`, any subclass of `DefaultSerializationBinder`, or the legacy `JsonSerializerSettings.Binder` adapter (`SerializationBinderAdapter`) wrapping `DefaultSerializationBinder` is rejected at serializer construction with an `ArgumentException`. (Callers must also avoid writing custom `ISerializationBinder` wrappers that delegate to `DefaultSerializationBinder`, as arbitrary user wrappers cannot be reliably detected at runtime.)
+   - Whenever no custom binder is configured (including the default `TypeNameHandling.None`), the serializer assigns an internal `DenyAllSerializationBinder`. Consequently, **all** `$type` resolution — whether triggered by `settings.TypeNameHandling`, `[JsonProperty(TypeNameHandling=...)]`, `[JsonProperty(ItemTypeNameHandling=...)]`, `[JsonObject(ItemTypeNameHandling=...)]`, `[JsonArray]`/`[JsonDictionary]`, or a custom `IContractResolver` — is denied by default and can only resolve through a user-supplied custom binder.
    - Use **`AllowListSerializationBinder`** when legacy payloads require `$type` polymorphism:
 
    ```csharp
@@ -72,15 +73,16 @@ Serialized output is always UTF-8 without BOM and uses `settings.Formatting` (de
    });
    ```
 
-   - `AllowListSerializationBinder` resolves only explicitly allow-listed closed CLR types matched by assembly name and `Type.FullName`. Unknown types or entries missing an assembly name throw `JsonSerializationException`, which `Deserialize` translates into `MessageRejectedException`.
-   - When `TypeNameHandling` is `TypeNameHandling.None`, `MetadataPropertyHandling` keeps its default and any `$type` property in incoming payloads is ignored safely.
+   - `AllowListSerializationBinder` normalizes assembly and type keys (stripping `Version`, `Culture`, and `PublicKeyToken` from both outer names and `[[...]]` generic type arguments) for both `BindToName` and `BindToType`, resolving only explicitly allow-listed closed CLR types. Unknown types or entries missing an assembly name throw `JsonSerializationException`, which `Deserialize` translates into `MessageRejectedException`.
+   - When `TypeNameHandling` is `TypeNameHandling.None` and no contract attribute or resolver enables type-name handling, plain `$type` properties are ignored; if any attribute or resolver triggers `$type` resolution without a custom binder, `DenyAllSerializationBinder` rejects the payload with `MessageRejectedException`.
 
 2. **Bounded depth (`MaxDepth = 64`):**
    - If `settings` is `null` or sets `MaxDepth = null`, the serializer enforces `MaxDepth = 64` to protect against deeply nested JSON DoS payloads.
 
-3. **Trailing content rejection & secret-safe failure handling:**
+3. **Strict UTF-8 decoding, trailing content rejection & secret-safe failure handling:**
+   - `Deserialize` strips only an explicit UTF-8 BOM (`0xEF 0xBB 0xBF`) and disables BOM auto-detection (`detectEncodingFromByteOrderMarks: false`) with `UTF8Encoding(false, throwOnInvalidBytes: true)` so UTF-16/UTF-32 BOMs and invalid UTF-8 sequences are rejected.
    - `Newtonsoft.Json` leaves `CheckAdditionalContent = false` by default. `NewtonsoftJsonMessageSerializer` explicitly drains `JsonTextReader` after deserializing the root value (rejecting trailing tokens or concatenated JSON objects) to match `SystemTextJsonMessageSerializer`.
-   - Empty payloads, whitespace, JSON `null`, unassignable results, `JsonException` (`JsonReaderException`, `JsonSerializationException`), `NotSupportedException` / `InvalidCastException` from converters, and invalid UTF-8 sequences all throw `MessageRejectedException("Message payload could not be deserialized.")` with `InnerException = null` and no payload fragments in the message.
+   - Empty or BOM-only payloads, whitespace, JSON `null`, unassignable results, `JsonException` (`JsonReaderException`, `JsonSerializationException`), `NotSupportedException` / `InvalidCastException` / `FormatException` / `OverflowException` from converters, and invalid UTF-8 or non-UTF-8 BOM sequences (`DecoderFallbackException`) all throw `MessageRejectedException("Message payload could not be deserialized.")` with `InnerException = null` and no payload fragments in the message.
 
 ## Performance Note
 

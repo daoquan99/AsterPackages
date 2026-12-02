@@ -129,6 +129,48 @@ public sealed class NewtonsoftJsonMessageSerializerTests
         public PolymorphicPayload? Payload { get; init; }
     }
 
+    public sealed class PropertyAttributeEnvelope
+    {
+        [JsonProperty(TypeNameHandling = TypeNameHandling.All)]
+        public object? Payload { get; init; }
+    }
+
+    public sealed class ItemAttributeEnvelope
+    {
+        [JsonProperty(ItemTypeNameHandling = TypeNameHandling.All)]
+        public List<object> Items { get; init; } = [];
+    }
+
+    [JsonObject(ItemTypeNameHandling = TypeNameHandling.All)]
+    public sealed class ObjectAttributeEnvelope
+    {
+        public object? Payload { get; init; }
+    }
+
+    public sealed class ResolverTargetEnvelope
+    {
+        public object? Payload { get; init; }
+    }
+
+    private sealed class PropertyTypeNameHandlingResolver : DefaultContractResolver
+    {
+        protected override JsonProperty CreateProperty(
+            System.Reflection.MemberInfo member,
+            MemberSerialization memberSerialization)
+        {
+            var property = base.CreateProperty(member, memberSerialization);
+            if (property.DeclaringType == typeof(ResolverTargetEnvelope)
+                && string.Equals(property.PropertyName, nameof(ResolverTargetEnvelope.Payload), StringComparison.Ordinal))
+            {
+                property.TypeNameHandling = TypeNameHandling.All;
+            }
+
+            return property;
+        }
+    }
+
+    private sealed class EmptySubclassDefaultSerializationBinder : DefaultSerializationBinder;
+
     private sealed class ThrowingConverter(Func<Exception> exceptionFactory) : JsonConverter
     {
         public override bool CanConvert(Type objectType) => objectType == typeof(TaggedMessage);
@@ -411,22 +453,71 @@ public sealed class NewtonsoftJsonMessageSerializerTests
     public void Deserialize_InvalidUtf8Bytes_ThrowsFixedMessageRejected()
     {
         var serializer = new NewtonsoftJsonMessageSerializer();
-        var invalidUtf8 = new byte[] { 0xFF, 0xFE, 0xFD };
+        foreach (var invalidBytes in new[]
+        {
+            new byte[] { 0xFF, 0xFE, 0xFD },
+            new byte[] { 0x80, 0x81 },
+            new byte[] { 0xC3, 0x28 },
+        })
+        {
+            var ex = Assert.Throws<MessageRejectedException>(() =>
+                serializer.Deserialize(invalidBytes, typeof(TaggedMessage)));
+
+            Assert.Equal(FixedRejectedMessage, ex.Message);
+            Assert.Null(ex.InnerException);
+        }
+    }
+
+    [Fact]
+    public void Deserialize_Utf8Bom_IsStrippedAndParsed_AndBomOnlyIsRejected()
+    {
+        var serializer = new NewtonsoftJsonMessageSerializer();
+        var utf8Bom = new byte[] { 0xEF, 0xBB, 0xBF };
+        var jsonBytes = Encoding.UTF8.GetBytes("{\"legacy_name\":\"with-bom\"}");
+        var payloadWithBom = utf8Bom.Concat(jsonBytes).ToArray();
+
+        var parsed = Assert.IsType<TaggedMessage>(
+            serializer.Deserialize(payloadWithBom, typeof(TaggedMessage)));
+        Assert.Equal("with-bom", parsed.LegacyName);
 
         var ex = Assert.Throws<MessageRejectedException>(() =>
-            serializer.Deserialize(invalidUtf8, typeof(TaggedMessage)));
-
+            serializer.Deserialize(utf8Bom, typeof(TaggedMessage)));
         Assert.Equal(FixedRejectedMessage, ex.Message);
         Assert.Null(ex.InnerException);
     }
 
     [Fact]
-    public void Deserialize_ConverterThrowsNotSupportedOrInvalidCast_ThrowsFixedMessageRejectedWithoutSecret()
+    public void Deserialize_Utf16AndUtf32Boms_RejectedAsStrictUtf8()
+    {
+        var serializer = new NewtonsoftJsonMessageSerializer();
+        const string json = "{\"legacy_name\":\"SECRET-UTF16-OR-32\"}";
+
+        var utf16LeWithBom = new byte[] { 0xFF, 0xFE }.Concat(Encoding.Unicode.GetBytes(json)).ToArray();
+        var utf16BeWithBom = new byte[] { 0xFE, 0xFF }.Concat(Encoding.BigEndianUnicode.GetBytes(json)).ToArray();
+        var utf32LeWithBom = new byte[] { 0xFF, 0xFE, 0x00, 0x00 }.Concat(Encoding.UTF32.GetBytes(json)).ToArray();
+        var utf32BeEncoding = new UTF32Encoding(bigEndian: true, byteOrderMark: false);
+        var utf32BeWithBom = new byte[] { 0x00, 0x00, 0xFE, 0xFF }.Concat(utf32BeEncoding.GetBytes(json)).ToArray();
+
+        foreach (var nonUtf8Payload in new[] { utf16LeWithBom, utf16BeWithBom, utf32LeWithBom, utf32BeWithBom })
+        {
+            var ex = Assert.Throws<MessageRejectedException>(() =>
+                serializer.Deserialize(nonUtf8Payload, typeof(TaggedMessage)));
+
+            Assert.Equal(FixedRejectedMessage, ex.Message);
+            Assert.Null(ex.InnerException);
+            Assert.DoesNotContain("SECRET-UTF16-OR-32", ex.Message, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void Deserialize_ConverterThrowsNotSupportedInvalidCastFormatOrOverflow_ThrowsFixedMessageRejectedWithoutSecret()
     {
         foreach (var factory in new Func<Exception>[]
         {
             () => new NotSupportedException("SECRET-CONVERTER-DETAIL-1"),
             () => new InvalidCastException("SECRET-CONVERTER-DETAIL-2"),
+            () => new FormatException("SECRET-CONVERTER-DETAIL-3"),
+            () => new OverflowException("SECRET-CONVERTER-DETAIL-4"),
         })
         {
             var settings = new JsonSerializerSettings();
@@ -441,6 +532,134 @@ public sealed class NewtonsoftJsonMessageSerializerTests
             Assert.Null(ex.InnerException);
             Assert.DoesNotContain("SECRET-CONVERTER-DETAIL", ex.Message, StringComparison.Ordinal);
         }
+    }
+
+    [Theory]
+    [InlineData(TypeNameHandling.Auto)]
+    [InlineData(TypeNameHandling.All)]
+    public void Ctor_TypeNameHandlingWithDefaultSerializationBinderSubclassOrLegacyAdapter_ThrowsArgumentException(
+        TypeNameHandling handling)
+    {
+        var subclassSettings = new JsonSerializerSettings
+        {
+            TypeNameHandling = handling,
+            SerializationBinder = new EmptySubclassDefaultSerializationBinder(),
+        };
+        Assert.Throws<ArgumentException>(() => new NewtonsoftJsonMessageSerializer(subclassSettings));
+
+#pragma warning disable CS0618 // Testing obsolete Binder property wrapped in SerializationBinderAdapter
+        var legacyDefaultBinderSettings = new JsonSerializerSettings
+        {
+            TypeNameHandling = handling,
+            Binder = new DefaultSerializationBinder(),
+        };
+        Assert.Throws<ArgumentException>(() => new NewtonsoftJsonMessageSerializer(legacyDefaultBinderSettings));
+
+        var legacySubclassBinderSettings = new JsonSerializerSettings
+        {
+            TypeNameHandling = handling,
+            Binder = new EmptySubclassDefaultSerializationBinder(),
+        };
+        Assert.Throws<ArgumentException>(() => new NewtonsoftJsonMessageSerializer(legacySubclassBinderSettings));
+#pragma warning restore CS0618
+    }
+
+    [Fact]
+    public void AttributeAndResolverTypeNameHandling_DefaultSerializerDeniesTypeResolution_WhileRawNewtonsoftResolvesIt()
+    {
+        var forbiddenTypeName =
+            $"{typeof(ForbiddenSubPayload).FullName}, {typeof(ForbiddenSubPayload).Assembly.GetName().Name}";
+
+        var propertyPayloadJson = $$"""
+            {
+              "Payload": {
+                "$type": "{{forbiddenTypeName}}",
+                "Secret": "DO-NOT-LEAK-ATTR-SECRET"
+              }
+            }
+            """;
+
+        var itemPayloadJson = $$"""
+            {
+              "Items": [
+                {
+                  "$type": "{{forbiddenTypeName}}",
+                  "Secret": "DO-NOT-LEAK-ITEM-SECRET"
+                }
+              ]
+            }
+            """;
+
+        // Negative control (e): raw Newtonsoft.Json with default TypeNameHandling.None resolves $type via attributes/resolver!
+        var rawPropResult = JsonConvert.DeserializeObject<PropertyAttributeEnvelope>(propertyPayloadJson);
+        Assert.IsType<ForbiddenSubPayload>(rawPropResult?.Payload);
+
+        var rawItemResult = JsonConvert.DeserializeObject<ItemAttributeEnvelope>(itemPayloadJson);
+        Assert.IsType<ForbiddenSubPayload>(Assert.Single(rawItemResult!.Items));
+
+        var rawObjResult = JsonConvert.DeserializeObject<ObjectAttributeEnvelope>(propertyPayloadJson);
+        Assert.IsType<ForbiddenSubPayload>(rawObjResult?.Payload);
+
+        var rawResolverResult = JsonConvert.DeserializeObject<ResolverTargetEnvelope>(
+            propertyPayloadJson,
+            new JsonSerializerSettings { ContractResolver = new PropertyTypeNameHandlingResolver() });
+        Assert.IsType<ForbiddenSubPayload>(rawResolverResult?.Payload);
+
+        // (a) [JsonProperty(TypeNameHandling = TypeNameHandling.All)] rejected by default DenyAllSerializationBinder
+        var defaultSerializer = new NewtonsoftJsonMessageSerializer();
+        var exProp = Assert.Throws<MessageRejectedException>(() =>
+            defaultSerializer.Deserialize(Encoding.UTF8.GetBytes(propertyPayloadJson), typeof(PropertyAttributeEnvelope)));
+        Assert.Equal(FixedRejectedMessage, exProp.Message);
+        Assert.Null(exProp.InnerException);
+
+        // (b) [JsonProperty(ItemTypeNameHandling = TypeNameHandling.All)] rejected
+        var exItem = Assert.Throws<MessageRejectedException>(() =>
+            defaultSerializer.Deserialize(Encoding.UTF8.GetBytes(itemPayloadJson), typeof(ItemAttributeEnvelope)));
+        Assert.Equal(FixedRejectedMessage, exItem.Message);
+        Assert.Null(exItem.InnerException);
+
+        // (c) [JsonObject(ItemTypeNameHandling = TypeNameHandling.All)] rejected
+        var exObj = Assert.Throws<MessageRejectedException>(() =>
+            defaultSerializer.Deserialize(Encoding.UTF8.GetBytes(propertyPayloadJson), typeof(ObjectAttributeEnvelope)));
+        Assert.Equal(FixedRejectedMessage, exObj.Message);
+        Assert.Null(exObj.InnerException);
+
+        // (d) Custom IContractResolver setting JsonProperty.TypeNameHandling rejected
+        var resolverSerializer = new NewtonsoftJsonMessageSerializer(new JsonSerializerSettings
+        {
+            ContractResolver = new PropertyTypeNameHandlingResolver(),
+        });
+        var exResolver = Assert.Throws<MessageRejectedException>(() =>
+            resolverSerializer.Deserialize(Encoding.UTF8.GetBytes(propertyPayloadJson), typeof(ResolverTargetEnvelope)));
+        Assert.Equal(FixedRejectedMessage, exResolver.Message);
+        Assert.Null(exResolver.InnerException);
+
+        // Even if caller supplies DefaultSerializationBinder subclass under TypeNameHandling.None, DenyAll overrides it
+        var subclassBinderSerializer = new NewtonsoftJsonMessageSerializer(new JsonSerializerSettings
+        {
+            TypeNameHandling = TypeNameHandling.None,
+            SerializationBinder = new EmptySubclassDefaultSerializationBinder(),
+        });
+        Assert.Throws<MessageRejectedException>(() =>
+            subclassBinderSerializer.Deserialize(Encoding.UTF8.GetBytes(propertyPayloadJson), typeof(PropertyAttributeEnvelope)));
+
+        // (f) Explicit AllowListSerializationBinder containing ForbiddenSubPayload allows attribute-path deserialization
+        var allowListSerializer = new NewtonsoftJsonMessageSerializer(new JsonSerializerSettings
+        {
+            SerializationBinder = new AllowListSerializationBinder([typeof(ForbiddenSubPayload)]),
+        });
+        var allowedProp = Assert.IsType<PropertyAttributeEnvelope>(
+            allowListSerializer.Deserialize(Encoding.UTF8.GetBytes(propertyPayloadJson), typeof(PropertyAttributeEnvelope)));
+        var resolvedSub = Assert.IsType<ForbiddenSubPayload>(allowedProp.Payload);
+        Assert.Equal("DO-NOT-LEAK-ATTR-SECRET", resolvedSub.Secret);
+
+        // (g) Serializing a contract with TypeNameHandling attributes still succeeds with default DenyAllSerializationBinder
+        var serializedBytes = defaultSerializer.Serialize(
+            new PropertyAttributeEnvelope { Payload = new AllowedSubPayload { Detail = "attr-serialize-ok" } },
+            typeof(PropertyAttributeEnvelope));
+        var serializedJson = Encoding.UTF8.GetString(serializedBytes.Span);
+        Assert.Contains("\"$type\":", serializedJson, StringComparison.Ordinal);
+        Assert.Contains("\"Detail\":\"attr-serialize-ok\"", serializedJson, StringComparison.Ordinal);
     }
 
     [Fact]
