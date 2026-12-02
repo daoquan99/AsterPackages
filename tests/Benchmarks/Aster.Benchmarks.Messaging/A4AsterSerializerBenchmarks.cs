@@ -14,7 +14,6 @@ namespace Aster.Benchmarks.Messaging;
 [MemoryDiagnoser]
 [GcServer(false)]
 [GcConcurrent(false)]
-[InvocationCount(2048, unrollFactor: 1)]
 [GroupBenchmarksBy(BenchmarkLogicalGroupRule.ByCategory)]
 public class A4AsterSerializerBenchmarks
 {
@@ -83,13 +82,17 @@ public class A4AsterSerializerBenchmarks
             _mediumBytes.Length is >= 1800 and <= 2400,
             $"A4 medium payload expected ~2 KB, got {_mediumBytes.Length} B.");
 
-        // 2. Verify byte-for-byte parity between STJ reflection and STJ source-gen (ADR-030 §2.3).
+        // 2. Verify byte-for-byte parity between STJ reflection, STJ source-gen, and direct STJ call (ADR-030 §2.3).
         var sgSmall = _sourceGenSerializer.Serialize(_smallMessage, typeof(A4SerializerMessage));
         var sgMedium = _sourceGenSerializer.Serialize(_mediumMessage, typeof(A4SerializerMessage));
+        var directSmall = Baseline_StjDirect();
 
         MessagingParityAssertions.Require(
             _smallBytes.Span.SequenceEqual(sgSmall.Span),
             $"A4 small serialized bytes differ between STJ reflection ({_smallBytes.Length} B) and STJ source-gen ({sgSmall.Length} B).");
+        MessagingParityAssertions.Require(
+            _smallBytes.Span.SequenceEqual(directSmall),
+            $"A4 small serialized bytes differ between STJ reflection ({_smallBytes.Length} B) and Baseline_StjDirect ({directSmall.Length} B).");
         MessagingParityAssertions.Require(
             _mediumBytes.Span.SequenceEqual(sgMedium.Span),
             $"A4 medium serialized bytes differ between STJ reflection ({_mediumBytes.Length} B) and STJ source-gen ({sgMedium.Length} B).");
@@ -180,6 +183,11 @@ public class A4AsterSerializerBenchmarks
     [BenchmarkCategory("Serialize_Small")]
     public ReadOnlyMemory<byte> Serialize_Small_SourceGen() =>
         _sourceGenSerializer.Serialize(_smallMessage, typeof(A4SerializerMessage));
+
+    [Benchmark]
+    [BenchmarkCategory("Serialize_Small")]
+    public byte[] Baseline_StjDirect() =>
+        JsonSerializer.SerializeToUtf8Bytes(_smallMessage, A4JsonSerializerContext.Default.A4SerializerMessage);
 
     [Benchmark(Baseline = true)]
     [BenchmarkCategory("Deserialize_Small")]
