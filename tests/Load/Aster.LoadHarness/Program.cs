@@ -43,25 +43,42 @@ internal static class Program
 
         var sha = ResolveCommitShortSha();
         var outDir = options.OutDirectory ?? Path.Combine(FindRepoRoot(), "artifacts", "load", sha);
+        var reproduce = "dotnet run -c Release --project tests/Load/Aster.LoadHarness -- " + string.Join(' ', args);
 
-        using var cts = new CancellationTokenSource(options.MaxDuration);
+        using var durationCts = new CancellationTokenSource(options.MaxDuration);
+        using var userCancelCts = new CancellationTokenSource();
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(durationCts.Token, userCancelCts.Token);
+        var cancelledByUser = 0;
         ConsoleCancelEventHandler cancelHandler = (_, e) =>
         {
             e.Cancel = true;
-            cts.Cancel();
+            Interlocked.Exchange(ref cancelledByUser, 1);
+            userCancelCts.Cancel();
         };
         Console.CancelKeyPress += cancelHandler;
 
         var results = new List<LoadRunResult>(options.Repeat);
+        var currentRunIndex = 1;
+        var currentRunStart = Stopwatch.GetTimestamp();
+        var cancelled = false;
+
         await using var context = new LoadRunContext();
         try
         {
             var scenario = (ILoadScenario)Activator.CreateInstance(scenarioType)!;
+            LoadReporter.InitializeJsonLinesFile(outDir, options.Scenario);
+
             for (var run = 1; run <= options.Repeat; run++)
             {
-                cts.Token.ThrowIfCancellationRequested();
-                var result = await scenario.RunAsync(options with { Repeat = 1 }, context, cts.Token).ConfigureAwait(false);
-                results.Add(result with { RunIndex = run });
+                currentRunIndex = run;
+                currentRunStart = Stopwatch.GetTimestamp();
+                context.ClearActiveTracker();
+                linkedCts.Token.ThrowIfCancellationRequested();
+
+                var result = await scenario.RunAsync(options with { Repeat = 1 }, context, linkedCts.Token).ConfigureAwait(false);
+                var runResult = result with { RunIndex = run };
+                results.Add(runResult);
+                await LoadReporter.AppendJsonLineAsync(outDir, sha, options, runResult).ConfigureAwait(false);
             }
         }
         catch (NotImplementedException ex)
@@ -71,8 +88,32 @@ internal static class Program
         }
         catch (OperationCanceledException)
         {
-            await error.WriteLineAsync("Load run cancelled due to --max-duration or Ctrl+C.").ConfigureAwait(false);
-            return 1;
+            cancelled = true;
+            var isUserCancel = Volatile.Read(ref cancelledByUser) != 0;
+            var cancelStatus = isUserCancel ? "CANCELLED" : "TIMEOUT";
+            var elapsed = Math.Max(Stopwatch.GetElapsedTime(currentRunStart).TotalSeconds, 0.0);
+            var progress = context.GetCancellationProgress(options.Messages);
+            var cancelledRun = new LoadRunResult
+            {
+                Scenario = options.Scenario,
+                RunIndex = currentRunIndex,
+                Passed = false,
+                Status = cancelStatus,
+                FailureReason = isUserCancel
+                    ? "Load run cancelled by Ctrl+C."
+                    : $"Load run cancelled after --max-duration ({options.MaxDuration}).",
+                ExpectedMessages = progress.ExpectedMessages,
+                UniqueReceivedMessages = progress.UniqueReceivedMessages,
+                DuplicateMessages = progress.DuplicateMessages,
+                ElapsedSeconds = elapsed,
+                MessagesPerSecond = 0.0,
+                ContainerImage = progress.ContainerImage,
+            };
+            results.Add(cancelledRun);
+            await LoadReporter.AppendJsonLineAsync(outDir, sha, options, cancelledRun).ConfigureAwait(false);
+            await error.WriteLineAsync(
+                $"Load run {currentRunIndex} {cancelStatus.ToLowerInvariant()} after {elapsed:F2}s (received {progress.UniqueReceivedMessages}/{progress.ExpectedMessages}).")
+                .ConfigureAwait(false);
         }
         finally
         {
@@ -80,8 +121,15 @@ internal static class Program
             await context.DisposeAsync().ConfigureAwait(false);
         }
 
-        var reproduce = "dotnet run -c Release --project tests/Load/Aster.LoadHarness -- " + string.Join(' ', args);
-        await LoadReporter.WriteReportsAsync(outDir, sha, options, results, reproduce).ConfigureAwait(false);
+        if (results.Count > 0)
+        {
+            await LoadReporter.WriteSummaryMarkdownAsync(outDir, sha, options, results, reproduce).ConfigureAwait(false);
+        }
+
+        if (cancelled)
+        {
+            return 1;
+        }
 
         var allPassed = results.Count > 0 && results.All(r => r.Passed && r.MissingMessages == 0);
         return allPassed ? 0 : 1;

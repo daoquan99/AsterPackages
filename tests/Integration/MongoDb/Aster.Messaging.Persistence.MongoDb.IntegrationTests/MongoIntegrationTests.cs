@@ -647,7 +647,16 @@ public sealed class MongoIntegrationTests(MongoTestFixture fixture)
         Assert.Equal(1, ttlOutbox["key"].AsBsonDocument["publishedAtUtc"].AsInt32);
         Assert.Equal(2, ttlOutbox["partialFilterExpression"].AsBsonDocument["status"].AsInt32);
 
-        var claimIdx = outboxIndexes.Single(i => i["name"] == "ix_claim");
+        var claimIdx = outboxIndexes.Single(i => i["name"] == "ix_claim_v2");
+        Assert.Equal(
+            new BsonDocument
+            {
+                ["nextAttemptAtUtc"] = 1,
+                ["createdAtUtc"] = 1,
+                ["transportName"] = 1,
+                ["_id"] = 1
+            },
+            claimIdx["key"].AsBsonDocument);
         Assert.Equal(new BsonDocument("status", new BsonDocument("$lt", 2)), claimIdx["partialFilterExpression"].AsBsonDocument);
 
         var envIdIdx = outboxIndexes.Single(i => i["name"] == "ix_env_id");
@@ -1466,7 +1475,7 @@ public sealed class MongoIntegrationTests(MongoTestFixture fixture)
         await db.GetCollection<BsonDocument>("aster_outbox").Indexes.CreateOneAsync(
             new CreateIndexModel<BsonDocument>(
                 new BsonDocumentIndexKeysDefinition<BsonDocument>(new BsonDocument("status", 1)),
-                new CreateIndexOptions { Name = "ix_claim" }),
+                new CreateIndexOptions { Name = "ix_claim_v2" }),
             cancellationToken: CancellationToken.None);
 
         using var sp = fixture.BuildServiceProvider(
@@ -1479,7 +1488,91 @@ public sealed class MongoIntegrationTests(MongoTestFixture fixture)
         await Assert.ThrowsAsync<MessagingConfigurationException>(() =>
             validator.StartAsync(CancellationToken.None));
 
-        Assert.Contains(logs.Entries, e => e.Level == LogLevel.Error && e.EventId.Id == 3606 && e.Message.Contains("ix_claim", StringComparison.Ordinal));
+        Assert.Contains(logs.Entries, e => e.Level == LogLevel.Error && e.EventId.Id == 3606 && e.Message.Contains("ix_claim_v2", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Startup_LegacyClaimIndexPresent_CreateIndexesTrue_SucceedsWithWarning3608_AndDoesNotDrop()
+    {
+        var dbName = fixture.CreateDatabaseName();
+        var logs = new CapturingLoggerProvider();
+        using var client = fixture.CreateClient();
+        var db = client.GetDatabase(dbName);
+        await db.CreateCollectionAsync("aster_outbox", cancellationToken: CancellationToken.None);
+        var coll = db.GetCollection<BsonDocument>("aster_outbox");
+        await coll.Indexes.CreateOneAsync(
+            new CreateIndexModel<BsonDocument>(
+                new BsonDocumentIndexKeysDefinition<BsonDocument>(new BsonDocument
+                {
+                    ["status"] = 1,
+                    ["nextAttemptAtUtc"] = 1,
+                    ["createdAtUtc"] = 1
+                }),
+                new CreateIndexOptions<BsonDocument>
+                {
+                    Name = "ix_claim",
+                    PartialFilterExpression = new BsonDocument("status", new BsonDocument("$lt", 2))
+                }),
+            cancellationToken: CancellationToken.None);
+
+        using var sp = fixture.BuildServiceProvider(
+            dbName,
+            configureMongo: o => o.CreateIndexes = true,
+            client: client,
+            loggerProvider: logs);
+
+        await MongoTestFixture.StartHostedServicesAsync(sp, CancellationToken.None);
+
+        var indexes = await (await coll.Indexes.ListAsync(CancellationToken.None)).ToListAsync(CancellationToken.None);
+        Assert.Contains(indexes, i => i["name"] == "ix_claim_v2");
+        Assert.Contains(indexes, i => i["name"] == "ix_claim");
+
+        var warn = Assert.Single(logs.Entries, e => e.Level == LogLevel.Warning && e.EventId.Id == 3608);
+        Assert.Contains("ix_claim", warn.Message, StringComparison.Ordinal);
+        Assert.Contains("ix_claim_v2", warn.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(MongoTestFixture.PasswordSentinel, warn.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Startup_LegacyClaimIndexPresent_CreateIndexesFalse_SucceedsWithWarning3608()
+    {
+        var dbName = fixture.CreateDatabaseName();
+        var logs = new CapturingLoggerProvider();
+        using var client = fixture.CreateClient();
+
+        using (var spInit = fixture.BuildServiceProvider(dbName, configureMongo: o => o.CreateIndexes = true, client: client))
+        {
+            await MongoTestFixture.StartHostedServicesAsync(spInit, CancellationToken.None);
+        }
+
+        var coll = client.GetDatabase(dbName).GetCollection<BsonDocument>("aster_outbox");
+        await coll.Indexes.CreateOneAsync(
+            new CreateIndexModel<BsonDocument>(
+                new BsonDocumentIndexKeysDefinition<BsonDocument>(new BsonDocument
+                {
+                    ["status"] = 1,
+                    ["nextAttemptAtUtc"] = 1,
+                    ["createdAtUtc"] = 1
+                }),
+                new CreateIndexOptions<BsonDocument>
+                {
+                    Name = "ix_claim",
+                    PartialFilterExpression = new BsonDocument("status", new BsonDocument("$lt", 2))
+                }),
+            cancellationToken: CancellationToken.None);
+
+        using var sp = fixture.BuildServiceProvider(
+            dbName,
+            configureMongo: o => o.CreateIndexes = false,
+            client: client,
+            loggerProvider: logs);
+
+        await MongoTestFixture.StartHostedServicesAsync(sp, CancellationToken.None);
+
+        var indexes = await (await coll.Indexes.ListAsync(CancellationToken.None)).ToListAsync(CancellationToken.None);
+        Assert.Contains(indexes, i => i["name"] == "ix_claim_v2");
+        Assert.Contains(indexes, i => i["name"] == "ix_claim");
+        Assert.Contains(logs.Entries, e => e.Level == LogLevel.Warning && e.EventId.Id == 3608);
     }
 
     [Fact]

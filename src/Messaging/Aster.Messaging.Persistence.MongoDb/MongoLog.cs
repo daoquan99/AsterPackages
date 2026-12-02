@@ -53,6 +53,12 @@ internal static partial class MongoLog
     public static partial void IndexDefinitionMismatchWarning(ILogger logger, string indexName);
 
     [LoggerMessage(
+        EventId = 3608,
+        Level = LogLevel.Warning,
+        Message = "Legacy MongoDB outbox claim index '{LegacyIndexName}' exists on collection '{CollectionName}' alongside '{ReplacementIndexName}'. Consider dropping '{LegacyIndexName}' after verifying upgrade to avoid redundant index write overhead.")]
+    public static partial void LegacyClaimIndexPresent(ILogger logger, string legacyIndexName, string collectionName, string replacementIndexName);
+
+    [LoggerMessage(
         EventId = 3610,
         Level = LogLevel.Debug,
         Message = "Duplicate delivery suppressed by MongoDB inbox for consumer '{ConsumerType}'.")]

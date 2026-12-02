@@ -2,16 +2,52 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Aster.LoadHarness;
 
 public static class LoadReporter
 {
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = false,
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
     };
+
+    public static string GetJsonLinesPath(string outputDirectory, string scenario)
+        => Path.Combine(outputDirectory, $"{scenario}.jsonl");
+
+    public static void InitializeJsonLinesFile(string outputDirectory, string scenario)
+    {
+        Directory.CreateDirectory(outputDirectory);
+        File.WriteAllText(GetJsonLinesPath(outputDirectory, scenario), string.Empty, Utf8NoBom);
+    }
+
+    public static async Task AppendJsonLineAsync(
+        string outputDirectory,
+        string commitSha,
+        LoadOptions options,
+        LoadRunResult run)
+    {
+        Directory.CreateDirectory(outputDirectory);
+        var jsonLinesPath = GetJsonLinesPath(outputDirectory, options.Scenario);
+        var line = SerializeJsonLine(commitSha, options, run);
+        await File.AppendAllTextAsync(jsonLinesPath, line + "\n", Utf8NoBom, CancellationToken.None).ConfigureAwait(false);
+    }
+
+    public static async Task WriteSummaryMarkdownAsync(
+        string outputDirectory,
+        string commitSha,
+        LoadOptions options,
+        IReadOnlyList<LoadRunResult> runs,
+        string reproduceCommand)
+    {
+        Directory.CreateDirectory(outputDirectory);
+        var mdPath = Path.Combine(outputDirectory, "summary.md");
+        var md = BuildSummaryMarkdown(commitSha, options, runs, reproduceCommand);
+        await File.WriteAllTextAsync(mdPath, md, Utf8NoBom, CancellationToken.None).ConfigureAwait(false);
+    }
 
     public static async Task WriteReportsAsync(
         string outputDirectory,
@@ -20,56 +56,89 @@ public static class LoadReporter
         IReadOnlyList<LoadRunResult> runs,
         string reproduceCommand)
     {
-        Directory.CreateDirectory(outputDirectory);
-
-        var jsonLinesPath = Path.Combine(outputDirectory, $"{options.Scenario}.jsonl");
-        var sbJson = new StringBuilder();
+        InitializeJsonLinesFile(outputDirectory, options.Scenario);
         foreach (var run in runs)
         {
-            sbJson.AppendLine(JsonSerializer.Serialize(new
-            {
-                commit = commitSha,
-                run.Scenario,
-                run.RunIndex,
-                status = run.Passed ? "PASSED" : "FAILED",
-                run.FailureReason,
-                run.ExpectedMessages,
-                run.UniqueReceivedMessages,
-                run.DuplicateMessages,
-                run.MissingMessages,
-                run.ElapsedSeconds,
-                run.MessagesPerSecond,
-                run.LatencyP50Ms,
-                run.LatencyP90Ms,
-                run.LatencyP99Ms,
-                run.LatencyMaxMs,
-                run.ClientCpuPercent,
-                run.AllocBytesPerMessage,
-                run.Gen0Collections,
-                run.Gen1Collections,
-                run.Gen2Collections,
-                run.ContainerImage,
-                knobs = new
-                {
-                    publishMode = options.PublishMode == PublishMode.Batch ? "batch" : "single",
-                    options.BatchSize,
-                    options.OutboxConcurrency,
-                    options.OutboxBatch,
-                    options.KafkaLingerMs,
-                    options.KafkaBatchBytes,
-                    kafkaCompression = options.KafkaCompression.ToString().ToLowerInvariant(),
-                    options.InboxDuplicates,
-                    inboxCheck = options.InboxCheck == InboxCheckMode.CheckFirst ? "check-first" : "insert-first",
-                },
-            }, JsonOptions));
+            await AppendJsonLineAsync(outputDirectory, commitSha, options, run).ConfigureAwait(false);
         }
 
-        await File.WriteAllTextAsync(jsonLinesPath, sbJson.ToString(), new UTF8Encoding(false)).ConfigureAwait(false);
-
-        var mdPath = Path.Combine(outputDirectory, "summary.md");
-        var md = BuildSummaryMarkdown(commitSha, options, runs, reproduceCommand);
-        await File.WriteAllTextAsync(mdPath, md, new UTF8Encoding(false)).ConfigureAwait(false);
+        await WriteSummaryMarkdownAsync(outputDirectory, commitSha, options, runs, reproduceCommand).ConfigureAwait(false);
     }
+
+    private static string SerializeJsonLine(string commitSha, LoadOptions options, LoadRunResult run)
+    {
+        var dto = new JsonRunLine(
+            Commit: commitSha,
+            Scenario: run.Scenario,
+            RunIndex: run.RunIndex,
+            Status: run.EffectiveStatus,
+            FailureReason: run.FailureReason,
+            ExpectedMessages: run.ExpectedMessages,
+            UniqueReceivedMessages: run.UniqueReceivedMessages,
+            DuplicateMessages: run.DuplicateMessages,
+            MissingMessages: run.MissingMessages,
+            ElapsedSeconds: run.ElapsedSeconds,
+            MessagesPerSecond: run.MessagesPerSecond,
+            DrainMessagesPerSecond: run.DrainMessagesPerSecond,
+            LatencyP50Ms: run.LatencyP50Ms,
+            LatencyP90Ms: run.LatencyP90Ms,
+            LatencyP99Ms: run.LatencyP99Ms,
+            LatencyMaxMs: run.LatencyMaxMs,
+            ClientCpuPercent: run.ClientCpuPercent,
+            AllocBytesPerMessage: run.AllocBytesPerMessage,
+            Gen0Collections: run.Gen0Collections,
+            Gen1Collections: run.Gen1Collections,
+            Gen2Collections: run.Gen2Collections,
+            ContainerImage: run.ContainerImage,
+            Knobs: new JsonRunKnobs(
+                PublishMode: options.PublishMode == PublishMode.Batch ? "batch" : "single",
+                BatchSize: options.BatchSize,
+                OutboxConcurrency: options.OutboxConcurrency,
+                OutboxBatch: options.OutboxBatch,
+                KafkaLingerMs: options.KafkaLingerMs,
+                KafkaBatchBytes: options.KafkaBatchBytes,
+                KafkaCompression: options.KafkaCompression.ToString().ToLowerInvariant(),
+                InboxDuplicates: options.InboxDuplicates,
+                InboxCheck: options.InboxCheck == InboxCheckMode.CheckFirst ? "check-first" : "insert-first"));
+
+        return JsonSerializer.Serialize(dto, JsonOptions);
+    }
+
+    private sealed record JsonRunLine(
+        string Commit,
+        string Scenario,
+        int RunIndex,
+        string Status,
+        string? FailureReason,
+        long ExpectedMessages,
+        long UniqueReceivedMessages,
+        long DuplicateMessages,
+        long MissingMessages,
+        double ElapsedSeconds,
+        double MessagesPerSecond,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? DrainMessagesPerSecond,
+        double LatencyP50Ms,
+        double LatencyP90Ms,
+        double LatencyP99Ms,
+        double LatencyMaxMs,
+        double ClientCpuPercent,
+        double AllocBytesPerMessage,
+        int Gen0Collections,
+        int Gen1Collections,
+        int Gen2Collections,
+        string? ContainerImage,
+        JsonRunKnobs Knobs);
+
+    private sealed record JsonRunKnobs(
+        string PublishMode,
+        int BatchSize,
+        int OutboxConcurrency,
+        int OutboxBatch,
+        int? KafkaLingerMs,
+        int? KafkaBatchBytes,
+        string KafkaCompression,
+        double InboxDuplicates,
+        string InboxCheck);
 
     public static string BuildSummaryMarkdown(
         string commitSha,
@@ -78,28 +147,50 @@ public static class LoadReporter
         string reproduceCommand)
     {
         var sb = new StringBuilder();
+        var includeDrainColumn = runs.Any(static r => r.DrainMessagesPerSecond.HasValue);
+
         sb.AppendLine(CultureInfo.InvariantCulture, $"# ASTER Load Harness Report (`{options.Scenario}`)");
         sb.AppendLine();
         sb.AppendLine("## Environment");
         sb.AppendLine();
         sb.AppendLine(CultureInfo.InvariantCulture, $"- **Commit:** `{commitSha}`");
         sb.AppendLine(CultureInfo.InvariantCulture, $"- **OS:** {RuntimeInformation.OSDescription} ({RuntimeInformation.OSArchitecture})");
-        sb.AppendLine(CultureInfo.InvariantCulture, $"- **Runtime:** {RuntimeInformation.FrameworkDescription} (logical CPUs: {Environment.ProcessorCount})");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"- **.NET Runtime:** {RuntimeInformation.FrameworkDescription} (logical CPUs: {Environment.ProcessorCount})");
         sb.AppendLine("- **Container limits:** 2 CPU (`NanoCPUs=2000000000`), 2 GiB RAM (`MSSQL_MEMORY_LIMIT_MB=2048` for SQL Server)");
         sb.AppendLine(CultureInfo.InvariantCulture, $"- **Knobs:** `publish-mode={(options.PublishMode == PublishMode.Batch ? "batch" : "single")}`, `batch-size={options.BatchSize}`, `outbox-concurrency={options.OutboxConcurrency}`, `outbox-batch={options.OutboxBatch}`, `kafka-linger-ms={options.KafkaLingerMs?.ToString(CultureInfo.InvariantCulture) ?? "default"}`, `kafka-batch-bytes={options.KafkaBatchBytes?.ToString(CultureInfo.InvariantCulture) ?? "default"}`, `kafka-compression={options.KafkaCompression.ToString().ToLowerInvariant()}`, `inbox-check={(options.InboxCheck == InboxCheckMode.CheckFirst ? "check-first" : "insert-first")}`");
         sb.AppendLine();
         sb.AppendLine("## Results");
         sb.AppendLine();
-        sb.AppendLine("| Run | Status | Expected | Received | Duplicates | Missing | Msg/s | p50 (ms) | p90 (ms) | p99 (ms) | Max (ms) | Client CPU% | Alloc (B/msg) |");
-        sb.AppendLine("|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+        if (includeDrainColumn)
+        {
+            sb.AppendLine("| Run | Status | Expected | Received | Duplicates | Missing | Msg/s | Drain Msg/s | p50 (ms) | p90 (ms) | p99 (ms) | Max (ms) | Client CPU% | Alloc (B/msg) |");
+            sb.AppendLine("|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+        }
+        else
+        {
+            sb.AppendLine("| Run | Status | Expected | Received | Duplicates | Missing | Msg/s | p50 (ms) | p90 (ms) | p99 (ms) | Max (ms) | Client CPU% | Alloc (B/msg) |");
+            sb.AppendLine("|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+        }
 
         foreach (var r in runs)
         {
-            var status = r.Passed && r.MissingMessages == 0 ? "PASSED" : "FAILED";
+            var status = r.EffectiveStatus;
             var throughput = status == "PASSED" ? r.MessagesPerSecond.ToString("F1", CultureInfo.InvariantCulture) : "n/a";
-            sb.AppendLine(string.Create(
-                CultureInfo.InvariantCulture,
-                $"| {r.RunIndex} | {status} | {r.ExpectedMessages} | {r.UniqueReceivedMessages} | {r.DuplicateMessages} | {r.MissingMessages} | {throughput} | {r.LatencyP50Ms:F2} | {r.LatencyP90Ms:F2} | {r.LatencyP99Ms:F2} | {r.LatencyMaxMs:F2} | {r.ClientCpuPercent:F1} | {r.AllocBytesPerMessage:F0} |"));
+            if (includeDrainColumn)
+            {
+                var drainText = status == "PASSED" && r.DrainMessagesPerSecond is { } drain
+                    ? drain.ToString("F1", CultureInfo.InvariantCulture)
+                    : "n/a";
+                sb.AppendLine(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"| {r.RunIndex} | {status} | {r.ExpectedMessages} | {r.UniqueReceivedMessages} | {r.DuplicateMessages} | {r.MissingMessages} | {throughput} | {drainText} | {r.LatencyP50Ms:F2} | {r.LatencyP90Ms:F2} | {r.LatencyP99Ms:F2} | {r.LatencyMaxMs:F2} | {r.ClientCpuPercent:F1} | {r.AllocBytesPerMessage:F0} |"));
+            }
+            else
+            {
+                sb.AppendLine(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"| {r.RunIndex} | {status} | {r.ExpectedMessages} | {r.UniqueReceivedMessages} | {r.DuplicateMessages} | {r.MissingMessages} | {throughput} | {r.LatencyP50Ms:F2} | {r.LatencyP90Ms:F2} | {r.LatencyP99Ms:F2} | {r.LatencyMaxMs:F2} | {r.ClientCpuPercent:F1} | {r.AllocBytesPerMessage:F0} |"));
+            }
         }
 
         sb.AppendLine();

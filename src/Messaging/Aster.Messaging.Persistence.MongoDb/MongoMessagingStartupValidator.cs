@@ -17,7 +17,8 @@ internal sealed class MongoValidationHostedMarker;
 
 internal sealed class MongoMessagingStartupValidator : IHostedService
 {
-    private const string OutboxClaimIndexName = "ix_claim";
+    private const string OutboxClaimIndexName = "ix_claim_v2";
+    private const string LegacyOutboxClaimIndexName = "ix_claim";
     private const string OutboxMsgIndexName = "ix_msg";
     private const string OutboxEnvIdIndexName = "ix_env_id";
     private const string OutboxDlqIndexName = "ix_dlq";
@@ -158,7 +159,13 @@ internal sealed class MongoMessagingStartupValidator : IHostedService
         {
             new(
                 OutboxClaimIndexName,
-                new BsonDocument { ["status"] = 1, ["nextAttemptAtUtc"] = 1, ["createdAtUtc"] = 1 },
+                new BsonDocument
+                {
+                    ["nextAttemptAtUtc"] = 1,
+                    ["createdAtUtc"] = 1,
+                    ["transportName"] = 1,
+                    ["_id"] = 1
+                },
                 PartialFilter: new BsonDocument("status", new BsonDocument("$lt", (int)OutboxDeliveryStatus.Published))),
             new(
                 OutboxMsgIndexName,
@@ -291,6 +298,12 @@ internal sealed class MongoMessagingStartupValidator : IHostedService
 
                 MongoLog.IndexDefinitionMismatchWarning(_logger, req.Name);
             }
+        }
+
+        if (requiredIndexes.Any(r => string.Equals(r.Name, OutboxClaimIndexName, StringComparison.Ordinal)) &&
+            existingByName.ContainsKey(LegacyOutboxClaimIndexName))
+        {
+            MongoLog.LegacyClaimIndexPresent(_logger, LegacyOutboxClaimIndexName, collectionName, OutboxClaimIndexName);
         }
 
         await SyncTtlIndexAsync(db, coll, options, collectionName, existingByName, ttlSpec, cancellationToken).ConfigureAwait(false);

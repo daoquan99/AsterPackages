@@ -22,9 +22,9 @@
 .PARAMETER NoBuild
     Skips the initial dotnet build of Aster.LoadHarness.
 #>
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess)]
 param(
-    [ValidatePattern('^[a-z0-9][a-z0-9.,-]*$')]
+    [ValidateNotNullOrEmpty()]
     [string[]] $Scenario = @('all'),
 
     [ValidatePattern('^[a-z0-9][a-z0-9-]*$')]
@@ -164,6 +164,14 @@ try {
 
     $selectedScenarios = [System.Collections.Generic.List[string]]::new()
     $expandedItems = @($Scenario | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($expandedItems.Count -eq 0) {
+        throw "At least one scenario must be specified."
+    }
+    foreach ($item in $expandedItems) {
+        if ($item -notmatch '^[a-z0-9][a-z0-9.-]*$') {
+            throw "Invalid scenario identifier '$item'."
+        }
+    }
     foreach ($item in $expandedItems) {
         if ($item -eq 'all') {
             $helpLines = & dotnet run -c Release --no-build --project $harnessProject -- --help
@@ -230,6 +238,8 @@ try {
 
     $allRuns = [System.Collections.Generic.List[object]]::new()
     $scenarioExitFailure = 0
+    $anyMissingJsonl = $false
+    $scenarioErrors = [System.Collections.Generic.List[string]]::new()
     $runCommands = [System.Collections.Generic.List[string]]::new()
 
     foreach ($sc in $selectedScenarios) {
@@ -258,31 +268,38 @@ try {
 
         if ($null -ne $KafkaLingerMs) {
             $cliArgs.Add('--kafka-linger-ms')
-            $cliArgs.Add($KafkaLingerMs.Value.ToString($inv))
+            $cliArgs.Add(([int]$KafkaLingerMs).ToString($inv))
         }
         if ($null -ne $KafkaBatchBytes) {
             $cliArgs.Add('--kafka-batch-bytes')
-            $cliArgs.Add($KafkaBatchBytes.Value.ToString($inv))
+            $cliArgs.Add(([int]$KafkaBatchBytes).ToString($inv))
         }
 
         $displayCmd = Scrub-LocalPaths ("dotnet run -c Release --project $harnessProject -- " + ($cliArgs -join ' ')) $repoRoot
         $runCommands.Add($displayCmd)
 
+        if (-not $PSCmdlet.ShouldProcess($sc, "Run LoadHarness ($displayCmd)")) {
+            $scenarioErrors.Add("Scenario '$sc' skipped by -WhatIf.")
+            continue
+        }
+
         Write-Host "=== Running scenario [$sc] ($Repeat run(s)) ==="
         & dotnet run -c Release --no-build --project $harnessProject -- @cliArgs
         $exitCode = $LASTEXITCODE
 
-        if ($exitCode -eq 2 -or $exitCode -eq 3) {
-            Write-Error "Scenario '$sc' exited with code $exitCode."
-            exit $exitCode
-        }
         if ($exitCode -ne 0) {
             $scenarioExitFailure = $exitCode
+            Write-Warning "Scenario '$sc' exited with code $exitCode."
         }
 
         $jsonlPath = Join-Path $scOutDir "$sc.jsonl"
         if (-not (Test-Path $jsonlPath)) {
-            throw "Expected JSONL output not found: $jsonlPath"
+            $errMsg = "Expected JSONL output not found for scenario '$sc' (exit code $exitCode): $jsonlPath"
+            Write-Error $errMsg -ErrorAction Continue
+            $scenarioErrors.Add($errMsg)
+            $anyMissingJsonl = $true
+            if ($scenarioExitFailure -eq 0) { $scenarioExitFailure = 1 }
+            continue
         }
 
         foreach ($line in (Get-Content $jsonlPath)) {
@@ -293,12 +310,12 @@ try {
 
     $images = @($allRuns | ForEach-Object { $_.containerImage } | Where-Object { $_ } | Select-Object -Unique)
     $reproArgs = @("pwsh eng/scripts/load.ps1 -Scenario $($selectedScenarios -join ',') -Label $Label -Messages $Messages -Warmup $Warmup -PayloadBytes $PayloadBytes -Producers $Producers -ConsumerConcurrency $ConsumerConcurrency -Prefetch $Prefetch -Repeat $Repeat -MaxDuration $MaxDuration -PublishMode $PublishMode -BatchSize $BatchSize -OutboxConcurrency $OutboxConcurrency -OutboxBatch $OutboxBatch -KafkaCompression $KafkaCompression -InboxDuplicates $($InboxDuplicates.ToString('0.###', $inv)) -InboxCheck $InboxCheck")
-    if ($null -ne $KafkaLingerMs) { $reproArgs += "-KafkaLingerMs $($KafkaLingerMs.Value)" }
-    if ($null -ne $KafkaBatchBytes) { $reproArgs += "-KafkaBatchBytes $($KafkaBatchBytes.Value)" }
+    if ($null -ne $KafkaLingerMs) { $reproArgs += "-KafkaLingerMs $([int]$KafkaLingerMs)" }
+    if ($null -ne $KafkaBatchBytes) { $reproArgs += "-KafkaBatchBytes $([int]$KafkaBatchBytes)" }
     $reproCmd = $reproArgs -join ' '
 
-    $lingerDisplay = if ($null -ne $KafkaLingerMs) { $KafkaLingerMs.Value.ToString($inv) } else { 'default' }
-    $batchBytesDisplay = if ($null -ne $KafkaBatchBytes) { $KafkaBatchBytes.Value.ToString($inv) } else { 'default' }
+    $lingerDisplay = if ($null -ne $KafkaLingerMs) { ([int]$KafkaLingerMs).ToString($inv) } else { 'default' }
+    $batchBytesDisplay = if ($null -ne $KafkaBatchBytes) { ([int]$KafkaBatchBytes).ToString($inv) } else { 'default' }
     $dirtyNote = if ($dirty) { ' (working tree has uncommitted changes)' } else { '' }
 
     $sb = [System.Text.StringBuilder]::new()
@@ -329,7 +346,7 @@ try {
     [void]$sb.AppendLine("|---|---|---:|---|---:|---:|---|---:|---:|---:|---:|---:|")
 
     $summaries = [System.Collections.Generic.List[object]]::new()
-    $anyFailed = $false
+    $anyFailed = $anyMissingJsonl
 
     foreach ($sc in $selectedScenarios) {
         $scRuns = @($allRuns | Where-Object { $_.scenario -eq $sc })
@@ -344,8 +361,8 @@ try {
         $maxLat = if ($scRuns.Count -gt 0) { ($scRuns | ForEach-Object { [double]$_.latencyMaxMs } | Measure-Object -Maximum).Maximum } else { 0.0 }
         $cpuVals = @($scRuns | ForEach-Object { [double]$_.clientCpuPercent })
         $allocVals = @($scRuns | ForEach-Object { [double]$_.allocBytesPerMessage })
-        $dupTotal = ($scRuns | ForEach-Object { [int64]$_.duplicateMessages } | Measure-Object -Sum).Sum
-        $missTotal = ($scRuns | ForEach-Object { [int64]$_.missingMessages } | Measure-Object -Sum).Sum
+        $dupTotal = if ($scRuns.Count -gt 0) { ($scRuns | ForEach-Object { [int64]$_.duplicateMessages } | Measure-Object -Sum).Sum } else { 0L }
+        $missTotal = if ($scRuns.Count -gt 0) { ($scRuns | ForEach-Object { [int64]$_.missingMessages } | Measure-Object -Sum).Sum } else { 0L }
 
         $tpsMed = if ($allPassed) { Get-Median $tpsVals } else { 0.0 }
         $tpsMin = if ($tpsVals.Count -gt 0) { ($tpsVals | Measure-Object -Minimum).Minimum } else { 0.0 }
@@ -400,7 +417,7 @@ try {
 
     foreach ($r in $allRuns) {
         $rOk = ($r.status -eq 'PASSED') -and ([int64]$r.missingMessages -eq 0)
-        $rStatus = if ($rOk) { 'PASSED' } else { 'FAILED' }
+        $rStatus = if ($r.PSObject.Properties['status'] -and -not [string]::IsNullOrWhiteSpace([string]$r.status)) { [string]$r.status } elseif ($rOk) { 'PASSED' } else { 'FAILED' }
         $rTps = if ($rOk) { [string]::Format($inv, "{0:F1}", [double]$r.messagesPerSecond) } else { 'n/a' }
         [void]$sb.AppendLine([string]::Format(
             $inv,
@@ -409,6 +426,15 @@ try {
             $r.duplicateMessages, $r.missingMessages, $rTps,
             [double]$r.latencyP50Ms, [double]$r.latencyP90Ms, [double]$r.latencyP99Ms,
             [double]$r.latencyMaxMs, [double]$r.clientCpuPercent, [double]$r.allocBytesPerMessage))
+    }
+
+    if ($scenarioErrors.Count -gt 0) {
+        [void]$sb.AppendLine()
+        [void]$sb.AppendLine("## Errors")
+        [void]$sb.AppendLine()
+        foreach ($se in $scenarioErrors) {
+            [void]$sb.AppendLine("- $(Scrub-LocalPaths $se $repoRoot)")
+        }
     }
 
     [void]$sb.AppendLine()

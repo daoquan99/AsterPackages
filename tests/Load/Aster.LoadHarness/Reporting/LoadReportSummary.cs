@@ -95,6 +95,7 @@ public sealed record LoadScenarioAggregate
     public required int TotalRuns { get; init; }
     public bool AllPassed => TotalRuns > 0 && PassedRuns == TotalRuns;
     public double MedianMsgPerSec { get; init; }
+    public double? MedianDrainMsgPerSec { get; init; }
     public double MinMsgPerSec { get; init; }
     public double MaxMsgPerSec { get; init; }
     public double MedianP50Ms { get; init; }
@@ -151,12 +152,21 @@ public static class LoadReportSummary
         var cpuValues = runs.Select(static r => r.ClientCpuPercent).ToArray();
         var allocValues = runs.Select(static r => r.AllocBytesPerMessage).ToArray();
 
+        var drainValues = validRuns
+            .Select(static r => r.DrainMessagesPerSecond)
+            .Where(static d => d.HasValue)
+            .Select(static d => d!.Value)
+            .ToArray();
+
         return new LoadScenarioAggregate
         {
             Scenario = scenario,
             PassedRuns = validRuns.Length,
             TotalRuns = runs.Count,
             MedianMsgPerSec = validRuns.Length == runs.Count && runs.Count > 0 ? ComputeMedian(throughputValues) : 0.0,
+            MedianDrainMsgPerSec = validRuns.Length == runs.Count && drainValues.Length == runs.Count && runs.Count > 0
+                ? ComputeMedian(drainValues)
+                : null,
             MinMsgPerSec = throughputValues.Length > 0 ? throughputValues.Min() : 0.0,
             MaxMsgPerSec = throughputValues.Length > 0 ? throughputValues.Max() : 0.0,
             MedianP50Ms = ComputeMedian(p50Values),
@@ -215,8 +225,18 @@ public static class LoadReportSummary
         sb.AppendLine();
         sb.AppendLine("## Summary (Median and Min-Max)");
         sb.AppendLine();
-        sb.AppendLine("| Scenario | Status | Passed | Msg/s median (min-max) | p50 ms (min-max) | p90 ms | p99 ms (min-max) | Max ms | Client CPU% | Alloc B/msg | Duplicates | Missing |");
-        sb.AppendLine("|---|---|---:|---|---:|---:|---|---:|---:|---:|---:|---:|");
+        var includeDrainColumn = summaries.Any(static s => s.MedianDrainMsgPerSec.HasValue)
+            || allRuns.Any(static r => r.DrainMessagesPerSecond.HasValue);
+        if (includeDrainColumn)
+        {
+            sb.AppendLine("| Scenario | Status | Passed | Msg/s median (min-max) | Drain Msg/s | p50 ms (min-max) | p90 ms | p99 ms (min-max) | Max ms | Client CPU% | Alloc B/msg | Duplicates | Missing |");
+            sb.AppendLine("|---|---|---:|---|---:|---|---:|---|---:|---:|---:|---:|---:|");
+        }
+        else
+        {
+            sb.AppendLine("| Scenario | Status | Passed | Msg/s median (min-max) | p50 ms (min-max) | p90 ms | p99 ms (min-max) | Max ms | Client CPU% | Alloc B/msg | Duplicates | Missing |");
+            sb.AppendLine("|---|---|---:|---|---:|---:|---|---:|---:|---:|---:|---:|");
+        }
 
         foreach (var s in summaries)
         {
@@ -226,24 +246,56 @@ public static class LoadReportSummary
                 : "n/a";
             var p50 = string.Create(CultureInfo.InvariantCulture, $"{s.MedianP50Ms:F2} ({s.MinP50Ms:F2}-{s.MaxP50Ms:F2})");
             var p99 = string.Create(CultureInfo.InvariantCulture, $"{s.MedianP99Ms:F2} ({s.MinP99Ms:F2}-{s.MaxP99Ms:F2})");
-            sb.AppendLine(string.Create(
-                CultureInfo.InvariantCulture,
-                $"| `{s.Scenario}` | {status} | {s.PassedRuns}/{s.TotalRuns} | {msgPerSec} | {p50} | {s.MedianP90Ms:F2} | {p99} | {s.MaxLatencyMs:F2} | {s.MedianClientCpuPercent:F1} | {s.MedianAllocBytesPerMessage:F0} | {s.TotalDuplicates} | {s.TotalMissing} |"));
+            if (includeDrainColumn)
+            {
+                var drainCell = s.AllPassed && s.MedianDrainMsgPerSec is { } drain
+                    ? drain.ToString("F1", CultureInfo.InvariantCulture)
+                    : "n/a";
+                sb.AppendLine(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"| `{s.Scenario}` | {status} | {s.PassedRuns}/{s.TotalRuns} | {msgPerSec} | {drainCell} | {p50} | {s.MedianP90Ms:F2} | {p99} | {s.MaxLatencyMs:F2} | {s.MedianClientCpuPercent:F1} | {s.MedianAllocBytesPerMessage:F0} | {s.TotalDuplicates} | {s.TotalMissing} |"));
+            }
+            else
+            {
+                sb.AppendLine(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"| `{s.Scenario}` | {status} | {s.PassedRuns}/{s.TotalRuns} | {msgPerSec} | {p50} | {s.MedianP90Ms:F2} | {p99} | {s.MaxLatencyMs:F2} | {s.MedianClientCpuPercent:F1} | {s.MedianAllocBytesPerMessage:F0} | {s.TotalDuplicates} | {s.TotalMissing} |"));
+            }
         }
 
         sb.AppendLine();
         sb.AppendLine("## Per-Run Results");
         sb.AppendLine();
-        sb.AppendLine("| Scenario | Run | Status | Expected | Received | Duplicates | Missing | Msg/s | p50 (ms) | p90 (ms) | p99 (ms) | Max (ms) | Client CPU% | Alloc (B/msg) |");
-        sb.AppendLine("|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+        if (includeDrainColumn)
+        {
+            sb.AppendLine("| Scenario | Run | Status | Expected | Received | Duplicates | Missing | Msg/s | Drain Msg/s | p50 (ms) | p90 (ms) | p99 (ms) | Max (ms) | Client CPU% | Alloc (B/msg) |");
+            sb.AppendLine("|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+        }
+        else
+        {
+            sb.AppendLine("| Scenario | Run | Status | Expected | Received | Duplicates | Missing | Msg/s | p50 (ms) | p90 (ms) | p99 (ms) | Max (ms) | Client CPU% | Alloc (B/msg) |");
+            sb.AppendLine("|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+        }
 
         foreach (var r in allRuns)
         {
-            var status = r.Passed && r.MissingMessages == 0 ? "PASSED" : "FAILED";
+            var status = r.EffectiveStatus;
             var throughput = status == "PASSED" ? r.MessagesPerSecond.ToString("F1", CultureInfo.InvariantCulture) : "n/a";
-            sb.AppendLine(string.Create(
-                CultureInfo.InvariantCulture,
-                $"| `{r.Scenario}` | {r.RunIndex} | {status} | {r.ExpectedMessages} | {r.UniqueReceivedMessages} | {r.DuplicateMessages} | {r.MissingMessages} | {throughput} | {r.LatencyP50Ms:F2} | {r.LatencyP90Ms:F2} | {r.LatencyP99Ms:F2} | {r.LatencyMaxMs:F2} | {r.ClientCpuPercent:F1} | {r.AllocBytesPerMessage:F0} |"));
+            if (includeDrainColumn)
+            {
+                var drainCell = status == "PASSED" && r.DrainMessagesPerSecond is { } drain
+                    ? drain.ToString("F1", CultureInfo.InvariantCulture)
+                    : "n/a";
+                sb.AppendLine(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"| `{r.Scenario}` | {r.RunIndex} | {status} | {r.ExpectedMessages} | {r.UniqueReceivedMessages} | {r.DuplicateMessages} | {r.MissingMessages} | {throughput} | {drainCell} | {r.LatencyP50Ms:F2} | {r.LatencyP90Ms:F2} | {r.LatencyP99Ms:F2} | {r.LatencyMaxMs:F2} | {r.ClientCpuPercent:F1} | {r.AllocBytesPerMessage:F0} |"));
+            }
+            else
+            {
+                sb.AppendLine(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"| `{r.Scenario}` | {r.RunIndex} | {status} | {r.ExpectedMessages} | {r.UniqueReceivedMessages} | {r.DuplicateMessages} | {r.MissingMessages} | {throughput} | {r.LatencyP50Ms:F2} | {r.LatencyP90Ms:F2} | {r.LatencyP99Ms:F2} | {r.LatencyMaxMs:F2} | {r.ClientCpuPercent:F1} | {r.AllocBytesPerMessage:F0} |"));
+            }
         }
 
         sb.AppendLine();
