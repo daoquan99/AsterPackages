@@ -57,25 +57,26 @@ public sealed class MongoDbScaffoldTests
             d.ServiceType == typeof(IMongoOutboxPublisher) &&
             d.Lifetime == ServiceLifetime.Scoped);
         Assert.Contains(services, d =>
-            d.ServiceType == typeof(global::Aster.Messaging.Persistence.IOutboxStore) &&
+            d.ServiceType == typeof(IOutboxStore) &&
             d.Lifetime == ServiceLifetime.Singleton);
         Assert.Contains(services, d =>
-            d.ServiceType == typeof(global::Aster.Messaging.Persistence.IOutboxBatchStore) &&
+            d.ServiceType == typeof(IOutboxBatchStore) &&
             d.Lifetime == ServiceLifetime.Singleton);
         Assert.Contains(services, d =>
-            d.ServiceType == typeof(global::Aster.Messaging.Persistence.IOutboxAdmin) &&
+            d.ServiceType == typeof(IOutboxAdmin) &&
             d.Lifetime == ServiceLifetime.Singleton);
         Assert.Contains(services, d =>
             d.ServiceType == typeof(IMongoConsumeSession) &&
             d.Lifetime == ServiceLifetime.Scoped);
         Assert.Contains(services, d =>
-            d.ServiceType == typeof(global::Aster.Messaging.IConsumeMiddleware) &&
+            d.ServiceType == typeof(MongoInboxConsumeMiddleware) &&
             d.Lifetime == ServiceLifetime.Scoped);
+        Assert.Contains(services, d =>
+            string.Equals(d.ServiceType.Name, "ConsumeMiddlewareRegistration", StringComparison.Ordinal) &&
+            d.Lifetime == ServiceLifetime.Singleton);
         Assert.Contains(services, d =>
             d.ServiceType == typeof(global::Aster.Messaging.Sagas.ISagaStore) &&
             d.Lifetime == ServiceLifetime.Scoped);
-        Assert.Contains(services, d =>
-            d.ServiceType == typeof(global::Microsoft.Extensions.Hosting.IHostedService) &&
-            d.Lifetime == ServiceLifetime.Singleton);
+        Assert.Equal(1, services.Count(d => d.ServiceType == typeof(global::Microsoft.Extensions.Hosting.IHostedService)));
     }
 }

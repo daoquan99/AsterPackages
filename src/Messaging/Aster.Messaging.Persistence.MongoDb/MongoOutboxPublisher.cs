@@ -10,24 +10,34 @@ internal sealed class MongoOutboxPublisher : IMongoOutboxPublisher
     private readonly AsterMongoMessagingOptions _options;
     private readonly IMessageEnvelopeFactory _envelopeFactory;
     private readonly TimeProvider _timeProvider;
+    private readonly Dictionary<string, string>? _canonicalTransports;
     private readonly string _collectionName;
 
     public MongoOutboxPublisher(
         IMongoClient client,
         IOptions<AsterMongoMessagingOptions> options,
         IMessageEnvelopeFactory envelopeFactory,
-        TimeProvider timeProvider)
+        TimeProvider? timeProvider = null,
+        IMessagingTopology? topology = null)
     {
         ArgumentNullException.ThrowIfNull(client);
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(envelopeFactory);
-        ArgumentNullException.ThrowIfNull(timeProvider);
 
         _client = client;
         _options = options.Value;
         _envelopeFactory = envelopeFactory;
-        _timeProvider = timeProvider;
-        _collectionName = MongoCollectionNames.OutboxDeliveries(_options.CollectionPrefix);
+        _timeProvider = timeProvider ?? TimeProvider.System;
+        _collectionName = MongoCollectionNames.Outbox(_options.CollectionPrefix);
+
+        if (topology is not null)
+        {
+            _canonicalTransports = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var transport in topology.Transports)
+            {
+                _canonicalTransports[transport] = transport;
+            }
+        }
     }
 
     public async Task EnqueueAsync<TMessage>(
@@ -39,6 +49,7 @@ internal sealed class MongoOutboxPublisher : IMongoOutboxPublisher
     {
         ArgumentNullException.ThrowIfNull(session);
         ArgumentNullException.ThrowIfNull(message);
+        cancellationToken.ThrowIfCancellationRequested();
 
         if (!session.IsInTransaction)
         {
@@ -47,27 +58,29 @@ internal sealed class MongoOutboxPublisher : IMongoOutboxPublisher
 
         if (!ReferenceEquals(session.Client, _client))
         {
-            throw new InvalidOperationException("The supplied IClientSessionHandle does not belong to the registered IMongoClient instance.");
+            throw new ArgumentException("The supplied IClientSessionHandle does not belong to the registered IMongoClient instance.", nameof(session));
         }
 
         var nowUtc = _timeProvider.GetUtcNow();
         var notBeforeUtc = MongoValidation.ValidateNotBefore(options?.NotBefore, nowUtc);
         var sendTo = MongoValidation.ValidateOptionalDestination(options?.SendTo, nameof(options));
-        var targets = MongoValidation.ResolveTargetTransports(options?.Transports, _options.DefaultTransport);
+        var targets = MongoValidation.ResolveTargetTransports(options?.Transports, _options.DefaultTransport, _canonicalTransports);
 
         var envelope = _envelopeFactory.Create(message, options);
         var destination = sendTo is not null
             ? OutboxDestinations.SendPrefix + sendTo
-            : OutboxDestinations.PublishPrefix + envelope.MessageType;
+            : $"{OutboxDestinations.PublishPrefix}{envelope.MessageType}/v{envelope.SchemaVersion}";
         var isImmediate = notBeforeUtc is null || notBeforeUtc.Value <= nowUtc;
 
+        var outboxMessageId = MongoValidation.NewSequentialGuid();
         var models = new List<WriteModel<BsonDocument>>(targets.Count);
         foreach (var target in targets)
         {
-            var deliveryId = Guid.NewGuid();
+            var deliveryId = MongoValidation.NewSequentialGuid();
             var idBson = MongoDocumentMapper.GuidToBson(deliveryId);
             var setDoc = MongoDocumentMapper.BuildOutboxUpsertSetDocument(
                 deliveryId,
+                outboxMessageId,
                 target,
                 destination,
                 routingKey: null,

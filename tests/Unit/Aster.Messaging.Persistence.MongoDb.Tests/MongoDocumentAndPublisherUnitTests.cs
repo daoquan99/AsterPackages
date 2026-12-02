@@ -3,6 +3,7 @@ using Aster.Messaging;
 using Aster.Messaging.Persistence;
 using Aster.Messaging.Persistence.MongoDb;
 using Aster.Messaging.Sagas;
+using Aster.Messaging.Transport;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -19,6 +20,7 @@ public sealed class MongoDocumentAndPublisherUnitTests
     public void Document_RoundTrip_GuidStandard()
     {
         var deliveryId = Guid.NewGuid();
+        var outboxMessageId = Guid.NewGuid();
         var leaseToken = Guid.NewGuid();
         var ts = new DateTimeOffset(2026, 6, 15, 10, 30, 0, TimeSpan.Zero);
         var payloadBytes = Encoding.UTF8.GetBytes("{\"orderId\":42,\"note\":\"$now\"}");
@@ -45,21 +47,27 @@ public sealed class MongoDocumentAndPublisherUnitTests
 
         var upsertDoc = MongoDocumentMapper.BuildOutboxUpsertSetDocument(
             deliveryId: deliveryId,
+            outboxMessageId: outboxMessageId,
             transportName: "$dollarTransport",
-            destination: "publish:orders.created.v1",
+            destination: "publish:orders.created.v1/v2",
             routingKey: "rk-1",
             envelope: envelope,
             notBeforeUtc: ts.AddMinutes(5));
 
         var rawEnvelopeDoc = MongoDocumentMapper.ToBsonEnvelope(envelope);
-        Assert.True(rawEnvelopeDoc["payload"].IsBsonBinaryData);
+        Assert.Equal("msg-roundtrip-1", rawEnvelopeDoc["id"].AsString);
+        Assert.Equal("orders.created.v1", rawEnvelopeDoc["type"].AsString);
+        Assert.Equal(2, rawEnvelopeDoc["ver"].AsInt32);
+        Assert.True(rawEnvelopeDoc["h"].IsBsonDocument);
+        Assert.Equal("$NOW", rawEnvelopeDoc["h"].AsBsonDocument["$dollarKey"].AsString);
+        Assert.True(rawEnvelopeDoc["body"].IsBsonBinaryData);
 
         var simulatedClaimed = new BsonDocument
         {
             ["_id"] = new BsonBinaryData(deliveryId, GuidRepresentation.Standard),
-            ["messageId"] = "msg-roundtrip-1",
+            ["outboxMessageId"] = new BsonBinaryData(outboxMessageId, GuidRepresentation.Standard),
             ["transportName"] = "rabbitmq",
-            ["destination"] = "publish:orders.created.v1",
+            ["destination"] = "publish:orders.created.v1/v2",
             ["routingKey"] = "rk-1",
             ["status"] = (int)OutboxDeliveryStatus.Leased,
             ["attemptCount"] = 3,
@@ -74,6 +82,7 @@ public sealed class MongoDocumentAndPublisherUnitTests
         };
 
         Assert.Equal(BsonBinarySubType.UuidStandard, simulatedClaimed["_id"].AsBsonBinaryData.SubType);
+        Assert.Equal(BsonBinarySubType.UuidStandard, simulatedClaimed["outboxMessageId"].AsBsonBinaryData.SubType);
         Assert.Equal(BsonBinarySubType.UuidStandard, simulatedClaimed["leaseToken"].AsBsonBinaryData.SubType);
 
         var claimed = MongoDocumentMapper.ReadClaimedDelivery(simulatedClaimed);
@@ -81,7 +90,7 @@ public sealed class MongoDocumentAndPublisherUnitTests
         Assert.Equal(deliveryId, claimed.DeliveryId);
         Assert.Equal(leaseToken, claimed.LeaseToken);
         Assert.Equal("rabbitmq", claimed.TransportName);
-        Assert.Equal("publish:orders.created.v1", claimed.Destination);
+        Assert.Equal("publish:orders.created.v1/v2", claimed.Destination);
         Assert.Equal("rk-1", claimed.RoutingKey);
         Assert.Equal(3, claimed.AttemptCount);
         Assert.Equal(envelope.MessageId, claimed.Envelope.MessageId);
@@ -102,6 +111,28 @@ public sealed class MongoDocumentAndPublisherUnitTests
         Assert.Equal("$dollarTransport", upsertDoc["transportName"].AsBsonDocument["$literal"].AsString);
         Assert.True(upsertDoc["env"].IsBsonDocument);
         Assert.Equal(rawEnvelopeDoc, upsertDoc["env"].AsBsonDocument["$literal"].AsBsonDocument);
+        Assert.Equal(outboxMessageId, MongoDocumentMapper.BsonToGuid(upsertDoc["outboxMessageId"]));
+
+        var inboxId = MongoDocumentMapper.BuildInboxId("orders-ep", "rabbitmq", "msg-1");
+        Assert.Equal(["c", "t", "m"], inboxId.Names.ToArray());
+        Assert.Equal("orders-ep", inboxId["c"].AsString);
+        Assert.Equal("rabbitmq", inboxId["t"].AsString);
+        Assert.Equal("msg-1", inboxId["m"].AsString);
+
+        var sagaId = MongoDocumentMapper.BuildSagaId("order-saga", "corr-99");
+        Assert.Equal(["s", "c"], sagaId.Names.ToArray());
+        Assert.Equal("order-saga", sagaId["s"].AsString);
+        Assert.Equal("corr-99", sagaId["c"].AsString);
+    }
+
+    [Fact]
+    public void ReadEnvelope_CorruptedDocument_ReturnsInvalidSentinel()
+    {
+        var corrupted = new BsonDocument { ["id"] = 123 };
+        var env = MongoDocumentMapper.ReadEnvelope(corrupted);
+        Assert.Equal(string.Empty, env.MessageId);
+        Assert.Equal(string.Empty, env.MessageType);
+        Assert.Equal(0, env.SchemaVersion);
     }
 
     [Fact]
@@ -123,8 +154,38 @@ public sealed class MongoDocumentAndPublisherUnitTests
         var publisher = CreatePublisher(configuredClient);
         var foreignSession = new StubClientSessionHandle(foreignClient, isInTransaction: true);
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+        await Assert.ThrowsAsync<ArgumentException>(() =>
             publisher.EnqueueAsync(foreignSession, new SampleOrderMessage("ord-1"), cancellationToken: CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Enqueue_UnknownTransport_ThrowsArgumentException()
+    {
+        using var client = new MongoClient("mongodb://localhost:27017");
+        var publisher = CreatePublisher(client);
+        var session = new StubClientSessionHandle(client, isInTransaction: true);
+
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            publisher.EnqueueAsync(
+                session,
+                new SampleOrderMessage("ord-1"),
+                new MongoOutboxPublishOptions { Transports = { "unknown-transport" } },
+                CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Enqueue_NotBeforeOver365Days_ThrowsArgumentOutOfRangeException()
+    {
+        using var client = new MongoClient("mongodb://localhost:27017");
+        var publisher = CreatePublisher(client);
+        var session = new StubClientSessionHandle(client, isInTransaction: true);
+
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
+            publisher.EnqueueAsync(
+                session,
+                new SampleOrderMessage("ord-1"),
+                new MongoOutboxPublishOptions { NotBefore = DateTimeOffset.UtcNow.AddDays(366) },
+                CancellationToken.None));
     }
 
     [Fact]
@@ -151,17 +212,17 @@ public sealed class MongoDocumentAndPublisherUnitTests
     public async Task Admin_InputValidation_Bounds()
     {
         using var client = new MongoClient("mongodb://localhost:27017");
-        IOutboxAdmin admin = CreateOutboxStore(client);
+        var store = CreateOutboxStore(client);
 
-        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => admin.GetDeadLettered(0, CancellationToken.None));
-        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => admin.GetDeadLettered(1001, CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => store.GetDeadLettered(0, CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => store.GetDeadLettered(1001, CancellationToken.None));
 
-        await Assert.ThrowsAsync<ArgumentNullException>(() => admin.Replay(null!, CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentNullException>(() => store.Replay(null!, CancellationToken.None));
         var tooMany = Enumerable.Range(0, 1001).Select(_ => Guid.NewGuid()).ToArray();
-        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => admin.Replay(tooMany, CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => store.Replay(tooMany, CancellationToken.None));
 
-        await Assert.ThrowsAnyAsync<ArgumentException>(() => admin.CancelScheduled("", CancellationToken.None));
-        await Assert.ThrowsAnyAsync<ArgumentException>(() => admin.CancelScheduled("   ", CancellationToken.None));
+        await Assert.ThrowsAnyAsync<ArgumentException>(() => store.CancelScheduled("", CancellationToken.None));
+        await Assert.ThrowsAnyAsync<ArgumentException>(() => store.CancelScheduled("   ", CancellationToken.None));
     }
 
     [Fact]
@@ -170,23 +231,23 @@ public sealed class MongoDocumentAndPublisherUnitTests
         using var client = new MongoClient("mongodb://localhost:27017");
         var services = new ServiceCollection();
         services.AddLogging();
-        services.AddAsterMessaging();
+        services.AddAsterMessaging(m => m.AddTransport<UnitDummyTransport>("inmemory"));
         services.AddSingleton<IMongoClient>(client);
         services.AddAsterMongoMessaging(o => o.DatabaseName = "aster_saga_size_unit");
-        services.AddAsterMongoSagaStore(o => o.Sagas.Add(typeof(LargeSagaState)));
+        services.AddAsterMongoSagaStore(o => o.Sagas.Add(typeof(LargeSagaMarker)));
 
         using var sp = services.BuildServiceProvider();
         using var scope = sp.CreateScope();
         var sagaStore = scope.ServiceProvider.GetRequiredService<ISagaStore>();
 
-        Assert.True(sagaStore.CanStore(typeof(LargeSagaState)));
-        Assert.False(sagaStore.CanStore(typeof(UnregisteredSagaState)));
+        Assert.True(sagaStore.CanStore(typeof(LargeSagaMarker)));
+        Assert.False(sagaStore.CanStore(typeof(UnregisteredSagaMarker)));
 
         var huge = new LargeSagaState { Payload = new string('x', (1024 * 1024) + 128) };
         var instance = new SagaInstance<LargeSagaState>(
             "large-saga",
             "corr-huge",
-            "Active",
+            "active",
             huge,
             completedAtUtc: null,
             concurrencyToken: 1L,
@@ -203,7 +264,11 @@ public sealed class MongoDocumentAndPublisherUnitTests
     {
         var services = new ServiceCollection();
         services.AddLogging();
-        services.AddAsterMessaging();
+        services.AddAsterMessaging(m =>
+        {
+            m.AddTransport<UnitDummyTransport>("inmemory");
+            m.AddMessageContract<SampleOrderMessage>();
+        });
         services.AddSingleton(client);
         services.AddAsterMongoMessaging(o =>
         {
@@ -232,9 +297,41 @@ public sealed class MongoDocumentAndPublisherUnitTests
         public string? Payload { get; set; }
     }
 
-    private sealed class UnregisteredSagaState
+    private sealed class LargeSagaMarker;
+
+    private sealed class UnregisteredSagaMarker;
+}
+
+internal sealed class UnitDummyTransport : IMessageTransport
+{
+    public ITransportCapabilities Capabilities { get; } = new TransportCapabilities { PublisherConfirms = true };
+    public ITransportPublisher Publisher { get; } = new DummyPublisher();
+    public IEndpointProvisioner Provisioner { get; } = new DummyProvisioner();
+
+    public Task Start(string transportName, CancellationToken cancellationToken = default) => Task.CompletedTask;
+    public Task Stop(CancellationToken cancellationToken = default) => Task.CompletedTask;
+    public ITransportConsumer CreateConsumer(EndpointDefinition endpoint, TransportMessageHandler handler) => new DummyConsumer(endpoint);
+    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+
+    private sealed class DummyPublisher : ITransportPublisher
     {
-        public string? Payload { get; set; }
+        public Task<TransportPublishResult> Publish(MessageEnvelope envelope, CancellationToken cancellationToken = default)
+            => Task.FromResult(new TransportPublishResult(true, true));
+        public Task<TransportPublishResult> Send(MessageEnvelope envelope, string destination, CancellationToken cancellationToken = default)
+            => Task.FromResult(new TransportPublishResult(true, true));
+    }
+
+    private sealed class DummyProvisioner : IEndpointProvisioner
+    {
+        public Task Provision(EndpointDefinition endpoint, CancellationToken cancellationToken = default) => Task.CompletedTask;
+    }
+
+    private sealed class DummyConsumer(EndpointDefinition endpoint) : ITransportConsumer
+    {
+        public EndpointDefinition Endpoint => endpoint;
+        public Task Start(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task Stop(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 }
 

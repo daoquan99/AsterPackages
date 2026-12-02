@@ -5,6 +5,9 @@ namespace Aster.Messaging.Persistence.MongoDb;
 
 internal static class MongoDocumentMapper
 {
+    private static readonly IReadOnlyDictionary<string, string> EmptyHeaders =
+        new ReadOnlyDictionary<string, string>(new Dictionary<string, string>(StringComparer.Ordinal));
+
     public static BsonBinaryData GuidToBson(Guid value)
         => new(value, GuidRepresentation.Standard);
 
@@ -26,6 +29,27 @@ internal static class MongoDocumentMapper
         throw new FormatException("Expected a BSON binary UUID value.");
     }
 
+    public static bool TryBsonToGuid(BsonValue? value, out Guid guid)
+    {
+        if (value is BsonBinaryData bin)
+        {
+            if (bin.SubType == BsonBinarySubType.UuidStandard)
+            {
+                guid = bin.ToGuid(GuidRepresentation.Standard);
+                return true;
+            }
+
+            if (bin.SubType == BsonBinarySubType.UuidLegacy)
+            {
+                guid = bin.ToGuid(GuidRepresentation.CSharpLegacy);
+                return true;
+            }
+        }
+
+        guid = Guid.Empty;
+        return false;
+    }
+
     public static BsonDocument WrapLiteral(BsonValue value)
         => new("$literal", value);
 
@@ -33,72 +57,83 @@ internal static class MongoDocumentMapper
     {
         ArgumentNullException.ThrowIfNull(envelope);
 
-        var headersArray = new BsonArray();
+        var headersDoc = new BsonDocument();
         if (envelope.Headers is { Count: > 0 })
         {
             foreach (var kv in envelope.Headers)
             {
-                headersArray.Add(new BsonDocument
-                {
-                    ["k"] = kv.Key,
-                    ["v"] = kv.Value
-                });
+                headersDoc[kv.Key] = kv.Value;
             }
         }
 
         return new BsonDocument
         {
-            ["messageId"] = envelope.MessageId,
-            ["messageType"] = envelope.MessageType,
-            ["schemaVersion"] = envelope.SchemaVersion,
-            ["contentType"] = envelope.ContentType,
-            ["payload"] = new BsonBinaryData(envelope.Body.ToArray(), BsonBinarySubType.Binary),
-            ["createdAtUtc"] = new BsonDateTime(envelope.CreatedAtUtc.UtcDateTime),
-            ["correlationId"] = envelope.CorrelationId is null ? BsonNull.Value : (BsonValue)envelope.CorrelationId,
-            ["causationId"] = envelope.CausationId is null ? BsonNull.Value : (BsonValue)envelope.CausationId,
-            ["traceParent"] = envelope.TraceParent is null ? BsonNull.Value : (BsonValue)envelope.TraceParent,
-            ["tenantId"] = envelope.TenantId is null ? BsonNull.Value : (BsonValue)envelope.TenantId,
-            ["partitionKey"] = envelope.PartitionKey is null ? BsonNull.Value : (BsonValue)envelope.PartitionKey,
-            ["headers"] = headersArray
+            ["id"] = envelope.MessageId,
+            ["type"] = envelope.MessageType,
+            ["ver"] = envelope.SchemaVersion,
+            ["ct"] = envelope.ContentType,
+            ["created"] = new BsonDateTime(envelope.CreatedAtUtc.UtcDateTime),
+            ["corr"] = envelope.CorrelationId is null ? BsonNull.Value : (BsonValue)envelope.CorrelationId,
+            ["cause"] = envelope.CausationId is null ? BsonNull.Value : (BsonValue)envelope.CausationId,
+            ["tp"] = envelope.TraceParent is null ? BsonNull.Value : (BsonValue)envelope.TraceParent,
+            ["tenant"] = envelope.TenantId is null ? BsonNull.Value : (BsonValue)envelope.TenantId,
+            ["pk"] = envelope.PartitionKey is null ? BsonNull.Value : (BsonValue)envelope.PartitionKey,
+            ["h"] = headersDoc,
+            ["body"] = new BsonBinaryData(envelope.Body.ToArray(), BsonBinarySubType.Binary)
         };
     }
 
     public static MessageEnvelope ReadEnvelope(BsonDocument envDoc)
     {
-        var headers = new Dictionary<string, string>(StringComparer.Ordinal);
-        if (envDoc.TryGetValue("headers", out var headersVal) && headersVal is BsonArray arr)
+        if (!envDoc.TryGetValue("id", out var idVal) || !idVal.IsString ||
+            !envDoc.TryGetValue("type", out var typeVal) || !typeVal.IsString ||
+            !envDoc.TryGetValue("ver", out var verVal) || !(verVal.IsInt32 || verVal.IsInt64) ||
+            !envDoc.TryGetValue("ct", out var ctVal) || !ctVal.IsString ||
+            !envDoc.TryGetValue("created", out var createdVal) || !createdVal.IsValidDateTime ||
+            !envDoc.TryGetValue("body", out var bodyVal) || bodyVal is not BsonBinaryData bodyBin)
         {
-            foreach (var item in arr)
+            return CreateInvalidEnvelopeSentinel();
+        }
+
+        var headers = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (envDoc.TryGetValue("h", out var headersVal) && !headersVal.IsBsonNull)
+        {
+            if (headersVal is not BsonDocument hd)
             {
-                if (item is BsonDocument hd &&
-                    hd.TryGetValue("k", out var k) && k.IsString &&
-                    hd.TryGetValue("v", out var v) && v.IsString)
+                return CreateInvalidEnvelopeSentinel();
+            }
+
+            foreach (var element in hd)
+            {
+                if (!element.Value.IsString)
                 {
-                    headers[k.AsString] = v.AsString;
+                    return CreateInvalidEnvelopeSentinel();
                 }
+
+                headers[element.Name] = element.Value.AsString;
             }
         }
 
-        var payloadBytes = envDoc["payload"].AsBsonBinaryData.Bytes;
-        var createdAt = new DateTimeOffset(DateTime.SpecifyKind(envDoc["createdAtUtc"].ToUniversalTime(), DateTimeKind.Utc));
+        var createdAt = new DateTimeOffset(DateTime.SpecifyKind(createdVal.ToUniversalTime(), DateTimeKind.Utc));
 
         return new MessageEnvelope(
-            MessageId: envDoc["messageId"].AsString,
-            MessageType: envDoc["messageType"].AsString,
-            SchemaVersion: envDoc.TryGetValue("schemaVersion", out var sv) && sv.IsInt32 ? sv.AsInt32 : 1,
-            ContentType: GetNullableString(envDoc, "contentType") ?? "application/json",
+            MessageId: idVal.AsString,
+            MessageType: typeVal.AsString,
+            SchemaVersion: verVal.ToInt32(),
+            ContentType: ctVal.AsString,
             CreatedAtUtc: createdAt,
-            CorrelationId: GetNullableString(envDoc, "correlationId"),
-            CausationId: GetNullableString(envDoc, "causationId"),
-            TraceParent: GetNullableString(envDoc, "traceParent"),
-            TenantId: GetNullableString(envDoc, "tenantId"),
-            PartitionKey: GetNullableString(envDoc, "partitionKey"),
+            CorrelationId: GetNullableString(envDoc, "corr"),
+            CausationId: GetNullableString(envDoc, "cause"),
+            TraceParent: GetNullableString(envDoc, "tp"),
+            TenantId: GetNullableString(envDoc, "tenant"),
+            PartitionKey: GetNullableString(envDoc, "pk"),
             Headers: new ReadOnlyDictionary<string, string>(headers),
-            Body: payloadBytes);
+            Body: bodyBin.Bytes);
     }
 
     public static BsonDocument BuildOutboxUpsertSetDocument(
         Guid deliveryId,
+        Guid outboxMessageId,
         string transportName,
         string destination,
         string? routingKey,
@@ -115,16 +150,16 @@ internal static class MongoDocumentMapper
         return new BsonDocument
         {
             ["_id"] = GuidToBson(deliveryId),
-            ["messageId"] = WrapLiteral((BsonValue)envelope.MessageId),
+            ["outboxMessageId"] = GuidToBson(outboxMessageId),
+            ["status"] = (int)OutboxDeliveryStatus.Pending,
             ["transportName"] = WrapLiteral((BsonValue)transportName),
             ["destination"] = WrapLiteral((BsonValue)destination),
             ["routingKey"] = routingKey is null ? BsonNull.Value : WrapLiteral((BsonValue)routingKey),
-            ["status"] = (int)OutboxDeliveryStatus.Pending,
             ["attemptCount"] = 0,
-            ["createdAtUtc"] = "$$NOW",
             ["nextAttemptAtUtc"] = nextAttempt,
-            ["leaseUntilUtc"] = BsonNull.Value,
             ["leaseToken"] = BsonNull.Value,
+            ["leaseUntilUtc"] = BsonNull.Value,
+            ["createdAtUtc"] = "$$NOW",
             ["publishedAtUtc"] = BsonNull.Value,
             ["deadLetteredAtUtc"] = BsonNull.Value,
             ["lastError"] = BsonNull.Value,
@@ -136,11 +171,13 @@ internal static class MongoDocumentMapper
     {
         var deliveryId = BsonToGuid(doc["_id"]);
         var leaseToken = BsonToGuid(doc["leaseToken"]);
-        var attemptCount = doc["attemptCount"].AsInt32;
+        var attemptCount = doc["attemptCount"].ToInt32();
         var transportName = doc["transportName"].AsString;
         var destination = doc["destination"].AsString;
         var routingKey = GetNullableString(doc, "routingKey");
-        var envelope = ReadEnvelope(doc["env"].AsBsonDocument);
+        var envelope = doc.TryGetValue("env", out var envVal) && envVal is BsonDocument envDoc
+            ? ReadEnvelope(envDoc)
+            : CreateInvalidEnvelopeSentinel();
 
         return new ClaimedOutboxDelivery(
             deliveryId,
@@ -154,14 +191,14 @@ internal static class MongoDocumentMapper
 
     public static OutboxDeadLetteredDelivery ReadDeadLetteredDelivery(BsonDocument doc)
     {
-        var envDoc = doc["env"].AsBsonDocument;
+        var envDoc = doc.TryGetValue("env", out var ev) && ev is BsonDocument ed ? ed : new BsonDocument();
         var deliveryId = BsonToGuid(doc["_id"]);
-        var messageId = doc["messageId"].AsString;
-        var messageType = envDoc["messageType"].AsString;
-        var schemaVersion = envDoc.TryGetValue("schemaVersion", out var sv) && sv.IsInt32 ? sv.AsInt32 : 1;
-        var transportName = doc["transportName"].AsString;
-        var destination = doc["destination"].AsString;
-        var attemptCount = doc["attemptCount"].AsInt32;
+        var messageId = GetNullableString(envDoc, "id") ?? string.Empty;
+        var messageType = GetNullableString(envDoc, "type") ?? string.Empty;
+        var schemaVersion = envDoc.TryGetValue("ver", out var sv) && (sv.IsInt32 || sv.IsInt64) ? sv.ToInt32() : 0;
+        var transportName = GetNullableString(doc, "transportName") ?? string.Empty;
+        var destination = GetNullableString(doc, "destination") ?? string.Empty;
+        var attemptCount = doc.TryGetValue("attemptCount", out var ac) && (ac.IsInt32 || ac.IsInt64) ? ac.ToInt32() : 0;
         DateTime? deadLetteredAtUtc = doc.TryGetValue("deadLetteredAtUtc", out var dlqAt) && dlqAt.IsValidDateTime
             ? DateTime.SpecifyKind(dlqAt.ToUniversalTime(), DateTimeKind.Utc)
             : null;
@@ -179,20 +216,36 @@ internal static class MongoDocumentMapper
             lastError);
     }
 
-    public static BsonDocument BuildInboxId(string messageId, string consumerName)
+    public static BsonDocument BuildInboxId(string consumerName, string transportName, string messageId)
         => new()
         {
-            ["m"] = messageId,
-            ["c"] = consumerName
+            ["c"] = consumerName,
+            ["t"] = transportName,
+            ["m"] = messageId
         };
 
     public static BsonDocument BuildSagaId(string sagaName, string correlationId)
         => new()
         {
-            ["n"] = sagaName,
-            ["k"] = correlationId
+            ["s"] = sagaName,
+            ["c"] = correlationId
         };
 
     public static string? GetNullableString(BsonDocument doc, string fieldName)
         => doc.TryGetValue(fieldName, out var val) && val.IsString ? val.AsString : null;
+
+    public static MessageEnvelope CreateInvalidEnvelopeSentinel() =>
+        new(
+            MessageId: string.Empty,
+            MessageType: string.Empty,
+            SchemaVersion: 0,
+            ContentType: string.Empty,
+            CreatedAtUtc: DateTimeOffset.UnixEpoch,
+            CorrelationId: null,
+            CausationId: null,
+            TraceParent: null,
+            TenantId: null,
+            PartitionKey: null,
+            Headers: EmptyHeaders,
+            Body: ReadOnlyMemory<byte>.Empty);
 }

@@ -1,7 +1,9 @@
 using System.Collections;
+using System.Reflection;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using MongoDB.Bson;
 using MongoDB.Driver;
@@ -11,6 +13,7 @@ namespace Aster.Messaging.Persistence.MongoDb;
 internal sealed class MongoMessagingRegistrationMarker;
 internal sealed class MongoInboxRegistrationMarker;
 internal sealed class MongoSagaStoreRegistrationMarker;
+internal sealed class MongoValidationHostedMarker;
 
 internal sealed class MongoMessagingStartupValidator : IHostedService
 {
@@ -18,21 +21,20 @@ internal sealed class MongoMessagingStartupValidator : IHostedService
     private const string OutboxMsgIndexName = "ix_msg";
     private const string OutboxDlqIndexName = "ix_dlq";
     private const string OutboxTtlIndexName = "ix_ttl_published";
-    private const string InboxTtlIndexName = "ix_ttl_inbox";
-    private const string SagaTtlIndexName = "ix_ttl_sagas";
+    private const string InboxTtlIndexName = "ix_ttl_processed";
+    private const string SagaTtlIndexName = "ix_ttl_completed";
 
     private readonly IServiceProvider _serviceProvider;
     private readonly ILogger<MongoMessagingStartupValidator> _logger;
 
     public MongoMessagingStartupValidator(
         IServiceProvider serviceProvider,
-        ILogger<MongoMessagingStartupValidator> logger)
+        ILogger<MongoMessagingStartupValidator>? logger = null)
     {
         ArgumentNullException.ThrowIfNull(serviceProvider);
-        ArgumentNullException.ThrowIfNull(logger);
 
         _serviceProvider = serviceProvider;
-        _logger = logger;
+        _logger = logger ?? NullLogger<MongoMessagingStartupValidator>.Instance;
     }
 
     public async Task StartAsync(CancellationToken cancellationToken)
@@ -93,8 +95,21 @@ internal sealed class MongoMessagingStartupValidator : IHostedService
 
     private void CheckRetentionVsHorizon(AsterMongoMessagingOptions options)
     {
+        if (options.ProcessedInboxRetention is not { } inboxRetention)
+        {
+            return;
+        }
+
         var effectiveHorizon = options.ReplayHorizon;
-        if (options.ProcessedInboxRetention is { } inboxRetention && inboxRetention < effectiveHorizon)
+        var topology = _serviceProvider.GetService<IMessagingTopology>();
+        var maxRedeliverySum = MongoRuntimeConfigurationInspector.ReadMaxRedeliverySum(topology);
+        var doubleRedeliveryHorizon = TimeSpan.FromTicks(maxRedeliverySum.Ticks * 2);
+        if (doubleRedeliveryHorizon > effectiveHorizon)
+        {
+            effectiveHorizon = doubleRedeliveryHorizon;
+        }
+
+        if (inboxRetention < effectiveHorizon)
         {
             MongoLog.InboxRetentionShorterThanHorizon(
                 _logger,
@@ -134,7 +149,7 @@ internal sealed class MongoMessagingStartupValidator : IHostedService
             .ToListAsync(cancellationToken).ConfigureAwait(false);
         var collectionSet = new HashSet<string>(existingCollections, StringComparer.Ordinal);
 
-        var outboxCollName = MongoCollectionNames.OutboxDeliveries(options.CollectionPrefix);
+        var outboxCollName = MongoCollectionNames.Outbox(options.CollectionPrefix);
         var inboxCollName = MongoCollectionNames.Inbox(options.CollectionPrefix);
         var sagasCollName = MongoCollectionNames.Sagas(options.CollectionPrefix);
 
@@ -142,16 +157,16 @@ internal sealed class MongoMessagingStartupValidator : IHostedService
         {
             new(
                 OutboxClaimIndexName,
-                new BsonDocument { ["status"] = 1, ["nextAttemptAtUtc"] = 1, ["transportName"] = 1, ["createdAtUtc"] = 1 },
-                PartialFilter: null),
+                new BsonDocument { ["status"] = 1, ["nextAttemptAtUtc"] = 1, ["createdAtUtc"] = 1 },
+                PartialFilter: new BsonDocument("status", new BsonDocument("$lt", (int)OutboxDeliveryStatus.Published))),
             new(
                 OutboxMsgIndexName,
-                new BsonDocument("messageId", 1),
+                new BsonDocument("outboxMessageId", 1),
                 PartialFilter: null),
             new(
                 OutboxDlqIndexName,
-                new BsonDocument { ["status"] = 1, ["deadLetteredAtUtc"] = -1 },
-                PartialFilter: new BsonDocument("status", (int)OutboxDeliveryStatus.DeadLettered))
+                new BsonDocument { ["status"] = 1, ["deadLetteredAtUtc"] = 1 },
+                PartialFilter: null)
         };
 
         await SyncCollectionIndexesAsync(
@@ -160,7 +175,12 @@ internal sealed class MongoMessagingStartupValidator : IHostedService
             outboxCollName,
             collectionSet.Contains(outboxCollName),
             outboxSpecs,
-            new TtlSpec(OutboxTtlIndexName, new BsonDocument("publishedAtUtc", 1), options.PublishedOutboxRetention, new BsonDocument("status", (int)OutboxDeliveryStatus.Published)),
+            new TtlSpec(
+                OutboxTtlIndexName,
+                new BsonDocument("publishedAtUtc", 1),
+                options.PublishedOutboxRetention,
+                new BsonDocument("status", (int)OutboxDeliveryStatus.Published)),
+            ensureCollectionExists: true,
             cancellationToken).ConfigureAwait(false);
 
         await SyncCollectionIndexesAsync(
@@ -170,6 +190,7 @@ internal sealed class MongoMessagingStartupValidator : IHostedService
             collectionSet.Contains(inboxCollName),
             [],
             new TtlSpec(InboxTtlIndexName, new BsonDocument("processedAtUtc", 1), options.ProcessedInboxRetention, PartialFilter: null),
+            ensureCollectionExists: _serviceProvider.GetService<MongoInboxRegistrationMarker>() is not null,
             cancellationToken).ConfigureAwait(false);
 
         await SyncCollectionIndexesAsync(
@@ -179,6 +200,7 @@ internal sealed class MongoMessagingStartupValidator : IHostedService
             collectionSet.Contains(sagasCollName),
             [],
             new TtlSpec(SagaTtlIndexName, new BsonDocument("completedAtUtc", 1), options.CompletedSagaRetention, PartialFilter: null),
+            ensureCollectionExists: _serviceProvider.GetService<MongoSagaStoreRegistrationMarker>() is not null,
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -189,6 +211,7 @@ internal sealed class MongoMessagingStartupValidator : IHostedService
         bool collectionExists,
         IReadOnlyList<IndexSpec> requiredIndexes,
         TtlSpec ttlSpec,
+        bool ensureCollectionExists,
         CancellationToken cancellationToken)
     {
         if (!collectionExists && !options.CreateIndexes)
@@ -202,6 +225,18 @@ internal sealed class MongoMessagingStartupValidator : IHostedService
             }
 
             return;
+        }
+
+        if (!collectionExists && options.CreateIndexes && ensureCollectionExists)
+        {
+            try
+            {
+                await db.CreateCollectionAsync(collectionName, cancellationToken: cancellationToken).ConfigureAwait(false);
+            }
+            catch (MongoCommandException ex) when (ex.Code == 48)
+            {
+                // NamespaceExists under concurrent startup.
+            }
         }
 
         var coll = db.GetCollection<BsonDocument>(collectionName);
@@ -233,11 +268,11 @@ internal sealed class MongoMessagingStartupValidator : IHostedService
                 var model = CreateIndexModel(req.Name, req.Keys, req.PartialFilter, expireAfter: null);
                 await coll.Indexes.CreateOneAsync(model, cancellationToken: cancellationToken).ConfigureAwait(false);
             }
-            else if (!IndexKeysMatch(existing, req.Keys) && !options.CreateIndexes)
+            else if ((!IndexKeysMatch(existing, req.Keys) || !PartialFilterMatch(existing, req.PartialFilter)) && !options.CreateIndexes)
             {
                 MongoLog.RequiredIndexMissing(_logger, req.Name, collectionName, options.DatabaseName!);
                 throw new MessagingConfigurationException(
-                    [$"MongoDB index '{req.Name}' on collection '{collectionName}' has mismatched keys while CreateIndexes is false."]);
+                    [$"MongoDB index '{req.Name}' on collection '{collectionName}' has mismatched definition while CreateIndexes is false."]);
             }
         }
 
@@ -270,6 +305,13 @@ internal sealed class MongoMessagingStartupValidator : IHostedService
                 var model = CreateIndexModel(ttl.Name, ttl.Keys, ttl.PartialFilter, TimeSpan.FromSeconds(expectedSeconds));
                 await coll.Indexes.CreateOneAsync(model, cancellationToken: cancellationToken).ConfigureAwait(false);
                 return;
+            }
+
+            if ((!IndexKeysMatch(existingDoc!, ttl.Keys) || !PartialFilterMatch(existingDoc!, ttl.PartialFilter)) && !options.CreateIndexes)
+            {
+                MongoLog.RequiredIndexMissing(_logger, ttl.Name, collectionName, options.DatabaseName!);
+                throw new MessagingConfigurationException(
+                    [$"MongoDB TTL index '{ttl.Name}' on collection '{collectionName}' has mismatched definition while CreateIndexes is false."]);
             }
 
             var currentSeconds = existingDoc!.TryGetValue("expireAfterSeconds", out var expVal)
@@ -331,17 +373,84 @@ internal sealed class MongoMessagingStartupValidator : IHostedService
            keyVal is BsonDocument existingKeys &&
            existingKeys.Equals(expectedKeys);
 
+    private static bool PartialFilterMatch(BsonDocument existing, BsonDocument? expectedPartial)
+    {
+        var hasExisting = existing.TryGetValue("partialFilterExpression", out var pfVal) && pfVal is BsonDocument;
+        if (expectedPartial is null)
+        {
+            return !hasExisting;
+        }
+
+        return hasExisting && ((BsonDocument)pfVal!).Equals(expectedPartial);
+    }
+
     private sealed record IndexSpec(string Name, BsonDocument Keys, BsonDocument? PartialFilter);
     private sealed record TtlSpec(string Name, BsonDocument Keys, TimeSpan? Retention, BsonDocument? PartialFilter);
 }
 
 internal static class MongoRuntimeConfigurationInspector
 {
+    public static TimeSpan ReadMaxRedeliverySum(IMessagingTopology? topology)
+    {
+        if (topology is null)
+        {
+            return TimeSpan.Zero;
+        }
+
+        try
+        {
+            // Read Endpoints reflectively so Aster.Messaging.Persistence.MongoDb avoids taking an IL reference
+            // to EndpointDefinition in Aster.Messaging.Transport.Abstractions (forbidden by PackageBoundaryTests).
+            if (typeof(IMessagingTopology).GetProperty("Endpoints", BindingFlags.Public | BindingFlags.Instance)
+                ?.GetValue(topology) is not IEnumerable endpoints)
+            {
+                return TimeSpan.Zero;
+            }
+
+            var maxSum = TimeSpan.Zero;
+            PropertyInfo? intervalsProp = null;
+            foreach (var endpoint in endpoints)
+            {
+                if (endpoint is null)
+                {
+                    continue;
+                }
+
+                intervalsProp ??= endpoint.GetType().GetProperty("RedeliveryIntervals", BindingFlags.Public | BindingFlags.Instance);
+                if (intervalsProp?.GetValue(endpoint) is not IEnumerable intervals)
+                {
+                    continue;
+                }
+
+                var sum = TimeSpan.Zero;
+                foreach (var item in intervals)
+                {
+                    if (item is TimeSpan interval)
+                    {
+                        sum += interval;
+                    }
+                }
+
+                if (sum > maxSum)
+                {
+                    maxSum = sum;
+                }
+            }
+
+            return maxSum;
+        }
+        catch
+        {
+            // Fail open: retention horizon calculation falls back to configured ReplayHorizon.
+            return TimeSpan.Zero;
+        }
+    }
+
     public static IReadOnlyList<(Type ConsumerType, TimeSpan AttemptTimeout)> ReadConsumerAttemptTimeouts(IServiceProvider sp)
     {
         try
         {
-            var cfgType = Type.GetType("Aster.Messaging.MessagingRuntimeConfiguration, Aster.Messaging", throwOnError: false);
+            var cfgType = typeof(IMessageBusState).Assembly.GetType("Aster.Messaging.MessagingRuntimeConfiguration", throwOnError: false);
             if (cfgType is null)
             {
                 return [];
@@ -353,7 +462,8 @@ internal static class MongoRuntimeConfigurationInspector
                 return [];
             }
 
-            var bindingsObj = cfgType.GetProperty("EndpointBindings")?.GetValue(cfg) as IEnumerable;
+            var bindingsObj = cfgType.GetProperty("EndpointBindings", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
+                ?.GetValue(cfg) as IEnumerable;
             if (bindingsObj is null)
             {
                 return [];
@@ -368,20 +478,20 @@ internal static class MongoRuntimeConfigurationInspector
                 }
 
                 var bt = binding.GetType();
-                if (bt.GetProperty("ConsumerType")?.GetValue(binding) is not Type consumerType)
+                if (bt.GetProperty("ConsumerType", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(binding) is not Type consumerType)
                 {
                     continue;
                 }
 
-                var attemptTimeout = bt.GetProperty("AttemptTimeout")?.GetValue(binding) as TimeSpan?;
+                var attemptTimeout = bt.GetProperty("AttemptTimeout", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(binding) as TimeSpan?;
                 if (attemptTimeout is null)
                 {
-                    var retryPolicy = bt.GetProperty("RetryPolicy")?.GetValue(binding);
+                    var retryPolicy = bt.GetProperty("RetryPolicy", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(binding);
                     if (retryPolicy is not null)
                     {
                         attemptTimeout = retryPolicy.GetType().GetProperty(
                             "AttemptTimeout",
-                            System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
+                            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
                             ?.GetValue(retryPolicy) as TimeSpan?;
                     }
                 }

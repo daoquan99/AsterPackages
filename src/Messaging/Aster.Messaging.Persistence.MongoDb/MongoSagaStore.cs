@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using Aster.Messaging.Sagas;
 using Microsoft.Extensions.Options;
@@ -22,26 +23,25 @@ internal sealed class MongoSagaStore : ISagaStore
         IOptions<AsterMongoMessagingOptions> messagingOptions,
         IOptions<AsterMongoSagaStoreOptions> sagaOptions,
         MongoConsumeSessionAccessor sessionAccessor,
-        TimeProvider timeProvider)
+        TimeProvider? timeProvider = null)
     {
         ArgumentNullException.ThrowIfNull(client);
         ArgumentNullException.ThrowIfNull(messagingOptions);
         ArgumentNullException.ThrowIfNull(sagaOptions);
         ArgumentNullException.ThrowIfNull(sessionAccessor);
-        ArgumentNullException.ThrowIfNull(timeProvider);
 
         _client = client;
         _messagingOptions = messagingOptions.Value;
         _sagaOptions = sagaOptions.Value;
         _sessionAccessor = sessionAccessor;
-        _timeProvider = timeProvider;
+        _timeProvider = timeProvider ?? TimeProvider.System;
         _collectionName = MongoCollectionNames.Sagas(_messagingOptions.CollectionPrefix);
     }
 
-    public bool CanStore(Type sagaDataType)
+    public bool CanStore(Type sagaType)
     {
-        ArgumentNullException.ThrowIfNull(sagaDataType);
-        return _sagaOptions.Sagas.Contains(sagaDataType);
+        ArgumentNullException.ThrowIfNull(sagaType);
+        return _sagaOptions.Sagas.Contains(sagaType);
     }
 
     public async Task<SagaInstance<TData>?> Load<TData>(
@@ -50,9 +50,8 @@ internal sealed class MongoSagaStore : ISagaStore
         CancellationToken cancellationToken = default)
         where TData : class
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(sagaName);
-        ArgumentException.ThrowIfNullOrWhiteSpace(correlationId);
-        EnsureCanStore<TData>();
+        ArgumentException.ThrowIfNullOrEmpty(sagaName);
+        ArgumentException.ThrowIfNullOrEmpty(correlationId);
 
         var idDoc = MongoDocumentMapper.BuildSagaId(sagaName, correlationId);
         var filter = new BsonDocument("_id", idDoc);
@@ -69,8 +68,8 @@ internal sealed class MongoSagaStore : ISagaStore
 
         var state = doc["state"].AsString;
         var tenantId = MongoDocumentMapper.GetNullableString(doc, "tenantId");
-        var dataBytes = doc["data"].AsBsonBinaryData.Bytes;
-        var data = JsonSerializer.Deserialize<TData>(dataBytes, JsonOptions)
+        var dataJson = doc["data"].AsString;
+        var data = JsonSerializer.Deserialize<TData>(dataJson, JsonOptions)
             ?? throw new InvalidOperationException($"Failed to deserialize saga data for type '{typeof(TData).Name}'.");
 
         var version = doc["version"].ToInt64();
@@ -92,25 +91,22 @@ internal sealed class MongoSagaStore : ISagaStore
         where TData : class
     {
         ArgumentNullException.ThrowIfNull(instance);
-        ArgumentException.ThrowIfNullOrWhiteSpace(instance.SagaName);
-        ArgumentException.ThrowIfNullOrWhiteSpace(instance.CorrelationId);
-        EnsureCanStore<TData>();
+        ArgumentException.ThrowIfNullOrEmpty(instance.SagaName);
+        ArgumentException.ThrowIfNullOrEmpty(instance.CorrelationId);
 
-        var dataBytes = SerializeAndValidateSize(instance.Data);
+        var dataJson = SerializeAndValidateSize(instance.Data);
         var nowUtc = _timeProvider.GetUtcNow().UtcDateTime;
         var idDoc = MongoDocumentMapper.BuildSagaId(instance.SagaName, instance.CorrelationId);
 
         var doc = new BsonDocument
         {
             ["_id"] = idDoc,
-            ["sagaName"] = instance.SagaName,
-            ["correlationId"] = instance.CorrelationId,
             ["state"] = instance.State,
+            ["data"] = dataJson,
             ["tenantId"] = instance.TenantId is null ? BsonNull.Value : (BsonValue)instance.TenantId,
             ["version"] = 1L,
             ["createdAtUtc"] = new BsonDateTime(nowUtc),
-            ["updatedAtUtc"] = new BsonDateTime(nowUtc),
-            ["data"] = new BsonBinaryData(dataBytes, BsonBinarySubType.Binary)
+            ["updatedAtUtc"] = new BsonDateTime(nowUtc)
         };
 
         if (instance.CompletedAtUtc is { } completedAt)
@@ -133,7 +129,7 @@ internal sealed class MongoSagaStore : ISagaStore
         }
         catch (Exception ex) when (MongoValidation.IsDuplicateKeyException(ex))
         {
-            throw new SagaConcurrencyException($"Saga '{instance.SagaName}' already exists for correlation '{instance.CorrelationId}'.");
+            throw new SagaConcurrencyException($"Saga '{instance.SagaName}' already exists for correlation '{instance.CorrelationId}'.", ex);
         }
     }
 
@@ -141,11 +137,10 @@ internal sealed class MongoSagaStore : ISagaStore
         where TData : class
     {
         ArgumentNullException.ThrowIfNull(instance);
-        ArgumentException.ThrowIfNullOrWhiteSpace(instance.SagaName);
-        ArgumentException.ThrowIfNullOrWhiteSpace(instance.CorrelationId);
-        EnsureCanStore<TData>();
+        ArgumentException.ThrowIfNullOrEmpty(instance.SagaName);
+        ArgumentException.ThrowIfNullOrEmpty(instance.CorrelationId);
 
-        var dataBytes = SerializeAndValidateSize(instance.Data);
+        var dataJson = SerializeAndValidateSize(instance.Data);
         var nowUtc = _timeProvider.GetUtcNow().UtcDateTime;
         var idDoc = MongoDocumentMapper.BuildSagaId(instance.SagaName, instance.CorrelationId);
         var session = GetActiveSession();
@@ -154,6 +149,7 @@ internal sealed class MongoSagaStore : ISagaStore
         {
             if (instance.ConcurrencyToken is not null)
             {
+                await ThrowIfTenantMismatchAsync(idDoc, instance.TenantId, session, cancellationToken).ConfigureAwait(false);
                 throw new ArgumentException("Invalid concurrency token type for MongoDB saga store.", nameof(instance));
             }
 
@@ -162,7 +158,6 @@ internal sealed class MongoSagaStore : ISagaStore
             return;
         }
 
-        var nextVersion = expectedVersion + 1L;
         var filter = new BsonDocument
         {
             ["_id"] = idDoc,
@@ -173,22 +168,26 @@ internal sealed class MongoSagaStore : ISagaStore
         var setDoc = new BsonDocument
         {
             ["state"] = instance.State,
-            ["version"] = nextVersion,
-            ["updatedAtUtc"] = new BsonDateTime(nowUtc),
-            ["data"] = new BsonBinaryData(dataBytes, BsonBinarySubType.Binary)
+            ["data"] = dataJson,
+            ["updatedAtUtc"] = new BsonDateTime(nowUtc)
         };
 
         BsonDocument updateDoc;
         if (instance.CompletedAtUtc is { } completedAt)
         {
             setDoc["completedAtUtc"] = new BsonDateTime(completedAt.UtcDateTime);
-            updateDoc = new BsonDocument("$set", setDoc);
+            updateDoc = new BsonDocument
+            {
+                ["$set"] = setDoc,
+                ["$inc"] = new BsonDocument("version", 1L)
+            };
         }
         else
         {
             updateDoc = new BsonDocument
             {
                 ["$set"] = setDoc,
+                ["$inc"] = new BsonDocument("version", 1L),
                 ["$unset"] = new BsonDocument("completedAtUtc", "")
             };
         }
@@ -206,12 +205,10 @@ internal sealed class MongoSagaStore : ISagaStore
             .ConfigureAwait(false);
     }
 
-    private async Task ThrowTenantMismatchOrConcurrencyAsync(
+    private async Task ThrowIfTenantMismatchAsync(
         BsonDocument idDoc,
         string? requestedTenantId,
         IClientSessionHandle? session,
-        string sagaName,
-        string correlationId,
         CancellationToken cancellationToken)
     {
         var idFilter = new BsonDocument("_id", idDoc);
@@ -229,28 +226,39 @@ internal sealed class MongoSagaStore : ISagaStore
                 throw new MessageRejectedException("Saga update rejected due to tenant isolation mismatch.");
             }
         }
+    }
 
+    private async Task ThrowTenantMismatchOrConcurrencyAsync(
+        BsonDocument idDoc,
+        string? requestedTenantId,
+        IClientSessionHandle? session,
+        string sagaName,
+        string correlationId,
+        CancellationToken cancellationToken)
+    {
+        await ThrowIfTenantMismatchAsync(idDoc, requestedTenantId, session, cancellationToken).ConfigureAwait(false);
         throw new SagaConcurrencyException($"Optimistic concurrency conflict updating saga '{sagaName}' ({correlationId}).");
     }
 
-    private static byte[] SerializeAndValidateSize<TData>(TData data)
+    private static string SerializeAndValidateSize<TData>(TData data)
     {
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(data, JsonOptions);
+        byte[] bytes;
+        try
+        {
+            bytes = JsonSerializer.SerializeToUtf8Bytes(data, JsonOptions);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            throw new InvalidOperationException("Failed to serialize saga state data.", ex);
+        }
+
         if (bytes.Length > MongoValidation.MaxSagaDataBytes)
         {
             throw new SagaDataTooLargeException(
                 $"Serialized saga state size ({bytes.Length} bytes) exceeds MongoDB limit ({MongoValidation.MaxSagaDataBytes} bytes).");
         }
 
-        return bytes;
-    }
-
-    private void EnsureCanStore<TData>()
-    {
-        if (!CanStore(typeof(TData)))
-        {
-            throw new InvalidOperationException($"Saga type '{typeof(TData).Name}' is not registered with AddAsterMongoSagaStore.");
-        }
+        return Encoding.UTF8.GetString(bytes);
     }
 
     private IClientSessionHandle? GetActiveSession()

@@ -1,5 +1,7 @@
 using System.Text;
 using System.Text.RegularExpressions;
+using Aster.Messaging;
+using Microsoft.Extensions.Logging;
 using MongoDB.Driver;
 
 namespace Aster.Messaging.Persistence.MongoDb;
@@ -7,6 +9,7 @@ namespace Aster.Messaging.Persistence.MongoDb;
 internal static partial class MongoValidation
 {
     public const int MaxNamespaceUtf8Bytes = 120;
+    public const int MaxMessageIdLength = 128;
     public const int MaxErrorLength = 4000;
     public const int MaxNotBeforeDays = 365;
     public const int MaxSagaDataBytes = 1024 * 1024;
@@ -46,7 +49,21 @@ internal static partial class MongoValidation
         => ValidateOptionalPrintableText(value, maxLength: 128, "Transport name", paramName);
 
     public static string? ValidateOptionalDestination(string? value, string paramName)
-        => ValidateOptionalPrintableText(value, maxLength: 256, "Destination", paramName);
+    {
+        if (value is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            return new EndpointAddress(value).Name;
+        }
+        catch (ArgumentException ex)
+        {
+            throw new ArgumentException(ex.Message, paramName, ex);
+        }
+    }
 
     private static string? ValidateOptionalPrintableText(string? value, int maxLength, string fieldName, string paramName)
     {
@@ -131,7 +148,7 @@ internal static partial class MongoValidation
             throw new MessagingConfigurationException(["AsterMongoMessagingOptions.CollectionPrefix must match ^[a-z0-9_]{1,32}$."]);
         }
 
-        ValidateNamespaceByteLimit(databaseName, collectionPrefix + MongoCollectionNames.OutboxDeliveriesSuffix);
+        ValidateNamespaceByteLimit(databaseName, collectionPrefix + MongoCollectionNames.OutboxSuffix);
         ValidateNamespaceByteLimit(databaseName, collectionPrefix + MongoCollectionNames.InboxSuffix);
         ValidateNamespaceByteLimit(databaseName, collectionPrefix + MongoCollectionNames.SagasSuffix);
     }
@@ -145,41 +162,69 @@ internal static partial class MongoValidation
         }
     }
 
-    public static IReadOnlyList<string> ResolveTargetTransports(IList<string>? optionTransports, string? defaultTransport)
+    public static Guid NewSequentialGuid()
     {
-        if (optionTransports is { Count: > 0 })
-        {
-            var result = new List<string>(optionTransports.Count);
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var t in optionTransports)
-            {
-                if (string.IsNullOrWhiteSpace(t) || t.Length > 128 || ContainsControlChar(t))
-                {
-                    throw new ArgumentException("Transport names in MongoOutboxPublishOptions.Transports must be non-empty printable strings <= 128 chars.", nameof(optionTransports));
-                }
-
-                if (seen.Add(t))
-                {
-                    result.Add(t);
-                }
-            }
-
-            return result;
-        }
-
-        if (!string.IsNullOrWhiteSpace(defaultTransport))
-        {
-            return [defaultTransport];
-        }
-
-        throw new InvalidOperationException("At least one target transport must be specified in MongoOutboxPublishOptions.Transports or AsterMongoMessagingOptions.DefaultTransport.");
+#if NET9_0_OR_GREATER
+        return Guid.CreateVersion7();
+#else
+        return Guid.NewGuid();
+#endif
     }
 
-    public static string? TruncateError(string? error)
+    public static IReadOnlyList<string> ResolveTargetTransports(
+        IList<string>? optionTransports,
+        string? defaultTransport,
+        IReadOnlyDictionary<string, string>? canonicalTransports = null)
     {
-        if (string.IsNullOrEmpty(error))
+        IReadOnlyList<string> requested;
+        if (optionTransports is { Count: > 0 })
         {
-            return null;
+            requested = (IReadOnlyList<string>)optionTransports;
+        }
+        else if (!string.IsNullOrWhiteSpace(defaultTransport))
+        {
+            requested = [defaultTransport];
+        }
+        else
+        {
+            throw new InvalidOperationException("At least one target transport must be specified in MongoOutboxPublishOptions.Transports or AsterMongoMessagingOptions.DefaultTransport.");
+        }
+
+        var result = new List<string>(requested.Count);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var raw in requested)
+        {
+            if (string.IsNullOrWhiteSpace(raw) || raw.Length > 128 || ContainsControlChar(raw))
+            {
+                throw new ArgumentException("Transport names in MongoOutboxPublishOptions.Transports must be non-empty printable strings <= 128 chars.", nameof(optionTransports));
+            }
+
+            var resolved = raw;
+            if (canonicalTransports is not null)
+            {
+                if (!canonicalTransports.TryGetValue(raw, out var canonical))
+                {
+                    throw new ArgumentException($"Transport '{raw}' is not registered in the messaging topology.", nameof(optionTransports));
+                }
+
+                resolved = canonical;
+            }
+
+            if (seen.Add(resolved))
+            {
+                result.Add(resolved);
+            }
+        }
+
+        return result;
+    }
+
+    public static string TruncateError(string error)
+    {
+        ArgumentNullException.ThrowIfNull(error);
+        if (error.Length == 0)
+        {
+            return string.Empty;
         }
 
         return error.Length <= MaxErrorLength ? error : error[..MaxErrorLength];
@@ -222,11 +267,49 @@ internal static partial class MongoValidation
 
 internal static class MongoCollectionNames
 {
-    public const string OutboxDeliveriesSuffix = "outbox_deliveries";
+    public const string OutboxSuffix = "outbox";
     public const string InboxSuffix = "inbox";
     public const string SagasSuffix = "sagas";
 
-    public static string OutboxDeliveries(string prefix) => prefix + OutboxDeliveriesSuffix;
+    public static string Outbox(string prefix) => prefix + OutboxSuffix;
     public static string Inbox(string prefix) => prefix + InboxSuffix;
     public static string Sagas(string prefix) => prefix + SagasSuffix;
+}
+
+internal static class MongoTransactionHelper
+{
+    private const int MaxCommitRetries = 3;
+
+    public static async Task CommitWithUnknownResultRetryAsync(IClientSessionHandle session, ILogger logger)
+    {
+        for (var retry = 0; ; retry++)
+        {
+            try
+            {
+                await session.CommitTransactionAsync(CancellationToken.None).ConfigureAwait(false);
+                return;
+            }
+            catch (MongoException ex) when (ex.HasErrorLabel("UnknownTransactionCommitResult") && retry < MaxCommitRetries)
+            {
+                MongoLog.InboxCommitRetry(logger, retry + 1, MaxCommitRetries);
+            }
+        }
+    }
+
+    public static async Task TryAbortTransactionAsync(IClientSessionHandle session)
+    {
+        if (!session.IsInTransaction)
+        {
+            return;
+        }
+
+        try
+        {
+            await session.AbortTransactionAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (MongoException)
+        {
+            // Best-effort abort.
+        }
+    }
 }

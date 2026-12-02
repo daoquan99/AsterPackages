@@ -47,13 +47,15 @@ public sealed class MongoLoadDatabase : IAsyncDisposable
 
         var dbName = $"aster_load_{Guid.NewGuid():N}";
         await WaitForReplicaSetPrimaryAsync(client, cancellationToken).ConfigureAwait(false);
+        await client.GetDatabase(dbName).CreateCollectionAsync("orders", cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
         return new MongoLoadDatabase(client, dbName, connectionString);
     }
 
     public async Task<long> CountOutboxByPrefixAndStatusAsync(string prefix, int? status, CancellationToken cancellationToken)
     {
-        var coll = Client.GetDatabase(DatabaseName).GetCollection<BsonDocument>("aster_outbox_deliveries");
-        var filter = Builders<BsonDocument>.Filter.Regex("messageId", new BsonRegularExpression($"^{System.Text.RegularExpressions.Regex.Escape(prefix)}"));
+        var coll = Client.GetDatabase(DatabaseName).GetCollection<BsonDocument>("aster_outbox");
+        var filter = Builders<BsonDocument>.Filter.Regex("env.id", new BsonRegularExpression($"^{System.Text.RegularExpressions.Regex.Escape(prefix)}"));
         if (status.HasValue)
         {
             filter = Builders<BsonDocument>.Filter.And(filter, Builders<BsonDocument>.Filter.Eq("status", status.Value));
@@ -64,7 +66,7 @@ public sealed class MongoLoadDatabase : IAsyncDisposable
 
     public async Task<long> CountOutboxByStatusAsync(int status, CancellationToken cancellationToken)
     {
-        var coll = Client.GetDatabase(DatabaseName).GetCollection<BsonDocument>("aster_outbox_deliveries");
+        var coll = Client.GetDatabase(DatabaseName).GetCollection<BsonDocument>("aster_outbox");
         return await coll.CountDocumentsAsync(
             Builders<BsonDocument>.Filter.Eq("status", status),
             cancellationToken: cancellationToken).ConfigureAwait(false);

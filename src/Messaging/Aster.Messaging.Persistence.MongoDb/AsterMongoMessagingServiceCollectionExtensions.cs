@@ -42,23 +42,20 @@ public static class AsterMongoMessagingServiceCollectionExtensions
             sp.GetRequiredService<IMongoClient>(),
             sp.GetRequiredService<IOptions<AsterMongoMessagingOptions>>(),
             sp.GetRequiredService<IMessageEnvelopeFactory>(),
-            sp.GetRequiredService<TimeProvider>()));
+            sp.GetRequiredService<TimeProvider>(),
+            sp.GetService<IMessagingTopology>()));
 
         services.TryAddSingleton(sp => new MongoOutboxStore(
             sp.GetRequiredService<IMongoClient>(),
             sp.GetRequiredService<IOptions<AsterMongoMessagingOptions>>(),
             sp.GetRequiredService<TimeProvider>(),
-            sp.GetRequiredService<ILogger<MongoOutboxStore>>(),
+            sp.GetService<ILogger<MongoOutboxStore>>(),
             sp.GetService<MongoTestHooks>()));
         services.TryAddSingleton<IOutboxStore>(sp => sp.GetRequiredService<MongoOutboxStore>());
         services.TryAddSingleton<IOutboxBatchStore>(sp => sp.GetRequiredService<MongoOutboxStore>());
         services.TryAddSingleton<IOutboxAdmin>(sp => sp.GetRequiredService<MongoOutboxStore>());
 
-        services.TryAddEnumerable(ServiceDescriptor.Singleton<IHostedService, MongoMessagingStartupValidator>(
-            sp => new MongoMessagingStartupValidator(
-                sp,
-                sp.GetRequiredService<ILogger<MongoMessagingStartupValidator>>())));
-
+        RegisterValidationHostedService(services);
         return services;
     }
 
@@ -101,20 +98,9 @@ public static class AsterMongoMessagingServiceCollectionExtensions
             o.DuplicateCheck = batch.DuplicateCheck;
         });
 
-        services.AddScoped<IConsumeMiddleware>(sp => new MongoInboxConsumeMiddleware(
-            sp.GetRequiredService<IMongoClient>(),
-            sp.GetRequiredService<IOptions<AsterMongoMessagingOptions>>(),
-            sp.GetRequiredService<IOptions<AsterMongoInboxOptions>>(),
-            sp.GetRequiredService<MongoConsumeSessionAccessor>(),
-            sp.GetRequiredService<TimeProvider>(),
-            sp.GetRequiredService<ILogger<MongoInboxConsumeMiddleware>>(),
-            sp.GetService<MongoTestHooks>()));
+        services.AddAsterConsumeMiddleware<MongoInboxConsumeMiddleware>(ConsumeMiddlewarePosition.Innermost);
 
-        services.TryAddEnumerable(ServiceDescriptor.Singleton<IHostedService, MongoMessagingStartupValidator>(
-            sp => new MongoMessagingStartupValidator(
-                sp,
-                sp.GetRequiredService<ILogger<MongoMessagingStartupValidator>>())));
-
+        RegisterValidationHostedService(services);
         return services;
     }
 
@@ -161,19 +147,27 @@ public static class AsterMongoMessagingServiceCollectionExtensions
             sp.GetRequiredService<MongoConsumeSessionAccessor>(),
             sp.GetRequiredService<TimeProvider>()));
 
-        services.TryAddEnumerable(ServiceDescriptor.Singleton<IHostedService, MongoMessagingStartupValidator>(
-            sp => new MongoMessagingStartupValidator(
-                sp,
-                sp.GetRequiredService<ILogger<MongoMessagingStartupValidator>>())));
-
+        RegisterValidationHostedService(services);
         return services;
+    }
+
+    private static void RegisterValidationHostedService(IServiceCollection services)
+    {
+        if (!services.Any(d => d.ServiceType == typeof(MongoValidationHostedMarker)))
+        {
+            services.AddSingleton<MongoValidationHostedMarker>();
+            services.AddSingleton<IHostedService, MongoMessagingStartupValidator>(sp =>
+                new MongoMessagingStartupValidator(
+                    sp,
+                    sp.GetService<ILogger<MongoMessagingStartupValidator>>()));
+        }
     }
 
     private static void ValidateConcreteTypes(ISet<Type> types, string kind)
     {
         foreach (var type in types)
         {
-            if (type is null || type.IsAbstract || type.IsInterface || type.IsGenericTypeDefinition)
+            if (type is null || type.IsAbstract || type.IsInterface || type.IsGenericTypeDefinition || type.ContainsGenericParameters)
             {
                 throw new MessagingConfigurationException(
                     [$"Invalid MongoDB {kind} type '{type?.FullName ?? "<null>"}': must be a concrete closed CLR type."]);

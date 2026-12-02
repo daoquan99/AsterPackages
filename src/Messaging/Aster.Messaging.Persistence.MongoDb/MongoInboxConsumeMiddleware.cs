@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using MongoDB.Bson;
 using MongoDB.Driver;
@@ -16,8 +17,6 @@ internal sealed class MongoConsumeSessionAccessor : IMongoConsumeSession
 
 internal sealed class MongoInboxConsumeMiddleware : IConsumeMiddleware
 {
-    private const int MaxCommitRetryAttempts = 3;
-
     private readonly IMongoClient _client;
     private readonly AsterMongoMessagingOptions _messagingOptions;
     private readonly AsterMongoInboxOptions _inboxOptions;
@@ -32,23 +31,21 @@ internal sealed class MongoInboxConsumeMiddleware : IConsumeMiddleware
         IOptions<AsterMongoMessagingOptions> messagingOptions,
         IOptions<AsterMongoInboxOptions> inboxOptions,
         MongoConsumeSessionAccessor sessionAccessor,
-        TimeProvider timeProvider,
-        ILogger<MongoInboxConsumeMiddleware> logger,
+        TimeProvider? timeProvider = null,
+        ILogger<MongoInboxConsumeMiddleware>? logger = null,
         MongoTestHooks? hooks = null)
     {
         ArgumentNullException.ThrowIfNull(client);
         ArgumentNullException.ThrowIfNull(messagingOptions);
         ArgumentNullException.ThrowIfNull(inboxOptions);
         ArgumentNullException.ThrowIfNull(sessionAccessor);
-        ArgumentNullException.ThrowIfNull(timeProvider);
-        ArgumentNullException.ThrowIfNull(logger);
 
         _client = client;
         _messagingOptions = messagingOptions.Value;
         _inboxOptions = inboxOptions.Value;
         _sessionAccessor = sessionAccessor;
-        _timeProvider = timeProvider;
-        _logger = logger;
+        _timeProvider = timeProvider ?? TimeProvider.System;
+        _logger = logger ?? NullLogger<MongoInboxConsumeMiddleware>.Instance;
         _hooks = hooks;
         _inboxCollectionName = MongoCollectionNames.Inbox(_messagingOptions.CollectionPrefix);
     }
@@ -70,9 +67,11 @@ internal sealed class MongoInboxConsumeMiddleware : IConsumeMiddleware
         }
 
         var ct = context.ConsumeContext.CancellationToken;
-        var messageId = context.ConsumeContext.Envelope.MessageId;
-        var consumerName = context.ConsumerType.FullName ?? context.ConsumerType.Name;
-        var inboxId = MongoDocumentMapper.BuildInboxId(messageId, consumerName);
+        var envelope = context.ConsumeContext.Envelope;
+        var consumerName = context.EndpointName;
+        var transportName = context.TransportName;
+        var messageId = envelope.MessageId;
+        var inboxId = MongoDocumentMapper.BuildInboxId(consumerName, transportName, messageId);
         var db = _client.GetDatabase(_messagingOptions.DatabaseName!);
         var txCollection = db.GetCollection<BsonDocument>(_inboxCollectionName);
 
@@ -108,10 +107,7 @@ internal sealed class MongoInboxConsumeMiddleware : IConsumeMiddleware
             var inboxDoc = new BsonDocument
             {
                 ["_id"] = inboxId,
-                ["messageId"] = messageId,
-                ["consumer"] = consumerName,
-                ["consumerShortName"] = context.ConsumerType.Name,
-                ["transportName"] = context.TransportName,
+                ["type"] = envelope.MessageType,
                 ["processedAtUtc"] = new BsonDateTime(_timeProvider.GetUtcNow().UtcDateTime)
             };
 
@@ -124,7 +120,7 @@ internal sealed class MongoInboxConsumeMiddleware : IConsumeMiddleware
             }
             catch (Exception ex) when (MongoValidation.IsDuplicateKeyException(ex))
             {
-                await TryAbortTransactionAsync(session).ConfigureAwait(false);
+                await MongoTransactionHelper.TryAbortTransactionAsync(session).ConfigureAwait(false);
                 MongoLog.InboxDuplicateSuppressed(_logger, consumerName);
                 return;
             }
@@ -136,49 +132,16 @@ internal sealed class MongoInboxConsumeMiddleware : IConsumeMiddleware
                 await beforeCommit().ConfigureAwait(false);
             }
 
-            await CommitWithUnknownResultRetryAsync(session).ConfigureAwait(false);
+            await MongoTransactionHelper.CommitWithUnknownResultRetryAsync(session, _logger).ConfigureAwait(false);
         }
         catch
         {
-            await TryAbortTransactionAsync(session).ConfigureAwait(false);
+            await MongoTransactionHelper.TryAbortTransactionAsync(session).ConfigureAwait(false);
             throw;
         }
         finally
         {
             _sessionAccessor.ActiveSession = null;
-        }
-    }
-
-    private async Task CommitWithUnknownResultRetryAsync(IClientSessionHandle session)
-    {
-        for (var attempt = 1; ; attempt++)
-        {
-            try
-            {
-                await session.CommitTransactionAsync(CancellationToken.None).ConfigureAwait(false);
-                return;
-            }
-            catch (MongoException ex) when (ex.HasErrorLabel("UnknownTransactionCommitResult") && attempt < MaxCommitRetryAttempts)
-            {
-                MongoLog.InboxCommitRetry(_logger, attempt, MaxCommitRetryAttempts);
-            }
-        }
-    }
-
-    private static async Task TryAbortTransactionAsync(IClientSessionHandle session)
-    {
-        if (!session.IsInTransaction)
-        {
-            return;
-        }
-
-        try
-        {
-            await session.AbortTransactionAsync(CancellationToken.None).ConfigureAwait(false);
-        }
-        catch (MongoException)
-        {
-            // Best-effort abort.
         }
     }
 }

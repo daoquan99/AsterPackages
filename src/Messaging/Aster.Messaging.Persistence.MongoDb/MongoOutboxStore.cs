@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using MongoDB.Bson;
 using MongoDB.Driver;
@@ -17,19 +18,18 @@ internal sealed class MongoOutboxStore : IOutboxStore, IOutboxBatchStore, IOutbo
     public MongoOutboxStore(
         IMongoClient client,
         IOptions<AsterMongoMessagingOptions> options,
-        TimeProvider _,
-        ILogger<MongoOutboxStore> logger,
+        TimeProvider? _ = null,
+        ILogger<MongoOutboxStore>? logger = null,
         MongoTestHooks? hooks = null)
     {
         ArgumentNullException.ThrowIfNull(client);
         ArgumentNullException.ThrowIfNull(options);
-        ArgumentNullException.ThrowIfNull(logger);
 
         _client = client;
         _options = options.Value;
-        _logger = logger;
+        _logger = logger ?? NullLogger<MongoOutboxStore>.Instance;
         _hooks = hooks;
-        _collectionName = MongoCollectionNames.OutboxDeliveries(_options.CollectionPrefix);
+        _collectionName = MongoCollectionNames.Outbox(_options.CollectionPrefix);
     }
 
     private IMongoCollection<BsonDocument> GetCollection()
@@ -72,7 +72,6 @@ internal sealed class MongoOutboxStore : IOutboxStore, IOutboxBatchStore, IOutbo
 
         var collected = new List<(DateTime NextAttempt, DateTime CreatedAt, Guid Id, ClaimedOutboxDelivery Delivery)>(maxCount);
         var excludedIds = new List<BsonValue>();
-        var eligibleStatuses = new BsonArray { (int)OutboxDeliveryStatus.Pending, (int)OutboxDeliveryStatus.Leased };
         var transportArray = new BsonArray(distinctTransports);
 
         for (var round = 1; round <= MaxClaimRounds && collected.Count < maxCount; round++)
@@ -81,7 +80,7 @@ internal sealed class MongoOutboxStore : IOutboxStore, IOutboxBatchStore, IOutbo
 
             var step1Filter = new BsonDocument
             {
-                ["status"] = new BsonDocument("$in", eligibleStatuses),
+                ["status"] = new BsonDocument("$lt", (int)OutboxDeliveryStatus.Published),
                 ["transportName"] = new BsonDocument("$in", transportArray),
                 ["$expr"] = new BsonDocument("$lte", new BsonArray { "$nextAttemptAtUtc", "$$NOW" })
             };
@@ -121,7 +120,7 @@ internal sealed class MongoOutboxStore : IOutboxStore, IOutboxBatchStore, IOutbo
             var step2Filter = new BsonDocument
             {
                 ["_id"] = new BsonDocument("$in", candidateIdArray),
-                ["status"] = new BsonDocument("$in", eligibleStatuses),
+                ["status"] = new BsonDocument("$lt", (int)OutboxDeliveryStatus.Published),
                 ["$expr"] = new BsonDocument("$lte", new BsonArray { "$nextAttemptAtUtc", "$$NOW" })
             };
 
@@ -214,7 +213,8 @@ internal sealed class MongoOutboxStore : IOutboxStore, IOutboxBatchStore, IOutbo
                 ["status"] = (int)OutboxDeliveryStatus.Published,
                 ["leaseToken"] = BsonNull.Value,
                 ["leaseUntilUtc"] = BsonNull.Value,
-                ["publishedAtUtc"] = "$$NOW"
+                ["publishedAtUtc"] = "$$NOW",
+                ["lastError"] = BsonNull.Value
             }));
 
         var res = await GetCollection().UpdateOneAsync(filter, update, cancellationToken: cancellationToken)
@@ -255,6 +255,7 @@ internal sealed class MongoOutboxStore : IOutboxStore, IOutboxBatchStore, IOutbo
                     list = [];
                     byToken[item.LeaseToken] = list;
                 }
+
                 list.Add(item);
             }
 
@@ -277,7 +278,8 @@ internal sealed class MongoOutboxStore : IOutboxStore, IOutboxBatchStore, IOutbo
                         ["status"] = (int)OutboxDeliveryStatus.Published,
                         ["leaseToken"] = BsonNull.Value,
                         ["leaseUntilUtc"] = BsonNull.Value,
-                        ["publishedAtUtc"] = "$$NOW"
+                        ["publishedAtUtc"] = "$$NOW",
+                        ["lastError"] = BsonNull.Value
                     }));
 
                 var res = await collection.UpdateManyAsync(filter, update, cancellationToken: cancellationToken)
@@ -294,6 +296,7 @@ internal sealed class MongoOutboxStore : IOutboxStore, IOutboxBatchStore, IOutbo
                     {
                         lost.Add(item.DeliveryId);
                     }
+
                     continue;
                 }
 
@@ -313,7 +316,9 @@ internal sealed class MongoOutboxStore : IOutboxStore, IOutboxBatchStore, IOutbo
                 var publishedCandidates = new List<(Guid Id, DateTime PublishedAt)>();
                 foreach (var doc in returnedDocs)
                 {
-                    if (doc["status"].AsInt32 == (int)OutboxDeliveryStatus.Published)
+                    if (doc.TryGetValue("status", out var statusVal) &&
+                        (statusVal.IsInt32 || statusVal.IsInt64) &&
+                        statusVal.ToInt32() == (int)OutboxDeliveryStatus.Published)
                     {
                         var pubAt = doc.TryGetValue("publishedAtUtc", out var pa) && pa.IsValidDateTime
                             ? pa.ToUniversalTime()
@@ -349,9 +354,10 @@ internal sealed class MongoOutboxStore : IOutboxStore, IOutboxBatchStore, IOutbo
         string error,
         CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(error);
         if (delay < TimeSpan.Zero)
         {
-            throw new ArgumentOutOfRangeException(nameof(delay), delay, "Reschedule delay cannot be negative.");
+            delay = TimeSpan.Zero;
         }
 
         var delayMs = (long)Math.Ceiling(delay.TotalMilliseconds);
@@ -380,7 +386,7 @@ internal sealed class MongoOutboxStore : IOutboxStore, IOutboxBatchStore, IOutbo
                 ["leaseToken"] = BsonNull.Value,
                 ["leaseUntilUtc"] = BsonNull.Value,
                 ["nextAttemptAtUtc"] = nextAttemptExpr,
-                ["lastError"] = truncatedError is null ? BsonNull.Value : MongoDocumentMapper.WrapLiteral((BsonValue)truncatedError)
+                ["lastError"] = MongoDocumentMapper.WrapLiteral((BsonValue)truncatedError)
             }));
 
         var res = await GetCollection().UpdateOneAsync(filter, update, cancellationToken: cancellationToken)
@@ -394,6 +400,7 @@ internal sealed class MongoOutboxStore : IOutboxStore, IOutboxBatchStore, IOutbo
         string error,
         CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(error);
         var truncatedError = MongoValidation.TruncateError(error);
 
         var filter = new BsonDocument
@@ -410,7 +417,7 @@ internal sealed class MongoOutboxStore : IOutboxStore, IOutboxBatchStore, IOutbo
                 ["leaseToken"] = BsonNull.Value,
                 ["leaseUntilUtc"] = BsonNull.Value,
                 ["deadLetteredAtUtc"] = "$$NOW",
-                ["lastError"] = truncatedError is null ? BsonNull.Value : MongoDocumentMapper.WrapLiteral((BsonValue)truncatedError)
+                ["lastError"] = MongoDocumentMapper.WrapLiteral((BsonValue)truncatedError)
             }));
 
         var res = await GetCollection().UpdateOneAsync(filter, update, cancellationToken: cancellationToken)
@@ -431,6 +438,11 @@ internal sealed class MongoOutboxStore : IOutboxStore, IOutboxBatchStore, IOutbo
             .AppendStage<BsonDocument, BsonDocument, BsonDocument>(new BsonDocument("$set", new BsonDocument
             {
                 ["status"] = (int)OutboxDeliveryStatus.Pending,
+                ["attemptCount"] = new BsonDocument("$max", new BsonArray
+                {
+                    0,
+                    new BsonDocument("$subtract", new BsonArray { "$attemptCount", 1 })
+                }),
                 ["leaseToken"] = BsonNull.Value,
                 ["leaseUntilUtc"] = BsonNull.Value,
                 ["nextAttemptAtUtc"] = "$$NOW"
@@ -456,12 +468,17 @@ internal sealed class MongoOutboxStore : IOutboxStore, IOutboxBatchStore, IOutbo
             cancellationToken: cancellationToken);
 
         var oldestPipeline = new EmptyPipelineDefinition<BsonDocument>()
-            .Match(new BsonDocument("status", (int)OutboxDeliveryStatus.Pending))
-            .Group(new BsonDocument
+            .Match(new BsonDocument
             {
-                ["_id"] = BsonNull.Value,
-                ["minCreatedAtUtc"] = new BsonDocument("$min", "$createdAtUtc"),
-                ["serverNow"] = new BsonDocument("$first", "$$NOW")
+                ["status"] = (int)OutboxDeliveryStatus.Pending,
+                ["$expr"] = new BsonDocument("$lte", new BsonArray { "$nextAttemptAtUtc", "$$NOW" })
+            })
+            .Sort(new BsonDocument("nextAttemptAtUtc", 1))
+            .Limit(1)
+            .Project(new BsonDocument
+            {
+                ["_id"] = 0,
+                ["ageMs"] = new BsonDocument("$subtract", new BsonArray { "$$NOW", "$nextAttemptAtUtc" })
             });
 
         var oldestTask = collection.Aggregate(oldestPipeline, cancellationToken: cancellationToken)
@@ -472,11 +489,11 @@ internal sealed class MongoOutboxStore : IOutboxStore, IOutboxBatchStore, IOutbo
         TimeSpan? oldestPendingAge = null;
         var oldestDoc = await oldestTask.ConfigureAwait(false);
         if (oldestDoc is not null &&
-            oldestDoc.TryGetValue("minCreatedAtUtc", out var minVal) && minVal.IsValidDateTime &&
-            oldestDoc.TryGetValue("serverNow", out var nowVal) && nowVal.IsValidDateTime)
+            oldestDoc.TryGetValue("ageMs", out var ageVal) &&
+            (ageVal.IsInt64 || ageVal.IsInt32 || ageVal.IsDouble))
         {
-            var age = nowVal.ToUniversalTime() - minVal.ToUniversalTime();
-            oldestPendingAge = age < TimeSpan.Zero ? TimeSpan.Zero : age;
+            var ms = ageVal.ToDouble();
+            oldestPendingAge = ms <= 0 ? TimeSpan.Zero : TimeSpan.FromMilliseconds(ms);
         }
 
         return new OutboxStatistics(
@@ -500,7 +517,7 @@ internal sealed class MongoOutboxStore : IOutboxStore, IOutboxBatchStore, IOutbo
 
         var docs = await GetCollection()
             .Find(new BsonDocument("status", (int)OutboxDeliveryStatus.DeadLettered))
-            .Sort(new BsonDocument("deadLetteredAtUtc", -1))
+            .Sort(new BsonDocument { ["deadLetteredAtUtc"] = 1, ["createdAtUtc"] = 1, ["_id"] = 1 })
             .Limit(maxCount)
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
@@ -557,6 +574,10 @@ internal sealed class MongoOutboxStore : IOutboxStore, IOutboxBatchStore, IOutbo
     public async Task<bool> CancelScheduled(string messageId, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(messageId);
+        if (messageId.Length > MongoValidation.MaxMessageIdLength)
+        {
+            return false;
+        }
 
         using var session = await _client.StartSessionAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
         session.StartTransaction(new TransactionOptions(
@@ -567,58 +588,85 @@ internal sealed class MongoOutboxStore : IOutboxStore, IOutboxBatchStore, IOutbo
         try
         {
             var txCollection = GetTransactionalCollection();
-            var allForMessage = new BsonDocument("messageId", messageId);
-            var statuses = await txCollection
-                .Find(session, allForMessage)
-                .Project(new BsonDocument("status", 1))
+            var matched = await txCollection
+                .Find(session, new BsonDocument("env.id", messageId))
+                .Project(new BsonDocument { ["outboxMessageId"] = 1, ["status"] = 1 })
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
 
-            if (statuses.Count == 0 || statuses.Any(s => s["status"].AsInt32 != (int)OutboxDeliveryStatus.Pending))
+            if (matched.Count == 0)
             {
-                await TryAbortAsync(session).ConfigureAwait(false);
+                await MongoTransactionHelper.TryAbortTransactionAsync(session).ConfigureAwait(false);
                 return false;
+            }
+
+            var outboxMessageIds = new List<BsonValue>();
+            var seenMsgIds = new HashSet<Guid>();
+            foreach (var doc in matched)
+            {
+                if (doc.TryGetValue("status", out var statusVal) &&
+                    statusVal.ToInt32() != (int)OutboxDeliveryStatus.Pending)
+                {
+                    await MongoTransactionHelper.TryAbortTransactionAsync(session).ConfigureAwait(false);
+                    return false;
+                }
+
+                if (doc.TryGetValue("outboxMessageId", out var msgIdVal) &&
+                    MongoDocumentMapper.TryBsonToGuid(msgIdVal, out var msgGuid) &&
+                    seenMsgIds.Add(msgGuid))
+                {
+                    outboxMessageIds.Add(msgIdVal);
+                }
+            }
+
+            BsonDocument targetFilter;
+            if (outboxMessageIds.Count > 0)
+            {
+                var msgIdArray = new BsonArray(outboxMessageIds);
+                var allSiblings = await txCollection
+                    .Find(session, new BsonDocument("outboxMessageId", new BsonDocument("$in", msgIdArray)))
+                    .Project(new BsonDocument("status", 1))
+                    .ToListAsync(cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (allSiblings.Count == 0 || allSiblings.Any(s => s["status"].ToInt32() != (int)OutboxDeliveryStatus.Pending))
+                {
+                    await MongoTransactionHelper.TryAbortTransactionAsync(session).ConfigureAwait(false);
+                    return false;
+                }
+
+                targetFilter = new BsonDocument
+                {
+                    ["$or"] = new BsonArray
+                    {
+                        new BsonDocument("outboxMessageId", new BsonDocument("$in", msgIdArray)),
+                        new BsonDocument("env.id", messageId)
+                    }
+                };
+            }
+            else
+            {
+                targetFilter = new BsonDocument("env.id", messageId);
             }
 
             var delRes = await txCollection.DeleteManyAsync(
                 session,
-                new BsonDocument
-                {
-                    ["messageId"] = messageId,
-                    ["status"] = (int)OutboxDeliveryStatus.Pending
-                },
+                targetFilter,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
             if (delRes.DeletedCount == 0)
             {
-                await TryAbortAsync(session).ConfigureAwait(false);
+                await MongoTransactionHelper.TryAbortTransactionAsync(session).ConfigureAwait(false);
                 return false;
             }
 
-            await session.CommitTransactionAsync(CancellationToken.None).ConfigureAwait(false);
+            await MongoTransactionHelper.CommitWithUnknownResultRetryAsync(session, _logger).ConfigureAwait(false);
             return true;
         }
         catch
         {
-            await TryAbortAsync(session).ConfigureAwait(false);
+            await MongoTransactionHelper.TryAbortTransactionAsync(session).ConfigureAwait(false);
             throw;
-        }
-    }
-
-    private static async Task TryAbortAsync(IClientSessionHandle session)
-    {
-        if (!session.IsInTransaction)
-        {
-            return;
-        }
-
-        try
-        {
-            await session.AbortTransactionAsync(CancellationToken.None).ConfigureAwait(false);
-        }
-        catch (MongoException)
-        {
-            // Best-effort abort.
         }
     }
 }

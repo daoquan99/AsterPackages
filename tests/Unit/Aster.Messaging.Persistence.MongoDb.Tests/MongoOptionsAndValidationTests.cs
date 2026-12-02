@@ -77,12 +77,13 @@ public sealed class MongoOptionsAndValidationTests
         Assert.Throws<ArgumentOutOfRangeException>(() => opts.ReplayHorizon = TimeSpan.FromMinutes(-5));
         Assert.Throws<ArgumentOutOfRangeException>(() => opts.ReplayHorizon = TimeSpan.FromDays(3651));
 
-        // MongoOutboxPublishOptions.SendTo bounds
+        // MongoOutboxPublishOptions.SendTo bounds (matches EndpointAddress naming rules)
         var pubOpts = new MongoOutboxPublishOptions { SendTo = null };
         pubOpts.SendTo = "billing-queue";
         Assert.Throws<ArgumentException>(() => pubOpts.SendTo = "");
         Assert.Throws<ArgumentException>(() => pubOpts.SendTo = "   ");
         Assert.Throws<ArgumentException>(() => pubOpts.SendTo = "bad\rqueue");
+        Assert.Throws<ArgumentException>(() => pubOpts.SendTo = "BadUpperCase");
         Assert.Throws<ArgumentException>(() => pubOpts.SendTo = new string('q', 257));
 
         // AsterMongoInboxOptions.DuplicateCheck enum guard
@@ -97,7 +98,7 @@ public sealed class MongoOptionsAndValidationTests
         MongoValidation.ValidateCollectionNamespaces(new string('d', 63), new string('p', 32));
 
         Assert.Throws<MessagingConfigurationException>(() =>
-            MongoValidation.ValidateNamespaceByteLimit(new string('a', 100), new string('p', 25) + "outbox_deliveries"));
+            MongoValidation.ValidateNamespaceByteLimit(new string('a', 100), new string('p', 25) + "outbox"));
     }
 
     [Fact]
@@ -113,7 +114,7 @@ public sealed class MongoOptionsAndValidationTests
         using var client = new MongoClient("mongodb://localhost:27017");
         var services = new ServiceCollection();
         services.AddLogging();
-        services.AddAsterMessaging();
+        services.AddAsterMessaging(m => m.AddTransport<UnitDummyTransport>("inmemory"));
         services.AddSingleton<IMongoClient>(client);
         services.AddAsterMongoMessaging(o =>
         {
@@ -133,8 +134,8 @@ public sealed class MongoOptionsAndValidationTests
         Assert.NotNull(scope.ServiceProvider.GetRequiredService<IMongoOutboxPublisher>());
         Assert.NotNull(scope.ServiceProvider.GetRequiredService<IMongoConsumeSession>());
         Assert.NotNull(scope.ServiceProvider.GetRequiredService<ISagaStore>());
-        Assert.Contains(scope.ServiceProvider.GetServices<IConsumeMiddleware>(), m => m is MongoInboxConsumeMiddleware);
-        Assert.Contains(sp.GetServices<IHostedService>(), h => h is MongoMessagingStartupValidator);
+        Assert.NotNull(scope.ServiceProvider.GetRequiredService<MongoInboxConsumeMiddleware>());
+        Assert.Single(sp.GetServices<IHostedService>().OfType<MongoMessagingStartupValidator>());
         Assert.NotNull(sp.GetRequiredService<IOutboxStore>());
         Assert.NotNull(sp.GetRequiredService<IOutboxBatchStore>());
         Assert.NotNull(sp.GetRequiredService<IOutboxAdmin>());
@@ -146,7 +147,7 @@ public sealed class MongoOptionsAndValidationTests
         using var client = new MongoClient("mongodb://localhost:27017");
         var services = new ServiceCollection();
         services.AddLogging();
-        services.AddAsterMessaging();
+        services.AddAsterMessaging(m => m.AddTransport<UnitDummyTransport>("inmemory"));
         services.AddSingleton<IMongoClient>(client);
         services.AddAsterMongoMessaging(o => o.DatabaseName = "aster_unit_session");
         services.AddAsterMongoInbox(o => o.Consumers.Add(typeof(DummyUnitConsumer)));
