@@ -565,18 +565,25 @@ internal sealed partial class MessagingRuntime
 
         if (nativeResults is TransportBatchResult[] array)
         {
+            TransportBatchResult[]? copiedArray = null;
             TransportUnavailableException? nullElementError = null;
             for (var i = 0; i < array.Length; i++)
             {
                 if (array[i] is null)
                 {
-                    nullElementError ??= new TransportUnavailableException(
-                        $"Transport '{transportName}' returned a null batch result.");
-                    array[i] = new TransportBatchResult(nullElementError);
+                    if (copiedArray is null)
+                    {
+                        copiedArray = new TransportBatchResult[count];
+                        Array.Copy(array, copiedArray, count);
+                        nullElementError = new TransportUnavailableException(
+                            $"Transport '{transportName}' returned a null batch result.");
+                    }
+
+                    copiedArray[i] = new TransportBatchResult(nullElementError!);
                 }
             }
 
-            return array;
+            return copiedArray ?? array;
         }
 
         var copied = new TransportBatchResult[count];

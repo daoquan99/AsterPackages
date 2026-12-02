@@ -314,4 +314,18 @@ public sealed class InMemoryTransportBatchContractTests
 
         await transport.Stop();
     }
+
+    [Fact]
+    public async Task PublishBatch_NotStartedWithInvalidHeaders_StillFailsWithInvalidOperationException()
+    {
+        await using var transport = new InMemoryTransport();
+        var batchPublisher = (ITransportBatchPublisher)transport.Publisher;
+
+        var items = new TransportBatchItem[]
+        {
+            new(CreateEnvelope(headers: new Dictionary<string, string>(StringComparer.Ordinal) { ["aster-reserved"] = "1" }), Destination: null),
+        };
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => batchPublisher.PublishBatch(items));
+    }
 }

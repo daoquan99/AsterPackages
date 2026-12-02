@@ -1292,17 +1292,17 @@ internal sealed partial class MessagingRuntime
 
         IMessageTransport transport;
         MessageEnvelope envelope;
+        Task<TransportPublishResult> pubTask;
         try
         {
             transport = GetTransportForPublish(transportName, allowWhileStopping);
             envelope = BuildOutgoingEnvelope(message, options, transport.Capabilities.MaxHeaderCount);
+            pubTask = transport.Publisher.Publish(envelope, cancellationToken);
         }
         catch (Exception ex)
         {
             return Task.FromException(ex);
         }
-
-        var pubTask = transport.Publisher.Publish(envelope, cancellationToken);
         if (pubTask.IsCompletedSuccessfully)
         {
             var result = pubTask.Result;
@@ -1397,17 +1397,17 @@ internal sealed partial class MessagingRuntime
 
         IMessageTransport transport;
         MessageEnvelope envelope;
+        Task<TransportPublishResult> sendTask;
         try
         {
             transport = GetTransportForPublish(transportName, allowWhileStopping);
             envelope = BuildOutgoingEnvelope(message, options, transport.Capabilities.MaxHeaderCount);
+            sendTask = transport.Publisher.Send(envelope, destination, cancellationToken);
         }
         catch (Exception ex)
         {
             return Task.FromException(ex);
         }
-
-        var sendTask = transport.Publisher.Send(envelope, destination, cancellationToken);
         if (sendTask.IsCompletedSuccessfully)
         {
             var result = sendTask.Result;
@@ -2376,10 +2376,20 @@ internal sealed partial class MessagingRuntime
     {
         // Step 1: every attempt runs in a new DI scope (new inbox transaction) with a new ConsumeContext.
         var envelope = transportMessage.Envelope;
-        var scope = _scopeFactory.CreateAsyncScope();
+        AsyncServiceScope scope;
         try
         {
-            var consumeContext = invoker.CreateContext(
+            scope = _scopeFactory.CreateAsyncScope();
+        }
+        catch (Exception ex)
+        {
+            return Task.FromException(ex);
+        }
+
+        ConsumeContext consumeContext;
+        try
+        {
+            consumeContext = invoker.CreateContext(
                 message,
                 envelope,
                 publishEndpoint: null,
@@ -2420,7 +2430,14 @@ internal sealed partial class MessagingRuntime
             {
                 return AwaitInvokeDisposeAndFlushAsync(scope, consumeContext, invokeTask, transportMessage, stopToken);
             }
+        }
+        catch (Exception ex)
+        {
+            return DisposeScopeAndRethrowAsync(scope, ex);
+        }
 
+        try
+        {
             var disposeVt = scope.DisposeAsync();
             if (!disposeVt.IsCompletedSuccessfully)
             {
@@ -2436,7 +2453,7 @@ internal sealed partial class MessagingRuntime
         }
         catch (Exception ex)
         {
-            return DisposeScopeAndRethrowAsync(scope, ex);
+            return Task.FromException(ex);
         }
     }
 
@@ -2486,15 +2503,7 @@ internal sealed partial class MessagingRuntime
 
     private static async Task DisposeScopeAndRethrowAsync(AsyncServiceScope scope, Exception ex)
     {
-        try
-        {
-            await scope.DisposeAsync().ConfigureAwait(false);
-        }
-        catch (Exception disposeEx)
-        {
-            throw new AggregateException(ex, disposeEx);
-        }
-
+        await scope.DisposeAsync().ConfigureAwait(false);
         ExceptionDispatchInfo.Throw(ex);
     }
 
@@ -2726,26 +2735,42 @@ internal sealed partial class MessagingRuntime
         IConsumerInvoker invoker,
         ConsumeContext consumeContext)
     {
-        private int _index;
-        private Func<Task>? _next;
+        private Func<Task>? _invokeConsumer;
+        private Func<Task>?[]? _steps;
 
-        public Task Run()
-        {
-            _next ??= Next;
-            return Next();
-        }
+        public Task Run() => InvokeStep(0);
 
-        private Task Next()
+        private Task InvokeStep(int index)
         {
-            var current = _index++;
-            if (current == middlewareTypes.Length)
+            if (index == middlewareTypes.Length)
             {
-                var consumer = middlewareContext.Services.GetRequiredService(consumerType);
-                return invoker.InvokeAsync(consumer, consumeContext);
+                return InvokeConsumer();
             }
 
-            var middleware = (IConsumeMiddleware)middlewareContext.Services.GetRequiredService(middlewareTypes[current]);
-            return middleware.Invoke(middlewareContext, _next!);
+            var middleware = (IConsumeMiddleware)middlewareContext.Services.GetRequiredService(middlewareTypes[index]);
+            return middleware.Invoke(middlewareContext, GetNextDelegate(index + 1));
+        }
+
+        private Func<Task> GetNextDelegate(int nextIndex)
+        {
+            if (nextIndex == middlewareTypes.Length)
+            {
+                return _invokeConsumer ??= InvokeConsumer;
+            }
+
+            var steps = _steps ??= new Func<Task>?[middlewareTypes.Length];
+            return steps[nextIndex] ??= new Step(this, nextIndex).Invoke;
+        }
+
+        private Task InvokeConsumer()
+        {
+            var consumer = middlewareContext.Services.GetRequiredService(consumerType);
+            return invoker.InvokeAsync(consumer, consumeContext);
+        }
+
+        private sealed class Step(MiddlewareRunner runner, int index)
+        {
+            public Task Invoke() => runner.InvokeStep(index);
         }
     }
 

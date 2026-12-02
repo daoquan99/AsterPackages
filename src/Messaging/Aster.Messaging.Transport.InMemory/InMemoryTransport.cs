@@ -983,6 +983,29 @@ public sealed class InMemoryTransport
 
         var count = items.Count;
         var results = new TransportBatchResult?[count];
+        for (var i = 0; i < count; i++)
+        {
+            var item = items[i];
+            if (item.Envelope is null)
+            {
+                results[i] = new TransportBatchResult(
+                    new ArgumentNullException(nameof(items), $"Batch item at index {i} has a null envelope."));
+                continue;
+            }
+
+            if (TryValidateReservedHeaders(item.Envelope) is { } headerError)
+            {
+                results[i] = new TransportBatchResult(headerError);
+                continue;
+            }
+
+            if (item.Destination is { Length: 0 })
+            {
+                results[i] = new TransportBatchResult(
+                    new ArgumentException("The value cannot be an empty string.", nameof(items)));
+            }
+        }
+
         var resolvedTargets = ArrayPool<ResolvedBatchTarget>.Shared.Rent(count);
         var transferredToSlowPath = false;
 
@@ -1008,29 +1031,14 @@ public sealed class InMemoryTransport
 
                 for (var i = 0; i < count; i++)
                 {
+                    if (results[i] is not null)
+                    {
+                        continue;
+                    }
+
                     var item = items[i];
-                    if (item.Envelope is null)
-                    {
-                        results[i] = new TransportBatchResult(
-                            new ArgumentNullException(nameof(items), $"Batch item at index {i} has a null envelope."));
-                        continue;
-                    }
-
-                    if (TryValidateReservedHeaders(item.Envelope) is { } headerError)
-                    {
-                        results[i] = new TransportBatchResult(headerError);
-                        continue;
-                    }
-
                     if (item.Destination is { } destination)
                     {
-                        if (destination.Length == 0)
-                        {
-                            results[i] = new TransportBatchResult(
-                                new ArgumentException("The value cannot be an empty string.", nameof(items)));
-                            continue;
-                        }
-
                         if (!string.Equals(destination, lastDestination, StringComparison.Ordinal))
                         {
                             _endpoints.TryGetValue(destination, out lastSendTarget);
@@ -1769,24 +1777,7 @@ public sealed class InMemoryTransport
         private readonly string _transportName;
         private readonly EndpointQueue _queue;
         private readonly TransportMessageHandler _handler;
-        private static readonly IReadOnlyDictionary<string, string> EmptyHeaders = FrozenDictionary<string, string>.Empty;
-    private static readonly TransportPublishResult RoutedResult = new(Confirmed: true, Routed: true);
-    private static readonly TransportPublishResult UnroutedResult = new(Confirmed: true, Routed: false);
-    private static readonly TransportPublishResult UnknownDestinationResult = new(Confirmed: true, Routed: false, Reason: "Destination endpoint not found.");
-    private static readonly Task<TransportPublishResult> CompletedRoutedResultTask = Task.FromResult(RoutedResult);
-    private static readonly Task<TransportPublishResult> CompletedUnroutedResultTask = Task.FromResult(UnroutedResult);
-    private static readonly Task<TransportPublishResult> CompletedUnknownDestinationResultTask = Task.FromResult(UnknownDestinationResult);
-    private static readonly TransportBatchResult CachedRoutedBatchResult = new(RoutedResult);
-    private static readonly TransportBatchResult CachedUnroutedBatchResult = new(UnroutedResult);
-    private static readonly TransportBatchResult CachedUnknownDestinationBatchResult = new(UnknownDestinationResult);
-
-    private readonly struct ResolvedBatchTarget(EndpointQueue? singleTarget, EndpointQueue[]? fanOutTargets)
-    {
-        public EndpointQueue? SingleTarget { get; } = singleTarget;
-        public EndpointQueue[]? FanOutTargets { get; } = fanOutTargets;
-    }
-
-    private readonly ILogger<InMemoryTransport> _logger;
+        private readonly ILogger<InMemoryTransport> _logger;
         private readonly TimeSpan _workerDisposeTimeout;
         private readonly object _gate = new();
         private readonly CancellationTokenSource _readLoopCts = new();
