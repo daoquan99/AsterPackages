@@ -562,7 +562,7 @@ internal sealed class KafkaTransportConsumer : ITransportConsumer
 
     private void EnqueueSeek(TopicPartitionOffset tpo) => ExecuteSeek(tpo, onExecuted: null);
 
-    private void ExecuteSeek(TopicPartitionOffset tpo, Action? onExecuted)
+    private void ExecuteSeek(TopicPartitionOffset tpo, Action<bool>? onExecuted)
     {
         if (Environment.CurrentManagedThreadId == Interlocked.Read(ref _pollThreadId))
         {
@@ -572,9 +572,11 @@ internal sealed class KafkaTransportConsumer : ITransportConsumer
 
         _pollCommands.Enqueue(p =>
         {
+            var succeeded = false;
             try
             {
                 p.Seek(tpo);
+                succeeded = true;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -582,12 +584,12 @@ internal sealed class KafkaTransportConsumer : ITransportConsumer
             }
             finally
             {
-                onExecuted?.Invoke();
+                onExecuted?.Invoke(succeeded);
             }
         });
     }
 
-    private void TrySeekOnCurrentPort(TopicPartitionOffset tpo, Action? onExecuted)
+    private void TrySeekOnCurrentPort(TopicPartitionOffset tpo, Action<bool>? onExecuted)
     {
         IKafkaConsumerPort? port;
         lock (_gate)
@@ -598,13 +600,15 @@ internal sealed class KafkaTransportConsumer : ITransportConsumer
         if (port is null)
         {
             RecordConsumerClientError(new Error(ErrorCode.Local_State));
-            onExecuted?.Invoke();
+            onExecuted?.Invoke(false);
             return;
         }
 
+        var succeeded = false;
         try
         {
             port.Seek(tpo);
+            succeeded = true;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -612,7 +616,7 @@ internal sealed class KafkaTransportConsumer : ITransportConsumer
         }
         finally
         {
-            onExecuted?.Invoke();
+            onExecuted?.Invoke(succeeded);
         }
     }
 

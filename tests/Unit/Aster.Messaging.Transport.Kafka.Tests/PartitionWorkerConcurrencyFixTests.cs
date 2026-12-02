@@ -649,11 +649,10 @@ public sealed class PartitionWorkerConcurrencyFixTests
         await backoffTimer;
         Assert.Equal(PartitionWorkerState.Blocked, worker.State);
 
-        // Extra records arrive while Blocked: m-5 is seeked, m-6 is ignored without overwriting Seek(5).
+        // Extra records arrive while Blocked: both m-5 and m-6 are rejected and seek back to smallest unaccepted offset (5).
         Assert.False(worker.TryAccept(Record(5, "m-5")));
         Assert.False(worker.TryAccept(Record(6, "m-6")));
-        var seek = Assert.Single(consumer.SeekedOffsets);
-        Assert.Equal(5L, seek.Offset.Value);
+        Assert.Equal([5L, 5L], consumer.SeekedOffsets.Select(s => s.Offset.Value).ToArray());
 
         // Unblock DLQ: m-0 dead-letters and stores offset 1; queue drops 4 -> 3 (> lowWater 2) so MUST stay paused!
         Volatile.Write(ref dlqAllowed, 1);
@@ -715,11 +714,10 @@ public sealed class PartitionWorkerConcurrencyFixTests
         Assert.True(worker.TryAccept(Record(2, "m-2"))); // hits highWater -> Paused
         Assert.Contains(Tp0, consumer.CurrentlyPaused);
 
-        // Overflow records 3 and 4 arrive after Pause: 3 is seeked, 4 is dropped without overwriting Seek(3).
+        // Overflow records 3 and 4 arrive after Pause: both are rejected and seek back to smallest unaccepted offset (3).
         Assert.False(worker.TryAccept(Record(3, "m-3")));
         Assert.False(worker.TryAccept(Record(4, "m-4")));
-        var seek = Assert.Single(consumer.SeekedOffsets);
-        Assert.Equal(3L, seek.Offset.Value);
+        Assert.Equal([3L, 3L], consumer.SeekedOffsets.Select(s => s.Offset.Value).ToArray());
 
         releaseM0.TrySetResult();
         await worker.WaitForInFlightAsync(SafetyTimeout);

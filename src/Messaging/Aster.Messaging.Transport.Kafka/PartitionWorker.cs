@@ -40,7 +40,7 @@ internal sealed class PartitionWorker : IDisposable
     private readonly Action<TopicPartition> _pauseAction;
     private readonly Action<TopicPartition> _resumeAction;
     private readonly Action<TopicPartitionOffset> _seekAction;
-    private readonly Action<TopicPartitionOffset, Action?>? _seekWithCompletion;
+    private readonly Action<TopicPartitionOffset, Action<bool>?>? _seekWithCompletion;
     private readonly Action<Error>? _recordClientError;
     private readonly Action<long, TopicPartitionOffset> _storeOffsetAction;
     private readonly Action<bool> _blockedChanged;
@@ -62,18 +62,21 @@ internal sealed class PartitionWorker : IDisposable
     private long _activeLoopId;
     private long _seekSequence;
     private long? _pendingSeekSequence;
-    private long? _nextExpectedOffset;
+    private long? _rewindTarget;
+    private bool _rewindSeekSucceeded;
     private bool _assigned;
     private bool _revoking;
     private bool _stopRequested;
     private bool _pausedForQueue;
     private bool _pausedForDlq;
     private bool _isBlocked;
-    private bool _appliedPaused;
+    private bool? _appliedPaused;
+    private int _activePollPauses;
+    private int _activeReconcileActions;
+    private int _activeAbandonedSeeks;
+    private long _nativeActionSeq;
     private bool _reconciling;
     private bool _reconcileNeeded;
-    private bool _blockedSeekIssued;
-    private bool _overflowSeekIssued;
 
     private ConsumeResult<byte[]?, byte[]>? _inFlightItem;
     private Task? _inFlightTask;
@@ -101,7 +104,7 @@ internal sealed class PartitionWorker : IDisposable
         short replicationFactor = -1,
         int maxMessageBytes = 4_521_984,
         int queueCapacity = KafkaValidation.DefaultPartitionQueueCapacity,
-        Action<TopicPartitionOffset, Action?>? seekWithCompletion = null,
+        Action<TopicPartitionOffset, Action<bool>?>? seekWithCompletion = null,
         Action<Error>? recordClientError = null,
         CancellationToken transportStopToken = default)
     {
@@ -196,13 +199,13 @@ internal sealed class PartitionWorker : IDisposable
             // owns the slot (its StoreOffset/Seek are epoch-guarded), so the new assignment starts from a clean state.
             _inFlightItem = null;
             _inFlightTask = null;
-            _nextExpectedOffset = null;
+            _rewindTarget = null;
+            _rewindSeekSucceeded = false;
             _pendingSeekSequence = null;
-            _blockedSeekIssued = false;
-            _overflowSeekIssued = false;
             _pausedForQueue = false;
             _pausedForDlq = false;
             _appliedPaused = false;
+            _nativeActionSeq++;
             _state = PartitionWorkerState.Idle;
         }
 
@@ -213,11 +216,14 @@ internal sealed class PartitionWorker : IDisposable
     {
         ArgumentNullException.ThrowIfNull(result);
 
-        var needReconcile = false;
         var accepted = true;
         var startTask = false;
+        var needSyncPause = false;
+        var needSyncSeek = false;
+        long seekTargetOffset = 0;
         long epoch = 0;
         long loopId = 0;
+        long pollPauseSeq = 0;
 
         lock (_gate)
         {
@@ -226,75 +232,111 @@ internal sealed class PartitionWorker : IDisposable
                 return false;
             }
 
-            if (_nextExpectedOffset is { } expectedOffset)
+            epoch = _epoch;
+            var offset = result.Offset.Value;
+            var rejectForRewindGuard = _activeAbandonedSeeks > 0
+                || (_seekWithCompletion is not null && _pendingSeekSequence is not null)
+                || (_rewindTarget is { } target
+                    && (offset < target || (offset > target && (_pendingSeekSequence is not null || !_rewindSeekSucceeded))));
+
+            if (rejectForRewindGuard)
             {
-                if (result.Offset.Value < expectedOffset)
+                if (ComputeDesiredPausedLocked())
                 {
-                    return false;
+                    needSyncPause = true;
                 }
 
-                if (_pendingSeekSequence is not null && result.Offset.Value > expectedOffset)
-                {
-                    return false;
-                }
-            }
-
-            if (_state == PartitionWorkerState.Blocked)
-            {
-                // A record fetched before the pause took effect must not be skipped: rewind the fetch position to it so
-                // it is re-consumed after the dead-letter block clears (at-least-once, §3.5 / §R2 N2).
-                // TryAccept runs synchronously on the poll thread where librdkafka's seek barrier purges older records;
-                // _blockedSeekIssued only avoids overwriting the initial rewind offset during the same Blocked episode.
-                _pausedForDlq = true;
-                if (!_blockedSeekIssued)
-                {
-                    _blockedSeekIssued = TryInvokeSeek(new TopicPartitionOffset(result.TopicPartition, result.Offset), onExecuted: null);
-                }
-
-                needReconcile = true;
                 accepted = false;
+            }
+            else if (_state == PartitionWorkerState.Blocked)
+            {
+                // A record fetched before the pause took effect must not be skipped: rewind the fetch position to the
+                // smallest unaccepted offset so it is re-consumed after the dead-letter block clears (at-least-once, §3.5 / §R2 N2).
+                _pausedForDlq = true;
+                needSyncPause = true;
+                accepted = false;
+            }
+            else if (_inFlightItem is null)
+            {
+                if (_rewindTarget is { } acceptedTarget && offset >= acceptedTarget)
+                {
+                    _rewindTarget = null;
+                    _rewindSeekSucceeded = false;
+                }
+
+                _inFlightItem = result;
+                loopId = ++_activeLoopId;
+                _state = _pausedForDlq || _pausedForQueue ? PartitionWorkerState.Paused : PartitionWorkerState.Processing;
+                _itemCts?.Dispose();
+                _itemCts = CancellationTokenSource.CreateLinkedTokenSource(_transportStopToken);
+                startTask = true;
+            }
+            else if (_queue.Count < _queueCapacity)
+            {
+                if (_rewindTarget is { } acceptedTarget && offset >= acceptedTarget)
+                {
+                    _rewindTarget = null;
+                    _rewindSeekSucceeded = false;
+                }
+
+                _queue.Enqueue(result);
+                if (_queue.Count >= _highWater)
+                {
+                    _pausedForQueue = true;
+                    _state = PartitionWorkerState.Paused;
+                    needSyncPause = true;
+                }
             }
             else
             {
-                epoch = _epoch;
-                if (_inFlightItem is null)
-                {
-                    _inFlightItem = result;
-                    loopId = ++_activeLoopId;
-                    _state = _pausedForDlq || _pausedForQueue ? PartitionWorkerState.Paused : PartitionWorkerState.Processing;
-                    _itemCts?.Dispose();
-                    _itemCts = CancellationTokenSource.CreateLinkedTokenSource(_transportStopToken);
-                    startTask = true;
-                }
-                else if (_queue.Count < _queueCapacity)
-                {
-                    _queue.Enqueue(result);
-                    if (_queue.Count >= _highWater && !_pausedForQueue)
-                    {
-                        _pausedForQueue = true;
-                        _state = PartitionWorkerState.Paused;
-                        needReconcile = true;
-                    }
-                }
-                else
-                {
-                    // Safety bound if extra records arrive after Pause was requested: rewind fetch position to the overflow offset.
-                    _pausedForQueue = true;
-                    _state = PartitionWorkerState.Paused;
-                    if (!_overflowSeekIssued)
-                    {
-                        _overflowSeekIssued = TryInvokeSeek(new TopicPartitionOffset(result.TopicPartition, result.Offset), onExecuted: null);
-                    }
+                // Safety bound if extra records arrive after Pause was requested: rewind fetch position to the smallest unaccepted offset.
+                _pausedForQueue = true;
+                _state = PartitionWorkerState.Paused;
+                needSyncPause = true;
+                accepted = false;
+            }
 
-                    needReconcile = true;
-                    accepted = false;
+            if (!accepted)
+            {
+                _rewindTarget ??= offset;
+                seekTargetOffset = _rewindTarget.Value;
+                needSyncSeek = true;
+                if (_pendingSeekSequence is null)
+                {
+                    _rewindSeekSucceeded = false;
                 }
+            }
+
+            if (needSyncPause)
+            {
+                pollPauseSeq = ++_nativeActionSeq;
+                _activePollPauses++;
             }
         }
 
-        if (needReconcile)
+        if (needSyncPause)
         {
-            ReconcilePause();
+            ExecutePollThreadPause(epoch, pollPauseSeq);
+        }
+
+        if (needSyncSeek)
+        {
+            var shouldStillSeek = false;
+            lock (_gate)
+            {
+                if (_epoch == epoch && _assigned && !_revoking && !_stopRequested && _rewindTarget is { } currentTarget)
+                {
+                    seekTargetOffset = currentTarget;
+                    shouldStillSeek = true;
+                }
+            }
+
+            if (shouldStillSeek)
+            {
+                TryInvokeSeek(
+                    new TopicPartitionOffset(result.TopicPartition, seekTargetOffset),
+                    onExecuted: succeeded => OnPollThreadSeekExecuted(epoch, seekTargetOffset, succeeded));
+            }
         }
 
         if (startTask)
@@ -384,7 +426,6 @@ internal sealed class PartitionWorker : IDisposable
         {
             _revoking = true;
             _queue.Clear();
-            _overflowSeekIssued = false;
             _pausedForQueue = false;
             task = _inFlightTask;
             if (_state == PartitionWorkerState.Blocked || _pausedForDlq)
@@ -426,10 +467,11 @@ internal sealed class PartitionWorker : IDisposable
                     _assigned = false;
                     _revoking = false;
                     _pausedForDlq = false;
-                    _nextExpectedOffset = null;
+                    _rewindTarget = null;
+                    _rewindSeekSucceeded = false;
                     _pendingSeekSequence = null;
-                    _blockedSeekIssued = false;
-                    _overflowSeekIssued = false;
+                    _appliedPaused = false;
+                    _nativeActionSeq++;
                     abortCts = _itemCts;
                     _state = PartitionWorkerState.Idle;
                 }
@@ -446,10 +488,11 @@ internal sealed class PartitionWorker : IDisposable
             _assigned = false;
             _revoking = false;
             _pausedForDlq = false;
-            _nextExpectedOffset = null;
+            _rewindTarget = null;
+            _rewindSeekSucceeded = false;
             _pendingSeekSequence = null;
-            _blockedSeekIssued = false;
-            _overflowSeekIssued = false;
+            _appliedPaused = false;
+            _nativeActionSeq++;
             _state = PartitionWorkerState.Idle;
         }
 
@@ -468,10 +511,11 @@ internal sealed class PartitionWorker : IDisposable
             _queue.Clear();
             _pausedForQueue = false;
             _pausedForDlq = false;
-            _nextExpectedOffset = null;
+            _rewindTarget = null;
+            _rewindSeekSucceeded = false;
             _pendingSeekSequence = null;
-            _blockedSeekIssued = false;
-            _overflowSeekIssued = false;
+            _appliedPaused = false;
+            _nativeActionSeq++;
             _state = PartitionWorkerState.Idle;
             cts = _itemCts;
         }
@@ -510,6 +554,7 @@ internal sealed class PartitionWorker : IDisposable
                 var exitLoop = false;
                 var hasNextItem = false;
                 ConsumeResult<byte[]?, byte[]>? abandonedQueuedHead = null;
+                long abandonedSeekSeq = 0;
                 lock (_gate)
                 {
                     if (_epoch != assignedEpoch)
@@ -520,13 +565,22 @@ internal sealed class PartitionWorker : IDisposable
                     else if (!shouldContinue || !_assigned || _epoch != assignedEpoch || _revoking || _stopRequested || _state == PartitionWorkerState.Blocked)
                     {
                         _inFlightItem = null;
-                        if (shouldContinue && _assigned && _epoch == assignedEpoch && !_revoking && _queue.Count > 0)
+                        if (_assigned && _epoch == assignedEpoch && !_revoking && _queue.Count > 0)
                         {
                             abandonedQueuedHead = _queue.Peek();
+                            var abandonedOffset = abandonedQueuedHead.Offset.Value;
+                            if (_rewindTarget is not { } existingTarget || abandonedOffset < existingTarget)
+                            {
+                                _rewindTarget = abandonedOffset;
+                            }
+
+                            _rewindSeekSucceeded = false;
+                            abandonedSeekSeq = ++_seekSequence;
+                            _pendingSeekSequence = abandonedSeekSeq;
+                            _activeAbandonedSeeks++;
                         }
 
                         _queue.Clear();
-                        _overflowSeekIssued = false;
                         if (_state != PartitionWorkerState.Blocked)
                         {
                             _state = PartitionWorkerState.Idle;
@@ -542,7 +596,6 @@ internal sealed class PartitionWorker : IDisposable
                     }
                     else if (_queue.TryDequeue(out var nextItem))
                     {
-                        _overflowSeekIssued = false;
                         _inFlightItem = nextItem;
                         hasNextItem = true;
                         if (_pausedForQueue && _queue.Count <= _lowWater)
@@ -567,7 +620,19 @@ internal sealed class PartitionWorker : IDisposable
 
                 if (abandonedQueuedHead is not null)
                 {
-                    TryInvokeSeek(new TopicPartitionOffset(abandonedQueuedHead.TopicPartition, abandonedQueuedHead.Offset), onExecuted: null);
+                    try
+                    {
+                        TryInvokeSeek(
+                            new TopicPartitionOffset(abandonedQueuedHead.TopicPartition, abandonedQueuedHead.Offset),
+                            onExecuted: succeeded => OnSeekExecuted(assignedEpoch, abandonedSeekSeq, succeeded));
+                    }
+                    finally
+                    {
+                        lock (_gate)
+                        {
+                            _activeAbandonedSeeks--;
+                        }
+                    }
                 }
 
                 if (needReconcile)
@@ -964,8 +1029,6 @@ internal sealed class PartitionWorker : IDisposable
                 needReconcile = true;
             }
 
-            _blockedSeekIssued = false;
-
             // The in-flight record has now been dead-lettered, so the partition is no longer blocked even when another
             // pause reason (queued read-ahead) keeps it paused; leaving Blocked here would strand the queued records.
             if (_state == PartitionWorkerState.Blocked)
@@ -998,6 +1061,41 @@ internal sealed class PartitionWorker : IDisposable
     private bool ComputeDesiredPausedLocked() =>
         _pausedForQueue || _pausedForDlq || _isBlocked;
 
+    private void ExecutePollThreadPause(long assignedEpoch, long pollPauseSeq)
+    {
+        var pauseSucceeded = false;
+        try
+        {
+            _pauseAction(_topicPartition);
+            pauseSucceeded = true;
+        }
+        finally
+        {
+            var needReconcile = false;
+            lock (_gate)
+            {
+                _activePollPauses--;
+                if (_epoch == assignedEpoch && _assigned && !_revoking && !_stopRequested)
+                {
+                    _appliedPaused = pauseSucceeded && _nativeActionSeq == pollPauseSeq && _activeReconcileActions == 0
+                        ? true
+                        : null;
+                    _nativeActionSeq++;
+                    needReconcile = _appliedPaused != ComputeDesiredPausedLocked();
+                }
+                else
+                {
+                    _nativeActionSeq++;
+                }
+            }
+
+            if (needReconcile)
+            {
+                ReconcilePause();
+            }
+        }
+    }
+
     private void ReconcilePause()
     {
         lock (_applyGate)
@@ -1017,6 +1115,7 @@ internal sealed class PartitionWorker : IDisposable
             {
                 bool shouldAct;
                 bool targetPaused;
+                long actionStartSeq = 0;
 
                 lock (_gate)
                 {
@@ -1028,24 +1127,61 @@ internal sealed class PartitionWorker : IDisposable
                     else
                     {
                         targetPaused = ComputeDesiredPausedLocked();
-                        shouldAct = targetPaused != _appliedPaused;
+                        if (targetPaused && _activePollPauses > 0)
+                        {
+                            // Poll thread already has a synchronous Pause in flight; its finally block converges state if needed.
+                            shouldAct = false;
+                        }
+                        else
+                        {
+                            shouldAct = _appliedPaused != targetPaused;
+                            if (shouldAct)
+                            {
+                                actionStartSeq = ++_nativeActionSeq;
+                                _activeReconcileActions++;
+                            }
+                        }
                     }
                 }
 
                 if (shouldAct)
                 {
-                    if (targetPaused)
+                    var actionSucceeded = false;
+                    try
                     {
-                        _pauseAction(_topicPartition);
-                    }
-                    else
-                    {
-                        _resumeAction(_topicPartition);
-                    }
+                        if (targetPaused)
+                        {
+                            _pauseAction(_topicPartition);
+                        }
+                        else
+                        {
+                            _resumeAction(_topicPartition);
+                        }
 
-                    lock (_gate)
+                        actionSucceeded = true;
+                    }
+                    finally
                     {
-                        _appliedPaused = targetPaused;
+                        lock (_gate)
+                        {
+                            _activeReconcileActions--;
+                            if (!actionSucceeded)
+                            {
+                                _appliedPaused = null;
+                            }
+                            else if (_activePollPauses > 0)
+                            {
+                                // Avoid spinning while poll thread is blocked inside _pauseAction; poll thread's finally
+                                // sees _nativeActionSeq != pollPauseSeq and re-triggers ReconcilePause() if needed.
+                                _appliedPaused = targetPaused;
+                            }
+                            else
+                            {
+                                _appliedPaused = _nativeActionSeq == actionStartSeq ? targetPaused : null;
+                            }
+
+                            _nativeActionSeq++;
+                        }
                     }
 
                     continue;
@@ -1127,7 +1263,6 @@ internal sealed class PartitionWorker : IDisposable
         {
             if (clearDlqState)
             {
-                _blockedSeekIssued = false;
                 if (_pausedForDlq)
                 {
                     _pausedForDlq = false;
@@ -1152,13 +1287,12 @@ internal sealed class PartitionWorker : IDisposable
                 shouldSeek = true;
                 seekSeq = ++_seekSequence;
                 _pendingSeekSequence = seekSeq;
-                _nextExpectedOffset = item.Offset.Value;
+                _rewindTarget = item.Offset.Value;
+                _rewindSeekSucceeded = false;
                 while (_queue.TryDequeue(out var nextQueued))
                 {
                     latestQueued = nextQueued;
                 }
-
-                _overflowSeekIssued = false;
 
                 if (_pausedForQueue)
                 {
@@ -1173,11 +1307,6 @@ internal sealed class PartitionWorker : IDisposable
             _blockedChanged(false);
         }
 
-        if (needReconcile)
-        {
-            ReconcilePause();
-        }
-
         if (shouldSeek)
         {
             // Seek the latest queued item first and the earliest in-flight item last so fetch position rewinds to item.Offset.
@@ -1188,51 +1317,69 @@ internal sealed class PartitionWorker : IDisposable
 
             TryInvokeSeek(
                 new TopicPartitionOffset(item.TopicPartition, item.Offset),
-                onExecuted: () => OnSeekExecuted(assignedEpoch, seekSeq));
+                onExecuted: succeeded => OnSeekExecuted(assignedEpoch, seekSeq, succeeded));
+        }
+
+        if (needReconcile)
+        {
+            ReconcilePause();
         }
     }
 
-    private bool TryInvokeSeek(TopicPartitionOffset tpo, Action? onExecuted)
+    private void TryInvokeSeek(TopicPartitionOffset tpo, Action<bool>? onExecuted)
     {
         if (_seekWithCompletion is not null)
         {
             try
             {
                 _seekWithCompletion(tpo, onExecuted);
-                return true;
+                return;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 _recordClientError?.Invoke(KafkaErrorMapper.ExtractError(ex));
-                onExecuted?.Invoke();
-                return false;
+                onExecuted?.Invoke(false);
+                return;
             }
         }
 
+        var succeeded = false;
         try
         {
             _seekAction(tpo);
-            return true;
+            succeeded = true;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _recordClientError?.Invoke(KafkaErrorMapper.ExtractError(ex));
-            return false;
         }
         finally
         {
-            onExecuted?.Invoke();
+            onExecuted?.Invoke(succeeded);
         }
     }
 
-    private void OnSeekExecuted(long assignedEpoch, long seekSequence)
+    private void OnPollThreadSeekExecuted(long assignedEpoch, long seekTargetOffset, bool succeeded)
+    {
+        lock (_gate)
+        {
+            if (_epoch == assignedEpoch && _rewindTarget == seekTargetOffset && _pendingSeekSequence is null)
+            {
+                _rewindSeekSucceeded = succeeded;
+            }
+        }
+    }
+
+    private void OnSeekExecuted(long assignedEpoch, long seekSequence, bool succeeded)
     {
         lock (_gate)
         {
             if (_epoch == assignedEpoch && _pendingSeekSequence == seekSequence)
             {
                 _pendingSeekSequence = null;
-                _nextExpectedOffset = null;
+                // Only trust a successful SeekBackIfActive barrier when it executed on the poll thread via _seekWithCompletion;
+                // without _seekWithCompletion, the seek ran on a worker thread and may have raced with an already-consumed record.
+                _rewindSeekSucceeded = succeeded && _seekWithCompletion is not null;
             }
         }
     }

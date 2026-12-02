@@ -139,7 +139,8 @@ public sealed class PartitionWorkerSeekFix2Tests
         var logger = new CapturingLogger<KafkaTransport>();
         var ports = new FakeKafkaPortFactory();
         var throwingPort = new ThrowOnSeekFakePort(
-            () => new KafkaException(new Error(ErrorCode.Local_State, "sensitive-broker-secret-reason")));
+            () => new KafkaException(new Error(ErrorCode.Local_State, "sensitive-broker-secret-reason")),
+            failuresBeforeSuccess: 2);
 
         ports.ConsumerFactory = (_, _, _, assigned, revoked, lost, committed) =>
         {
@@ -148,6 +149,7 @@ public sealed class PartitionWorkerSeekFix2Tests
         };
 
         var processed = new ConcurrentQueue<string>();
+        var m0Attempts = 0;
         var done = NewTcs();
 
         await using var transport = new KafkaTransport(logger).BootstrapServers("127.0.0.1:9092");
@@ -160,7 +162,7 @@ public sealed class PartitionWorkerSeekFix2Tests
 
         var consumer = transport.CreateConsumer(ep, (msg, _) =>
         {
-            if (msg.Envelope.MessageId == "m-0")
+            if (msg.Envelope.MessageId == "m-0" && Interlocked.Increment(ref m0Attempts) == 1)
             {
                 throw new SimulatedCrashException("crash-0");
             }
@@ -179,15 +181,22 @@ public sealed class PartitionWorkerSeekFix2Tests
         throwingPort.Enqueue(Record(0, "m-0"));
         await throwingPort.WaitForSeekAttemptAsync(SafetyTimeout);
 
-        // Even though Seek(0) threw, partition continues at current position and processes m-1, m-2.
+        // While Seek(0) throws, m-1 and m-2 must NOT be accepted or stored past rewind target 0; m-1 fails seek #2, m-2 succeeds seek #3.
+        throwingPort.Enqueue(Record(1, "m-1"));
+        throwingPort.Enqueue(Record(2, "m-2"));
+        await WaitUntilAsync(() => throwingPort.SeekAttemptCount >= 3, SafetyTimeout);
+        Assert.Empty(throwingPort.Inner.StoredOffsets);
+
+        // Once Seek(0) succeeds, broker delivers from 0 -> contiguous processing and StoredOffsets [1, 2, 3].
+        throwingPort.Enqueue(Record(0, "m-0"));
         throwingPort.Enqueue(Record(1, "m-1"));
         throwingPort.Enqueue(Record(2, "m-2"));
 
         await done.Task.WaitAsync(SafetyTimeout);
         await transport.Stop();
 
-        Assert.Equal(["m-1", "m-2"], processed.ToArray());
-        Assert.Equal([2L, 3L], throwingPort.Inner.StoredOffsets.Select(o => o.Offset.Value).ToArray());
+        Assert.Equal(["m-0", "m-1", "m-2"], processed.ToArray());
+        Assert.Equal([1L, 2L, 3L], throwingPort.Inner.StoredOffsets.Select(o => o.Offset.Value).ToArray());
         Assert.Contains(
             logger.Entries,
             e => e.EventId.Id == 2403
@@ -226,7 +235,8 @@ public sealed class PartitionWorkerSeekFix2Tests
         };
 
         var throwingPort = new ThrowOnSeekFakePort(
-            () => new KafkaException(new Error(ErrorCode.Local_State, "sensitive-blocked-seek-reason")));
+            () => new KafkaException(new Error(ErrorCode.Local_State, "sensitive-blocked-seek-reason")),
+            failuresBeforeSuccess: 1);
         ports.ConsumerFactory = (_, _, _, assigned, revoked, lost, committed) =>
         {
             throwingPort.BindCallbacks(assigned, revoked, lost, committed);
@@ -273,17 +283,23 @@ public sealed class PartitionWorkerSeekFix2Tests
         throwingPort.Enqueue(Record(5, "m-5"));
         await throwingPort.WaitForSeekAttemptAsync(SafetyTimeout);
 
-        // Unblock DLQ -> Resume -> Record(6) arrives and must NOT be blocked by a stale expected offset.
+        // Unblock DLQ -> Resume -> Record(6) arrives before Seek(5) succeeded -> rejected and retries Seek(5) (attempt #2 succeeds!).
         Volatile.Write(ref dlqAllowed, 1);
         fakeTime.Advance(TimeSpan.FromSeconds(1));
         await WaitUntilAsync(() => !kafkaConsumer.HasBlockedPartitions && !throwingPort.Inner.CurrentlyPaused.Contains(Tp0), SafetyTimeout);
 
         throwingPort.Enqueue(Record(6, "m-6"));
+        await WaitUntilAsync(() => throwingPort.SeekAttemptCount >= 2, SafetyTimeout);
+        Assert.Equal([1L], throwingPort.Inner.StoredOffsets.Select(o => o.Offset.Value).ToArray());
+
+        // After Seek(5) succeeds, broker delivers 5 and 6 -> contiguous StoredOffsets [1, 6, 7].
+        throwingPort.Enqueue(Record(5, "m-5"));
+        throwingPort.Enqueue(Record(6, "m-6"));
         await done.Task.WaitAsync(SafetyTimeout);
         await transport.Stop();
 
-        Assert.Equal(["m-0", "m-6"], processed.ToArray());
-        Assert.Equal([1L, 7L], throwingPort.Inner.StoredOffsets.Select(o => o.Offset.Value).ToArray());
+        Assert.Equal(["m-0", "m-5", "m-6"], processed.ToArray());
+        Assert.Equal([1L, 6L, 7L], throwingPort.Inner.StoredOffsets.Select(o => o.Offset.Value).ToArray());
         Assert.Contains(
             logger.Entries,
             e => e.EventId.Id == 2403
@@ -425,13 +441,14 @@ public sealed class PartitionWorkerSeekFix2Tests
         }
     }
 
-    private sealed class ThrowOnSeekFakePort(Func<Exception> exceptionFactory) : IKafkaConsumerPort
+    private sealed class ThrowOnSeekFakePort(Func<Exception> exceptionFactory, int failuresBeforeSuccess = int.MaxValue) : IKafkaConsumerPort
     {
         private readonly FakeKafkaConsumerPort _inner = new();
         private readonly ConcurrentQueue<TaskCompletionSource> _seekAttemptWaiters = new();
         private int _seekAttempted;
 
         public FakeKafkaConsumerPort Inner => _inner;
+        public int SeekAttemptCount => Volatile.Read(ref _seekAttempted);
 
         public void BindCallbacks(
             Action<List<TopicPartition>>? assignedHandler,
@@ -446,14 +463,14 @@ public sealed class PartitionWorkerSeekFix2Tests
 
         public Task WaitForSeekAttemptAsync(TimeSpan timeout)
         {
-            if (Volatile.Read(ref _seekAttempted) == 1)
+            if (Volatile.Read(ref _seekAttempted) >= 1)
             {
                 return Task.CompletedTask;
             }
 
             var tcs = NewTcs();
             _seekAttemptWaiters.Enqueue(tcs);
-            if (Volatile.Read(ref _seekAttempted) == 1)
+            if (Volatile.Read(ref _seekAttempted) >= 1)
             {
                 tcs.TrySetResult();
             }
@@ -474,13 +491,18 @@ public sealed class PartitionWorkerSeekFix2Tests
 
         public void Seek(TopicPartitionOffset tpo)
         {
-            Volatile.Write(ref _seekAttempted, 1);
+            var attempt = Interlocked.Increment(ref _seekAttempted);
             while (_seekAttemptWaiters.TryDequeue(out var waiter))
             {
                 waiter.TrySetResult();
             }
 
-            throw exceptionFactory();
+            if (attempt <= failuresBeforeSuccess)
+            {
+                throw exceptionFactory();
+            }
+
+            _inner.Seek(tpo);
         }
 
         public WatermarkOffsets QueryWatermarkOffsets(TopicPartition topicPartition, TimeSpan timeout) =>
