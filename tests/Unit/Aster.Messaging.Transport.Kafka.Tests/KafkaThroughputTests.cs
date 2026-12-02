@@ -358,4 +358,56 @@ public sealed class KafkaThroughputTests
             await transport3.Stop();
         }
     }
+
+    [Fact]
+    public async Task KafkaBatch_EnsureTopicsReady_AllTopicsFail_DoesNotRecordHealthyTraffic()
+    {
+        var fakeTime = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(new DateTimeOffset(2026, 12, 2, 8, 0, 0, TimeSpan.Zero));
+        var ports = new FakeKafkaPortFactory();
+
+        // Topic is missing on first DescribeTopics -> CreateTopics returns OK -> leader DescribeTopics fails all topics with TopicAuthorizationFailed.
+        ports.DefaultAdmin.CreateTopicsHandler = (specs, _) =>
+        {
+            foreach (var spec in specs)
+            {
+                ports.DefaultAdmin.ExistingTopics[spec.Name] = new TopicDescription
+                {
+                    Name = spec.Name,
+                    Error = new Error(ErrorCode.TopicAuthorizationFailed, "acl denied"),
+                    Partitions = [],
+                };
+            }
+
+            return Task.CompletedTask;
+        };
+
+        await using var transport = new KafkaTransport().BootstrapServers("127.0.0.1:9092");
+        transport.PortFactory = ports;
+        transport.TimeProvider = fakeTime;
+        transport.HealthInterval = TimeSpan.FromSeconds(10);
+
+        await transport.Start("kafka");
+        Assert.Equal(TransportHealthStatus.Healthy, transport.GetHealth().Status);
+
+        // Make metadata stale and record a non-fatal error so status becomes Degraded.
+        ports.DefaultAdmin.GetMetadataAllHandler = _ => throw new KafkaException(new Error(ErrorCode.Local_Transport, "stalled"));
+        fakeTime.Advance(TimeSpan.FromSeconds(25));
+        ports.LastProducerErrorHandler!(new Error(ErrorCode.Local_Transport, "transient"));
+        Assert.Equal(TransportHealthStatus.Degraded, transport.GetHealth().Status);
+
+        var publisher = Assert.IsAssignableFrom<ITransportBatchPublisher>(transport.Publisher);
+        var results = await publisher.PublishBatch(
+        [
+            new TransportBatchItem(Envelope("fail-a", "orders.fail.a"), null),
+            new TransportBatchItem(Envelope("fail-b", "orders.fail.b"), null),
+        ]);
+
+        Assert.Equal(2, results.Count);
+        Assert.All(results, r => Assert.IsAssignableFrom<MessagingException>(r.Error));
+
+        // EnsureBatchPublishTopicsReadyAsync must NOT reset staleness / healthy state when every topic failed.
+        Assert.Equal(TransportHealthStatus.Degraded, transport.GetHealth().Status);
+
+        await transport.Stop();
+    }
 }

@@ -82,6 +82,10 @@ messaging.AddTransport<KafkaTransport>("kafka", t =>
 });
 ```
 
+### Batch Publishing Endpoint (`IBatchPublishEndpoint`)
+
+`AddAsterMessaging` registers `IBatchPublishEndpoint` backed directly by the default runtime publish endpoint (`RuntimePublishEndpoint`, sharing singleton lifetime with the default `IPublishEndpoint`). Any custom decorator or replacement registered in DI in place of `IPublishEndpoint` does **not** apply to `IBatchPublishEndpoint`; batch publishing continues to use the default runtime endpoint unless you explicitly decorate `IBatchPublishEndpoint` as well.
+
 ---
 
 ## Upgrading from `0.1.0-preview.1` to `1.0.0-rc.1`

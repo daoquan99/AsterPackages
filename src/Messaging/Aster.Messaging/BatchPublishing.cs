@@ -426,9 +426,20 @@ internal sealed partial class MessagingRuntime
                     return results;
                 }
 
+                TransportUnavailableException? nullElementError = null;
                 for (var i = 0; i < count; i++)
                 {
-                    results[i] = nativeResults[i];
+                    var itemResult = nativeResults[i];
+                    if (itemResult is null)
+                    {
+                        nullElementError ??= new TransportUnavailableException(
+                            $"Transport '{transportName}' returned a null batch result.");
+                        results[i] = new TransportBatchResult(nullElementError);
+                    }
+                    else
+                    {
+                        results[i] = itemResult;
+                    }
                 }
 
                 FinalizeBatchItemTelemetry(telemetry, items, results, activities, startTimestamps, transportName, system, requireRoutedForPublish);

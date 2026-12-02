@@ -597,4 +597,59 @@ public sealed class BatchPublishTests
             where TMessage : notnull =>
             inner.Publish(message, options, cancellationToken);
     }
+
+    [Fact]
+    public async Task BatchPublish_TransportReturnsNullElement_MapsToTransportUnavailable_PreservesOthers()
+    {
+        var (host, transport, _) = await StartNativeBatchHostAsync();
+        try
+        {
+            transport.BatchHandler = (items, _) =>
+            {
+                Assert.Equal(3, items.Count);
+                IReadOnlyList<TransportBatchResult> results =
+                [
+                    new TransportBatchResult(new TransportPublishResult(true, true)),
+                    null!,
+                    new TransportBatchResult(new TransportPublishResult(true, true)),
+                ];
+                return Task.FromResult(results);
+            };
+
+            var endpoint = host.Services.GetRequiredService<IBatchPublishEndpoint>();
+            var messages = new[]
+            {
+                new OrderCreated("null-ok-0", 1m),
+                new OrderCreated("null-bad-1", 2m),
+                new OrderCreated("null-ok-2", 3m),
+            };
+
+            var ex = await Assert.ThrowsAsync<BatchPublishException>(() =>
+                endpoint.PublishBatch(messages, m => new PublishOptions { MessageId = $"id-{m.OrderId}" }));
+
+            Assert.Equal(2, ex.SucceededCount);
+            var failure = Assert.Single(ex.Failures);
+            Assert.Equal(1, failure.Index);
+            Assert.Equal("id-null-bad-1", failure.MessageId);
+            Assert.Equal("transport-unavailable", failure.Reason);
+            Assert.Equal(typeof(TransportUnavailableException).FullName, failure.ExceptionType);
+
+            // Also verify direct ITransportEnvelopeBatchPublisher path preserves other items and maps null element without NRE.
+            var envelopeBatch = host.Services.GetRequiredService<ITransportEnvelopeBatchPublisher>();
+            var envFactory = host.Services.GetRequiredService<IMessageEnvelopeFactory>();
+            var envItems = messages.Select(m => new TransportBatchItem(envFactory.Create(m), Destination: null)).ToArray();
+
+            var envResults = await envelopeBatch.PublishBatch("native", envItems);
+            Assert.Equal(3, envResults.Count);
+            Assert.True(envResults[0].Result is { Confirmed: true, Routed: true });
+            Assert.IsType<TransportUnavailableException>(envResults[1].Error);
+            Assert.Null(envResults[1].Result);
+            Assert.True(envResults[2].Result is { Confirmed: true, Routed: true });
+        }
+        finally
+        {
+            await host.StopAsync();
+            host.Dispose();
+        }
+    }
 }

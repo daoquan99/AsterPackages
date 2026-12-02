@@ -776,14 +776,35 @@ internal sealed class OutboxDispatcher : BackgroundService
                             break;
                         }
 
+                        string? chunkUnavailableErrorCode = null;
+                        var chunkUnavailableCount = 0;
                         for (var k = 0; k < actualCount; k++)
                         {
-                            if (batchResults![k].Error is { } itemErr && IsTransportUnavailableError(itemErr))
+                            var candidate = batchResults![k];
+                            if (candidate is null)
                             {
-                                _lastRunHitTransportUnavailable = true;
-                                CancelHaltSafe(ctx.HaltCts);
-                                break;
+                                chunkUnavailableCount++;
+                                chunkUnavailableErrorCode ??= typeof(TransportUnavailableException).FullName!;
                             }
+                            else if (candidate.Error is { } itemErr && IsTransportUnavailableError(itemErr))
+                            {
+                                chunkUnavailableCount++;
+                                chunkUnavailableErrorCode ??= itemErr is TimeoutException or OperationCanceledException
+                                    ? "PublishTimeout"
+                                    : FormatSafeError(itemErr);
+                            }
+                        }
+
+                        if (chunkUnavailableCount > 0)
+                        {
+                            _lastRunHitTransportUnavailable = true;
+                            CancelHaltSafe(ctx.HaltCts);
+                            OutboxDispatcherLog.TransportUnavailable(
+                                _logger,
+                                transportName,
+                                chunkUnavailableErrorCode!,
+                                chunkUnavailableCount + (items.Count - offset),
+                                (long)CircuitInitialBackoff.TotalMilliseconds);
                         }
 
                         for (var k = 0; k < chunk.Count; k++)
@@ -791,7 +812,21 @@ internal sealed class OutboxDispatcher : BackgroundService
                             using var scope = scopes[k];
                             scopeDisposeStartIndex = k + 1;
                             var itemResult = batchResults![k];
-                            await HandleClassifiedOutcomeAsync(chunk[k], itemResult.Result, itemResult.Error, scope, ctx, failedKeys).ConfigureAwait(false);
+                            if (itemResult is null)
+                            {
+                                OutboxDispatcherTelemetry.SetError(scope.Activity);
+                                RecordFailedKey(failedKeys, chunk[k].Delivery);
+                                continue;
+                            }
+
+                            await HandleClassifiedOutcomeAsync(
+                                chunk[k],
+                                itemResult.Result,
+                                itemResult.Error,
+                                scope,
+                                ctx,
+                                failedKeys,
+                                suppressTransportUnavailableLog: true).ConfigureAwait(false);
                         }
                     }
                     finally
@@ -929,7 +964,8 @@ internal sealed class OutboxDispatcher : BackgroundService
         Exception? error,
         OutboxDispatcherTelemetry.DispatchActivityScope scope,
         ConcurrentRunContext ctx,
-        HashSet<string>? failedKeys)
+        HashSet<string>? failedKeys,
+        bool suppressTransportUnavailableLog = false)
     {
         var delivery = entry.Delivery;
 
@@ -940,8 +976,12 @@ internal sealed class OutboxDispatcher : BackgroundService
                 _lastRunHitTransportUnavailable = true;
                 CancelHaltSafe(ctx.HaltCts);
                 OutboxDispatcherTelemetry.SetError(scope.Activity, error);
-                var code = error is TimeoutException or OperationCanceledException ? "PublishTimeout" : FormatSafeError(error);
-                OutboxDispatcherLog.TransportUnavailable(_logger, delivery.TransportName, code, 1, (long)CircuitInitialBackoff.TotalMilliseconds);
+                if (!suppressTransportUnavailableLog)
+                {
+                    var code = error is TimeoutException or OperationCanceledException ? "PublishTimeout" : FormatSafeError(error);
+                    OutboxDispatcherLog.TransportUnavailable(_logger, delivery.TransportName, code, 1, (long)CircuitInitialBackoff.TotalMilliseconds);
+                }
+
                 RecordFailedKey(failedKeys, delivery);
                 return false;
             }

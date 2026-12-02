@@ -1993,6 +1993,7 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
         {
             var pending = new List<string>(readyCandidates);
             var deadline = TimeProvider.GetUtcNow() + LeaderWaitTimeout;
+            var anyTopicReady = false;
 
             while (pending.Count > 0)
             {
@@ -2036,6 +2037,7 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
                         {
                             _knownTopics[topic] = 0;
                             CachePositiveSend(topic);
+                            anyTopicReady = true;
                             pending.RemoveAt(i);
                         }
                     }
@@ -2064,7 +2066,10 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
                 await Task.Delay(LeaderPollInterval, TimeProvider, cancellationToken).ConfigureAwait(false);
             }
 
-            RecordHealthyTraffic();
+            if (anyTopicReady)
+            {
+                RecordHealthyTraffic();
+            }
         }
 
         return topicErrors;

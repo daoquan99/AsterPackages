@@ -1776,15 +1776,10 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                 }
                 else
                 {
-                    var contractId = new MessageContractId(item.Envelope.MessageType, item.Envelope.SchemaVersion);
                     var exchangeName = RabbitMqValidation.FormatContractExchangeName(item.Envelope.MessageType, item.Envelope.SchemaVersion);
                     exchanges[i] = exchangeName;
                     routingKeys[i] = string.Empty;
                     mandatory[i] = false;
-                    if (!_declaredExchanges.ContainsKey(exchangeName))
-                    {
-                        publishExchanges.TryAdd(exchangeName, contractId);
-                    }
                 }
             }
 
@@ -1805,7 +1800,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                     results[i] ??= new TransportBatchResult(timeoutEx);
                 }
 
-                return Array.ConvertAll(results, static r => r!);
+                return FinalizeBatchResults(results);
             }
 
             try
@@ -1852,7 +1847,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                             timeoutCts.Token,
                             ct).ConfigureAwait(false);
                     }
-                    catch (TransportUnavailableException ex) when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
+                    catch (TransportUnavailableException ex) when (attempt > 0 || (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested))
                     {
                         await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
                         for (var i = 0; i < count; i++)
@@ -1860,7 +1855,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                             results[i] ??= new TransportBatchResult(ex);
                         }
 
-                        return Array.ConvertAll(results, static r => r!);
+                        return FinalizeBatchResults(results);
                     }
 
                     if (declareRetryNeeded)
@@ -1930,7 +1925,8 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                     var callerCancelled = false;
                     var needsChannelReset = false;
                     var sawChannelLevelRefusal = false;
-                    var nullTaskIndices = new List<int>();
+                    OperationInterruptedException?[]? deferredRefusalExceptions = null;
+                    bool[]? deferredIsRefusal = null;
 
                     for (var i = 0; i < count; i++)
                     {
@@ -1955,7 +1951,6 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                             else
                             {
                                 needsChannelReset = true;
-                                nullTaskIndices.Add(i);
                             }
 
                             continue;
@@ -1991,6 +1986,11 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                         {
                             needsChannelReset = true;
                             results[i] = new TransportBatchResult(CreateBatchTimeoutException());
+                        }
+                        catch (OperationCanceledException) when (IsStoppingOrStopped())
+                        {
+                            needsChannelReset = true;
+                            results[i] = new TransportBatchResult(new TransportUnavailableException("RabbitMqTransport is stopping or stopped."));
                         }
                         catch (PublishException ex) when (ex.IsReturn)
                         {
@@ -2030,6 +2030,10 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                                     _declaredExchanges.TryRemove(exchanges[i], out _);
                                 }
 
+                                deferredRefusalExceptions ??= new OperationInterruptedException?[count];
+                                deferredIsRefusal ??= new bool[count];
+                                deferredRefusalExceptions[i] = ex;
+                                deferredIsRefusal[i] = isRefusal;
                                 // Leave results[i] == null so attempt 1 re-declares and republishes this unconfirmed item.
                                 continue;
                             }
@@ -2066,12 +2070,49 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                             }
                         }
                     }
-                    else
+                    else if (!callerCancelled)
                     {
-                        foreach (var idx in nullTaskIndices)
+                        for (var i = 0; i < count; i++)
                         {
-                            results[idx] ??= new TransportBatchResult(new TransportUnavailableException(
-                                "RabbitMQ batch publish aborted due to transport channel or connection interruption."));
+                            if (results[i] is not null)
+                            {
+                                continue;
+                            }
+
+                            if (deferredIsRefusal is not null && deferredIsRefusal[i])
+                            {
+                                var deferredEx = deferredRefusalExceptions![i]!;
+                                if (!isSend[i] && !string.IsNullOrEmpty(exchanges[i]))
+                                {
+                                    _declaredExchanges.TryRemove(exchanges[i], out _);
+                                }
+                                else
+                                {
+                                    _declaredExchanges.Clear();
+                                }
+
+                                results[i] = new TransportBatchResult(new MessagingException(
+                                    $"RabbitMQ refused the operation (replyCode={deferredEx.ShutdownReason?.ReplyCode ?? 0})."));
+                                continue;
+                            }
+
+                            if (timeoutCts.IsCancellationRequested)
+                            {
+                                results[i] = new TransportBatchResult(CreateBatchTimeoutException());
+                            }
+                            else if (IsStoppingOrStopped())
+                            {
+                                results[i] = new TransportBatchResult(new TransportUnavailableException("RabbitMqTransport is stopping or stopped."));
+                            }
+                            else if (deferredRefusalExceptions?[i] is { } interruptedEx)
+                            {
+                                results[i] = new TransportBatchResult(MapChannelInterruptedException(interruptedEx, isSend[i], exchanges[i]));
+                            }
+                            else
+                            {
+                                results[i] = new TransportBatchResult(new TransportUnavailableException(
+                                    "RabbitMQ batch publish aborted due to transport channel or connection interruption."));
+                            }
                         }
                     }
 
@@ -2093,7 +2134,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                     break;
                 }
 
-                return Array.ConvertAll(results, static r => r!);
+                return FinalizeBatchResults(results);
             }
             catch
             {
@@ -2109,6 +2150,21 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         {
             ExitInFlightPublish();
         }
+    }
+
+    private static TransportBatchResult[] FinalizeBatchResults(TransportBatchResult?[] results)
+    {
+        for (var i = 0; i < results.Length; i++)
+        {
+            if (results[i] is null)
+            {
+                System.Diagnostics.Debug.Fail($"RabbitMQ PublishBatch left a null result at index {i}.");
+                results[i] = new TransportBatchResult(new TransportUnavailableException(
+                    "RabbitMQ batch publish did not produce a result for one or more items."));
+            }
+        }
+
+        return Array.ConvertAll(results, static r => r!);
     }
 
     private async Task<(IChannel? Channel, bool RetryNeeded)> GetChannelAndDeclareExchangesForBatchAsync(

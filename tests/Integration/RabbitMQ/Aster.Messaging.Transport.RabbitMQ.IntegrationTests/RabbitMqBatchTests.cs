@@ -437,6 +437,209 @@ public sealed class RabbitMqBatchTests(RabbitMqContainerFixture fixture)
         await Assert.ThrowsAnyAsync<Exception>(() => holderTask);
         await transport.Stop();
     }
+
+    [Fact]
+    public async Task RabbitMq_PublishBatch_RefusalAndTimeoutSameAttempt_NoNullResults_ConfirmedPreserved()
+    {
+        var (uri, _) = await fixture.CreateIsolatedVhostAsync();
+        await using var transport = new RabbitMqTransport().ConnectionString(uri);
+        transport.PublisherChannelCount = 1;
+        transport.PublishTimeout = TimeSpan.FromMilliseconds(1500);
+
+        var okQueue = UniqueName("refto-ok-q");
+        var contractDeletedName = UniqueName("evt.reftodel");
+        var exchangeDeleted = $"aster.{contractDeletedName}.v1";
+        var deletedQueue = UniqueName("refto-del-q");
+
+        var okEp = new EndpointDefinition(okQueue, "rmq", [new MessageContractId(UniqueName("evt.reftook"), 1)], null, 1, true);
+        var delEp = new EndpointDefinition(deletedQueue, "rmq", [new MessageContractId(contractDeletedName, 1)], null, 1, true);
+
+        var item0ConfirmedByBroker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hookActive = 0;
+        var emitCall = 0;
+
+        transport.TestHooks = new RabbitMqTestHooks
+        {
+            BeforeBasicPublish = async ct =>
+            {
+                if (Volatile.Read(ref hookActive) == 0)
+                {
+                    return;
+                }
+
+                var current = Interlocked.Increment(ref emitCall);
+                if (current == 2)
+                {
+                    // Ensure item 0 has been confirmed by the broker before item 1 publishes to the deleted exchange.
+                    await item0ConfirmedByBroker.Task.WaitAsync(SafetyTimeout, ct).ConfigureAwait(false);
+                    await Task.Delay(50, ct).ConfigureAwait(false);
+                }
+                else if (current == 3)
+                {
+                    // Hold item 2 until PublishTimeout expires so attempt 0 cannot retry the refusal.
+                    await Task.Delay(Timeout.InfiniteTimeSpan, ct).ConfigureAwait(false);
+                }
+            },
+        };
+
+        await transport.Start("rmq");
+        await transport.Provisioner.Provision(okEp);
+        await transport.Provisioner.Provision(delEp);
+
+        await using var okConsumer = transport.CreateConsumer(okEp, (m, _) =>
+        {
+            if (m.Envelope.MessageId == "rt-ok-0")
+            {
+                item0ConfirmedByBroker.TrySetResult();
+            }
+
+            return Task.CompletedTask;
+        });
+        await okConsumer.Start();
+
+        var batchPublisher = Assert.IsAssignableFrom<ITransportBatchPublisher>(transport.Publisher);
+
+        // 1. Seed and cache exchangeDeleted, then delete it out-of-band.
+        var seed = await batchPublisher.PublishBatch([new TransportBatchItem(Envelope("rt-seed", contractDeletedName, 0), Destination: null)]);
+        Assert.True(Assert.Single(seed).Result is { Confirmed: true, Routed: true });
+
+        var factory = new ConnectionFactory { Uri = new Uri(uri) };
+        await using (var conn = await factory.CreateConnectionAsync())
+        await using (var ch = await conn.CreateChannelAsync())
+        {
+            await ch.ExchangeDeleteAsync(exchangeDeleted);
+        }
+
+        // 2. Run batch with item 0 confirmed, item 1 hitting 404 channel refusal, item 2 timing out, and item 3 unstarted.
+        Volatile.Write(ref hookActive, 1);
+        var results = await batchPublisher.PublishBatch(
+        [
+            new TransportBatchItem(Envelope("rt-ok-0", contractDeletedName, 0), okQueue),
+            new TransportBatchItem(Envelope("rt-del-1", contractDeletedName, 1), Destination: null),
+            new TransportBatchItem(Envelope("rt-to-2", contractDeletedName, 2), okQueue),
+            new TransportBatchItem(Envelope("rt-unstarted-3", contractDeletedName, 3), okQueue),
+        ]).WaitAsync(SafetyTimeout);
+        Volatile.Write(ref hookActive, 0);
+
+        Assert.Equal(4, results.Count);
+        Assert.All(results, r => Assert.NotNull(r));
+
+        // Item 0 stays Confirmed.
+        Assert.Null(results[0].Error);
+        Assert.True(results[0].Result is { Confirmed: true, Routed: true });
+
+        // Item 1 refused with MessagingException (404 replyCode) and exchange evicted.
+        var refusalEx = Assert.IsType<MessagingException>(results[1].Error);
+        Assert.Contains("404", refusalEx.Message, StringComparison.Ordinal);
+
+        // Unfinished items 2 and 3 map to timeout TransportUnavailableException.
+        Assert.IsType<TransportUnavailableException>(results[2].Error);
+        Assert.IsType<TimeoutException>(results[2].Error!.InnerException);
+        Assert.IsType<TransportUnavailableException>(results[3].Error);
+        Assert.IsType<TimeoutException>(results[3].Error!.InnerException);
+
+        // 3. Subsequent publish re-declares evicted exchangeDeleted cleanly.
+        var recovery = await batchPublisher.PublishBatch([new TransportBatchItem(Envelope("rt-recover", contractDeletedName, 4), Destination: null)]);
+        Assert.True(Assert.Single(recovery).Result is { Confirmed: true, Routed: true });
+
+        await okConsumer.Stop();
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task RabbitMq_PublishBatch_RefusalAndStoppingSameAttempt_NoNullResults_ConfirmedPreserved()
+    {
+        var (uri, _) = await fixture.CreateIsolatedVhostAsync();
+        await using var transport = new RabbitMqTransport().ConnectionString(uri);
+        transport.PublisherChannelCount = 1;
+        transport.PublishTimeout = TimeSpan.FromSeconds(10);
+
+        var okQueue = UniqueName("refstop-ok-q");
+        var contractDeletedName = UniqueName("evt.refstopdel");
+        var exchangeDeleted = $"aster.{contractDeletedName}.v1";
+        var deletedQueue = UniqueName("refstop-del-q");
+
+        var okEp = new EndpointDefinition(okQueue, "rmq", [new MessageContractId(UniqueName("evt.refstopok"), 1)], null, 1, true);
+        var delEp = new EndpointDefinition(deletedQueue, "rmq", [new MessageContractId(contractDeletedName, 1)], null, 1, true);
+
+        var item0ConfirmedByBroker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hookActive = 0;
+        var emitCall = 0;
+        Task? stopTask = null;
+
+        transport.TestHooks = new RabbitMqTestHooks
+        {
+            BeforeBasicPublish = async ct =>
+            {
+                if (Volatile.Read(ref hookActive) == 0)
+                {
+                    return;
+                }
+
+                var current = Interlocked.Increment(ref emitCall);
+                if (current == 2)
+                {
+                    await item0ConfirmedByBroker.Task.WaitAsync(SafetyTimeout, ct).ConfigureAwait(false);
+                    await Task.Delay(50, ct).ConfigureAwait(false);
+                }
+                else if (current == 3)
+                {
+                    // Allow item 1's 404 to be emitted and observed cleanly, then initiate Stop() before attempt retry.
+                    await Task.Delay(150, ct).ConfigureAwait(false);
+                    stopTask = transport.Stop(CancellationToken.None);
+                }
+            },
+        };
+
+        await transport.Start("rmq");
+        await transport.Provisioner.Provision(okEp);
+        await transport.Provisioner.Provision(delEp);
+
+        await using var okConsumer = transport.CreateConsumer(okEp, (m, _) =>
+        {
+            if (m.Envelope.MessageId == "rs-ok-0")
+            {
+                item0ConfirmedByBroker.TrySetResult();
+            }
+
+            return Task.CompletedTask;
+        });
+        await okConsumer.Start();
+
+        var batchPublisher = Assert.IsAssignableFrom<ITransportBatchPublisher>(transport.Publisher);
+        var seed = await batchPublisher.PublishBatch([new TransportBatchItem(Envelope("rs-seed", contractDeletedName, 0), Destination: null)]);
+        Assert.True(Assert.Single(seed).Result is { Confirmed: true, Routed: true });
+
+        var factory = new ConnectionFactory { Uri = new Uri(uri) };
+        await using (var conn = await factory.CreateConnectionAsync())
+        await using (var ch = await conn.CreateChannelAsync())
+        {
+            await ch.ExchangeDeleteAsync(exchangeDeleted);
+        }
+
+        Volatile.Write(ref hookActive, 1);
+        var results = await batchPublisher.PublishBatch(
+        [
+            new TransportBatchItem(Envelope("rs-ok-0", contractDeletedName, 0), okQueue),
+            new TransportBatchItem(Envelope("rs-del-1", contractDeletedName, 1), Destination: null),
+            new TransportBatchItem(Envelope("rs-stop-2", contractDeletedName, 2), okQueue),
+        ]).WaitAsync(SafetyTimeout);
+        Volatile.Write(ref hookActive, 0);
+
+        Assert.NotNull(stopTask);
+        await stopTask!.WaitAsync(SafetyTimeout);
+
+        Assert.Equal(3, results.Count);
+        Assert.All(results, r => Assert.NotNull(r));
+
+        // Item 0 stays Confirmed.
+        Assert.Null(results[0].Error);
+        Assert.True(results[0].Result is { Confirmed: true, Routed: true });
+
+        // Remaining items were aborted without null entries (either refusal MessagingException or stopping TransportUnavailableException).
+        Assert.True(results[1].Error is MessagingException or TransportUnavailableException);
+        Assert.IsAssignableFrom<TransportUnavailableException>(results[2].Error);
+    }
 }
 
 [Collection(RabbitMqDisruptiveFixtures.Name)]

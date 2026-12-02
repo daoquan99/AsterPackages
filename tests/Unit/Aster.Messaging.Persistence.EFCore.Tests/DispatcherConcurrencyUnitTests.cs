@@ -1450,6 +1450,113 @@ public sealed class DispatcherConcurrencyUnitTests
     }
 
     [Fact]
+    public async Task Dispatcher_NativeBatch_NullElementInResults_ReleasesNullWithoutPenalty_MarksConfirmed()
+    {
+        var store = new BatchCapableFakeStore();
+        var logger = new CapturingLogger<OutboxDispatcher>();
+        var deliveries = new[]
+        {
+            MakeDelivery("nb-ok-0", transport: "kafka"),
+            MakeDelivery("nb-null-1", transport: "kafka"),
+            MakeDelivery("nb-ok-2", transport: "kafka"),
+        };
+        store.OnClaim = (_, _, _, _) => Task.FromResult<IReadOnlyList<ClaimedOutboxDelivery>>(deliveries);
+
+        var pub = new FakePublisher();
+        pub.NativeTransports.Add("kafka");
+        pub.OnPublishBatch = (_, _, _) => Task.FromResult<IReadOnlyList<TransportBatchResult>>(
+        [
+            new TransportBatchResult(new TransportPublishResult(true, true)),
+            null!,
+            new TransportBatchResult(new TransportPublishResult(true, true)),
+        ]);
+
+        using var dispatcher = new OutboxDispatcher(
+            store,
+            pub,
+            new SimpleTopology("kafka"),
+            new SimpleBusState(nativeBatch: true),
+            Options.Create(new OutboxDispatcherOptions { MaxPublishConcurrency = 4 }),
+            logger,
+            new FakeTimeProvider());
+
+        var processed = await dispatcher.RunOnceAsync(CancellationToken.None);
+
+        Assert.Equal(2, processed);
+        Assert.True(dispatcher.LastRunHitTransportUnavailable);
+        Assert.Empty(store.DeadLetters);
+        Assert.Empty(store.Reschedules);
+
+        var markedIds = store.BatchMarks.SelectMany(b => b).Select(r => r.DeliveryId).ToHashSet();
+        Assert.Equal([deliveries[0].DeliveryId, deliveries[2].DeliveryId], markedIds);
+        Assert.Equal(deliveries[1].DeliveryId, Assert.Single(store.Releases).Id);
+
+        var warn2006 = Assert.Single(logger.Entries, e => e.EventId.Id == 2006);
+        Assert.Equal(LogLevel.Warning, warn2006.Level);
+        Assert.Contains("1 lease(s)", warn2006.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Dispatcher_NativeBatch_MultipleUnavailableInChunk_Logs2006OncePerChunkWithCount()
+    {
+        var store = new BatchCapableFakeStore();
+        var logger = new CapturingLogger<OutboxDispatcher>();
+        var deliveries = Enumerable.Range(0, 7)
+            .Select(i => MakeDelivery($"nu-{i}", transport: "kafka"))
+            .ToArray();
+        store.OnClaim = (_, _, _, _) => Task.FromResult<IReadOnlyList<ClaimedOutboxDelivery>>(deliveries);
+
+        var batchCalls = 0;
+        var pub = new FakePublisher();
+        pub.NativeTransports.Add("kafka");
+        pub.OnPublishBatch = (_, items, _) =>
+        {
+            Interlocked.Increment(ref batchCalls);
+            Assert.Equal(5, items.Count);
+            return Task.FromResult<IReadOnlyList<TransportBatchResult>>(
+            [
+                new TransportBatchResult(new TransportPublishResult(true, true)),
+                new TransportBatchResult(new TransportUnavailableException("down-1")),
+                new TransportBatchResult(new MessageRejectedException("bad-2")),
+                new TransportBatchResult(new TransportUnavailableException("down-3")),
+                new TransportBatchResult(new TransportUnavailableException("down-4")),
+            ]);
+        };
+
+        using var dispatcher = new OutboxDispatcher(
+            store,
+            pub,
+            new SimpleTopology("kafka"),
+            new SimpleBusState(nativeBatch: true),
+            Options.Create(new OutboxDispatcherOptions { MaxPublishConcurrency = 5 }),
+            logger,
+            new FakeTimeProvider());
+
+        var processed = await dispatcher.RunOnceAsync(CancellationToken.None);
+
+        Assert.Equal(1, batchCalls);
+        Assert.Equal(2, processed); // index 0 published + index 2 dead-lettered
+        Assert.True(dispatcher.LastRunHitTransportUnavailable);
+        Assert.Equal(deliveries[0].DeliveryId, Assert.Single(store.BatchMarks.SelectMany(b => b)).DeliveryId);
+        Assert.Equal(deliveries[2].DeliveryId, Assert.Single(store.DeadLetters).Id);
+        Assert.Empty(store.Reschedules);
+
+        var expectedReleased = new[]
+        {
+            deliveries[1].DeliveryId,
+            deliveries[3].DeliveryId,
+            deliveries[4].DeliveryId,
+            deliveries[5].DeliveryId,
+            deliveries[6].DeliveryId,
+        }.OrderBy(static g => g);
+        Assert.Equal(expectedReleased, store.Releases.Select(r => r.Id).OrderBy(static g => g));
+
+        var warn2006 = Assert.Single(logger.Entries, e => e.EventId.Id == 2006);
+        Assert.Equal(LogLevel.Warning, warn2006.Level);
+        Assert.Contains("5 lease(s)", warn2006.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Dispatcher_MultiKey_InterleavedClaimOrderPreserved_PerKey()
     {
         var store = new BatchCapableFakeStore();
