@@ -76,3 +76,8 @@ Build 0 warning; architecture 3 TFM (MassTransit/Wolverine chỉ ở bench/load)
 - Wolverine codegen lúc khởi động làm méo số ⇒ host dựng trong GlobalSetup, warmup BDN; cold start không thuộc ADR này.
 - MassTransit InMemory transport không phải "production transport" ⇒ ghi nhãn.
 - License: MassTransit 8 Apache-2.0, guard chặn v9+.
+
+## R2 — Amendment (2026-12-03, ruling R10-25)
+- R30-6 áp dụng cho suite **async có latch** (A1, A2, B1, B2): `InvocationCount`/`UnrollFactor` tường minh + `[IterationCleanup]`.
+- Suite **đồng bộ ngắn** (A3, A4) **không** gắn `[InvocationCount]`/`[IterationSetup]`/`[IterationCleanup]`; BenchmarkDotNet tự chọn số lần gọi. Lý do: với op < 1 µs, InvocationCount cố định làm iteration chỉ vài ms, warmup không đủ để tiered JIT/PGO promote ⇒ số đo bị đội và tách hai cụm (StdDev 50–80%). `MessagingParity` cưỡng chế quy tắc này. A4 có `Baseline_StjDirect` (STJ source-gen gọi trực tiếp) làm đối chứng.
+- Số liệu báo cáo lấy từ DefaultJob trong cửa sổ đo, không dùng ShortRun.
