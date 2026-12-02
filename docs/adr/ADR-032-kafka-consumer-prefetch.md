@@ -16,13 +16,17 @@ Phân tích code xác nhận 3 nguyên nhân cộng hưởng ở phía consume:
 1. **Hàng đợi FIFO có giới hạn theo partition (`PartitionQueueCapacity`):**
    - Thay `_queuedItem` đơn lẻ bằng `Queue<ConsumeResult<byte[]?, byte[]>>` có giới hạn `PartitionQueueCapacity` (mặc định **256**, hợp lệ **1..65,536**) trên `KafkaTransport`.
    - `ITransportCapabilities.Prefetch` giữ nguyên `false` và `EndpointDefinition.PrefetchCount` tiếp tục ném `UnsupportedTransportCapabilityException` để bảo toàn hợp đồng ADR-019 (Kafka không hỗ trợ AMQP-style cross-partition `PrefetchCount`).
-2. **Hysteresis High-Water / Low-Water (không `Seek` trong luồng bình thường):**
-   - High-water = `PartitionQueueCapacity` (mặc định `256`), low-water = `PartitionQueueCapacity / 2` (mặc định `128`, hoặc `0` khi `PartitionQueueCapacity == 1`).
-   - Worker chỉ `Pause` partition khi `_queue.Count >= highWater` (và chỉ gọi `_pauseAction` đồng bộ trên poll thread lúc `TryAccept`), và chỉ `Resume` khi `_queue.Count <= lowWater`.
+2. **Hysteresis High-Water / Low-Water & Mẫu Reconcile Pause/Resume (không `Seek` trong luồng bình thường):**
+   - High-water = `PartitionQueueCapacity` (mặc định `256`), low-water = `PartitionQueueCapacity / 2` (mặc định `128`, phép chia nguyên cho `0` khi `PartitionQueueCapacity == 1`).
+   - Worker chỉ đặt cờ `_pausedForQueue = true` khi `_queue.Count >= highWater`, và xóa cờ khi `_queue.Count <= lowWater`.
+   - **Mẫu Reconcile (`ReconcilePause` với `_applyGate` + `_appliedPaused`):** Vì `_pauseAction` / `_resumeAction` không thể chạy dưới `_gate` (tránh giữ `_gate` qua native call và tránh deadlock khi worker rút queue) và không thể chạy theo quyết định tách rời ngoài lock (nguy cơ poll `Pause` chạy sau worker `Resume` làm partition kẹt pause vĩnh viễn khi queue rỗng, hoặc `ClearDlqPauseAndBlocked` `Resume` chạy sau `Pause` high-water), mọi thay đổi cờ `_pausedForQueue`, `_pausedForDlq`, `_isBlocked` đều đi qua `ReconcilePause()`. Bộ reconcile single-flight (serialize qua `_applyGate` không chặn caller khi luồng khác đang gọi handle) đọc `desiredPaused = _pausedForQueue || _pausedForDlq || _isBlocked` dưới `_gate`, so sánh với `_appliedPaused`, chỉ gọi `Pause`/`Resume` khi khác, cập nhật `_appliedPaused`, và lặp kiểm tra lại cho đến khi hội tụ.
    - **Không** gọi `Seek` trong luồng bình thường. Nhánh `Seek` chỉ giữ lại cho rollback/at-least-once khi lỗi/abandon (`SimulatedCrashException`, `OperationCanceledException` do stop/revoke, blocked DLQ) và biên an toàn quá tải nếu fake/race đưa thêm record sau khi đã `Pause`.
-3. **Thực thi `Pause`/`Resume` trực tiếp (thread-safe):**
+3. **Thực thi `Pause`/`Resume` trực tiếp, Resume phòng thủ khi assign, và Guard Offset/LoopId:**
    - `librdkafka` (`rd_kafka_pause_partitions` / `rd_kafka_resume_partitions`) thread-safe trên handle `IConsumer` và `ConfluentKafkaConsumerPort` đã bọc `NativeCallGuard`.
    - `EnqueuePause` và `EnqueueResume` trong `KafkaTransportConsumer` gọi `TryOnCurrentPort` trực tiếp thay vì xếp hàng vào `_pollCommands`, loại bỏ độ trễ chờ hết `PollTimeout` (50 ms) trước khi `librdkafka` tiếp tục phân phối message đã prefetch.
+   - **Resume phòng thủ khi assign (`CooperativeSticky`):** `OnPartitionsAssigned` trên poll thread gọi `port.Resume(partitions)` và `worker.OnAssigned()` đặt lại `_appliedPaused = false` để không kẹt app-pause qua chu kỳ revoke → re-assign.
+   - **Per-epoch `_nextExpectedOffset` sau Seek:** `EnqueueSeek` từ worker thread xếp vào `_pollCommands`, nên record đã fetch trước khi `Seek` chạy vẫn có thể tới `TryAccept`. `PartitionWorker` lưu `_nextExpectedOffset` theo epoch khi seek-back/overflow/blocked-rewind; mọi record tới `TryAccept` có offset khác `_nextExpectedOffset` bị bỏ qua (không enqueue, không overwrite seek, không `StoreOffset`) cho tới khi record tại offset kỳ vọng quay lại sau `Seek`.
+   - **Per-loop `loopId` cho `_inFlightTask`:** Mỗi lần `TryAccept` khởi chạy `RunWorkerLoopAsync` gắn một `_activeLoopId` tăng đơn điệu; `finally` chỉ xóa `_inFlightTask = null` khi `_activeLoopId == loopId` để vòng cũ không xóa nhầm task của vòng mới trong cùng epoch.
    - Bỏ `Pause`/`Resume` trong `AcquireConcurrencySlotAsync`: `_concurrencyGate` vẫn giới hạn chặt `ConcurrentMessageLimit`, còn điều tiết dòng đọc hoàn toàn qua high/low-water của từng partition.
 4. **Bảo toàn ngữ nghĩa Ordering, Offset Commit, Epoch & DLQ:**
    - Trong một partition vẫn xử lý **tuần tự nghiêm ngặt** từng message (`RunWorkerLoopAsync` chỉ lấy item kế tiếp sau khi item hiện tại đã hoàn tất + `StoreOffset` hoặc DLQ xong).
@@ -34,7 +38,7 @@ Phân tích code xác nhận 3 nguyên nhân cộng hưởng ở phía consume:
 
 ## Đánh đổi bộ nhớ (Trade-off)
 
-- Mỗi partition được gán giữ tối đa `1 + PartitionQueueCapacity` `ConsumeResult` trong bộ nhớ managed (bên cạnh bộ đệm C `queued.max.messages.kbytes` mặc định 64 MiB của `librdkafka`).
+- Mỗi partition được gán giữ tối đa `1 + PartitionQueueCapacity` `ConsumeResult` trong bộ nhớ managed (bên cạnh bộ đệm C `queued.max.messages.kbytes` mặc định 64 MiB của `librdkafka`). Công thức bộ nhớ managed tổng ≈ `số partition × (PartitionQueueCapacity + 1) × kích thước message` (trường hợp xấu nhất: `× MaxMessageBytes`).
 - Với payload điển hình 512 B và mặc định 256: ~128 KiB / partition (~768 KiB cho 6 partition).
 - Trường hợp xấu nhất nếu mọi message đều đạt ngưỡng `MaxMessageBytes` mặc định (~4.3 MiB): tối đa ~1.1 GiB / partition; môi trường giới hạn RAM cần giảm `PartitionQueueCapacity` (ví dụ `16`–`64`) hoặc đặt `queued.max.messages.kbytes` qua `ClientProperties`.
 

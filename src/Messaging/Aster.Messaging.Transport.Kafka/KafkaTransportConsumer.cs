@@ -644,6 +644,11 @@ internal sealed class KafkaTransportConsumer : ITransportConsumer
             worker.OnAssigned();
         }
 
+        if (partitions.Count > 0)
+        {
+            TryOnCurrentPort(p => p.Resume(partitions));
+        }
+
         var pairs = partitions.Select(p => (p.Topic, p.Partition.Value)).ToArray();
         KafkaTransportLog.RebalanceEvent(_logger, _transport.TransportName, Endpoint.Name, "assigned", pairs.Length);
         _transport.TestHooks?.OnRebalance?.Invoke(new KafkaRebalanceEvent("assigned", pairs));

@@ -480,8 +480,9 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
     /// <summary>
     /// Gets or sets the maximum number of prefetched records buffered per assigned partition before pausing consumption
     /// (1 to 65,536; defaults to 256). Consumption pauses when the per-partition queue reaches this high-water mark and
-    /// resumes once it drains to half capacity (low-water hysteresis). Increasing this value improves throughput at the
-    /// cost of additional in-memory buffering per assigned partition.
+    /// resumes once it drains to half capacity (low-water hysteresis). Total managed buffer memory across assigned
+    /// partitions is approximately <c>partitions × (PartitionQueueCapacity + 1) × averageMessageBytes</c>, and in the
+    /// worst case up to <c>partitions × (PartitionQueueCapacity + 1) × MaxMessageBytes</c>.
     /// </summary>
     public int PartitionQueueCapacity
     {

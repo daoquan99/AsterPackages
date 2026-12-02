@@ -254,6 +254,7 @@ public sealed class PartitionWorkerPrefetchAndHysteresisTests
     public async Task DlqTransientPause_WithQueuedRecords_DoesNotStartQueuedOrStoreOffsetUntilDlqPersists()
     {
         var fakeTime = new FakeTimeProvider();
+        var timerObserver = new TimerObservingTimeProvider(fakeTime);
         var consumer = new FakeKafkaConsumerPort();
         var producer = new FakeKafkaProducerPort();
         var attempt = 0;
@@ -301,7 +302,7 @@ public sealed class PartitionWorkerPrefetchAndHysteresisTests
                     allDone.TrySetResult();
                 }
             },
-            timeProvider: fakeTime);
+            timeProvider: timerObserver);
 
         worker.OnAssigned();
         Assert.True(worker.TryAccept(Record(0, "m-0")));
@@ -312,6 +313,7 @@ public sealed class PartitionWorkerPrefetchAndHysteresisTests
             Assert.True(worker.TryAccept(Record(i, $"m-{i}")));
         }
 
+        var backoffTimer = timerObserver.WaitForNextTimerAsync();
         releaseM0.TrySetResult();
         await dlqFailedOnce.Task.WaitAsync(SafetyTimeout);
         await consumer.WaitForPausedAsync(Tp0, SafetyTimeout);
@@ -319,8 +321,8 @@ public sealed class PartitionWorkerPrefetchAndHysteresisTests
         Assert.Equal(["m-0"], handled.ToArray());
         Assert.Empty(consumer.StoredOffsets);
 
-        // Give timer a moment to arm on FakeTimeProvider, then advance 1 s for DLQ retry.
-        await Task.Delay(50);
+        // Wait deterministically until Task.Delay arms on FakeTimeProvider, then advance 1 s for DLQ retry.
+        await backoffTimer;
         fakeTime.Advance(TimeSpan.FromSeconds(1));
 
         await allDone.Task.WaitAsync(SafetyTimeout);
@@ -503,6 +505,7 @@ public sealed class PartitionWorkerPrefetchAndHysteresisTests
         await entered[0].Task.WaitAsync(SafetyTimeout);
         await ports.DefaultConsumer.WaitForPausedAsync(Tp0, SafetyTimeout);
         Assert.Empty(ports.DefaultConsumer.SeekedOffsets);
+        ports.DefaultConsumer.ResumedPartitions.Clear();
 
         // Release #0 and #1 -> queue drops from 4 -> 3 -> 2 (lowWater) -> resumes.
         gates[0].TrySetResult();
@@ -529,6 +532,8 @@ public sealed class PartitionWorkerPrefetchAndHysteresisTests
         private readonly FakeKafkaConsumerPort _inner = new();
         private readonly ConcurrentQueue<TaskCompletionSource<TopicPartition>> _resumedWaiters = new();
         private volatile bool _blockNextEmptyConsume;
+        private int _resumeCalls;
+        private int _resumeCallsAtPause;
 
         public bool BlockNextEmptyConsume
         {
@@ -554,14 +559,16 @@ public sealed class PartitionWorkerPrefetchAndHysteresisTests
 
         public Task<TopicPartition> WaitForResumedAsync(TopicPartition tp, TimeSpan timeout)
         {
-            if (_inner.ResumedPartitions.Contains(tp))
+            if (Volatile.Read(ref _resumeCalls) > Volatile.Read(ref _resumeCallsAtPause)
+                && !_inner.CurrentlyPaused.Contains(tp))
             {
                 return Task.FromResult(tp);
             }
 
             var tcs = NewTcs<TopicPartition>();
             _resumedWaiters.Enqueue(tcs);
-            if (_inner.ResumedPartitions.Contains(tp))
+            if (Volatile.Read(ref _resumeCalls) > Volatile.Read(ref _resumeCallsAtPause)
+                && !_inner.CurrentlyPaused.Contains(tp))
             {
                 tcs.TrySetResult(tp);
             }
@@ -594,11 +601,17 @@ public sealed class PartitionWorkerPrefetchAndHysteresisTests
         public void StoreOffset(TopicPartitionOffset offset) => _inner.StoreOffset(offset);
         public List<TopicPartitionOffset> Commit() => _inner.Commit();
         public void Commit(IEnumerable<TopicPartitionOffset> offsets) => _inner.Commit(offsets);
-        public void Pause(IEnumerable<TopicPartition> partitions) => _inner.Pause(partitions);
+
+        public void Pause(IEnumerable<TopicPartition> partitions)
+        {
+            Volatile.Write(ref _resumeCallsAtPause, Volatile.Read(ref _resumeCalls));
+            _inner.Pause(partitions);
+        }
 
         public void Resume(IEnumerable<TopicPartition> partitions)
         {
             _inner.Resume(partitions);
+            Interlocked.Increment(ref _resumeCalls);
             onResume();
             foreach (var p in partitions)
             {
@@ -616,4 +629,34 @@ public sealed class PartitionWorkerPrefetchAndHysteresisTests
     }
 
     private static TaskCompletionSource<T> NewTcs<T>() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private sealed class TimerObservingTimeProvider(FakeTimeProvider inner) : TimeProvider
+    {
+        private readonly ConcurrentQueue<TaskCompletionSource<TimeSpan>> _waiters = new();
+
+        public override DateTimeOffset GetUtcNow() => inner.GetUtcNow();
+
+        public override long GetTimestamp() => inner.GetTimestamp();
+
+        public Task<TimeSpan> WaitForNextTimerAsync()
+        {
+            var tcs = NewTcs<TimeSpan>();
+            _waiters.Enqueue(tcs);
+            return tcs.Task.WaitAsync(SafetyTimeout);
+        }
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = inner.CreateTimer(callback, state, dueTime, period);
+            if (dueTime != Timeout.InfiniteTimeSpan)
+            {
+                while (_waiters.TryDequeue(out var waiter))
+                {
+                    waiter.TrySetResult(dueTime);
+                }
+            }
+
+            return timer;
+        }
+    }
 }
