@@ -36,6 +36,8 @@ public sealed class DocPresenceTests
     [InlineData("docs/security/security-review-checklist.md")]
     [InlineData("docs/release/release-process.md")]
     [InlineData("docs/release/signing.md")]
+    [InlineData("docs/benchmarks/README.md")]
+    [InlineData("docs/benchmarks/report-p10.md")]
     [InlineData("docs/site/docfx.json")]
     [InlineData("docs/site/index.md")]
     [InlineData("docs/site/toc.yml")]

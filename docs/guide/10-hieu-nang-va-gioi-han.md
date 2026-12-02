@@ -1,6 +1,8 @@
 # 10 — Hiệu năng, Benchmark & Giới hạn đã biết
 
-Tài liệu này tóm tắt số đo benchmark chính thức của ASTER, các giới hạn kỹ thuật của bản `1.0.0-rc.1`, và các tham số có sẵn trong code giúp tinh chỉnh khi tải cao.
+> **Cập nhật Phase 10 (`1.0.0-rc.2`):** Số đo **Mediator mới** (`ResolveOnce` & `ScopePerRequest`, gồm `Foundatio` và bảng tham chiếu `Wolverine`), **Mapping 7 kịch bản** (kèm `Mapster` / `Mapster.Tool`), **Cold Start**, **Messaging (`A1`–`A4`, `B1`–`B2`)**, và **Load Harness** (`RabbitMQ`, `Kafka`, `Redis`, `SQL Server`, `PostgreSQL`, `MongoDB` Outbox/Inbox) nằm tại [`docs/benchmarks/report-p10.md`](../benchmarks/report-p10.md) (xem thêm mục lục [`docs/benchmarks/README.md`](../benchmarks/README.md) và hướng dẫn tải cao [`11-tai-cao.md`](11-tai-cao.md)). Phần `MediatorComparisonBenchmarks` bên dưới từ `report-p6.md` đã bị thay thế theo ADR-024 (do artefact `InvocationCount=1`).
+
+Tài liệu này tóm tắt số đo benchmark của bản `1.0.0-rc.1`, các giới hạn kỹ thuật của bản `1.0.0-rc.1`, và các tham số có sẵn trong code giúp tinh chỉnh khi tải cao.
 
 ---
 

@@ -75,7 +75,8 @@ Installing a package only pulls in what it needs. For example, `Aster.Mediator` 
 
 ## Benchmarks
 
-Single-machine micro-benchmark methodology, fairness setup, and comparison results against `MediatR`, `Mediator`, `AutoMapper`, and `Riok.Mapperly` live in [docs/benchmarks/report-p6.md](docs/benchmarks/report-p6.md) (baseline captured at [docs/benchmarks/baseline-bbf02f4](docs/benchmarks/baseline-bbf02f4/README.md); final `DefaultJob` measurements are populated by the Coordinator on an idle machine).
+- **Phase 10 (`1.0.0-rc.2`):** [docs/benchmarks/report-p10.md](docs/benchmarks/report-p10.md) — Load Harness (`RabbitMQ`, `Kafka`, `Redis`, `SQL Server`, `PostgreSQL`, `MongoDB`), Messaging BDN (`A1`–`A4`, `B1`–`B2`, 5 runs), Mediator (`ResolveOnce`, `ScopePerRequest`, `Foundatio`, `Wolverine`), Mapping (7 scenarios), and Cold Start (index at [docs/benchmarks/README.md](docs/benchmarks/README.md)).
+- **Phase 6–9 (`1.0.0-rc.1`):** [docs/benchmarks/report-p6.md](docs/benchmarks/report-p6.md) (baseline captured at [docs/benchmarks/baseline-bbf02f4](docs/benchmarks/baseline-bbf02f4/README.md); Mediator comparison section is superseded by `report-p10.md` per ADR-024).
 
 ## Documentation
 
