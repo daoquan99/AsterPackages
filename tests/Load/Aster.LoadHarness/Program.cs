@@ -5,33 +5,39 @@ namespace Aster.LoadHarness;
 
 internal static class Program
 {
-    private static async Task<int> Main(string[] args)
+    private static Task<int> Main(string[] args) => RunAsync(args, Console.Out, Console.Error);
+
+    internal static async Task<int> RunAsync(
+        string[] args,
+        TextWriter output,
+        TextWriter error,
+        Func<Dictionary<string, Type>>? discoverScenarios = null)
     {
         var parse = ParseResult.Parse(args);
         if (parse.Outcome == ParseOutcome.Help)
         {
-            PrintHelp();
+            PrintHelp(output);
             return 0;
         }
 
         if (parse.Outcome == ParseOutcome.InvalidArgs)
         {
-            await Console.Error.WriteLineAsync($"Invalid arguments: {parse.ErrorMessage}").ConfigureAwait(false);
+            await error.WriteLineAsync($"Invalid arguments: {parse.ErrorMessage}").ConfigureAwait(false);
             return 2;
         }
 
         var options = parse.Options!;
-        var scenarios = DiscoverScenarios();
+        var scenarios = (discoverScenarios ?? DiscoverScenarios)();
 
         if (!scenarios.TryGetValue(options.Scenario, out var scenarioType))
         {
             if (ParseResult.KnownScenarioIds.Contains(options.Scenario))
             {
-                await Console.Error.WriteLineAsync($"Scenario '{options.Scenario}' is not implemented on this commit.").ConfigureAwait(false);
+                await error.WriteLineAsync($"Scenario '{options.Scenario}' is not implemented on this commit.").ConfigureAwait(false);
                 return 3;
             }
 
-            await Console.Error.WriteLineAsync($"Unknown scenario '{options.Scenario}'.").ConfigureAwait(false);
+            await error.WriteLineAsync($"Unknown scenario '{options.Scenario}'.").ConfigureAwait(false);
             return 2;
         }
 
@@ -60,12 +66,12 @@ internal static class Program
         }
         catch (NotImplementedException ex)
         {
-            await Console.Error.WriteLineAsync($"Unimplemented mode or scenario: {ex.Message}").ConfigureAwait(false);
+            await error.WriteLineAsync($"Unimplemented mode or scenario: {ex.Message}").ConfigureAwait(false);
             return 3;
         }
         catch (OperationCanceledException)
         {
-            await Console.Error.WriteLineAsync("Load run cancelled due to --max-duration or Ctrl+C.").ConfigureAwait(false);
+            await error.WriteLineAsync("Load run cancelled due to --max-duration or Ctrl+C.").ConfigureAwait(false);
             return 1;
         }
         finally
@@ -81,7 +87,7 @@ internal static class Program
         return allPassed ? 0 : 1;
     }
 
-    private static Dictionary<string, Type> DiscoverScenarios()
+    internal static Dictionary<string, Type> DiscoverScenarios()
     {
         var map = new Dictionary<string, Type>(StringComparer.Ordinal);
         foreach (var type in typeof(Program).Assembly.GetTypes())
@@ -106,20 +112,20 @@ internal static class Program
         return map;
     }
 
-    private static void PrintHelp()
+    private static void PrintHelp(TextWriter output)
     {
-        Console.WriteLine("ASTER Load Harness (tech-design-p10 §3, ADR-025)");
-        Console.WriteLine("Usage:");
-        Console.WriteLine("  dotnet run -c Release --project tests/Load/Aster.LoadHarness -- --scenario <id>");
-        Console.WriteLine("    [--messages 100000] [--warmup 5000] [--payload-bytes 512] [--producers 16]");
-        Console.WriteLine("    [--consumer-concurrency 16] [--prefetch 64] [--repeat 3] [--max-duration 600s]");
-        Console.WriteLine("    [--publish-mode single|batch] [--batch-size 100] [--outbox-concurrency 1] [--outbox-batch 50]");
-        Console.WriteLine("    [--kafka-linger-ms <n>] [--kafka-batch-bytes <n>] [--kafka-compression none|lz4|zstd|gzip|snappy]");
-        Console.WriteLine("    [--inbox-duplicates 0.0] [--inbox-check insert-first|check-first] [--out artifacts/load/<sha>]");
-        Console.WriteLine();
+        output.WriteLine("ASTER Load Harness (tech-design-p10 §3, ADR-025)");
+        output.WriteLine("Usage:");
+        output.WriteLine("  dotnet run -c Release --project tests/Load/Aster.LoadHarness -- --scenario <id>");
+        output.WriteLine("    [--messages 100000] [--warmup 5000] [--payload-bytes 512] [--producers 16]");
+        output.WriteLine("    [--consumer-concurrency 16] [--prefetch 64] [--repeat 3] [--max-duration 600s]");
+        output.WriteLine("    [--publish-mode single|batch] [--batch-size 100] [--outbox-concurrency 1] [--outbox-batch 50]");
+        output.WriteLine("    [--kafka-linger-ms <n>] [--kafka-batch-bytes <n>] [--kafka-compression none|lz4|zstd|gzip|snappy]");
+        output.WriteLine("    [--inbox-duplicates 0.0] [--inbox-check insert-first|check-first] [--out artifacts/load/<sha>]");
+        output.WriteLine();
         var discovered = DiscoverScenarios().Keys.OrderBy(k => k, StringComparer.Ordinal).ToArray();
-        Console.WriteLine($"Implemented scenarios ({discovered.Length}): {(discovered.Length == 0 ? "(none)" : string.Join(", ", discovered))}");
-        Console.WriteLine($"Catalog scenario IDs: {string.Join(", ", ParseResult.KnownScenarioIds.OrderBy(k => k, StringComparer.Ordinal))}");
+        output.WriteLine($"Implemented scenarios ({discovered.Length}): {(discovered.Length == 0 ? "(none)" : string.Join(", ", discovered))}");
+        output.WriteLine($"Catalog scenario IDs: {string.Join(", ", ParseResult.KnownScenarioIds.OrderBy(k => k, StringComparer.Ordinal))}");
     }
 
     private static string ResolveCommitShortSha()

@@ -68,6 +68,7 @@
   </Folder>
   <Folder Name="/tests/Load/">
     <Project Path="tests/Load/Aster.LoadHarness/Aster.LoadHarness.csproj" />
+    <Project Path="tests/Load/Aster.LoadHarness.Tests/Aster.LoadHarness.Tests.csproj" />
   </Folder>
   <Folder Name="/samples/">
     <Project Path="samples/Mapping.Sample/Mapping.Sample.csproj" />
