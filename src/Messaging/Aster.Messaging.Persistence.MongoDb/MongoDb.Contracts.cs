@@ -7,40 +7,76 @@ namespace Aster.Messaging.Persistence.MongoDb;
 /// </summary>
 public sealed class AsterMongoMessagingOptions
 {
+    private string? _databaseName;
+    private string _collectionPrefix = "aster_";
+    private string? _defaultTransport;
+    private TimeSpan? _publishedOutboxRetention;
+    private TimeSpan? _processedInboxRetention;
+    private TimeSpan? _completedSagaRetention;
+    private TimeSpan _replayHorizon = TimeSpan.FromDays(3);
+
     /// <summary>
     /// Gets or sets the required MongoDB database name matching <c>^[A-Za-z0-9_-]{1,63}$</c>.
     /// </summary>
-    public string? DatabaseName { get; set; }
+    public string? DatabaseName
+    {
+        get => _databaseName;
+        set => _databaseName = MongoValidation.ValidateDatabaseName(value, nameof(value));
+    }
 
     /// <summary>
     /// Gets or sets the prefix prepended to ASTER collection names matching <c>^[a-z0-9_]{1,32}$</c>. Defaults to <c>"aster_"</c>.
     /// </summary>
-    public string CollectionPrefix { get; set; } = "aster_";
+    public string CollectionPrefix
+    {
+        get => _collectionPrefix;
+        set => _collectionPrefix = MongoValidation.ValidateCollectionPrefix(value, nameof(value));
+    }
 
     /// <summary>
     /// Gets or sets the default target transport name used when <see cref="MongoOutboxPublishOptions.Transports"/> is empty.
     /// </summary>
-    public string? DefaultTransport { get; set; }
+    public string? DefaultTransport
+    {
+        get => _defaultTransport;
+        set => _defaultTransport = MongoValidation.ValidateOptionalTransportName(value, nameof(value));
+    }
 
     /// <summary>
     /// Gets or sets the optional TTL retention window for published outbox deliveries (at least 1 hour, or <see langword="null"/> to disable TTL deletion).
     /// </summary>
-    public TimeSpan? PublishedOutboxRetention { get; set; }
+    public TimeSpan? PublishedOutboxRetention
+    {
+        get => _publishedOutboxRetention;
+        set => _publishedOutboxRetention = MongoValidation.ValidateOptionalHourlyRetention(value, nameof(value));
+    }
 
     /// <summary>
     /// Gets or sets the optional TTL retention window for processed inbox entries (at least 1 hour, or <see langword="null"/> to disable TTL deletion).
     /// </summary>
-    public TimeSpan? ProcessedInboxRetention { get; set; }
+    public TimeSpan? ProcessedInboxRetention
+    {
+        get => _processedInboxRetention;
+        set => _processedInboxRetention = MongoValidation.ValidateOptionalHourlyRetention(value, nameof(value));
+    }
 
     /// <summary>
     /// Gets or sets the optional TTL retention window for completed sagas (or <see langword="null"/> to retain indefinitely).
     /// </summary>
-    public TimeSpan? CompletedSagaRetention { get; set; }
+    public TimeSpan? CompletedSagaRetention
+    {
+        get => _completedSagaRetention;
+        set => _completedSagaRetention = MongoValidation.ValidateOptionalPositiveRetention(value, nameof(value));
+    }
 
     /// <summary>
     /// Gets or sets the expected operational replay/requeue horizon used for retention diagnostics. Defaults to 3 days.
     /// </summary>
-    public TimeSpan ReplayHorizon { get; set; } = TimeSpan.FromDays(3);
+    public TimeSpan ReplayHorizon
+    {
+        get => _replayHorizon;
+        set => _replayHorizon = MongoValidation.ValidateReplayHorizon(value, nameof(value));
+    }
 
     /// <summary>
     /// Gets or sets a value indicating whether missing MongoDB indexes are created at startup.
@@ -54,6 +90,8 @@ public sealed class AsterMongoMessagingOptions
 /// </summary>
 public sealed class MongoOutboxPublishOptions : MessageOptions
 {
+    private string? _sendTo;
+
     /// <summary>
     /// Gets the list of target transport names. When empty, <see cref="AsterMongoMessagingOptions.DefaultTransport"/> is used.
     /// </summary>
@@ -62,7 +100,11 @@ public sealed class MongoOutboxPublishOptions : MessageOptions
     /// <summary>
     /// Gets or sets an optional point-to-point destination endpoint name.
     /// </summary>
-    public string? SendTo { get; set; }
+    public string? SendTo
+    {
+        get => _sendTo;
+        set => _sendTo = MongoValidation.ValidateOptionalDestination(value, nameof(value));
+    }
 
     /// <summary>
     /// Gets or sets an optional UTC eligibility timestamp before which the outbox dispatcher must not claim this message (at most 365 days in the future).
@@ -109,6 +151,8 @@ public interface IMongoConsumeSession
 /// </summary>
 public sealed class AsterMongoInboxOptions
 {
+    private InboxDuplicateCheck _duplicateCheck = InboxDuplicateCheck.InsertFirst;
+
     /// <summary>
     /// Gets the set of concrete consumer CLR types whose consumption executes inside the MongoDB inbox transaction.
     /// </summary>
@@ -117,7 +161,13 @@ public sealed class AsterMongoInboxOptions
     /// <summary>
     /// Gets or sets the duplicate-detection mode for incoming messages. Defaults to <see cref="InboxDuplicateCheck.InsertFirst"/>.
     /// </summary>
-    public InboxDuplicateCheck DuplicateCheck { get; set; } = InboxDuplicateCheck.InsertFirst;
+    public InboxDuplicateCheck DuplicateCheck
+    {
+        get => _duplicateCheck;
+        set => _duplicateCheck = Enum.IsDefined(value)
+            ? value
+            : throw new ArgumentOutOfRangeException(nameof(value), value, "Unsupported inbox duplicate check mode.");
+    }
 }
 
 /// <summary>
