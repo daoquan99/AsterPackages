@@ -551,40 +551,77 @@ internal sealed class KafkaTransportConsumer : ITransportConsumer
             _transport.DefaultPartitionCount,
             _transport.ReplicationFactor,
             _transport.MaxMessageBytes,
-            _inFlightCts.Token));
+            _transport.PartitionQueueCapacity,
+            seekWithCompletion: ExecuteSeek,
+            recordClientError: RecordConsumerClientError,
+            transportStopToken: _inFlightCts.Token));
 
-    private void EnqueuePause(TopicPartition tp)
+    private void EnqueuePause(TopicPartition tp) => TryOnCurrentPort(p => p.Pause([tp]));
+
+    private void EnqueueResume(TopicPartition tp) => TryOnCurrentPort(p => p.Resume([tp]));
+
+    private void EnqueueSeek(TopicPartitionOffset tpo) => ExecuteSeek(tpo, onExecuted: null);
+
+    private void ExecuteSeek(TopicPartitionOffset tpo, Action<bool>? onExecuted)
     {
         if (Environment.CurrentManagedThreadId == Interlocked.Read(ref _pollThreadId))
         {
-            TryOnCurrentPort(p => p.Pause([tp]));
+            TrySeekOnCurrentPort(tpo, onExecuted);
             return;
         }
 
-        _pollCommands.Enqueue(p => p.Pause([tp]));
-    }
-
-    private void EnqueueResume(TopicPartition tp)
-    {
-        if (Environment.CurrentManagedThreadId == Interlocked.Read(ref _pollThreadId))
+        _pollCommands.Enqueue(p =>
         {
-            TryOnCurrentPort(p => p.Resume([tp]));
-            return;
-        }
-
-        _pollCommands.Enqueue(p => p.Resume([tp]));
+            var succeeded = false;
+            try
+            {
+                p.Seek(tpo);
+                succeeded = true;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                RecordConsumerClientError(KafkaErrorMapper.ExtractError(ex));
+            }
+            finally
+            {
+                onExecuted?.Invoke(succeeded);
+            }
+        });
     }
 
-    private void EnqueueSeek(TopicPartitionOffset tpo)
+    private void TrySeekOnCurrentPort(TopicPartitionOffset tpo, Action<bool>? onExecuted)
     {
-        if (Environment.CurrentManagedThreadId == Interlocked.Read(ref _pollThreadId))
+        IKafkaConsumerPort? port;
+        lock (_gate)
         {
-            TryOnCurrentPort(p => p.Seek(tpo));
+            port = _consumerPort;
+        }
+
+        if (port is null)
+        {
+            RecordConsumerClientError(new Error(ErrorCode.Local_State));
+            onExecuted?.Invoke(false);
             return;
         }
 
-        _pollCommands.Enqueue(p => p.Seek(tpo));
+        var succeeded = false;
+        try
+        {
+            port.Seek(tpo);
+            succeeded = true;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            RecordConsumerClientError(KafkaErrorMapper.ExtractError(ex));
+        }
+        finally
+        {
+            onExecuted?.Invoke(succeeded);
+        }
     }
+
+    private void RecordConsumerClientError(Error error) =>
+        _transport.RecordClientError("consumer:" + Endpoint.Name, error);
 
     private void StoreOffsetDirect(long epoch, TopicPartitionOffset tpo)
     {
@@ -659,6 +696,11 @@ internal sealed class KafkaTransportConsumer : ITransportConsumer
         {
             var worker = GetOrCreateWorker(tp);
             worker.OnAssigned();
+        }
+
+        if (partitions.Count > 0)
+        {
+            TryOnCurrentPort(p => p.Resume(partitions));
         }
 
         var pairs = partitions.Select(p => (p.Topic, p.Partition.Value)).ToArray();

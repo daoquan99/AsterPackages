@@ -15,6 +15,9 @@ internal static partial class KafkaValidation
     public static readonly TimeSpan MaxProducerLinger = TimeSpan.FromMilliseconds(1000);
     public const int MinPartitionCount = 1;
     public const int MaxPartitionCount = 1_000;
+    public const int DefaultPartitionQueueCapacity = 256;
+    public const int MinPartitionQueueCapacity = 1;
+    public const int MaxPartitionQueueCapacity = 65_536;
     public const int MaxTopicNameLength = 249;
     public const int MaxGroupIdLength = 255;
     public const int MaxHeaderCount = 64;
@@ -96,7 +99,8 @@ internal static partial class KafkaValidation
         out bool debugEnabled,
         TimeSpan? producerLinger = null,
         int? producerBatchSizeBytes = null,
-        KafkaCompression producerCompression = KafkaCompression.None)
+        KafkaCompression producerCompression = KafkaCompression.None,
+        int partitionQueueCapacity = DefaultPartitionQueueCapacity)
     {
         var errors = new List<string>();
         debugEnabled = false;
@@ -158,6 +162,11 @@ internal static partial class KafkaValidation
         if (!Enum.IsDefined(producerCompression))
         {
             errors.Add("ProducerCompression must be a valid KafkaCompression value.");
+        }
+
+        if (partitionQueueCapacity is < MinPartitionQueueCapacity or > MaxPartitionQueueCapacity)
+        {
+            errors.Add($"PartitionQueueCapacity must be between {MinPartitionQueueCapacity} and {MaxPartitionQueueCapacity}.");
         }
 
         if (defaultPartitionCount is < MinPartitionCount or > MaxPartitionCount)

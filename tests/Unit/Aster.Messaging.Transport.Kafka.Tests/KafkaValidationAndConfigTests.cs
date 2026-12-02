@@ -78,6 +78,7 @@ public sealed class KafkaValidationAndConfigTests
         Assert.Throws<InvalidOperationException>(() => transport.CreateTopics = false);
         Assert.Throws<InvalidOperationException>(() => transport.CommitInterval = TimeSpan.FromSeconds(2));
         Assert.Throws<InvalidOperationException>(() => transport.HealthInterval = TimeSpan.FromSeconds(10));
+        Assert.Throws<InvalidOperationException>(() => transport.PartitionQueueCapacity = 64);
         Assert.Throws<InvalidOperationException>(() => transport.ClientProperties["compression.type"] = "gzip");
         Assert.Throws<InvalidOperationException>(() => transport.ClientProperties.Add("compression.type", "gzip"));
         Assert.Throws<InvalidOperationException>(() => transport.ClientProperties.Clear());
