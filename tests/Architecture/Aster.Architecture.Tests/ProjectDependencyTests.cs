@@ -88,6 +88,11 @@ public sealed class ProjectDependencyTests
             ["Aster.Messaging.Abstractions", "Aster.Messaging.Transport.Abstractions"],
             ["StackExchange.Redis", "Microsoft.Extensions.Logging.Abstractions", "Microsoft.CodeAnalysis.PublicApiAnalyzers"]),
 
+        // Optional Newtonsoft.Json serializer adapter (ADR-031).
+        ["Aster.Messaging.Serialization.NewtonsoftJson"] = (
+            ["Aster.Messaging", "Aster.Messaging.Abstractions"],
+            ["Newtonsoft.Json", "Microsoft.CodeAnalysis.PublicApiAnalyzers"]),
+
         // Phases 6-9 (tech-design-p6-p9 §0.1/§0.5).
         ["Aster.Messaging.Transport.Kafka"] = (
             ["Aster.Messaging.Abstractions", "Aster.Messaging.Transport.Abstractions"],
@@ -140,6 +145,7 @@ public sealed class ProjectDependencyTests
         ["Aster.Messaging.Persistence.PostgreSql"] = [.. EfCoreRuntimeIds, "Npgsql"],
         ["Aster.Messaging.Persistence.MongoDb"] = ["MongoDB.", "DnsClient", "SharpCompress", "Snappier", "ZstdSharp"],
         ["Aster.Messaging.Transport.Redis"] = ["StackExchange.Redis", "RESPite"],
+        ["Aster.Messaging.Serialization.NewtonsoftJson"] = ["Newtonsoft.Json/"],
         ["Aster.Mediator.SourceGenerator"] = RoslynComponentTransitiveIds,
         ["Aster.Mapping.SourceGenerator"] = RoslynComponentTransitiveIds,
     };

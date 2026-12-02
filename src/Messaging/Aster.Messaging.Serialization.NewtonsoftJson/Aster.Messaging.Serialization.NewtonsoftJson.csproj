@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageId>Aster.Messaging.Serialization.NewtonsoftJson</PackageId>
+    <RootNamespace>Aster.Messaging.Serialization.NewtonsoftJson</RootNamespace>
+    <Description>Optional Newtonsoft.Json message serializer adapter for ASTER Messaging: preserves legacy PascalCase/JsonProperty contracts and custom converters with explicit SerializationBinder and depth guards.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Aster.Messaging\Aster.Messaging.csproj" />
+    <PackageReference Include="Newtonsoft.Json" />
+    <InternalsVisibleTo Include="Aster.Messaging.Serialization.NewtonsoftJson.Tests" />
+  </ItemGroup>
+</Project>

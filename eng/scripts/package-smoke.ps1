@@ -230,7 +230,8 @@ try {
             'Aster.Messaging.Persistence',
             'Aster.Messaging.Persistence.PostgreSql',
             'Aster.Messaging.Persistence.MongoDb',
-            'Aster.Messaging.Transport.Redis')) {
+            'Aster.Messaging.Transport.Redis',
+            'Aster.Messaging.Serialization.NewtonsoftJson')) {
         $pkgPath = Join-Path $feedDir "$pkgId.$resolvedVersion.nupkg"
         if (-not (Test-Path $pkgPath)) {
             throw "Required package '$pkgId.$resolvedVersion.nupkg' not found in feed."
@@ -249,6 +250,9 @@ try {
         }
         elseif ($pkgId -eq 'Aster.Messaging.Transport.Redis') {
             Assert-StandardPackageLayout -PackagePath $pkgPath -AssemblyName $pkgId -RequiredDependencies @('Aster.Messaging.Transport.Abstractions', 'StackExchange.Redis')
+        }
+        elseif ($pkgId -eq 'Aster.Messaging.Serialization.NewtonsoftJson') {
+            Assert-StandardPackageLayout -PackagePath $pkgPath -AssemblyName $pkgId -RequiredDependencies @('Aster.Messaging', 'Newtonsoft.Json')
         }
     }
 

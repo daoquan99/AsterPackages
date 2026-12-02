@@ -370,6 +370,39 @@ public sealed class Phase10BoundaryTests
         Assert.True(offenders.Count == 0, "Adapter driver packages leaked outside owning package/tests/harness: " + string.Join(", ", offenders.Distinct(StringComparer.Ordinal)));
     }
 
+    [Fact]
+    public void NewtonsoftJson_AppearsOnlyInSerializationAdapterAndItsTests()
+    {
+        var offenders = new List<string>();
+
+        foreach (var path in AllProjects())
+        {
+            var name = Path.GetFileNameWithoutExtension(path);
+            if (name is "Aster.Messaging.Serialization.NewtonsoftJson"
+                or "Aster.Messaging.Serialization.NewtonsoftJson.Tests")
+            {
+                continue;
+            }
+
+            // Aster.Architecture.Tests references every src/ assembly via ProjectReference for reflection checks,
+            // and Aster.Messaging.Migrations.Design pulls Microsoft.EntityFrameworkCore.Design (PrivateAssets="all")
+            // which transitively depends on Newtonsoft.Json.
+            var packages = name is "Aster.Architecture.Tests" or "Aster.Messaging.Migrations.Design"
+                ? DirectPackages(path)
+                : DirectAndRestoredPackages(path);
+
+            foreach (var id in packages)
+            {
+                if (id.StartsWith("Newtonsoft.Json", StringComparison.OrdinalIgnoreCase))
+                {
+                    offenders.Add($"{name}: {id}");
+                }
+            }
+        }
+
+        Assert.True(offenders.Count == 0, "Newtonsoft.Json leaked outside serialization adapter and its tests: " + string.Join(", ", offenders.Distinct(StringComparer.Ordinal)));
+    }
+
     private static string ResolveBenchmarkDll(string projDir, string asmName, string preferredConfig)
     {
         var preferred = Path.Combine(projDir, "bin", preferredConfig, "net10.0", $"{asmName}.dll");

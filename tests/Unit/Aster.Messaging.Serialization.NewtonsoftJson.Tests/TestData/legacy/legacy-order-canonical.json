@@ -1,0 +1,18 @@
+{
+  "legacy_order_id": "ORD-1998",
+  "Amount": 1234.56,
+  "Currency": "USD",
+  "Priority": "Express",
+  "CreatedAt": "2026-01-15T08:30:00+07:00",
+  "CorrelationGuid": "d2f7a3c4-1122-4455-8899-aabbccddeeff",
+  "Items": [
+    {
+      "Sku": "SKU-01",
+      "Quantity": 2
+    }
+  ],
+  "Customer": {
+    "FullName": "Nguyen Van A",
+    "Tier": 2
+  }
+}
