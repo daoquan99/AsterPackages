@@ -2,6 +2,8 @@ using System.Collections.Concurrent;
 using System.Text;
 using Microsoft.Extensions.Logging;
 using RabbitMQ.Client;
+using RabbitMQ.Client.Events;
+using RabbitMQ.Client.Exceptions;
 
 namespace Aster.Messaging.Transport.RabbitMQ.Tests;
 
@@ -53,8 +55,8 @@ public sealed class RabbitMqAckBatchingUnitTests
         var connection = new FakeRabbitMqConnection();
         await using var transport = new RabbitMqTransport
         {
-            ConsumerAckBatchSize = 2,
-            ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(5),
+            ConsumerAckBatchSize = 4,
+            ConsumerAckFlushInterval = TimeSpan.FromSeconds(10),
         }.ConnectionString("amqp://guest:guest@localhost:5672/");
 
         transport.TestHooks = new RabbitMqTestHooks
@@ -78,12 +80,12 @@ public sealed class RabbitMqAckBatchingUnitTests
         var laterThreeFinished = 0;
         var allLaterFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        await using var consumer = transport.CreateConsumer(ep, async (msg, _) =>
+        await using var consumer = transport.CreateConsumer(ep, async (msg, ct) =>
         {
             if (msg.Envelope.MessageId == "m-1")
             {
                 tag1Entered.TrySetResult();
-                await releaseTag1.Task.ConfigureAwait(false);
+                await releaseTag1.Task.WaitAsync(ct).ConfigureAwait(false);
             }
             else if (Interlocked.Increment(ref laterThreeFinished) == 3)
             {
@@ -91,33 +93,40 @@ public sealed class RabbitMqAckBatchingUnitTests
             }
         });
 
-        await consumer.Start();
-        var ch = connection.LatestConsumerChannel!;
+        try
+        {
+            await consumer.Start();
+            var ch = connection.LatestConsumerChannel!;
 
-        connection.Broker.Enqueue("orders", CreateBrokerMessage("m-1"));
-        connection.Broker.Enqueue("orders", CreateBrokerMessage("m-2"));
-        connection.Broker.Enqueue("orders", CreateBrokerMessage("m-3"));
-        connection.Broker.Enqueue("orders", CreateBrokerMessage("m-4"));
+            connection.Broker.Enqueue("orders", CreateBrokerMessage("m-1"));
+            connection.Broker.Enqueue("orders", CreateBrokerMessage("m-2"));
+            connection.Broker.Enqueue("orders", CreateBrokerMessage("m-3"));
+            connection.Broker.Enqueue("orders", CreateBrokerMessage("m-4"));
 
-        await tag1Entered.Task.WaitAsync(SafetyTimeout);
-        await allLaterFinished.Task.WaitAsync(SafetyTimeout);
+            await tag1Entered.Task.WaitAsync(SafetyTimeout);
+            await allLaterFinished.Task.WaitAsync(SafetyTimeout);
 
-        // Give the background flusher more than enough time to fire if there were a bug.
-        await Task.Delay(40);
-        Assert.Empty(ch.Acks);
-        Assert.True(ch.IsTagUnacked(1));
-        Assert.True(ch.IsTagUnacked(2));
-        Assert.True(ch.IsTagUnacked(3));
-        Assert.True(ch.IsTagUnacked(4));
+            // Give the background flusher more than enough time to fire if there were a bug.
+            await Task.Delay(40);
+            Assert.Empty(ch.Acks);
+            Assert.True(ch.IsTagUnacked(1));
+            Assert.True(ch.IsTagUnacked(2));
+            Assert.True(ch.IsTagUnacked(3));
+            Assert.True(ch.IsTagUnacked(4));
 
-        releaseTag1.TrySetResult();
-        await WaitUntilAsync(() => ch.UnackedCount == 0, "all 4 deliveries acked");
+            releaseTag1.TrySetResult();
+            await WaitUntilAsync(() => ch.UnackedCount == 0, "all 4 deliveries acked");
 
-        Assert.Contains(ch.Acks, a => a.DeliveryTag == 4 && a.Multiple);
-        Assert.True(ch.Acks.Count <= 2, $"Expected batched ack(s), got {ch.Acks.Count}.");
+            Assert.Contains(ch.Acks, a => a.DeliveryTag == 4 && a.Multiple);
+            Assert.True(ch.Acks.Count <= 2, $"Expected batched ack(s), got {ch.Acks.Count}.");
 
-        await consumer.Stop();
-        await transport.Stop();
+            await consumer.Stop();
+            await transport.Stop();
+        }
+        finally
+        {
+            releaseTag1.TrySetResult();
+        }
     }
 
     [Fact]
@@ -271,14 +280,14 @@ public sealed class RabbitMqAckBatchingUnitTests
         var m2Recovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseM2Crash = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        await using var consumer = transport.CreateConsumer(ep, async (msg, _) =>
+        await using var consumer = transport.CreateConsumer(ep, async (msg, ct) =>
         {
             if (msg.Envelope.MessageId == "m-2")
             {
                 if (Interlocked.Increment(ref m2Attempts) == 1)
                 {
                     m2Entered.TrySetResult();
-                    await releaseM2Crash.Task.ConfigureAwait(false);
+                    await releaseM2Crash.Task.WaitAsync(ct).ConfigureAwait(false);
                     throw new SimulatedCrashException();
                 }
 
@@ -290,35 +299,40 @@ public sealed class RabbitMqAckBatchingUnitTests
             }
         });
 
-        await consumer.Start();
-        var ch = connection.LatestConsumerChannel!;
+        try
+        {
+            await consumer.Start();
+            var ch = connection.LatestConsumerChannel!;
 
-        connection.Broker.Enqueue("orders", CreateBrokerMessage("m-1"));
-        connection.Broker.Enqueue("orders", CreateBrokerMessage("m-2"));
-        connection.Broker.Enqueue("orders", CreateBrokerMessage("m-3"));
+            connection.Broker.Enqueue("orders", CreateBrokerMessage("m-1"));
+            connection.Broker.Enqueue("orders", CreateBrokerMessage("m-2"));
+            connection.Broker.Enqueue("orders", CreateBrokerMessage("m-3"));
 
-        await m2Entered.Task.WaitAsync(SafetyTimeout);
-        await m3Done.Task.WaitAsync(SafetyTimeout);
-        await Task.Delay(30);
+            await m2Entered.Task.WaitAsync(SafetyTimeout);
+            await m3Done.Task.WaitAsync(SafetyTimeout);
+            await Task.Delay(30);
 
-        // m-2 (tag 2) has not finished yet, so m-3 (tag 3) MUST NOT have been acked with multiple=true!
-        Assert.DoesNotContain(ch.Acks, a => a.DeliveryTag >= 2);
-        Assert.True(ch.IsTagUnacked(2));
-        Assert.True(ch.IsTagUnacked(3));
+            // m-2 (tag 2) has not finished yet, so it MUST NOT have been acked (even if m-3 acked individually via P1-B).
+            Assert.DoesNotContain(ch.Acks, a => a.DeliveryTag == 2 || (a.Multiple && a.DeliveryTag >= 2));
+            Assert.True(ch.IsTagUnacked(2));
 
-        releaseM2Crash.TrySetResult();
-        await m2Recovered.Task.WaitAsync(SafetyTimeout);
-        await WaitUntilAsync(() => ch.UnackedCount == 0, "all deliveries settled after m-2 redelivery");
+            releaseM2Crash.TrySetResult();
+            await m2Recovered.Task.WaitAsync(SafetyTimeout);
+            await WaitUntilAsync(() => ch.UnackedCount == 0, "all deliveries settled after m-2 redelivery");
 
-        Assert.Contains(ch.Nacks, n => n.DeliveryTag == 2 && !n.Multiple && n.Requeue);
-        // Nack(2) must appear in channel operations before any ack covering >= 3.
-        var nackIndex = ch.OpsOrder.ToList().FindIndex(op => op.StartsWith("nack:2:", StringComparison.Ordinal));
-        var ackAfterIndex = ch.OpsOrder.ToList().FindIndex(op => op.StartsWith("ack:3:", StringComparison.Ordinal) || op.StartsWith("ack:4:", StringComparison.Ordinal));
-        Assert.True(nackIndex >= 0 && ackAfterIndex > nackIndex, "Nack of tag 2 must precede cumulative ack covering tag 3.");
-        Assert.Empty(connection.Broker.DeadLetters);
+            Assert.Contains(ch.Nacks, n => n.DeliveryTag == 2 && !n.Multiple && n.Requeue);
+            var nackIndex = ch.OpsOrder.ToList().FindIndex(op => op.StartsWith("nack:2:", StringComparison.Ordinal));
+            var ackRedeliveredIndex = ch.OpsOrder.ToList().FindIndex(op => op.StartsWith("ack:4:", StringComparison.Ordinal));
+            Assert.True(nackIndex >= 0 && ackRedeliveredIndex > nackIndex, "Nack of tag 2 must precede ack of redelivered tag 4.");
+            Assert.Empty(connection.Broker.DeadLetters);
 
-        await consumer.Stop();
-        await transport.Stop();
+            await consumer.Stop();
+            await transport.Stop();
+        }
+        finally
+        {
+            releaseM2Crash.TrySetResult();
+        }
     }
 
     [Fact]
@@ -596,8 +610,8 @@ public sealed class RabbitMqAckBatchingUnitTests
         var connection = new FakeRabbitMqConnection();
         await using var transport = new RabbitMqTransport
         {
-            ConsumerAckBatchSize = 12,
-            ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(5),
+            ConsumerAckBatchSize = 32,
+            ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(25),
         }.ConnectionString("amqp://guest:guest@localhost:5672/");
 
         transport.TestHooks = new RabbitMqTestHooks
@@ -621,14 +635,14 @@ public sealed class RabbitMqAckBatchingUnitTests
         var totalExpectedSettled = 0;
         var allDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        await using var consumer = transport.CreateConsumer(ep, async (msg, ct) =>
+        await using var consumer = transport.CreateConsumer(ep, async (msg, _) =>
         {
             var id = msg.Envelope.MessageId;
             var num = int.Parse(id.AsSpan(2), System.Globalization.CultureInfo.InvariantCulture);
 
             if (num % 3 == 0)
             {
-                await Task.Delay(Random.Shared.Next(1, 8), ct).ConfigureAwait(false);
+                await Task.Yield();
             }
 
             if (num % 17 == 0 && crashedOnce.TryAdd(id, 0))
@@ -661,21 +675,26 @@ public sealed class RabbitMqAckBatchingUnitTests
 
         await allDone.Task.WaitAsync(SafetyTimeout);
         await WaitUntilAsync(() => ch.UnackedCount == 0 && connection.Broker.QueueDepth("orders") == 0, "all 120 messages settled");
+        Assert.True(ch.IsOpen);
         await consumer.Stop().WaitAsync(SafetyTimeout);
 
         var expectedDlqCount = totalMessages / 23;
         Assert.Equal(expectedDlqCount, connection.Broker.DeadLetters.Count);
         Assert.Equal(totalMessages - expectedDlqCount, succeeded.Count);
-        Assert.True(ch.Acks.Count < totalMessages / 2, $"Expected batched acks, got {ch.Acks.Count} acks for {totalMessages} messages.");
+        Assert.Contains(ch.Acks, a => a.Multiple);
+        Assert.True(ch.Acks.Count < totalMessages, $"Expected batched acks, got {ch.Acks.Count} acks for {totalMessages} messages.");
+        Assert.Equal(ShutdownInitiator.Application, ch.CloseReason?.Initiator);
 
         await transport.Stop().WaitAsync(SafetyTimeout);
     }
 
     [Fact]
-    public async Task ChannelAckBatcher_AfterShutdownResync_AcksIndividuallyUntilDrainedThenResumesBatching()
+    public async Task ChannelAckBatcher_AfterShutdown_PermanentlyAcksIndividually()
     {
         var broker = new FakeRabbitMqBroker();
         var ch = new FakeRabbitMqChannel(1, new CreateChannelOptions(false, false, consumerDispatchConcurrency: 4), broker);
+        for (ulong t = 1; t <= 10; t++) ch.SeedUnackedTagForTest(t, $"m-{t}");
+
         using var gate = new SemaphoreSlim(1, 1);
         var logger = new TestCapturingLogger<RabbitMqTransport>();
 
@@ -700,28 +719,564 @@ public sealed class RabbitMqAckBatchingUnitTests
         // Stale gen0 completion must be ignored after shutdown.
         batcher.RecordAck(3, gen0, "m-stale");
 
-        // Post-recovery deliveries (tags 5 and 6) arrive concurrently.
+        // Post-recovery deliveries (tags 5 and 6) arrive concurrently and ack individually.
         var gen1a = batcher.BeginDelivery(5);
         var gen1b = batcher.BeginDelivery(6);
         batcher.RecordAck(5, gen1a, "m-5");
-        // Tag 6 is still in-flight, so resync stays active and tag 5 acks individually (multiple: false).
         await WaitUntilAsync(() => ch.Acks.Count == 1, "post-recovery tag 5 acked individually");
         Assert.Equal(new AckRecord(5, Multiple: false), ch.Acks[0]);
 
         batcher.RecordAck(6, gen1b, "m-6");
-        // Tag 6 drains in-flight to 0 -> acks individually and completes resync.
         await WaitUntilAsync(() => ch.Acks.Count == 2, "post-recovery tag 6 acked individually");
         Assert.Equal(new AckRecord(6, Multiple: false), ch.Acks[1]);
 
-        // Subsequent tags 7..10 batch with multiple: true!
+        // Subsequent tags 7..10 also stay on permanent individual acks (never jump watermark on same channel).
         for (ulong tag = 7; tag <= 10; tag++)
         {
             var g = batcher.BeginDelivery(tag);
             batcher.RecordAck(tag, g, $"m-{tag}");
         }
 
-        await WaitUntilAsync(() => ch.Acks.Count >= 3 && ch.Acks[^1].DeliveryTag == 10, "resumed batch ack up to tag 10");
-        Assert.True(ch.Acks[^1].Multiple);
+        await WaitUntilAsync(() => ch.Acks.Count == 6, "post-recovery tags 7..10 acked individually");
+        Assert.All(ch.Acks, a => Assert.False(a.Multiple));
+        Assert.True(ch.IsOpen);
+    }
+
+    [Fact]
+    public async Task ChannelAckBatcher_AfterResync_OutOfOrderBeginDelivery_NeverMultipleAcksPastUnseenTag()
+    {
+        var broker = new FakeRabbitMqBroker();
+        var ch = new FakeRabbitMqChannel(1, new CreateChannelOptions(false, false, consumerDispatchConcurrency: 4), broker);
+        for (ulong t = 1; t <= 10; t++) ch.SeedUnackedTagForTest(t, $"m-{t}");
+
+        using var gate = new SemaphoreSlim(1, 1);
+        var logger = new TestCapturingLogger<RabbitMqTransport>();
+
+        await using var batcher = new ChannelAckBatcher(
+            ch,
+            gate,
+            batchSize: 4,
+            flushInterval: TimeSpan.FromMilliseconds(5),
+            prefetchCount: 16,
+            logger,
+            "rmq",
+            "orders");
+
+        var gen0 = batcher.BeginDelivery(1);
+        batcher.RecordAck(1, gen0, "m-1");
+        batcher.OnChannelShutdown();
+
+        // Concurrency > 1 dispatcher invokes BeginDelivery(6)+RecordAck(6) BEFORE BeginDelivery(5).
+        var gen1_6 = batcher.BeginDelivery(6);
+        batcher.RecordAck(6, gen1_6, "m-6");
+
+        for (ulong tag = 7; tag <= 10; tag++)
+        {
+            var g = batcher.BeginDelivery(tag);
+            batcher.RecordAck(tag, g, $"m-{tag}");
+        }
+
+        await WaitUntilAsync(() => ch.Acks.Count >= 5, "tags 6..10 acknowledged while tag 5 is still unseen");
+
+        Assert.DoesNotContain(ch.Acks, a => a.Multiple && a.DeliveryTag >= 5);
+        Assert.DoesNotContain(ch.Acks, a => a.DeliveryTag == 5);
+
+        // Now unseen tag 5 finally arrives and completes.
+        var gen1_5 = batcher.BeginDelivery(5);
+        batcher.RecordAck(5, gen1_5, "m-5");
+        await WaitUntilAsync(() => ch.Acks.Any(a => a.DeliveryTag == 5), "tag 5 acknowledged after settlement");
+        Assert.DoesNotContain(ch.Acks, a => a.Multiple);
+        Assert.True(ch.IsOpen);
+    }
+
+    [Fact]
+    public async Task ChannelAckBatcher_BeforeShutdown_UnseenDeliveryTagGap_BlocksBatchAckUntilSeenAndSettled()
+    {
+        var broker = new FakeRabbitMqBroker();
+        var ch = new FakeRabbitMqChannel(1, new CreateChannelOptions(false, false, consumerDispatchConcurrency: 4), broker);
+        for (ulong t = 1; t <= 10; t++) ch.SeedUnackedTagForTest(t, $"m-{t}");
+
+        using var gate = new SemaphoreSlim(1, 1);
+        var logger = new TestCapturingLogger<RabbitMqTransport>();
+
+        await using var batcher = new ChannelAckBatcher(
+            ch,
+            gate,
+            batchSize: 4,
+            flushInterval: TimeSpan.FromMilliseconds(10),
+            prefetchCount: 16,
+            logger,
+            "rmq",
+            "orders");
+
+        for (ulong tag = 1; tag <= 4; tag++)
+        {
+            var g = batcher.BeginDelivery(tag);
+            batcher.RecordAck(tag, g, $"m-{tag}");
+        }
+
+        await WaitUntilAsync(() => ch.Acks.Count == 1, "initial batch 1..4 flushed");
+        Assert.Equal(new AckRecord(4, Multiple: true), ch.Acks[0]);
+
+        // Tag 6 arrives and completes BEFORE BeginDelivery(5) is even called; 7..10 also complete.
+        var g6 = batcher.BeginDelivery(6);
+        batcher.RecordAck(6, g6, "m-6");
+        for (ulong tag = 7; tag <= 10; tag++)
+        {
+            var g = batcher.BeginDelivery(tag);
+            batcher.RecordAck(tag, g, $"m-{tag}");
+        }
+
+        await WaitUntilAsync(() => ch.Acks.Count >= 6, "tags 6..10 flushed individually behind unseen gap at 5");
+        Assert.DoesNotContain(ch.Acks, a => a.Multiple && a.DeliveryTag >= 5);
+        Assert.DoesNotContain(ch.Acks, a => a.DeliveryTag == 5);
+
+        // Once tag 5 arrives and settles, it can be acknowledged (without re-acking 6..10 as batch tag N).
+        var g5 = batcher.BeginDelivery(5);
+        batcher.RecordAck(5, g5, "m-5");
+        await WaitUntilAsync(() => ch.Acks.Any(a => a.DeliveryTag == 5), "tag 5 settled");
+        Assert.Equal(0, ch.UnackedCount);
+        Assert.True(ch.IsOpen);
+    }
+
+    [Fact]
+    public async Task ChannelAckBatcher_MarkLeftUnackedDuringResync_NeverAcksThatTag()
+    {
+        var broker = new FakeRabbitMqBroker();
+        var ch = new FakeRabbitMqChannel(1, new CreateChannelOptions(false, false, consumerDispatchConcurrency: 4), broker);
+        for (ulong t = 1; t <= 10; t++) ch.SeedUnackedTagForTest(t, $"m-{t}");
+
+        using var gate = new SemaphoreSlim(1, 1);
+        var logger = new TestCapturingLogger<RabbitMqTransport>();
+
+        await using var batcher = new ChannelAckBatcher(
+            ch,
+            gate,
+            batchSize: 4,
+            flushInterval: TimeSpan.FromMilliseconds(5),
+            prefetchCount: 16,
+            logger,
+            "rmq",
+            "orders");
+
+        var gen0 = batcher.BeginDelivery(1);
+        batcher.RecordAck(1, gen0, "m-1");
+        batcher.OnChannelShutdown();
+
+        // MarkLeftUnacked with generation and with null generation after shutdown.
+        var g5 = batcher.BeginDelivery(5);
+        batcher.MarkLeftUnacked(5, g5);
+        batcher.MarkLeftUnacked(4, generation: null);
+
+        for (ulong tag = 6; tag <= 10; tag++)
+        {
+            var g = batcher.BeginDelivery(tag);
+            batcher.RecordAck(tag, g, $"m-{tag}");
+        }
+
+        await WaitUntilAsync(() => ch.Acks.Count == 5, "tags 6..10 acked individually");
+        Assert.DoesNotContain(ch.Acks, a => a.DeliveryTag is 4 or 5);
+        Assert.DoesNotContain(ch.Acks, a => a.Multiple && a.DeliveryTag >= 4);
+        Assert.True(ch.IsOpen);
+    }
+
+    [Fact]
+    public async Task BatchAck_SlowHeadOfLineMessage_DoesNotStallLaterMessagesOrExhaustPrefetch()
+    {
+        var connection = new FakeRabbitMqConnection();
+        await using var transport = new RabbitMqTransport
+        {
+            ConsumerAckBatchSize = 8,
+            ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(10),
+        }.ConnectionString("amqp://guest:guest@localhost:5672/");
+
+        transport.TestHooks = new RabbitMqTestHooks
+        {
+            CreateConnectionOverride = (_, _) => Task.FromResult<IConnection>(connection),
+        };
+
+        await transport.Start("rmq");
+        var ep = new EndpointDefinition(
+            "orders",
+            "rmq",
+            [new MessageContractId("orders.created", 1)],
+            PrefetchCount: 16,
+            ConcurrentMessageLimit: 4,
+            Durable: true);
+        await transport.Provisioner.Provision(ep);
+
+        var tag1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseTag1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var laterCompleted = 0;
+        var allLaterCompleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var postBatchCompleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var consumer = transport.CreateConsumer(ep, async (msg, ct) =>
+        {
+            if (msg.Envelope.MessageId == "m-1")
+            {
+                tag1Entered.TrySetResult();
+                await releaseTag1.Task.WaitAsync(ct).ConfigureAwait(false);
+            }
+            else
+            {
+                var count = Interlocked.Increment(ref laterCompleted);
+                if (count == 100)
+                {
+                    allLaterCompleted.TrySetResult();
+                }
+                else if (count == 116)
+                {
+                    postBatchCompleted.TrySetResult();
+                }
+            }
+        });
+
+        try
+        {
+            await consumer.Start();
+            var ch = connection.LatestConsumerChannel!;
+
+            connection.Broker.Enqueue("orders", CreateBrokerMessage("m-1"));
+            for (var i = 2; i <= 101; i++)
+            {
+                connection.Broker.Enqueue("orders", CreateBrokerMessage($"m-{i}"));
+            }
+
+            await tag1Entered.Task.WaitAsync(SafetyTimeout);
+            await allLaterCompleted.Task.WaitAsync(SafetyTimeout);
+            await WaitUntilAsync(() => ch.UnackedCount <= 1 + 8, "unacked drained to <= 1 + batch while tag 1 is stuck");
+            await WaitUntilAsync(() => ch.UnackedCount == 1, "all 100 later messages acked while tag 1 stays unacked");
+
+            Assert.True(ch.IsTagUnacked(1));
+            Assert.Contains(ch.Acks, a => !a.Multiple);
+
+            releaseTag1.TrySetResult();
+            await WaitUntilAsync(() => ch.UnackedCount == 0, "tag 1 settled and unacked drained to 0");
+
+            // Verify subsequent batching still works cleanly after stuck tag settles.
+            for (var i = 102; i <= 117; i++)
+            {
+                connection.Broker.Enqueue("orders", CreateBrokerMessage($"m-{i}"));
+            }
+
+            await postBatchCompleted.Task.WaitAsync(SafetyTimeout);
+            await WaitUntilAsync(() => ch.UnackedCount == 0, "post-recovery batch settled");
+            Assert.True(ch.Acks[^1].Multiple);
+            Assert.True(ch.IsOpen);
+
+            await consumer.Stop();
+            await transport.Stop();
+        }
+        finally
+        {
+            releaseTag1.TrySetResult();
+        }
+    }
+
+    [Fact]
+    public async Task FakeRabbitMqChannel_AckNackRejectUnknownOrAlreadySettledTag_ClosesChannelWith406()
+    {
+        var broker = new FakeRabbitMqBroker();
+        broker.EnsureQueue("orders");
+        broker.Enqueue("orders", CreateBrokerMessage("m-1"));
+
+        var ch = new FakeRabbitMqChannel(1, new CreateChannelOptions(false, false, consumerDispatchConcurrency: 1), broker);
+        var delivered = new TaskCompletionSource<ulong>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var consumer = new AsyncEventingBasicConsumer(ch);
+        consumer.ReceivedAsync += (_, ea) =>
+        {
+            delivered.TrySetResult(ea.DeliveryTag);
+            return Task.CompletedTask;
+        };
+        await ch.BasicConsumeAsync("orders", autoAck: false, string.Empty, false, false, null, consumer);
+        var tag = await delivered.Task.WaitAsync(SafetyTimeout);
+        Assert.Equal(1UL, tag);
+
+        // First ack succeeds.
+        await ch.BasicAckAsync(1, multiple: false);
+
+        // Second ack on already settled tag closes channel with 406.
+        var ex = await Assert.ThrowsAnyAsync<OperationInterruptedException>(
+            () => ch.BasicAckAsync(1, multiple: false).AsTask());
+        Assert.Equal((ushort)Constants.PreconditionFailed, ex.ShutdownReason?.ReplyCode);
+        Assert.False(ch.IsOpen);
+        Assert.Equal((ushort)Constants.PreconditionFailed, ch.CloseReason?.ReplyCode);
+
+        // Unknown tag on BasicNack closes channel with 406.
+        var ch2 = new FakeRabbitMqChannel(2, new CreateChannelOptions(false, false, consumerDispatchConcurrency: 1), broker);
+        var ex2 = await Assert.ThrowsAnyAsync<OperationInterruptedException>(
+            () => ch2.BasicNackAsync(999, multiple: false, requeue: true).AsTask());
+        Assert.Equal((ushort)Constants.PreconditionFailed, ex2.ShutdownReason?.ReplyCode);
+        Assert.False(ch2.IsOpen);
+
+        // Unknown tag on BasicReject closes channel with 406.
+        var ch3 = new FakeRabbitMqChannel(3, new CreateChannelOptions(false, false, consumerDispatchConcurrency: 1), broker);
+        var ex3 = await Assert.ThrowsAnyAsync<OperationInterruptedException>(
+            () => ch3.BasicRejectAsync(999, requeue: false).AsTask());
+        Assert.Equal((ushort)Constants.PreconditionFailed, ex3.ShutdownReason?.ReplyCode);
+        Assert.False(ch3.IsOpen);
+
+        // multiple: true targeting unknown delivery tag N closes channel with 406 even if earlier tag is unacked.
+        var ch4 = new FakeRabbitMqChannel(4, new CreateChannelOptions(false, false, consumerDispatchConcurrency: 1), broker);
+        ch4.SeedUnackedTagForTest(1, "m-1");
+        var ex4 = await Assert.ThrowsAnyAsync<OperationInterruptedException>(
+            () => ch4.BasicAckAsync(2, multiple: true).AsTask());
+        Assert.Equal((ushort)Constants.PreconditionFailed, ex4.ShutdownReason?.ReplyCode);
+        Assert.False(ch4.IsOpen);
+    }
+
+    [Fact]
+    public async Task OnMessageReceived_UnexpectedNackException_MarksTagLeftUnackedAndDoesNotStall()
+    {
+        var connection = new FakeRabbitMqConnection();
+        await using var transport = new RabbitMqTransport
+        {
+            ConsumerAckBatchSize = 4,
+            ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(10),
+        }.ConnectionString("amqp://guest:guest@localhost:5672/");
+
+        transport.TestHooks = new RabbitMqTestHooks
+        {
+            CreateConnectionOverride = (_, _) => Task.FromResult<IConnection>(connection),
+        };
+
+        await transport.Start("rmq");
+        var ep = new EndpointDefinition(
+            "orders",
+            "rmq",
+            [new MessageContractId("orders.created", 1)],
+            PrefetchCount: 16,
+            ConcurrentMessageLimit: 1,
+            Durable: true);
+        await transport.Provisioner.Provision(ep);
+
+        var laterCount = 0;
+        var laterDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var consumer = transport.CreateConsumer(ep, (msg, _) =>
+        {
+            if (msg.Envelope.MessageId == "crash-1")
+            {
+                throw new SimulatedCrashException();
+            }
+
+            if (Interlocked.Increment(ref laterCount) == 5)
+            {
+                laterDone.TrySetResult();
+            }
+
+            return Task.CompletedTask;
+        });
+
+        await consumer.Start();
+        var ch = connection.LatestConsumerChannel!;
+        // Force BasicNackAsync to throw an unhandled IOException once (not AlreadyClosedException/ObjectDisposedException).
+        ch.NackExceptionToThrow = new IOException("transient socket glitch during nack");
+        ch.ThrowOnFirstNackOnly = true;
+
+        connection.Broker.Enqueue("orders", CreateBrokerMessage("crash-1"));
+        for (var i = 2; i <= 6; i++)
+        {
+            connection.Broker.Enqueue("orders", CreateBrokerMessage($"ok-{i}"));
+        }
+
+        await laterDone.Task.WaitAsync(SafetyTimeout);
+        await WaitUntilAsync(() => ch.UnackedCount == 1, "tags 2..6 acked individually while tag 1 stays unacked");
+
+        Assert.True(ch.IsTagUnacked(1));
+        Assert.DoesNotContain(ch.Acks, a => a.Multiple && a.DeliveryTag >= 1);
+        Assert.Equal(5, ch.Acks.Count);
+
+        await consumer.Stop();
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task ChannelAckBatcher_GapMode_DoesNotGrowRingForHighTagsAbovePoison()
+    {
+        var broker = new FakeRabbitMqBroker();
+        var ch = new FakeRabbitMqChannel(1, new CreateChannelOptions(false, false, consumerDispatchConcurrency: 4), broker);
+        for (ulong t = 1; t <= 1000; t++) ch.SeedUnackedTagForTest(t, $"m-{t}");
+
+        using var gate = new SemaphoreSlim(1, 1);
+        var logger = new TestCapturingLogger<RabbitMqTransport>();
+
+        await using var batcher = new ChannelAckBatcher(
+            ch,
+            gate,
+            batchSize: 8,
+            flushInterval: TimeSpan.FromMilliseconds(5),
+            prefetchCount: 16,
+            logger,
+            "rmq",
+            "orders");
+
+        var initialCap = batcher.RingCapacity;
+        var g1 = batcher.BeginDelivery(1);
+        batcher.MarkLeftUnacked(1, g1);
+
+        for (ulong tag = 2; tag <= 1000; tag++)
+        {
+            var g = batcher.BeginDelivery(tag);
+            if (tag == 1000)
+            {
+                batcher.MarkLeftUnacked(tag, g);
+            }
+            else
+            {
+                batcher.RecordAck(tag, g, $"m-{tag}");
+            }
+        }
+
+        await WaitUntilAsync(() => ch.Acks.Count == 998, "all 998 non-poisoned tags acked individually");
+        Assert.Equal(initialCap, batcher.RingCapacity);
+        Assert.True(ch.IsTagUnacked(1));
+        Assert.True(ch.IsTagUnacked(1000));
+        Assert.Equal(2, ch.UnackedCount);
+    }
+
+    [Fact]
+    public async Task ChannelAckBatcher_FlushAndDisposeTimeout_DisposesWakeSignal()
+    {
+        var broker = new FakeRabbitMqBroker();
+        var ch = new FakeRabbitMqChannel(1, new CreateChannelOptions(false, false, consumerDispatchConcurrency: 1), broker);
+        ch.SeedUnackedTagForTest(1, "m-1");
+        var blockAckTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ch.AckWaitTask = blockAckTcs.Task;
+
+        using var gate = new SemaphoreSlim(1, 1);
+        var logger = new TestCapturingLogger<RabbitMqTransport>();
+
+        var batcher = new ChannelAckBatcher(
+            ch,
+            gate,
+            batchSize: 1,
+            flushInterval: TimeSpan.FromSeconds(10),
+            prefetchCount: 16,
+            logger,
+            "rmq",
+            "orders");
+
+        try
+        {
+            var g1 = batcher.BeginDelivery(1);
+            batcher.RecordAck(1, g1, "m-1");
+
+            // Give flusher a brief moment to enter blocked BasicAckAsync, then time out FlushAndDisposeAsync.
+            await Task.Delay(25);
+            await batcher.FlushAndDisposeAsync(TimeSpan.FromMilliseconds(20));
+
+            Assert.True(batcher.IsWakeSignalDisposed);
+        }
+        finally
+        {
+            blockAckTcs.TrySetResult();
+            await batcher.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task ChannelAckBatcher_StuckWatermarkBelowBatchThreshold_FlushesAboveWatermarkIndividuallyOnTimer()
+    {
+        var broker = new FakeRabbitMqBroker();
+        var ch = new FakeRabbitMqChannel(1, new CreateChannelOptions(false, false, consumerDispatchConcurrency: 4), broker);
+        for (ulong t = 1; t <= 4; t++) ch.SeedUnackedTagForTest(t, $"m-{t}");
+
+        using var gate = new SemaphoreSlim(1, 1);
+        var logger = new TestCapturingLogger<RabbitMqTransport>();
+
+        await using var batcher = new ChannelAckBatcher(
+            ch,
+            gate,
+            batchSize: 16,
+            flushInterval: TimeSpan.FromMilliseconds(15),
+            prefetchCount: 64,
+            logger,
+            "rmq",
+            "orders");
+
+        // Tag 1 stays in-flight; only 3 tags (< _effectiveBatchSize = 16) complete above watermark.
+        var g1 = batcher.BeginDelivery(1);
+        for (ulong t = 2; t <= 4; t++)
+        {
+            var g = batcher.BeginDelivery(t);
+            batcher.RecordAck(t, g, $"m-{t}");
+        }
+
+        // Timer expiration flushes tags 2..4 individually (StateAckedIndividually) while tag 1 remains unacked.
+        await WaitUntilAsync(() => ch.Acks.Count == 3, "timer flushed 3 tags individually while tag 1 stuck");
+        Assert.All(ch.Acks, a => Assert.False(a.Multiple));
+        Assert.True(ch.IsTagUnacked(1));
+        Assert.Equal(1, ch.UnackedCount);
+
+        // When tag 1 settles, it MUST NOT use AckedIndividually tag 4 as batch tag N (would cause 406!).
+        batcher.RecordAck(1, g1, "m-1");
+        await WaitUntilAsync(() => ch.UnackedCount == 0, "tag 1 settled after AckedIndividually tags");
+        Assert.True(ch.IsOpen);
+        Assert.Equal(new AckRecord(1, Multiple: true), ch.Acks[^1]);
+    }
+
+    [Fact]
+    public async Task BatchAck_FlushThrowsUnexpectedException_DropsBatchHoldsCreditAndRedeliversOnClose()
+    {
+        var connection = new FakeRabbitMqConnection();
+        var logger = new TestCapturingLogger<RabbitMqTransport>();
+        await using var transport = new RabbitMqTransport(logger)
+        {
+            ConsumerAckBatchSize = 2,
+            ConsumerAckFlushInterval = TimeSpan.FromSeconds(10),
+        }.ConnectionString("amqp://guest:guest@localhost:5672/");
+
+        transport.TestHooks = new RabbitMqTestHooks
+        {
+            CreateConnectionOverride = (_, _) => Task.FromResult<IConnection>(connection),
+        };
+
+        await transport.Start("rmq");
+        var ep = new EndpointDefinition(
+            "orders",
+            "rmq",
+            [new MessageContractId("orders.created", 1)],
+            PrefetchCount: 16,
+            ConcurrentMessageLimit: 2,
+            Durable: true);
+        await transport.Provisioner.Provision(ep);
+
+        var twoDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var delivered = 0;
+        await using var consumer = transport.CreateConsumer(ep, (_, _) =>
+        {
+            if (Interlocked.Increment(ref delivered) == 2)
+            {
+                twoDone.TrySetResult();
+            }
+
+            return Task.CompletedTask;
+        });
+
+        await consumer.Start();
+        var ch = connection.LatestConsumerChannel!;
+        ch.AckExceptionToThrow = new IOException("transient wire write failure");
+        ch.ThrowOnFirstAckOnly = true;
+
+        connection.Broker.Enqueue("orders", CreateBrokerMessage("m-1"));
+        connection.Broker.Enqueue("orders", CreateBrokerMessage("m-2"));
+
+        await twoDone.Task.WaitAsync(SafetyTimeout);
+        await WaitUntilAsync(
+            () => logger.Entries.Any(e => e.Level == LogLevel.Warning && e.Message.Contains("m-", StringComparison.Ordinal)),
+            "flusher logged warning on ack exception");
+
+        // Dropped batch leaves both deliveries unacked on the broker (holding credit) until channel closes.
+        Assert.Equal(2, ch.UnackedCount);
+        Assert.Empty(ch.Acks);
+
+        await consumer.Stop();
+        // Closing channel causes broker to requeue the unacked deliveries (zero loss).
+        Assert.Equal(2, connection.Broker.QueueDepth("orders"));
+
+        await transport.Stop();
     }
 
     private sealed class TestCapturingLogger<T> : ILogger<T>

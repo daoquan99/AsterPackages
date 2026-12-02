@@ -612,6 +612,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             return;
         }
 
+        var settled = false;
         try
         {
             // Check payload size BEFORE copying body bytes into memory (tech-design-p4-p5 §6.3 S4-N5/N6).
@@ -640,6 +641,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                     batcher?.MarkLeftUnacked(ea.DeliveryTag, deliveryGen);
                 }
 
+                settled = true;
                 return;
             }
 
@@ -669,12 +671,14 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                     exType);
 
                 await DeadLetterAndAckAsync(channel, batcher, deliveryGen, ea, bodyCopy, "rejected", exType).ConfigureAwait(false);
+                settled = true;
                 return;
             }
 
             if (_inFlightToken.IsCancellationRequested)
             {
                 batcher?.MarkLeftUnacked(ea.DeliveryTag, deliveryGen);
+                settled = true;
                 RabbitMqTransportLog.MessageAbandoned(
                     _logger,
                     _transport.TransportName,
@@ -704,6 +708,8 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                 {
                     batcher?.MarkLeftUnacked(ea.DeliveryTag, deliveryGen);
                 }
+
+                settled = true;
             }
             catch (OperationCanceledException) when (_inFlightToken.IsCancellationRequested)
             {
@@ -723,6 +729,8 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                 {
                     batcher?.MarkLeftUnacked(ea.DeliveryTag, deliveryGen);
                 }
+
+                settled = true;
             }
             catch (MessageRejectedException ex)
             {
@@ -737,6 +745,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                     exType);
 
                 await DeadLetterAndAckAsync(channel, batcher, deliveryGen, ea, bodyCopy, "rejected", exType).ConfigureAwait(false);
+                settled = true;
             }
             catch (Exception ex)
             {
@@ -751,6 +760,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                     exType);
 
                 await DeadLetterAndAckAsync(channel, batcher, deliveryGen, ea, bodyCopy, "consumer-faulted", exType).ConfigureAwait(false);
+                settled = true;
             }
 
             // Phase 2: Separate ACK from handler try/catch (C3/N2): handler succeeded -> ACK failure logs Warning and NEVER dead-letters.
@@ -771,6 +781,8 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                     {
                         await BasicAckForHandlerAsync(channel, ea.DeliveryTag).ConfigureAwait(false);
                     }
+
+                    settled = true;
                 }
                 catch (SimulatedCrashException)
                 {
@@ -783,10 +795,13 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                     {
                         batcher?.MarkLeftUnacked(ea.DeliveryTag, deliveryGen);
                     }
+
+                    settled = true;
                 }
                 catch (Exception ackEx)
                 {
                     batcher?.MarkLeftUnacked(ea.DeliveryTag, deliveryGen);
+                    settled = true;
                     RabbitMqTransportLog.MessageAckFailed(
                         _logger,
                         _transport.TransportName,
@@ -798,6 +813,11 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         }
         finally
         {
+            if (!settled)
+            {
+                batcher?.MarkLeftUnacked(ea.DeliveryTag, deliveryGen);
+            }
+
             lock (_gate)
             {
                 _inFlightCount--;
@@ -902,15 +922,21 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             SetAttached(false);
         }
 
+        bool isCurrent;
         bool shouldRecover;
         ChannelAckBatcher? batcher;
         lock (_gate)
         {
-            var isCurrent = ReferenceEquals(sender, _channel);
+            isCurrent = ReferenceEquals(sender, _channel);
             batcher = isCurrent ? _ackBatcher : null;
             shouldRecover = _state == ConsumerState.Started
                 && !_transport.IsFaulted
                 && isCurrent;
+        }
+
+        if (isCurrent)
+        {
+            _transport.RecordConsumerUnexpectedShutdown();
         }
 
         batcher?.OnChannelShutdown();
@@ -935,6 +961,8 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             {
                 return;
             }
+
+            _transport.RecordConsumerRecovery();
 
             if (_recovering)
             {

@@ -7,15 +7,18 @@ namespace Aster.Messaging.Transport.RabbitMQ;
 
 /// <summary>
 /// Per-channel cumulative acknowledgement batcher preserving at-least-once delivery.
-/// Only advances the <c>multiple: true</c> watermark across contiguous completed delivery tags;
-/// never acknowledges past in-flight, nacked/rejected, or left-unacked delivery tags.
+/// Only advances the <c>multiple: true</c> watermark across contiguous completed delivery tags
+/// that were observed via <see cref="BeginDelivery"/> and settled; never acknowledges past
+/// unseen, in-flight, nacked/rejected, or left-unacked delivery tags.
 /// </summary>
 internal sealed class ChannelAckBatcher : IAsyncDisposable
 {
     private const byte StateEmpty = 0;
-    private const byte StateReadyToAck = 1;
-    private const byte StateSettledNonAck = 2;
-    private const byte StateLeftUnacked = 3;
+    private const byte StateInFlight = 1;
+    private const byte StateReadyToAck = 2;
+    private const byte StateSettledNonAck = 3;
+    private const byte StateAckedIndividually = 4;
+    private const int MaxRingCapacity = 262_144;
 
     private readonly IChannel _channel;
     private readonly SemaphoreSlim _channelOpGate;
@@ -26,6 +29,8 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
     private readonly string _endpointName;
     private readonly object _lock = new();
     private readonly SemaphoreSlim _wakeSignal = new(0, 1);
+    private readonly CancellationTokenSource _disposeCts = new();
+    private readonly CancellationToken _disposeToken;
     private readonly Task _flusherTask;
 
     private byte[] _ring;
@@ -34,15 +39,17 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
 
     private ulong _contiguousWatermark;
     private ulong _maxRingTag;
-    private ulong _maxSeenTag;
     private ulong _ackedOnBrokerWatermark;
     private ulong _pendingBatchAckTag;
     private int _pendingBatchAckCount;
     private string? _pendingBatchRepMessageId;
 
+    private int _aboveWatermarkReadyCount;
+    private ulong _readyMinTag;
+    private ulong _readyMaxTag;
+
     private int _generation;
-    private int _inFlightInGen;
-    private bool _resyncPending;
+    private bool _permanentlyIndividualAck;
     private bool _hasUnackableGap;
     private ulong _poisonedMinTag;
     private Queue<(ulong DeliveryTag, string MessageId)>? _individualAckQueue;
@@ -52,6 +59,7 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
     private bool _immediateFlushRequested;
     private bool _stopping;
     private bool _channelDead;
+    private int _wakeSignalDisposed;
 
     public ChannelAckBatcher(
         IChannel channel,
@@ -70,6 +78,7 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
         _logger = logger;
         _transportName = transportName;
         _endpointName = endpointName;
+        _disposeToken = _disposeCts.Token;
 
         var initialCapacity = (int)Math.Min(
             131_072u,
@@ -81,16 +90,46 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
         _flusherTask = Task.Run(FlushLoopAsync, CancellationToken.None);
     }
 
+    internal int RingCapacity
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _ring.Length;
+            }
+        }
+    }
+
+    internal bool IsWakeSignalDisposed => Volatile.Read(ref _wakeSignalDisposed) != 0;
+
     public int BeginDelivery(ulong deliveryTag)
     {
         lock (_lock)
         {
-            if (deliveryTag > _maxSeenTag)
+            if (!_channelDead
+                && !_permanentlyIndividualAck
+                && !(_hasUnackableGap && deliveryTag >= _poisonedMinTag)
+                && deliveryTag > _contiguousWatermark)
             {
-                _maxSeenTag = deliveryTag;
+                if (TryEnsureRingCapacityLocked(deliveryTag))
+                {
+                    var idx = (int)(deliveryTag & _mask);
+                    if (_ring[idx] == StateEmpty)
+                    {
+                        _ring[idx] = StateInFlight;
+                        if (deliveryTag > _maxRingTag)
+                        {
+                            _maxRingTag = deliveryTag;
+                        }
+                    }
+                }
+                else
+                {
+                    SwitchToPermanentIndividualAckLocked();
+                }
             }
 
-            _inFlightInGen++;
             return _generation;
         }
     }
@@ -105,47 +144,50 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
                 return;
             }
 
-            if (_inFlightInGen > 0)
-            {
-                _inFlightInGen--;
-            }
-
-            if (_resyncPending)
+            if (_permanentlyIndividualAck || (_hasUnackableGap && deliveryTag >= _poisonedMinTag))
             {
                 (_individualAckQueue ??= new Queue<(ulong, string)>()).Enqueue((deliveryTag, messageId));
-                if (_inFlightInGen == 0)
-                {
-                    CompleteResyncLocked();
-                }
-
-                shouldSignal = RequestImmediateSignalLocked();
-            }
-            else if (_hasUnackableGap && deliveryTag >= _poisonedMinTag)
-            {
-                (_individualAckQueue ??= new Queue<(ulong, string)>()).Enqueue((deliveryTag, messageId));
+                _immediateFlushRequested = true;
                 shouldSignal = RequestImmediateSignalLocked();
             }
             else if (deliveryTag > _contiguousWatermark)
             {
-                EnsureRingCapacityLocked(deliveryTag);
-                var idx = (int)(deliveryTag & _mask);
-                _ring[idx] = StateReadyToAck;
-                _ringMsgIds[idx] = messageId;
-                if (deliveryTag > _maxRingTag)
+                if (!TryEnsureRingCapacityLocked(deliveryTag))
                 {
-                    _maxRingTag = deliveryTag;
-                }
-
-                AdvanceContiguousLocked();
-
-                if (_pendingBatchAckCount >= _effectiveBatchSize || (_pendingBatchAckCount > 0 && _hasUnackableGap))
-                {
+                    SwitchToPermanentIndividualAckLocked();
+                    (_individualAckQueue ??= new Queue<(ulong, string)>()).Enqueue((deliveryTag, messageId));
                     _immediateFlushRequested = true;
                     shouldSignal = RequestImmediateSignalLocked();
                 }
-                else if (_pendingBatchAckCount > 0 && !_flusherTimedWaiting)
+                else
                 {
-                    shouldSignal = RequestImmediateSignalLocked();
+                    var idx = (int)(deliveryTag & _mask);
+                    if (_ring[idx] != StateReadyToAck)
+                    {
+                        _aboveWatermarkReadyCount++;
+                    }
+
+                    _ring[idx] = StateReadyToAck;
+                    _ringMsgIds[idx] = messageId;
+                    if (deliveryTag > _maxRingTag)
+                    {
+                        _maxRingTag = deliveryTag;
+                    }
+
+                    AdvanceContiguousLocked();
+
+                    if (deliveryTag > _contiguousWatermark)
+                    {
+                        _readyMinTag = _readyMinTag == 0 ? deliveryTag : Math.Min(_readyMinTag, deliveryTag);
+                        _readyMaxTag = Math.Max(_readyMaxTag, deliveryTag);
+                    }
+                    else if (_aboveWatermarkReadyCount == 0)
+                    {
+                        _readyMinTag = 0;
+                        _readyMaxTag = 0;
+                    }
+
+                    shouldSignal = EvaluateFlushSignalLocked();
                 }
             }
         }
@@ -166,22 +208,7 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
                 return;
             }
 
-            if (_inFlightInGen > 0)
-            {
-                _inFlightInGen--;
-            }
-
-            if (_resyncPending)
-            {
-                if (_inFlightInGen == 0)
-                {
-                    CompleteResyncLocked();
-                }
-
-                return;
-            }
-
-            if (_hasUnackableGap && deliveryTag >= _poisonedMinTag)
+            if (_permanentlyIndividualAck || (_hasUnackableGap && deliveryTag >= _poisonedMinTag))
             {
                 return;
             }
@@ -191,25 +218,29 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
                 return;
             }
 
-            EnsureRingCapacityLocked(deliveryTag);
-            var idx = (int)(deliveryTag & _mask);
-            _ring[idx] = StateSettledNonAck;
-            _ringMsgIds[idx] = null;
-            if (deliveryTag > _maxRingTag)
+            if (!TryEnsureRingCapacityLocked(deliveryTag))
             {
-                _maxRingTag = deliveryTag;
+                SwitchToPermanentIndividualAckLocked();
+                shouldSignal = (_pendingBatchAckCount > 0 || (_individualAckQueue is { Count: > 0 }))
+                    && RequestImmediateSignalLocked();
             }
-
-            AdvanceContiguousLocked();
-
-            if (_pendingBatchAckCount >= _effectiveBatchSize || (_pendingBatchAckCount > 0 && _hasUnackableGap))
+            else
             {
-                _immediateFlushRequested = true;
-                shouldSignal = RequestImmediateSignalLocked();
-            }
-            else if (_pendingBatchAckCount > 0 && !_flusherTimedWaiting)
-            {
-                shouldSignal = RequestImmediateSignalLocked();
+                var idx = (int)(deliveryTag & _mask);
+                if (_ring[idx] == StateReadyToAck)
+                {
+                    _aboveWatermarkReadyCount--;
+                }
+
+                _ring[idx] = StateSettledNonAck;
+                _ringMsgIds[idx] = null;
+                if (deliveryTag > _maxRingTag)
+                {
+                    _maxRingTag = deliveryTag;
+                }
+
+                AdvanceContiguousLocked();
+                shouldSignal = EvaluateFlushSignalLocked();
             }
         }
 
@@ -229,30 +260,13 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
                 return;
             }
 
-            if (generation.HasValue)
+            if (generation.HasValue && generation.Value != _generation)
             {
-                if (generation.Value != _generation)
-                {
-                    return;
-                }
-
-                if (_inFlightInGen > 0)
-                {
-                    _inFlightInGen--;
-                }
-            }
-            else if (deliveryTag > _maxSeenTag)
-            {
-                _maxSeenTag = deliveryTag;
+                return;
             }
 
-            if (_resyncPending)
+            if (_permanentlyIndividualAck)
             {
-                if (generation.HasValue && _inFlightInGen == 0)
-                {
-                    CompleteResyncLocked();
-                }
-
                 return;
             }
 
@@ -261,29 +275,52 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
                 return;
             }
 
-            _hasUnackableGap = true;
-            _poisonedMinTag = _poisonedMinTag == 0 ? deliveryTag : Math.Min(_poisonedMinTag, deliveryTag);
-
-            EnsureRingCapacityLocked(deliveryTag);
-            var idx = (int)(deliveryTag & _mask);
-            _ring[idx] = StateLeftUnacked;
-            _ringMsgIds[idx] = null;
-            if (deliveryTag > _maxRingTag)
+            if (_hasUnackableGap && deliveryTag >= _poisonedMinTag)
             {
-                _maxRingTag = deliveryTag;
+                return;
             }
 
-            // Drain any higher tags that already completed as ReadyToAck so they ack individually (multiple: false).
-            for (var t = _poisonedMinTag + 1; t <= _maxRingTag; t++)
+            _hasUnackableGap = true;
+            var oldMaxRingTag = _maxRingTag;
+            _poisonedMinTag = _poisonedMinTag == 0 ? deliveryTag : Math.Min(_poisonedMinTag, deliveryTag);
+
+            if (deliveryTag <= oldMaxRingTag)
+            {
+                var idx = (int)(deliveryTag & _mask);
+                if (_ring[idx] == StateReadyToAck)
+                {
+                    _aboveWatermarkReadyCount--;
+                }
+
+                _ring[idx] = StateEmpty;
+                _ringMsgIds[idx] = null;
+            }
+
+            // Drain any higher tags already recorded as ReadyToAck so they ack individually (multiple: false),
+            // and clear all ring slots >= _poisonedMinTag without expanding the ring.
+            for (var t = _poisonedMinTag + 1; t <= oldMaxRingTag; t++)
             {
                 var tIdx = (int)(t & _mask);
                 if (_ring[tIdx] == StateReadyToAck)
                 {
                     var msgId = _ringMsgIds[tIdx] ?? string.Empty;
-                    _ring[tIdx] = StateEmpty;
-                    _ringMsgIds[tIdx] = null;
+                    _aboveWatermarkReadyCount--;
                     (_individualAckQueue ??= new Queue<(ulong, string)>()).Enqueue((t, msgId));
                 }
+
+                _ring[tIdx] = StateEmpty;
+                _ringMsgIds[tIdx] = null;
+            }
+
+            _maxRingTag = Math.Min(oldMaxRingTag, _poisonedMinTag - 1);
+            if (_aboveWatermarkReadyCount == 0)
+            {
+                _readyMinTag = 0;
+                _readyMaxTag = 0;
+            }
+            else
+            {
+                _readyMaxTag = Math.Min(_readyMaxTag, _poisonedMinTag - 1);
             }
 
             if (_pendingBatchAckCount > 0 || (_individualAckQueue is { Count: > 0 }))
@@ -304,14 +341,14 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
         lock (_lock)
         {
             _generation++;
-            _inFlightInGen = 0;
-            _resyncPending = true;
-            _contiguousWatermark = _maxSeenTag;
-            _ackedOnBrokerWatermark = _maxSeenTag;
-            _pendingBatchAckTag = _maxSeenTag;
+            _permanentlyIndividualAck = true;
+            _pendingBatchAckTag = 0;
             _pendingBatchAckCount = 0;
             _pendingBatchRepMessageId = null;
-            _maxRingTag = _maxSeenTag;
+            _maxRingTag = _contiguousWatermark;
+            _aboveWatermarkReadyCount = 0;
+            _readyMinTag = 0;
+            _readyMaxTag = 0;
             _hasUnackableGap = false;
             _poisonedMinTag = 0;
             _immediateFlushRequested = false;
@@ -342,10 +379,31 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
         try
         {
             await _flusherTask.WaitAsync(timeout, CancellationToken.None).ConfigureAwait(false);
-            _wakeSignal.Dispose();
         }
         catch (TimeoutException)
         {
+            lock (_lock)
+            {
+                _channelDead = true;
+            }
+
+            try
+            {
+                _disposeCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            ReleaseWakeSignalSafe();
+        }
+        finally
+        {
+            if (Interlocked.Exchange(ref _wakeSignalDisposed, 1) == 0)
+            {
+                _wakeSignal.Dispose();
+                _disposeCts.Dispose();
+            }
         }
     }
 
@@ -360,17 +418,9 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
         catch (ObjectDisposedException)
         {
         }
-    }
-
-    private void CompleteResyncLocked()
-    {
-        _resyncPending = false;
-        _contiguousWatermark = _maxSeenTag;
-        _ackedOnBrokerWatermark = _maxSeenTag;
-        _pendingBatchAckTag = _maxSeenTag;
-        _pendingBatchAckCount = 0;
-        _pendingBatchRepMessageId = null;
-        _maxRingTag = _maxSeenTag;
+        catch (SemaphoreFullException)
+        {
+        }
     }
 
     private void AdvanceContiguousLocked()
@@ -383,39 +433,158 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
                 break;
             }
 
-            var idx = (int)(next & _mask);
-            var state = _ring[idx];
-            if (state is not (StateReadyToAck or StateSettledNonAck))
+            if (next > _maxRingTag)
             {
                 break;
             }
 
-            var msgId = _ringMsgIds[idx];
-            _ring[idx] = StateEmpty;
-            _ringMsgIds[idx] = null;
-            _contiguousWatermark = next;
-
+            var idx = (int)(next & _mask);
+            var state = _ring[idx];
             if (state == StateReadyToAck)
             {
+                var msgId = _ringMsgIds[idx];
+                _ring[idx] = StateEmpty;
+                _ringMsgIds[idx] = null;
+                _contiguousWatermark = next;
+                _aboveWatermarkReadyCount--;
                 _pendingBatchAckTag = next;
                 _pendingBatchAckCount++;
                 _pendingBatchRepMessageId = msgId;
             }
+            else if (state is StateSettledNonAck or StateAckedIndividually)
+            {
+                _ring[idx] = StateEmpty;
+                _ringMsgIds[idx] = null;
+                _contiguousWatermark = next;
+            }
+            else
+            {
+                break;
+            }
+        }
+
+        if (_aboveWatermarkReadyCount == 0)
+        {
+            _readyMinTag = 0;
+            _readyMaxTag = 0;
+        }
+        else if (_readyMinTag <= _contiguousWatermark)
+        {
+            _readyMinTag = _contiguousWatermark + 1;
         }
     }
 
-    private void EnsureRingCapacityLocked(ulong deliveryTag)
+    private void DrainAboveWatermarkReadyToAckLocked()
+    {
+        if (_aboveWatermarkReadyCount == 0)
+        {
+            return;
+        }
+
+        var start = Math.Max(_contiguousWatermark + 1, _readyMinTag);
+        var end = Math.Min(_maxRingTag, _readyMaxTag);
+        if (_hasUnackableGap)
+        {
+            end = Math.Min(end, _poisonedMinTag - 1);
+        }
+
+        for (var t = start; t <= end; t++)
+        {
+            var idx = (int)(t & _mask);
+            if (_ring[idx] == StateReadyToAck)
+            {
+                var msgId = _ringMsgIds[idx] ?? string.Empty;
+                _ring[idx] = StateAckedIndividually;
+                _ringMsgIds[idx] = null;
+                _aboveWatermarkReadyCount--;
+                (_individualAckQueue ??= new Queue<(ulong, string)>()).Enqueue((t, msgId));
+            }
+        }
+
+        if (_aboveWatermarkReadyCount == 0)
+        {
+            _readyMinTag = 0;
+            _readyMaxTag = 0;
+        }
+    }
+
+    private void SwitchToPermanentIndividualAckLocked()
+    {
+        _permanentlyIndividualAck = true;
+        if (_aboveWatermarkReadyCount > 0)
+        {
+            var start = Math.Max(_contiguousWatermark + 1, _readyMinTag);
+            var end = Math.Min(_maxRingTag, _readyMaxTag);
+            if (_hasUnackableGap)
+            {
+                end = Math.Min(end, _poisonedMinTag - 1);
+            }
+
+            for (var t = start; t <= end; t++)
+            {
+                var idx = (int)(t & _mask);
+                if (_ring[idx] == StateReadyToAck)
+                {
+                    var msgId = _ringMsgIds[idx] ?? string.Empty;
+                    _aboveWatermarkReadyCount--;
+                    (_individualAckQueue ??= new Queue<(ulong, string)>()).Enqueue((t, msgId));
+                }
+            }
+        }
+
+        _aboveWatermarkReadyCount = 0;
+        _readyMinTag = 0;
+        _readyMaxTag = 0;
+        _maxRingTag = _contiguousWatermark;
+        Array.Clear(_ring);
+        Array.Clear(_ringMsgIds);
+        if (_pendingBatchAckCount > 0 || (_individualAckQueue is { Count: > 0 }))
+        {
+            _immediateFlushRequested = true;
+        }
+    }
+
+    private bool EvaluateFlushSignalLocked()
+    {
+        if (_pendingBatchAckCount >= _effectiveBatchSize
+            || _aboveWatermarkReadyCount >= _effectiveBatchSize
+            || (_pendingBatchAckCount > 0 && _hasUnackableGap)
+            || (_individualAckQueue is { Count: > 0 }))
+        {
+            _immediateFlushRequested = true;
+            return RequestImmediateSignalLocked();
+        }
+
+        if ((_pendingBatchAckCount > 0 || _aboveWatermarkReadyCount > 0) && !_flusherTimedWaiting)
+        {
+            return RequestImmediateSignalLocked();
+        }
+
+        return false;
+    }
+
+    private bool TryEnsureRingCapacityLocked(ulong deliveryTag)
     {
         var needed = deliveryTag - _contiguousWatermark;
         if (needed < (ulong)_ring.Length)
         {
-            return;
+            return true;
+        }
+
+        if (needed >= MaxRingCapacity)
+        {
+            return false;
         }
 
         var newCap = _ring.Length;
         while ((ulong)newCap <= needed)
         {
             newCap *= 2;
+        }
+
+        if (newCap > MaxRingCapacity)
+        {
+            return false;
         }
 
         var newRing = new byte[newCap];
@@ -433,6 +602,7 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
         _ring = newRing;
         _ringMsgIds = newMsgIds;
         _mask = newMask;
+        return true;
     }
 
     private bool RequestImmediateSignalLocked()
@@ -453,7 +623,7 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
         while (true)
         {
             ulong batchTag = 0;
-            var batchGen = 0;
+            var ackGen = 0;
             string? batchRepMsgId = null;
             (ulong DeliveryTag, string MessageId) singleAck = default;
             var hasSingleAck = false;
@@ -469,24 +639,48 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
                 else if (_individualAckQueue is { Count: > 0 })
                 {
                     singleAck = _individualAckQueue.Dequeue();
+                    ackGen = _generation;
                     hasSingleAck = true;
+                    if (_individualAckQueue.Count == 0 && _pendingBatchAckCount == 0)
+                    {
+                        _immediateFlushRequested = false;
+                    }
                 }
                 else if (_pendingBatchAckCount >= _effectiveBatchSize
-                         || (_pendingBatchAckCount > 0 && (flushPartial || _immediateFlushRequested || _stopping || _hasUnackableGap)))
+                         || (_pendingBatchAckCount > 0 && (flushPartial || _immediateFlushRequested || _stopping || _hasUnackableGap || _aboveWatermarkReadyCount >= _effectiveBatchSize)))
                 {
                     batchTag = _pendingBatchAckTag;
-                    batchGen = _generation;
+                    ackGen = _generation;
                     batchRepMsgId = _pendingBatchRepMessageId ?? string.Empty;
                     _pendingBatchAckCount = 0;
                     _pendingBatchRepMessageId = null;
+
+                    if (_aboveWatermarkReadyCount > 0 && (flushPartial || _stopping || _aboveWatermarkReadyCount >= _effectiveBatchSize))
+                    {
+                        DrainAboveWatermarkReadyToAckLocked();
+                    }
+
                     _immediateFlushRequested = false;
                     flushPartial = false;
+                }
+                else if (_aboveWatermarkReadyCount >= _effectiveBatchSize
+                         || (_aboveWatermarkReadyCount > 0 && (flushPartial || _stopping)))
+                {
+                    DrainAboveWatermarkReadyToAckLocked();
+                    _immediateFlushRequested = false;
+                    flushPartial = false;
+                    if (_individualAckQueue is { Count: > 0 })
+                    {
+                        singleAck = _individualAckQueue.Dequeue();
+                        ackGen = _generation;
+                        hasSingleAck = true;
+                    }
                 }
                 else if (_stopping)
                 {
                     shouldExit = true;
                 }
-                else if (_pendingBatchAckCount > 0)
+                else if (_pendingBatchAckCount > 0 || _aboveWatermarkReadyCount > 0)
                 {
                     waitTimed = true;
                     _flusherTimedWaiting = true;
@@ -505,44 +699,55 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
 
             if (hasSingleAck)
             {
-                await SendAckSafeAsync(singleAck.DeliveryTag, multiple: false, batchGen: null, singleAck.MessageId ?? string.Empty).ConfigureAwait(false);
+                await SendAckSafeAsync(singleAck.DeliveryTag, multiple: false, ackGen, isBatch: false, singleAck.MessageId ?? string.Empty).ConfigureAwait(false);
                 continue;
             }
 
             if (batchTag > 0)
             {
-                await SendAckSafeAsync(batchTag, multiple: true, batchGen: batchGen, batchRepMsgId ?? string.Empty).ConfigureAwait(false);
+                await SendAckSafeAsync(batchTag, multiple: true, ackGen, isBatch: true, batchRepMsgId ?? string.Empty).ConfigureAwait(false);
                 continue;
             }
 
-            if (waitTimed)
+            try
             {
-                var signaled = await _wakeSignal.WaitAsync(_flushInterval, CancellationToken.None).ConfigureAwait(false);
-                lock (_lock)
+                if (waitTimed)
                 {
-                    _flusherTimedWaiting = false;
-                    if (signaled)
+                    var signaled = await _wakeSignal.WaitAsync(_flushInterval, _disposeToken).ConfigureAwait(false);
+                    lock (_lock)
+                    {
+                        _flusherTimedWaiting = false;
+                        if (signaled)
+                        {
+                            _signalPending = false;
+                        }
+                        else
+                        {
+                            flushPartial = true;
+                        }
+                    }
+                }
+                else
+                {
+                    await _wakeSignal.WaitAsync(_disposeToken).ConfigureAwait(false);
+                    lock (_lock)
                     {
                         _signalPending = false;
                     }
-                    else
-                    {
-                        flushPartial = true;
-                    }
                 }
             }
-            else
+            catch (OperationCanceledException)
             {
-                await _wakeSignal.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-                lock (_lock)
-                {
-                    _signalPending = false;
-                }
+                return;
+            }
+            catch (ObjectDisposedException)
+            {
+                return;
             }
         }
     }
 
-    private async Task SendAckSafeAsync(ulong deliveryTag, bool multiple, int? batchGen, string messageId)
+    private async Task SendAckSafeAsync(ulong deliveryTag, bool multiple, int expectedGen, bool isBatch, string messageId)
     {
         if (!_channel.IsOpen)
         {
@@ -573,6 +778,14 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
 
         try
         {
+            lock (_lock)
+            {
+                if (expectedGen != _generation || _channelDead)
+                {
+                    return;
+                }
+            }
+
             if (!_channel.IsOpen)
             {
                 lock (_lock)
@@ -588,11 +801,11 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
 
             await _channel.BasicAckAsync(deliveryTag, multiple, CancellationToken.None).ConfigureAwait(false);
 
-            if (batchGen.HasValue)
+            if (isBatch)
             {
                 lock (_lock)
                 {
-                    if (batchGen.Value == _generation && deliveryTag > _ackedOnBrokerWatermark)
+                    if (expectedGen == _generation && deliveryTag > _ackedOnBrokerWatermark)
                     {
                         _ackedOnBrokerWatermark = deliveryTag;
                     }

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
 using Aster.Messaging.Transport;
 using RabbitMQ.Client;
 
@@ -33,8 +34,9 @@ public sealed class RabbitMqAckBatchingIntegrationTests(RabbitMqContainerFixture
     {
         const int totalMessages = 200;
         var (uri, vhost) = await fixture.CreateIsolatedVhostAsync();
+        var logger = new CapturingLogger<RabbitMqTransport>();
 
-        await using var transport = new RabbitMqTransport
+        await using var transport = new RabbitMqTransport(logger)
         {
             ConsumerAckBatchSize = 16,
             ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(5),
@@ -110,6 +112,9 @@ public sealed class RabbitMqAckBatchingIntegrationTests(RabbitMqContainerFixture
         await transport.Stop();
 
         Assert.Equal(expectedSuccessCount, succeeded.Count);
+        Assert.Equal(0, transport.ConsumerUnexpectedShutdownCount);
+        Assert.Equal(0, transport.ConsumerRecoveryCount);
+        Assert.DoesNotContain(logger.Entries, e => e.EventId.Id is 4008 or 4012);
 
         // Verify DLQ received exactly the poisoned messages.
         var factory = new ConnectionFactory { Uri = new Uri(uri) };
@@ -205,5 +210,263 @@ public sealed class RabbitMqAckBatchingIntegrationTests(RabbitMqContainerFixture
 
         await consumer2.Stop();
         await transport2.Stop();
+    }
+
+    [Fact]
+    public async Task BatchAck_ConnectionKilledMidBatch_ViaManagementApi_ZeroLossAndZero406()
+    {
+        const int totalMessages = 12;
+        var (uri, vhost) = await fixture.CreateIsolatedVhostAsync();
+        var logger = new CapturingLogger<RabbitMqTransport>();
+        var clientName = UniqueName("kill-midbatch");
+
+        await using var transport = new RabbitMqTransport(logger)
+        {
+            ConsumerAckBatchSize = 32,
+            // Long flush interval so the partial batch remains buffered when the broker kills the connection.
+            ConsumerAckFlushInterval = TimeSpan.FromSeconds(15),
+            ClientProvidedName = clientName,
+        }.ConnectionString(uri);
+        await transport.Start("rmq");
+
+        var contractName = UniqueName("evt.killmidbatch");
+        var epName = UniqueName("killmidbatch-ep");
+        var ep = new EndpointDefinition(
+            epName,
+            "rmq",
+            [new MessageContractId(contractName, 1)],
+            PrefetchCount: 64,
+            ConcurrentMessageLimit: 8,
+            Durable: true);
+        await transport.Provisioner.Provision(ep);
+
+        var connection = transport.TryGetOpenConnection();
+        Assert.NotNull(connection);
+        var connectionDropped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connectionRecovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        connection.ConnectionShutdownAsync += (_, e) =>
+        {
+            if (e.Initiator != ShutdownInitiator.Application)
+            {
+                connectionDropped.TrySetResult();
+            }
+
+            return Task.CompletedTask;
+        };
+        connection.RecoverySucceededAsync += (_, _) =>
+        {
+            connectionRecovered.TrySetResult();
+            return Task.CompletedTask;
+        };
+
+        var deliveryCounts = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+        var completedOnFirstPass = 0;
+        var firstPassCompleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allTwelveCompletedTwice = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sentinelDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var consumer = transport.CreateConsumer(ep, (msg, _) =>
+        {
+            var id = msg.Envelope.MessageId;
+            if (id == "sentinel")
+            {
+                sentinelDone.TrySetResult();
+                return Task.CompletedTask;
+            }
+
+            var attempt = deliveryCounts.AddOrUpdate(id, 1, (_, c) => c + 1);
+            if (attempt == 1)
+            {
+                if (Interlocked.Increment(ref completedOnFirstPass) == totalMessages)
+                {
+                    firstPassCompleted.TrySetResult();
+                }
+            }
+            else if (deliveryCounts.Count == totalMessages && deliveryCounts.Values.All(c => c >= 2))
+            {
+                allTwelveCompletedTwice.TrySetResult();
+            }
+
+            return Task.CompletedTask;
+        });
+
+        await consumer.Start();
+
+        for (var i = 1; i <= totalMessages; i++)
+        {
+            await transport.Publisher.Send(CreateEnvelope(contractName, $"id-{i}"), epName);
+        }
+
+        await firstPassCompleted.Task.WaitAsync(SafetyTimeout);
+
+        // Locate our isolated vhost connection via RabbitMQ Management API and close it while the partial batch sits unflushed.
+        var connNames = await WaitForVhostConnectionNamesAsync(vhost, clientName, SafetyTimeout);
+        foreach (var connName in connNames)
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Delete, $"connections/{Uri.EscapeDataString(connName)}");
+            req.Headers.Add("X-Reason", "integration-test-mid-batch-kill");
+            using var resp = await fixture.ManagementClient.SendAsync(req);
+            resp.EnsureSuccessStatusCode();
+        }
+
+        await connectionDropped.Task.WaitAsync(SafetyTimeout);
+        await connectionRecovered.Task.WaitAsync(SafetyTimeout);
+        await allTwelveCompletedTwice.Task.WaitAsync(SafetyTimeout);
+
+        var sentinelRes = await transport.Publisher.Send(CreateEnvelope(contractName, "sentinel"), epName);
+        Assert.True(sentinelRes.Confirmed && sentinelRes.Routed);
+        await sentinelDone.Task.WaitAsync(SafetyTimeout);
+
+        await consumer.Stop();
+
+        using (var info = await fixture.WaitForQueueInfoAsync(
+            vhost,
+            epName,
+            root => root.TryGetProperty("messages_ready", out var r) && r.GetInt32() == 0
+                    && root.TryGetProperty("messages_unacknowledged", out var u) && u.GetInt32() == 0,
+            SafetyTimeout))
+        {
+            Assert.Equal(0, info.RootElement.GetProperty("messages_ready").GetInt32());
+            Assert.Equal(0, info.RootElement.GetProperty("messages_unacknowledged").GetInt32());
+        }
+
+        Assert.Equal(totalMessages, deliveryCounts.Count);
+        Assert.All(deliveryCounts.Values, count => Assert.True(count >= 2));
+        Assert.DoesNotContain(
+            logger.Entries,
+            e => e.Message.Contains("406", StringComparison.Ordinal)
+                 || e.Message.Contains("PRECONDITION_FAILED", StringComparison.OrdinalIgnoreCase));
+
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task BatchAck_SlowHeadOfLineHandler_RealBrokerDrainsLaterMessagesWithoutPrefetchDeadlock()
+    {
+        const int extraMessages = 24;
+        var (uri, vhost) = await fixture.CreateIsolatedVhostAsync();
+        var logger = new CapturingLogger<RabbitMqTransport>();
+
+        await using var transport = new RabbitMqTransport(logger)
+        {
+            ConsumerAckBatchSize = 4,
+            ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(10),
+        }.ConnectionString(uri);
+        await transport.Start("rmq");
+
+        var contractName = UniqueName("evt.hol");
+        var epName = UniqueName("hol-ep");
+        var ep = new EndpointDefinition(
+            epName,
+            "rmq",
+            [new MessageContractId(contractName, 1)],
+            PrefetchCount: 8,
+            ConcurrentMessageLimit: 4,
+            Durable: true);
+        await transport.Provisioner.Provision(ep);
+
+        var tag1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseTag1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var laterCount = 0;
+        var allLaterDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var consumer = transport.CreateConsumer(ep, async (msg, ct) =>
+        {
+            if (msg.Envelope.MessageId == "hol-1")
+            {
+                tag1Entered.TrySetResult();
+                await releaseTag1.Task.WaitAsync(ct).ConfigureAwait(false);
+            }
+            else if (Interlocked.Increment(ref laterCount) == extraMessages)
+            {
+                allLaterDone.TrySetResult();
+            }
+        });
+
+        try
+        {
+            await consumer.Start();
+            await transport.Publisher.Send(CreateEnvelope(contractName, "hol-1"), epName);
+            await tag1Entered.Task.WaitAsync(SafetyTimeout);
+
+            for (var i = 2; i <= extraMessages + 1; i++)
+            {
+                await transport.Publisher.Send(CreateEnvelope(contractName, $"hol-{i}"), epName);
+            }
+
+            // With PrefetchCount = 8 and 24 extra messages, completion proves P1-B drained acks past stuck hol-1.
+            await allLaterDone.Task.WaitAsync(SafetyTimeout);
+
+            releaseTag1.TrySetResult();
+
+            using (var info = await fixture.WaitForQueueInfoAsync(
+                vhost,
+                epName,
+                root => root.TryGetProperty("messages_ready", out var r) && r.GetInt32() == 0
+                        && root.TryGetProperty("messages_unacknowledged", out var u) && u.GetInt32() == 0,
+                SafetyTimeout))
+            {
+                Assert.Equal(0, info.RootElement.GetProperty("messages_unacknowledged").GetInt32());
+            }
+
+            Assert.Equal(0, transport.ConsumerUnexpectedShutdownCount);
+            Assert.Equal(0, transport.ConsumerRecoveryCount);
+            await consumer.Stop();
+            await transport.Stop();
+        }
+        finally
+        {
+            releaseTag1.TrySetResult();
+        }
+    }
+
+    private async Task<IReadOnlyList<string>> WaitForVhostConnectionNamesAsync(
+        string vhostName,
+        string clientProvidedName,
+        TimeSpan timeout)
+    {
+        using var cts = new CancellationTokenSource(timeout);
+        var url = $"vhosts/{Uri.EscapeDataString(vhostName)}/connections";
+        while (true)
+        {
+            cts.Token.ThrowIfCancellationRequested();
+            try
+            {
+                using var resp = await fixture.ManagementClient.GetAsync(url, cts.Token);
+                if (resp.IsSuccessStatusCode)
+                {
+                    var json = await resp.Content.ReadAsStringAsync(cts.Token);
+                    using var doc = JsonDocument.Parse(json);
+                    if (doc.RootElement.ValueKind == JsonValueKind.Array && doc.RootElement.GetArrayLength() > 0)
+                    {
+                        var names = new List<string>();
+                        foreach (var conn in doc.RootElement.EnumerateArray())
+                        {
+                            if (conn.TryGetProperty("name", out var nameProp))
+                            {
+                                var name = nameProp.GetString();
+                                if (!string.IsNullOrEmpty(name)
+                                    && (!conn.TryGetProperty("client_properties", out var props)
+                                        || !props.TryGetProperty("connection_name", out var cName)
+                                        || string.Equals(cName.GetString(), clientProvidedName, StringComparison.Ordinal)))
+                                {
+                                    names.Add(name);
+                                }
+                            }
+                        }
+
+                        if (names.Count > 0)
+                        {
+                            return names;
+                        }
+                    }
+                }
+            }
+            catch (HttpRequestException) when (!cts.Token.IsCancellationRequested)
+            {
+            }
+
+            await Task.Delay(150, cts.Token);
+        }
     }
 }

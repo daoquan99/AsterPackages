@@ -96,6 +96,8 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
     private int _inFlightPublishes;
     private long _connectionEpoch;
     private long _publisherChannelResetCount;
+    private int _consumerUnexpectedShutdownCount;
+    private int _consumerRecoveryCount;
     private TaskCompletionSource? _inFlightPublishesDrainedTcs;
 
     /// <summary>
@@ -400,6 +402,14 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
     internal long PublisherChannelResetCount => Interlocked.Read(ref _publisherChannelResetCount);
 
     internal void IncrementPublisherChannelResetCount() => Interlocked.Increment(ref _publisherChannelResetCount);
+
+    internal int ConsumerUnexpectedShutdownCount => Volatile.Read(ref _consumerUnexpectedShutdownCount);
+
+    internal int ConsumerRecoveryCount => Volatile.Read(ref _consumerRecoveryCount);
+
+    internal void RecordConsumerUnexpectedShutdown() => Interlocked.Increment(ref _consumerUnexpectedShutdownCount);
+
+    internal void RecordConsumerRecovery() => Interlocked.Increment(ref _consumerRecoveryCount);
 
     internal TimeProvider TimeProvider { get; set; } = TimeProvider.System;
 

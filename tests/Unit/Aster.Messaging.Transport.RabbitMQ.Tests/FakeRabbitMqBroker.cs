@@ -272,7 +272,11 @@ internal sealed class FakeRabbitMqChannel : IChannel
     public ushort DispatchConcurrency => _dispatchConcurrency;
     public Exception? AckExceptionToThrow { get; set; }
     public bool ThrowOnFirstAckOnly { get; set; }
+    public Exception? NackExceptionToThrow { get; set; }
+    public bool ThrowOnFirstNackOnly { get; set; }
+    public Task? AckWaitTask { get; set; }
     private int _ackThrowCount;
+    private int _nackThrowCount;
 
     public IReadOnlyList<AckRecord> Acks { get { lock (_gate) return _acks.ToArray(); } }
     public IReadOnlyList<NackRecord> Nacks { get { lock (_gate) return _nacks.ToArray(); } }
@@ -285,6 +289,19 @@ internal sealed class FakeRabbitMqChannel : IChannel
         lock (_gate)
         {
             return _unacked.ContainsKey(deliveryTag);
+        }
+    }
+
+    internal void SeedUnackedTagForTest(ulong deliveryTag, string messageId = "seeded")
+    {
+        lock (_gate)
+        {
+            _unacked[deliveryTag] = new BrokerQueuedMessage(
+                messageId,
+                "orders.created",
+                1,
+                [],
+                new BasicProperties { MessageId = messageId });
         }
     }
 
@@ -348,6 +365,23 @@ internal sealed class FakeRabbitMqChannel : IChannel
 
     public ValueTask BasicAckAsync(ulong deliveryTag, bool multiple, CancellationToken cancellationToken = default)
     {
+        var ackWaitTask = AckWaitTask;
+        if (ackWaitTask is not null)
+        {
+            return AwaitAndAckAsync(deliveryTag, multiple, ackWaitTask);
+        }
+
+        return BasicAckCoreAsync(deliveryTag, multiple);
+    }
+
+    private async ValueTask AwaitAndAckAsync(ulong deliveryTag, bool multiple, Task waitTask)
+    {
+        await waitTask.ConfigureAwait(false);
+        await BasicAckCoreAsync(deliveryTag, multiple).ConfigureAwait(false);
+    }
+
+    private ValueTask BasicAckCoreAsync(ulong deliveryTag, bool multiple)
+    {
         lock (_gate)
         {
             EnsureOpenLocked();
@@ -357,12 +391,19 @@ internal sealed class FakeRabbitMqChannel : IChannel
                 throw AckExceptionToThrow;
             }
 
+            if (deliveryTag == 0 ? !multiple : !_unacked.ContainsKey(deliveryTag))
+            {
+                return FailWithPreconditionFailedAsync(deliveryTag);
+            }
+
             _acks.Add(new AckRecord(deliveryTag, multiple));
             _opsOrder.Add($"ack:{deliveryTag}:m={multiple}");
 
             if (multiple)
             {
-                var toRemove = _unacked.Keys.Where(k => k <= deliveryTag).ToArray();
+                var toRemove = deliveryTag == 0
+                    ? _unacked.Keys.ToArray()
+                    : _unacked.Keys.Where(k => k <= deliveryTag).ToArray();
                 foreach (var k in toRemove)
                 {
                     _unacked.Remove(k);
@@ -385,12 +426,25 @@ internal sealed class FakeRabbitMqChannel : IChannel
         lock (_gate)
         {
             EnsureOpenLocked();
+
+            if (NackExceptionToThrow is not null && (!ThrowOnFirstNackOnly || Interlocked.Increment(ref _nackThrowCount) == 1))
+            {
+                throw NackExceptionToThrow;
+            }
+
+            if (deliveryTag == 0 ? !multiple : !_unacked.ContainsKey(deliveryTag))
+            {
+                return FailWithPreconditionFailedAsync(deliveryTag);
+            }
+
             _nacks.Add(new NackRecord(deliveryTag, multiple, requeue));
             _opsOrder.Add($"nack:{deliveryTag}:m={multiple}:r={requeue}");
             queue = ConsumedQueue;
 
             var keys = multiple
-                ? _unacked.Keys.Where(k => k <= deliveryTag).OrderByDescending(k => k).ToArray()
+                ? (deliveryTag == 0
+                    ? _unacked.Keys.OrderByDescending(k => k).ToArray()
+                    : _unacked.Keys.Where(k => k <= deliveryTag).OrderByDescending(k => k).ToArray())
                 : (_unacked.ContainsKey(deliveryTag) ? [deliveryTag] : []);
 
             foreach (var k in keys)
@@ -421,6 +475,12 @@ internal sealed class FakeRabbitMqChannel : IChannel
         lock (_gate)
         {
             EnsureOpenLocked();
+
+            if (deliveryTag == 0 || !_unacked.ContainsKey(deliveryTag))
+            {
+                return FailWithPreconditionFailedAsync(deliveryTag);
+            }
+
             _rejects.Add(new RejectRecord(deliveryTag, requeue));
             _opsOrder.Add($"reject:{deliveryTag}:r={requeue}");
             queue = ConsumedQueue;
@@ -449,6 +509,16 @@ internal sealed class FakeRabbitMqChannel : IChannel
 
         PumpDeliveries();
         return ValueTask.CompletedTask;
+    }
+
+    private async ValueTask FailWithPreconditionFailedAsync(ulong deliveryTag)
+    {
+        var args = new ShutdownEventArgs(
+            ShutdownInitiator.Peer,
+            Constants.PreconditionFailed,
+            $"PRECONDITION_FAILED - unknown delivery tag {deliveryTag}");
+        await CloseCoreAsync(args).ConfigureAwait(false);
+        throw new AlreadyClosedException(args);
     }
 
     public ValueTask BasicPublishAsync<TProperties>(
