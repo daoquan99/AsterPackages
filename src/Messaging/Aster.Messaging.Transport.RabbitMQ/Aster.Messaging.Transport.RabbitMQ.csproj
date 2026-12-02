@@ -9,6 +9,7 @@
     <ProjectReference Include="..\Aster.Messaging.Transport.Abstractions\Aster.Messaging.Transport.Abstractions.csproj" />
     <PackageReference Include="RabbitMQ.Client" />
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
+    <InternalsVisibleTo Include="Aster.Messaging.Transport.RabbitMQ.Tests" />
     <InternalsVisibleTo Include="Aster.Messaging.Transport.RabbitMQ.IntegrationTests" />
   </ItemGroup>
 </Project>

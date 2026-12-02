@@ -52,8 +52,11 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
     private const int MinPublisherChannelCount = 1;
     private const int MaxPublisherChannelCount = 16;
     private const int DeadLetterChannelCount = 2;
+    private const int MinConsumerAckBatchSize = 1;
+    private const int MaxConsumerAckBatchSize = 4096;
 
     private static readonly TimeSpan MaxConnectRetryDelay = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan MaxConsumerAckFlushInterval = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan InitialProvisionRetryDelay = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan ChannelCloseTimeout = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan ConnectionCloseTimeout = TimeSpan.FromSeconds(3);
@@ -81,6 +84,8 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
     private int _publisherChannelCount = Math.Clamp(Environment.ProcessorCount, MinPublisherChannelCount, MaxPublisherChannelCount);
     private StartupConnectMode _startupConnectMode = StartupConnectMode.Block;
     private int _maxMessageSizeBytes = 16 * 1024 * 1024;
+    private int _consumerAckBatchSize = 32;
+    private TimeSpan _consumerAckFlushInterval = TimeSpan.FromMilliseconds(5);
     private TransportCapabilities? _frozenCapabilities;
 
     private IConnection? _connection;
@@ -91,6 +96,8 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
     private int _inFlightPublishes;
     private long _connectionEpoch;
     private long _publisherChannelResetCount;
+    private int _consumerUnexpectedShutdownCount;
+    private int _consumerRecoveryCount;
     private TaskCompletionSource? _inFlightPublishesDrainedTcs;
 
     /// <summary>
@@ -324,11 +331,85 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         }
     }
 
+    /// <summary>
+    /// Gets or sets the maximum number of contiguous completed deliveries accumulated before flushing a cumulative
+    /// <c>basic.ack(multiple: true)</c> frame (1 to 4096). Defaults to 32.
+    /// The effective batch threshold per consumer is automatically capped at half of its prefetch window (<c>Math.Max(1, prefetch / 2)</c>)
+    /// to prevent stalling low-prefetch consumers.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">Assigned value is outside the range 1 to 4096.</exception>
+    /// <exception cref="InvalidOperationException">Assigned after the transport has started.</exception>
+    public int ConsumerAckBatchSize
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _consumerAckBatchSize;
+            }
+        }
+        set
+        {
+            if (value is < MinConsumerAckBatchSize or > MaxConsumerAckBatchSize)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(value),
+                    $"ConsumerAckBatchSize must be between {MinConsumerAckBatchSize} and {MaxConsumerAckBatchSize}.");
+            }
+
+            lock (_gate)
+            {
+                EnsureMutableLocked(nameof(ConsumerAckBatchSize));
+                _consumerAckBatchSize = value;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Gets or sets the maximum delay before flushing a partial consumer acknowledgement batch when fewer than
+    /// <see cref="ConsumerAckBatchSize"/> deliveries have completed. Defaults to 5 milliseconds (valid range: greater than zero up to 30 seconds).
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">Assigned value is less than or equal to <see cref="TimeSpan.Zero"/> or greater than 30 seconds.</exception>
+    /// <exception cref="InvalidOperationException">Assigned after the transport has started.</exception>
+    public TimeSpan ConsumerAckFlushInterval
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _consumerAckFlushInterval;
+            }
+        }
+        set
+        {
+            if (value <= TimeSpan.Zero || value > MaxConsumerAckFlushInterval)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(value),
+                    "ConsumerAckFlushInterval must be greater than zero and at most 30 seconds.");
+            }
+
+            lock (_gate)
+            {
+                EnsureMutableLocked(nameof(ConsumerAckFlushInterval));
+                _consumerAckFlushInterval = value;
+            }
+        }
+    }
+
     internal RabbitMqTestHooks? TestHooks { get; set; }
 
     internal long PublisherChannelResetCount => Interlocked.Read(ref _publisherChannelResetCount);
 
     internal void IncrementPublisherChannelResetCount() => Interlocked.Increment(ref _publisherChannelResetCount);
+
+    internal int ConsumerUnexpectedShutdownCount => Volatile.Read(ref _consumerUnexpectedShutdownCount);
+
+    internal int ConsumerRecoveryCount => Volatile.Read(ref _consumerRecoveryCount);
+
+    internal void RecordConsumerUnexpectedShutdown() => Interlocked.Increment(ref _consumerUnexpectedShutdownCount);
+
+    internal void RecordConsumerRecovery() => Interlocked.Increment(ref _consumerRecoveryCount);
 
     internal TimeProvider TimeProvider { get; set; } = TimeProvider.System;
 
@@ -1053,7 +1134,9 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
 
             try
             {
-                var connection = await factory.CreateConnectionAsync(cancellationToken).ConfigureAwait(false);
+                var connection = TestHooks?.CreateConnectionOverride is { } createOverride
+                    ? await createOverride(factory, cancellationToken).ConfigureAwait(false)
+                    : await factory.CreateConnectionAsync(cancellationToken).ConfigureAwait(false);
                 RabbitMqTransportLog.Connected(_logger, _transportName);
                 return connection;
             }

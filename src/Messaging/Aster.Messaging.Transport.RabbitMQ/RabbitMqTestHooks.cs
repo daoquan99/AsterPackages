@@ -1,3 +1,5 @@
+using RabbitMQ.Client;
+
 namespace Aster.Messaging.Transport.RabbitMQ;
 
 /// <summary>
@@ -5,6 +7,8 @@ namespace Aster.Messaging.Transport.RabbitMQ;
 /// </summary>
 internal sealed class RabbitMqTestHooks
 {
+    public Func<ConnectionFactory, CancellationToken, Task<IConnection>>? CreateConnectionOverride { get; set; }
+
     public Func<TransportMessage, Task>? AfterHandlerBeforeAck { get; set; }
 
     public Func<Task>? BeforeDeadLetterPublish { get; set; }
