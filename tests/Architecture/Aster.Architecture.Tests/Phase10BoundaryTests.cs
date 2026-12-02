@@ -18,10 +18,21 @@ public sealed class Phase10BoundaryTests
         "Mediator.",
         "Riok.Mapperly",
         "Mapster",
-        "MassTransit",
         "Foundatio.Mediator",
+    ];
+
+    private static readonly string[] MessagingComparisonPackagePrefixes =
+    [
+        "MassTransit",
         "WolverineFx",
     ];
+
+    private static readonly HashSet<string> AllowedWolverineBenchmarkProjects = new(StringComparer.Ordinal)
+    {
+        "Aster.Benchmarks.Frameworks",
+        "Aster.Benchmarks.ColdStart",
+        "Aster.Benchmarks.Messaging",
+    };
 
     [Fact]
     public void PublicSurface_PostgreSql_NoNpgsqlTypes()
@@ -73,7 +84,9 @@ public sealed class Phase10BoundaryTests
         foreach (var path in AllProjects())
         {
             var rel = Path.GetRelativePath(root, path).Replace('\\', '/');
-            if (rel.StartsWith("tests/Benchmarks/", StringComparison.OrdinalIgnoreCase))
+            var inBenchmarks = rel.StartsWith("tests/Benchmarks/", StringComparison.OrdinalIgnoreCase);
+            var inLoad = rel.StartsWith("tests/Load/", StringComparison.OrdinalIgnoreCase);
+            if (inBenchmarks)
             {
                 continue;
             }
@@ -89,21 +102,29 @@ public sealed class Phase10BoundaryTests
                 {
                     offenders.Add($"{name}: {id}");
                 }
+
+                if (!inLoad && MessagingComparisonPackagePrefixes.Any(p => id.StartsWith(p, StringComparison.OrdinalIgnoreCase)))
+                {
+                    offenders.Add($"{name}: {id}");
+                }
             }
         }
 
-        Assert.True(offenders.Count == 0, "Benchmark packages leaked outside tests/Benchmarks/: " + string.Join(", ", offenders.Distinct(StringComparer.Ordinal)));
+        Assert.True(offenders.Count == 0, "Benchmark packages leaked outside allowed tests/Benchmarks/ (and tests/Load/ for messaging comparison): " + string.Join(", ", offenders.Distinct(StringComparer.Ordinal)));
     }
 
     [Fact]
-    public void Wolverine_OnlyInFrameworksAndColdStart()
+    public void Wolverine_OnlyInAllowedBenchmarksAndLoad()
     {
+        var root = ProjectDependencyTests.RepoRoot();
         var offenders = new List<string>();
 
         foreach (var path in AllProjects())
         {
+            var rel = Path.GetRelativePath(root, path).Replace('\\', '/');
             var name = Path.GetFileNameWithoutExtension(path);
-            if (name is "Aster.Benchmarks.Frameworks" or "Aster.Benchmarks.ColdStart")
+            if (AllowedWolverineBenchmarkProjects.Contains(name)
+                || rel.StartsWith("tests/Load/", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
@@ -121,12 +142,98 @@ public sealed class Phase10BoundaryTests
             }
         }
 
-        Assert.True(offenders.Count == 0, "WolverineFx packages may only appear in Frameworks and ColdStart: " + string.Join(", ", offenders.Distinct(StringComparer.Ordinal)));
+        Assert.True(offenders.Count == 0, "WolverineFx packages may only appear in Frameworks, ColdStart, Messaging, and tests/Load/: " + string.Join(", ", offenders.Distinct(StringComparer.Ordinal)));
+    }
+
+    [Fact]
+    public void MassTransitAndWolverine_OnlyUnderBenchmarksAndLoad_ForbiddenInSrc()
+    {
+        var root = ProjectDependencyTests.RepoRoot();
+        var srcOffenders = new List<string>();
+        var otherOffenders = new List<string>();
+        string[] forbiddenSrcPrefixes = ["MassTransit", "WolverineFx", "JasperFx", "Lamar"];
+
+        foreach (var path in AllProjects())
+        {
+            var rel = Path.GetRelativePath(root, path).Replace('\\', '/');
+            var name = Path.GetFileNameWithoutExtension(path);
+            var isSrc = rel.StartsWith("src/", StringComparison.OrdinalIgnoreCase);
+            var isBenchOrLoad = rel.StartsWith("tests/Benchmarks/", StringComparison.OrdinalIgnoreCase)
+                || rel.StartsWith("tests/Load/", StringComparison.OrdinalIgnoreCase);
+
+            var packages = string.Equals(name, "Aster.Architecture.Tests", StringComparison.OrdinalIgnoreCase)
+                ? DirectPackages(path)
+                : DirectAndRestoredPackages(path);
+
+            foreach (var id in packages)
+            {
+                if (isSrc && forbiddenSrcPrefixes.Any(p => id.StartsWith(p, StringComparison.OrdinalIgnoreCase)))
+                {
+                    srcOffenders.Add($"{name}: {id}");
+                }
+                else if (!isBenchOrLoad && MessagingComparisonPackagePrefixes.Any(p => id.StartsWith(p, StringComparison.OrdinalIgnoreCase)))
+                {
+                    otherOffenders.Add($"{name}: {id}");
+                }
+            }
+        }
+
+        Assert.True(srcOffenders.Count == 0, "MassTransit/Wolverine/JasperFx/Lamar packages are forbidden under src/: " + string.Join(", ", srcOffenders.Distinct(StringComparer.Ordinal)));
+        Assert.True(otherOffenders.Count == 0, "MassTransit/Wolverine packages may only appear under tests/Benchmarks/ or tests/Load/: " + string.Join(", ", otherOffenders.Distinct(StringComparer.Ordinal)));
     }
 
     [Fact]
     public void MassTransit_RestoredMajorIs8()
     {
+        var root = ProjectDependencyTests.RepoRoot();
+        var cpmPath = Path.Combine(root, "Directory.Packages.props");
+        var cpmDoc = XDocument.Load(cpmPath);
+        var cpmMassTransit = cpmDoc.Descendants("PackageVersion")
+            .Where(e =>
+            {
+                var id = e.Attribute("Include")?.Value ?? string.Empty;
+                return id.Equals("MassTransit", StringComparison.OrdinalIgnoreCase)
+                    || id.StartsWith("MassTransit.", StringComparison.OrdinalIgnoreCase);
+            })
+            .ToArray();
+
+        Assert.NotEmpty(cpmMassTransit);
+        var cpmOffenders = new List<string>();
+        foreach (var entry in cpmMassTransit)
+        {
+            var id = entry.Attribute("Include")?.Value ?? string.Empty;
+            var ver = entry.Attribute("Version")?.Value?.Trim() ?? string.Empty;
+            var majorText = ver.Split('.')[0];
+            if (!int.TryParse(majorText, out var major) || major != 8)
+            {
+                cpmOffenders.Add($"Directory.Packages.props: {id}='{ver}' (major must be 8 — v9+ commercial is forbidden)");
+            }
+        }
+
+        Assert.True(cpmOffenders.Count == 0, string.Join(Environment.NewLine, cpmOffenders));
+
+        var overrideOffenders = new List<string>();
+        foreach (var path in AllProjects())
+        {
+            var projName = Path.GetFileNameWithoutExtension(path);
+            foreach (var pr in XDocument.Load(path).Descendants("PackageReference"))
+            {
+                var id = pr.Attribute("Include")?.Value ?? pr.Attribute("Update")?.Value ?? string.Empty;
+                if (!id.Equals("MassTransit", StringComparison.OrdinalIgnoreCase)
+                    && !id.StartsWith("MassTransit.", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (pr.Attribute("VersionOverride") is not null || pr.Attribute("Version") is not null)
+                {
+                    overrideOffenders.Add($"{projName}: {id} must use central CPM version without VersionOverride/Version.");
+                }
+            }
+        }
+
+        Assert.True(overrideOffenders.Count == 0, string.Join(Environment.NewLine, overrideOffenders));
+
         var offenders = new List<string>();
         var foundAny = false;
 
@@ -161,6 +268,96 @@ public sealed class Phase10BoundaryTests
 
         Assert.True(foundAny, "Expected MassTransit 8.x in benchmark project assets.");
         Assert.True(offenders.Count == 0, string.Join(Environment.NewLine, offenders));
+    }
+
+    [Fact]
+    public void BenchmarkDependencies_RabbitMqClient_SingleCentralVersion()
+    {
+        var root = ProjectDependencyTests.RepoRoot();
+        var propsDoc = XDocument.Load(Path.Combine(root, "Directory.Packages.props"));
+        var cpmVersion = propsDoc.Descendants("PackageVersion")
+            .FirstOrDefault(e => string.Equals(e.Attribute("Include")?.Value, "RabbitMQ.Client", StringComparison.OrdinalIgnoreCase))
+            ?.Attribute("Version")?.Value?.Trim();
+
+        Assert.False(string.IsNullOrWhiteSpace(cpmVersion), "Directory.Packages.props must pin a single central RabbitMQ.Client version.");
+
+        var benchAndLoadProjects = AllProjects()
+            .Where(p =>
+            {
+                var rel = Path.GetRelativePath(root, p).Replace('\\', '/');
+                return rel.StartsWith("tests/Benchmarks/", StringComparison.OrdinalIgnoreCase)
+                    || rel.StartsWith("tests/Load/", StringComparison.OrdinalIgnoreCase);
+            })
+            .ToArray();
+
+        Assert.NotEmpty(benchAndLoadProjects);
+
+        var overrideOffenders = new List<string>();
+        var versionOffenders = new List<string>();
+        var resolvedLoadHarnessVersions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var path in benchAndLoadProjects)
+        {
+            var projName = Path.GetFileNameWithoutExtension(path);
+            foreach (var pr in XDocument.Load(path).Descendants("PackageReference"))
+            {
+                if (pr.Attribute("VersionOverride") is not null || pr.Attribute("Version") is not null)
+                {
+                    var pkgId = pr.Attribute("Include")?.Value ?? pr.Attribute("Update")?.Value ?? "(unknown)";
+                    overrideOffenders.Add($"{projName}: {pkgId} uses forbidden VersionOverride or inline Version.");
+                }
+            }
+
+            using var json = Assets(path);
+            if (json is null)
+            {
+                versionOffenders.Add($"{projName}: missing obj/project.assets.json (restore/build Aster.slnx first).");
+                continue;
+            }
+
+            var rootElement = json.RootElement;
+            var perProjectVersions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var lib in rootElement.GetProperty("libraries").EnumerateObject())
+            {
+                var parts = lib.Name.Split('/', 2);
+                if (string.Equals(parts[0], "RabbitMQ.Client", StringComparison.OrdinalIgnoreCase) && parts.Length == 2)
+                {
+                    perProjectVersions.Add(parts[1]);
+                }
+            }
+
+            foreach (var target in rootElement.GetProperty("targets").EnumerateObject())
+            {
+                foreach (var entry in target.Value.EnumerateObject())
+                {
+                    var parts = entry.Name.Split('/', 2);
+                    if (string.Equals(parts[0], "RabbitMQ.Client", StringComparison.OrdinalIgnoreCase) && parts.Length == 2)
+                    {
+                        perProjectVersions.Add(parts[1]);
+                    }
+                }
+            }
+
+            if (perProjectVersions.Count > 1
+                || perProjectVersions.Any(v => !string.Equals(v, cpmVersion, StringComparison.OrdinalIgnoreCase)))
+            {
+                versionOffenders.Add($"{projName}: resolved RabbitMQ.Client [{string.Join(", ", perProjectVersions)}], expected single CPM version '{cpmVersion}'.");
+            }
+
+            if (string.Equals(projName, "Aster.LoadHarness", StringComparison.OrdinalIgnoreCase))
+            {
+                foreach (var v in perProjectVersions)
+                {
+                    resolvedLoadHarnessVersions.Add(v);
+                }
+            }
+        }
+
+        Assert.True(overrideOffenders.Count == 0, string.Join(Environment.NewLine, overrideOffenders));
+        Assert.True(versionOffenders.Count == 0, string.Join(Environment.NewLine, versionOffenders));
+        Assert.Single(resolvedLoadHarnessVersions);
+        Assert.Equal(cpmVersion, resolvedLoadHarnessVersions.Single(), ignoreCase: true);
     }
 
     [Fact]

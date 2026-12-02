@@ -11,7 +11,7 @@
     Reporting rule (§R1.12): only call a result "faster" when the Mean +/- Error intervals do not overlap.
 
 .PARAMETER Project
-    Benchmark project folder under tests/Benchmarks (Aster.Benchmarks or Aster.Benchmarks.Comparison).
+    Benchmark project folder under tests/Benchmarks (Aster.Benchmarks, Aster.Benchmarks.Comparison, Aster.Benchmarks.Frameworks, or Aster.Benchmarks.Messaging).
 
 .PARAMETER Job
     BenchmarkDotNet job: 'default' for reports, 'short' for quick local checks, 'dry' for CI smoke.
@@ -31,7 +31,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Aster.Benchmarks', 'Aster.Benchmarks.Comparison')]
+    [ValidateSet('Aster.Benchmarks', 'Aster.Benchmarks.Comparison', 'Aster.Benchmarks.Frameworks', 'Aster.Benchmarks.Messaging')]
     [string] $Project = 'Aster.Benchmarks',
 
     [ValidateSet('default', 'short', 'dry')]
@@ -109,14 +109,45 @@ try {
     $exitCode = $LASTEXITCODE
     $finished = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
 
-    # BenchmarkDotNet exits 0 even when a benchmark failed to build or run; treat that as a failed run.
-    if ($exitCode -eq 0 -and (Select-String -Path $log -Pattern 'Benchmarks with issues:|// Build Error|has failed to build|Benchmark parity/fairness check failed|Unhandled exception' -Quiet)) {
+    # BenchmarkDotNet exits 0 even when a benchmark failed to build, matched zero benchmarks, or emitted empty output; treat that as a failed run.
+    if ($exitCode -eq 0 -and (-not (Test-Path $log) -or [string]::IsNullOrWhiteSpace((Get-Content -Path $log -Raw)))) {
+        $exitCode = 3
+    }
+
+    if ($exitCode -eq 0 -and (Select-String -Path $log -Pattern 'Benchmarks with issues:|// Build Error|has failed to build|Benchmark parity/fairness check failed|Unhandled exception|No benchmarks were found|There are no benchmarks found|No matching benchmarks' -Quiet)) {
         $exitCode = 2
     }
 
     $fullJsonReports = @(Get-ChildItem -Path $outDir -Recurse -Filter '*-report-full.json')
     if ($exitCode -eq 0 -and $fullJsonReports.Count -eq 0) {
         $exitCode = 3
+    }
+
+    if ($exitCode -eq 0) {
+        foreach ($reportFile in $fullJsonReports) {
+            $rawReport = Get-Content -Path $reportFile.FullName -Raw
+            if ([string]::IsNullOrWhiteSpace($rawReport)) {
+                $exitCode = 4
+                break
+            }
+
+            $parsedReport = $rawReport | ConvertFrom-Json
+            $benchCount = if ($null -ne $parsedReport -and $null -ne $parsedReport.Benchmarks) { @($parsedReport.Benchmarks).Count } else { 0 }
+            if ($benchCount -eq 0) {
+                $exitCode = 4
+                break
+            }
+        }
+    }
+
+    if ($exitCode -eq 0) {
+        $markdownReports = @(Get-ChildItem -Path $outDir -Recurse -Filter '*-report-github.md')
+        foreach ($mdFile in $markdownReports) {
+            if ([string]::IsNullOrWhiteSpace((Get-Content -Path $mdFile.FullName -Raw))) {
+                $exitCode = 4
+                break
+            }
+        }
     }
 
     $bdnMatch = Select-String -Path $log -Pattern 'BenchmarkDotNet v[0-9.]+' | Select-Object -First 1
