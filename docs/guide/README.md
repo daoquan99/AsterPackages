@@ -19,7 +19,7 @@ Bộ tài liệu hướng dẫn thực hành từng bước bằng tiếng Việ
 | 07 | [Request / Reply & Stateful Sagas](07-request-reply-saga.md) | `IRequestClient<,>`, `ConsumeContext.Respond`, `ISagaHandler<,>`, `InMemorySagaStore` & `AddAsterSagaStore<TDbContext>` |
 | 08 | [Observability & Health Checks](08-observability-health.md) | OpenTelemetry tracing/metrics (`Aster.Messaging.OpenTelemetry`), readiness probes (`Aster.Messaging.HealthChecks`) |
 | 09 | [Đóng gói và Publish lên NuGet](09-dong-goi-va-publish.md) | SemVer, `PublicAPI.Shipped`/`Unshipped`, `AsterReleaseBuild`, SBOM/Licenses/Smoke, push thủ công (NuGet.org & GitHub Packages) & `release.yml` |
-| 10 | [Hiệu năng, Benchmark & Giới hạn](10-hieu-nang-va-gioi-han.md) | Kết quả benchmark thực tế (`report-p6.md`), giới hạn v1 và cấu hình tối ưu cho tải cao |
+| 10 | [Hiệu năng, Benchmark & Giới hạn](10-hieu-nang-va-gioi-han.md) | Kết quả benchmark thực tế ([`report-p10.md`](../benchmarks/report-p10.md) & [`report-p6.md`](../benchmarks/report-p6.md)), giới hạn v1 và cấu hình tối ưu cho tải cao |
 
 ---
 
