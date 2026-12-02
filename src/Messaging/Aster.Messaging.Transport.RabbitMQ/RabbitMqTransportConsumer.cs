@@ -39,6 +39,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
     private ConsumerState _state = ConsumerState.Created;
     private IChannel? _channel;
     private AsyncEventingBasicConsumer? _basicConsumer;
+    private ChannelAckBatcher? _ackBatcher;
     private string? _consumerTag;
     private int _inFlightCount;
     private TaskCompletionSource? _drainedTcs;
@@ -424,7 +425,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             var connectEpoch = _transport.ConnectionEpoch;
 
             ushort concurrency = (ushort)(Endpoint.ConcurrentMessageLimit ?? 1);
-            ushort prefetch = (ushort)(Endpoint.PrefetchCount ?? Math.Max(16, (int)concurrency));
+            ushort prefetch = (ushort)Math.Clamp(Endpoint.PrefetchCount ?? Math.Max(64, (int)concurrency * 4), 1, ushort.MaxValue);
 
             var options = new CreateChannelOptions(
                 publisherConfirmationsEnabled: false,
@@ -433,6 +434,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
 
             var channel = await connection.CreateChannelAsync(options, cancellationToken).ConfigureAwait(false);
             AsyncEventingBasicConsumer? basicConsumer = null;
+            ChannelAckBatcher? batcher = null;
             string? consumerTag = null;
             try
             {
@@ -448,7 +450,17 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                 basicConsumer.UnregisteredAsync += OnConsumerUnregisteredAsync;
                 channel.ChannelShutdownAsync += OnChannelShutdownAsync;
 
-                // Assign _channel and _basicConsumer BEFORE BasicConsumeAsync so early shutdown/cancel events are observed.
+                batcher = new ChannelAckBatcher(
+                    channel,
+                    _channelOpGate,
+                    _transport.ConsumerAckBatchSize,
+                    _transport.ConsumerAckFlushInterval,
+                    prefetch,
+                    _logger,
+                    _transport.TransportName,
+                    Endpoint.Name);
+
+                // Assign _channel, _basicConsumer, and _ackBatcher BEFORE BasicConsumeAsync so early shutdown/cancel events are observed.
                 lock (_gate)
                 {
                     if (_state != ConsumerState.Started)
@@ -461,6 +473,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
 
                     _channel = channel;
                     _basicConsumer = basicConsumer;
+                    _ackBatcher = batcher;
                     _consumerTag = null;
                 }
 
@@ -484,6 +497,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                     {
                         _channel = null;
                         _basicConsumer = null;
+                        _ackBatcher = null;
                         _consumerTag = null;
                     }
                 }
@@ -493,6 +507,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                     basicConsumer.ReceivedAsync -= OnMessageReceivedAsync;
                     basicConsumer.UnregisteredAsync -= OnConsumerUnregisteredAsync;
                     channel.ChannelShutdownAsync -= OnChannelShutdownAsync;
+                    await batcher.FlushAndDisposeAsync(ChannelCloseTimeout).ConfigureAwait(false);
                     await CancelBrokerConsumerSafeAsync(channel, consumerTag).ConfigureAwait(false);
                     await CloseChannelSafeAsync(channel).ConfigureAwait(false);
                 }
@@ -506,6 +521,11 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                 return;
 
             CloseEarly:
+                if (batcher is not null)
+                {
+                    await batcher.FlushAndDisposeAsync(ChannelCloseTimeout).ConfigureAwait(false);
+                }
+
                 await CloseChannelSafeAsync(channel).ConfigureAwait(false);
             }
             catch
@@ -517,6 +537,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                     {
                         _channel = null;
                         _basicConsumer = null;
+                        _ackBatcher = null;
                         _consumerTag = null;
                     }
                 }
@@ -525,6 +546,11 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                 {
                     basicConsumer.ReceivedAsync -= OnMessageReceivedAsync;
                     basicConsumer.UnregisteredAsync -= OnConsumerUnregisteredAsync;
+                }
+
+                if (batcher is not null)
+                {
+                    await batcher.FlushAndDisposeAsync(ChannelCloseTimeout).ConfigureAwait(false);
                 }
 
                 if (!string.IsNullOrEmpty(consumerTag))
@@ -550,12 +576,19 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
 
         // Atomically check consumer state and increment _inFlightCount under the same lock (B1/C1).
         bool accepted;
+        ChannelAckBatcher? batcher;
+        var deliveryGen = 0;
         lock (_gate)
         {
+            batcher = ReferenceEquals(_channel, channel) ? _ackBatcher : null;
             if (_state == ConsumerState.Started && !_inFlightToken.IsCancellationRequested)
             {
                 _inFlightCount++;
                 accepted = true;
+                if (batcher is not null)
+                {
+                    deliveryGen = batcher.BeginDelivery(ea.DeliveryTag);
+                }
             }
             else
             {
@@ -565,6 +598,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
 
         if (!accepted)
         {
+            batcher?.MarkLeftUnacked(ea.DeliveryTag, generation: null);
             // Do NOT nack: while the broker subscription may still be alive a nack(requeue) would be redelivered straight back
             // (hot loop, burning quorum delivery-limit). Leave the delivery unacked; the broker grants no credit beyond prefetch,
             // and closing the channel at the end of Stop/Dispose requeues it exactly once (+1 delivery count).
@@ -596,7 +630,16 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                         _transport.MaxMessageSizeBytes);
                 }
 
-                await BasicRejectSafeAsync(channel, ea.DeliveryTag, requeue: false).ConfigureAwait(false);
+                var rejected = await BasicRejectSafeAsync(channel, ea.DeliveryTag, requeue: false).ConfigureAwait(false);
+                if (rejected)
+                {
+                    batcher?.MarkSettledNonAck(ea.DeliveryTag, deliveryGen);
+                }
+                else
+                {
+                    batcher?.MarkLeftUnacked(ea.DeliveryTag, deliveryGen);
+                }
+
                 return;
             }
 
@@ -625,12 +668,13 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                     "rejected",
                     exType);
 
-                await DeadLetterAndAckAsync(channel, ea, bodyCopy, "rejected", exType).ConfigureAwait(false);
+                await DeadLetterAndAckAsync(channel, batcher, deliveryGen, ea, bodyCopy, "rejected", exType).ConfigureAwait(false);
                 return;
             }
 
             if (_inFlightToken.IsCancellationRequested)
             {
+                batcher?.MarkLeftUnacked(ea.DeliveryTag, deliveryGen);
                 RabbitMqTransportLog.MessageAbandoned(
                     _logger,
                     _transport.TransportName,
@@ -651,7 +695,15 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             catch (SimulatedCrashException)
             {
                 // Test-only seam (§6.5): neither ack nor dead-letter; requeue so broker redelivers.
-                await BasicNackSafeAsync(channel, ea.DeliveryTag, requeue: true).ConfigureAwait(false);
+                var nacked = await BasicNackSafeAsync(channel, ea.DeliveryTag, requeue: true).ConfigureAwait(false);
+                if (nacked)
+                {
+                    batcher?.MarkSettledNonAck(ea.DeliveryTag, deliveryGen);
+                }
+                else
+                {
+                    batcher?.MarkLeftUnacked(ea.DeliveryTag, deliveryGen);
+                }
             }
             catch (OperationCanceledException) when (_inFlightToken.IsCancellationRequested)
             {
@@ -662,7 +714,15 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                     transportMessage.Envelope.MessageId,
                     transportMessage.Envelope.MessageType);
 
-                await BasicNackSafeAsync(channel, ea.DeliveryTag, requeue: true).ConfigureAwait(false);
+                var nacked = await BasicNackSafeAsync(channel, ea.DeliveryTag, requeue: true).ConfigureAwait(false);
+                if (nacked)
+                {
+                    batcher?.MarkSettledNonAck(ea.DeliveryTag, deliveryGen);
+                }
+                else
+                {
+                    batcher?.MarkLeftUnacked(ea.DeliveryTag, deliveryGen);
+                }
             }
             catch (MessageRejectedException ex)
             {
@@ -676,7 +736,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                     "rejected",
                     exType);
 
-                await DeadLetterAndAckAsync(channel, ea, bodyCopy, "rejected", exType).ConfigureAwait(false);
+                await DeadLetterAndAckAsync(channel, batcher, deliveryGen, ea, bodyCopy, "rejected", exType).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -690,7 +750,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                     "consumer-faulted",
                     exType);
 
-                await DeadLetterAndAckAsync(channel, ea, bodyCopy, "consumer-faulted", exType).ConfigureAwait(false);
+                await DeadLetterAndAckAsync(channel, batcher, deliveryGen, ea, bodyCopy, "consumer-faulted", exType).ConfigureAwait(false);
             }
 
             // Phase 2: Separate ACK from handler try/catch (C3/N2): handler succeeded -> ACK failure logs Warning and NEVER dead-letters.
@@ -703,14 +763,30 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                         await afterHook(transportMessage).ConfigureAwait(false);
                     }
 
-                    await BasicAckForHandlerAsync(channel, ea.DeliveryTag).ConfigureAwait(false);
+                    if (batcher is not null)
+                    {
+                        batcher.RecordAck(ea.DeliveryTag, deliveryGen, transportMessage.Envelope.MessageId);
+                    }
+                    else
+                    {
+                        await BasicAckForHandlerAsync(channel, ea.DeliveryTag).ConfigureAwait(false);
+                    }
                 }
                 catch (SimulatedCrashException)
                 {
-                    await BasicNackSafeAsync(channel, ea.DeliveryTag, requeue: true).ConfigureAwait(false);
+                    var nacked = await BasicNackSafeAsync(channel, ea.DeliveryTag, requeue: true).ConfigureAwait(false);
+                    if (nacked)
+                    {
+                        batcher?.MarkSettledNonAck(ea.DeliveryTag, deliveryGen);
+                    }
+                    else
+                    {
+                        batcher?.MarkLeftUnacked(ea.DeliveryTag, deliveryGen);
+                    }
                 }
                 catch (Exception ackEx)
                 {
+                    batcher?.MarkLeftUnacked(ea.DeliveryTag, deliveryGen);
                     RabbitMqTransportLog.MessageAckFailed(
                         _logger,
                         _transport.TransportName,
@@ -735,6 +811,8 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
 
     private async Task DeadLetterAndAckAsync(
         IChannel channel,
+        ChannelAckBatcher? batcher,
+        int deliveryGen,
         BasicDeliverEventArgs ea,
         ReadOnlyMemory<byte> body,
         string reason,
@@ -742,7 +820,16 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
     {
         if (Endpoint.Temporary)
         {
-            await BasicRejectSafeAsync(channel, ea.DeliveryTag, requeue: false).ConfigureAwait(false);
+            var settled = await BasicRejectSafeAsync(channel, ea.DeliveryTag, requeue: false).ConfigureAwait(false);
+            if (settled)
+            {
+                batcher?.MarkSettledNonAck(ea.DeliveryTag, deliveryGen);
+            }
+            else
+            {
+                batcher?.MarkLeftUnacked(ea.DeliveryTag, deliveryGen);
+            }
+
             return;
         }
         var dlqProps = RabbitMqEnvelopeMapper.CreateDeadLetterProperties(
@@ -759,13 +846,29 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             }
 
             await _transport.PublishDeadLetterAsync(Endpoint.Name, dlqProps, body, CancellationToken.None).ConfigureAwait(false);
-            await BasicAckSafeAsync(channel, ea.DeliveryTag).ConfigureAwait(false);
+            var acked = await BasicAckSafeAsync(channel, ea.DeliveryTag).ConfigureAwait(false);
+            if (acked)
+            {
+                batcher?.MarkSettledNonAck(ea.DeliveryTag, deliveryGen);
+            }
+            else
+            {
+                batcher?.MarkLeftUnacked(ea.DeliveryTag, deliveryGen);
+            }
         }
         catch (Exception dlqEx)
         {
             // Republish to DLQ failed: fall back to BasicReject(requeue: false) so broker DLX dead-letters atomically without hot-loop.
             RabbitMqTransportLog.DeadLetterRepublishFailed(_logger, _transport.TransportName, Endpoint.Name, dlqEx.GetType().FullName);
-            await BasicRejectSafeAsync(channel, ea.DeliveryTag, requeue: false).ConfigureAwait(false);
+            var rejected = await BasicRejectSafeAsync(channel, ea.DeliveryTag, requeue: false).ConfigureAwait(false);
+            if (rejected)
+            {
+                batcher?.MarkSettledNonAck(ea.DeliveryTag, deliveryGen);
+            }
+            else
+            {
+                batcher?.MarkLeftUnacked(ea.DeliveryTag, deliveryGen);
+            }
         }
     }
 
@@ -800,12 +903,17 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         }
 
         bool shouldRecover;
+        ChannelAckBatcher? batcher;
         lock (_gate)
         {
+            var isCurrent = ReferenceEquals(sender, _channel);
+            batcher = isCurrent ? _ackBatcher : null;
             shouldRecover = _state == ConsumerState.Started
                 && !_transport.IsFaulted
-                && ReferenceEquals(sender, _channel);
+                && isCurrent;
         }
+
+        batcher?.OnChannelShutdown();
 
         // If connection itself dropped while AutomaticRecovery is enabled, RabbitMQ.Client auto-recovers
         // both connection and channels; OnConnectionRecovered() will step in if the channel stays closed.
@@ -970,11 +1078,11 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         }
     }
 
-    private async Task BasicAckSafeAsync(IChannel channel, ulong deliveryTag)
+    private async Task<bool> BasicAckSafeAsync(IChannel channel, ulong deliveryTag)
     {
         if (!channel.IsOpen)
         {
-            return;
+            return false;
         }
 
         try
@@ -983,7 +1091,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         }
         catch (ObjectDisposedException)
         {
-            return;
+            return false;
         }
 
         try
@@ -991,13 +1099,18 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             if (channel.IsOpen)
             {
                 await channel.BasicAckAsync(deliveryTag, multiple: false, CancellationToken.None).ConfigureAwait(false);
+                return true;
             }
+
+            return false;
         }
         catch (AlreadyClosedException)
         {
+            return false;
         }
         catch (ObjectDisposedException)
         {
+            return false;
         }
         finally
         {
@@ -1011,11 +1124,11 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         }
     }
 
-    private async Task BasicNackSafeAsync(IChannel channel, ulong deliveryTag, bool requeue)
+    private async Task<bool> BasicNackSafeAsync(IChannel channel, ulong deliveryTag, bool requeue)
     {
         if (!channel.IsOpen)
         {
-            return;
+            return false;
         }
 
         try
@@ -1024,7 +1137,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         }
         catch (ObjectDisposedException)
         {
-            return;
+            return false;
         }
 
         try
@@ -1032,13 +1145,18 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             if (channel.IsOpen)
             {
                 await channel.BasicNackAsync(deliveryTag, multiple: false, requeue: requeue, CancellationToken.None).ConfigureAwait(false);
+                return true;
             }
+
+            return false;
         }
         catch (AlreadyClosedException)
         {
+            return false;
         }
         catch (ObjectDisposedException)
         {
+            return false;
         }
         finally
         {
@@ -1052,11 +1170,11 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         }
     }
 
-    private async Task BasicRejectSafeAsync(IChannel channel, ulong deliveryTag, bool requeue)
+    private async Task<bool> BasicRejectSafeAsync(IChannel channel, ulong deliveryTag, bool requeue)
     {
         if (!channel.IsOpen)
         {
-            return;
+            return false;
         }
 
         try
@@ -1065,7 +1183,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         }
         catch (ObjectDisposedException)
         {
-            return;
+            return false;
         }
 
         try
@@ -1073,13 +1191,18 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             if (channel.IsOpen)
             {
                 await channel.BasicRejectAsync(deliveryTag, requeue: requeue, CancellationToken.None).ConfigureAwait(false);
+                return true;
             }
+
+            return false;
         }
         catch (AlreadyClosedException)
         {
+            return false;
         }
         catch (ObjectDisposedException)
         {
+            return false;
         }
         finally
         {
@@ -1186,13 +1309,16 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         {
             IChannel? channel;
             AsyncEventingBasicConsumer? consumer;
+            ChannelAckBatcher? batcher;
 
             lock (_gate)
             {
                 channel = _channel;
                 consumer = _basicConsumer;
+                batcher = _ackBatcher;
                 _channel = null;
                 _basicConsumer = null;
+                _ackBatcher = null;
                 _consumerTag = null;
             }
 
@@ -1200,6 +1326,11 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             {
                 consumer.ReceivedAsync -= OnMessageReceivedAsync;
                 consumer.UnregisteredAsync -= OnConsumerUnregisteredAsync;
+            }
+
+            if (batcher is not null)
+            {
+                await batcher.FlushAndDisposeAsync(ChannelCloseTimeout).ConfigureAwait(false);
             }
 
             if (channel is not null)

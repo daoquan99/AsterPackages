@@ -1,1 +1,5 @@
 #nullable enable
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ConsumerAckBatchSize.get -> int
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ConsumerAckBatchSize.set -> void
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ConsumerAckFlushInterval.get -> System.TimeSpan
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ConsumerAckFlushInterval.set -> void

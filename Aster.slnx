@@ -31,6 +31,7 @@
     <Project Path="tests/Unit/Aster.Mediator.Tests/Aster.Mediator.Tests.csproj" />
     <Project Path="tests/Unit/Aster.Mediator.SourceGenerator.Tests/Aster.Mediator.SourceGenerator.Tests.csproj" />
     <Project Path="tests/Unit/Aster.Messaging.Tests/Aster.Messaging.Tests.csproj" />
+    <Project Path="tests/Unit/Aster.Messaging.Transport.RabbitMQ.Tests/Aster.Messaging.Transport.RabbitMQ.Tests.csproj" />
     <Project Path="tests/Unit/Aster.Messaging.Transport.Kafka.Tests/Aster.Messaging.Transport.Kafka.Tests.csproj" />
     <Project Path="tests/Unit/Aster.Messaging.OpenTelemetry.Tests/Aster.Messaging.OpenTelemetry.Tests.csproj" />
     <Project Path="tests/Unit/Aster.Messaging.HealthChecks.Tests/Aster.Messaging.HealthChecks.Tests.csproj" />

@@ -1,3 +1,5 @@
+using System.Buffers.Text;
+using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Text;
 using RabbitMQ.Client;
@@ -27,6 +29,8 @@ internal static class RabbitMqEnvelopeMapper
     private static readonly long MaxUnixTimeSeconds = DateTimeOffset.MaxValue.ToUnixTimeSeconds();
 
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+    private static readonly IReadOnlyDictionary<string, string> EmptyUserHeaders =
+        new ReadOnlyDictionary<string, string>(new Dictionary<string, string>(0, StringComparer.Ordinal));
 
     public static string FormatOutgoingHeaderKey(string key) =>
         key.StartsWith("x-", StringComparison.OrdinalIgnoreCase)
@@ -134,7 +138,7 @@ internal static class RabbitMqEnvelopeMapper
         string? inReplyTo = null;
         var redeliveryCount = 0;
 
-        var userHeaders = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string>? userHeaders = null;
 
         if (props.Headers is not null)
         {
@@ -181,13 +185,7 @@ internal static class RabbitMqEnvelopeMapper
 
                 if (string.Equals(key, HeaderCreatedAt, StringComparison.OrdinalIgnoreCase))
                 {
-                    var iso = DecodeStrictString(kvp.Value);
-                    if (!DateTimeOffset.TryParse(iso, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var parsed))
-                    {
-                        throw new MessageRejectedException("Incoming aster-created-at header is not a valid ISO-8601 timestamp.");
-                    }
-
-                    createdAtUtc = parsed;
+                    createdAtUtc = DecodeTimestamp(kvp.Value);
                     continue;
                 }
 
@@ -220,7 +218,7 @@ internal static class RabbitMqEnvelopeMapper
                     && key.AsSpan(EscapedUserXPrefix.Length).StartsWith("x-".AsSpan(), StringComparison.OrdinalIgnoreCase))
                 {
                     var originalKey = key[EscapedUserXPrefix.Length..];
-                    userHeaders[originalKey] = DecodeStrictString(kvp.Value);
+                    (userHeaders ??= new Dictionary<string, string>(StringComparer.Ordinal))[originalKey] = DecodeStrictString(kvp.Value);
                     continue;
                 }
 
@@ -231,7 +229,7 @@ internal static class RabbitMqEnvelopeMapper
                 }
 
                 // Regular user header: strictly accept only UTF-8 byte[] or string.
-                userHeaders[key] = DecodeStrictString(kvp.Value);
+                (userHeaders ??= new Dictionary<string, string>(StringComparer.Ordinal))[key] = DecodeStrictString(kvp.Value);
             }
         }
 
@@ -256,7 +254,7 @@ internal static class RabbitMqEnvelopeMapper
             TraceParent: traceParent,
             TenantId: tenantId,
             PartitionKey: partitionKey,
-            Headers: userHeaders,
+            Headers: (IReadOnlyDictionary<string, string>?)userHeaders ?? EmptyUserHeaders,
             Body: bodyCopy);
 
         return new TransportMessage(envelope, transportName, endpointName, deliveryCount, redeliveryCount)
@@ -353,8 +351,8 @@ internal static class RabbitMqEnvelopeMapper
             short s => s,
             byte b => b,
             string str when int.TryParse(str, NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) => v,
-            byte[] bytes when TryDecodeUtf8(bytes, out var str) && int.TryParse(str, NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) => v,
-            ReadOnlyMemory<byte> mem when TryDecodeUtf8(mem.Span, out var str) && int.TryParse(str, NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) => v,
+            byte[] bytes => DecodeSchemaVersionSpan(bytes),
+            ReadOnlyMemory<byte> mem => DecodeSchemaVersionSpan(mem.Span),
             _ => -1,
         };
 
@@ -364,6 +362,82 @@ internal static class RabbitMqEnvelopeMapper
         }
 
         return parsed;
+    }
+
+    private static int DecodeSchemaVersionSpan(ReadOnlySpan<byte> bytes)
+    {
+        if (Utf8Parser.TryParse(bytes, out int fast, out int consumed) && consumed == bytes.Length)
+        {
+            return fast;
+        }
+
+        return TryDecodeUtf8(bytes, out var str) && int.TryParse(str, NumberStyles.Integer, CultureInfo.InvariantCulture, out var v)
+            ? v
+            : -1;
+    }
+
+    private static DateTimeOffset DecodeTimestamp(object? value)
+    {
+        if (value is byte[] bytes)
+        {
+            return DecodeTimestampSpan(bytes);
+        }
+
+        if (value is ReadOnlyMemory<byte> mem)
+        {
+            return DecodeTimestampSpan(mem.Span);
+        }
+
+        var iso = DecodeStrictString(value);
+        if (!DateTimeOffset.TryParse(iso, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var parsed))
+        {
+            throw new MessageRejectedException("Incoming aster-created-at header is not a valid ISO-8601 timestamp.");
+        }
+
+        return parsed;
+    }
+
+    private static DateTimeOffset DecodeTimestampSpan(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.Length is > 0 and <= 64)
+        {
+            var isAscii = true;
+            for (var i = 0; i < bytes.Length; i++)
+            {
+                if (bytes[i] >= 0x80)
+                {
+                    isAscii = false;
+                    break;
+                }
+            }
+
+            if (isAscii)
+            {
+                Span<char> chars = stackalloc char[bytes.Length];
+                for (var i = 0; i < bytes.Length; i++)
+                {
+                    chars[i] = (char)bytes[i];
+                }
+
+                if (!DateTimeOffset.TryParse(chars, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var parsed))
+                {
+                    throw new MessageRejectedException("Incoming aster-created-at header is not a valid ISO-8601 timestamp.");
+                }
+
+                return parsed;
+            }
+        }
+
+        var iso = TryDecodeUtf8(bytes, out var decoded)
+            ? decoded
+            : throw new MessageRejectedException("Incoming AMQP header has an unsupported value type; only UTF-8 strings and byte arrays are allowed.");
+
+        if (!DateTimeOffset.TryParse(iso, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var fallbackParsed))
+        {
+            throw new MessageRejectedException("Incoming aster-created-at header is not a valid ISO-8601 timestamp.");
+        }
+
+        return fallbackParsed;
     }
 
     private static string DecodeStrictString(object? value)
