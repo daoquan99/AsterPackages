@@ -13,7 +13,11 @@ public sealed class DocPresenceTests
         "messaging.md",
         "transports-rabbitmq.md",
         "transports-kafka.md",
+        "transports-redis.md",
         "outbox-inbox.md",
+        "persistence-postgresql.md",
+        "persistence-mongodb.md",
+        "serialization-newtonsoft.md",
         "retry-redelivery-dlq.md",
         "request-reply.md",
         "sagas.md",
@@ -46,7 +50,7 @@ public sealed class DocPresenceTests
     }
 
     [Fact]
-    public void DocPresence_All18DocFxArticlesExistAndAreListedInToc()
+    public void DocPresence_All22DocFxArticlesExistAndAreListedInToc()
     {
         var root = ProjectDependencyTests.RepoRoot();
         var articlesDir = Path.Combine(root, "docs", "site", "articles");

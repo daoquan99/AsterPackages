@@ -1,5 +1,7 @@
 # Benchmark report — Phase 6–9 (`2026-12-01`)
 
+> **Outdated / Superseded notice:** The **Mediator comparison** numbers in this report (`MediatorComparisonBenchmarks`) are **outdated (superseded in Phase 10)** due to the `[IterationSetup]`/`[IterationCleanup]` (`InvocationCount=1`) measurement artefact (ADR-024) and are re-measured in `docs/benchmarks/report-p10.md`. Original measurements below are preserved unchanged for historical reference.
+
 > **Status: FINAL (DefaultJob, 2026-12-01).** Coordinator ran both suites sequentially on an idle workstation (no parallel lanes/builds; CPU load ~2% before start). Raw BenchmarkDotNet artifacts: `artifacts/bench/comparison-21a2616` and `artifacts/bench/after-21a2616` (not committed).
 
 ## Environment

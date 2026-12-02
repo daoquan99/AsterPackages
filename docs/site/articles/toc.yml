@@ -16,8 +16,16 @@
       href: transports-rabbitmq.md
     - name: Kafka Transport
       href: transports-kafka.md
+    - name: Redis Streams Transport
+      href: transports-redis.md
     - name: Outbox, Inbox & Scheduling
       href: outbox-inbox.md
+    - name: PostgreSQL Persistence
+      href: persistence-postgresql.md
+    - name: MongoDB Persistence
+      href: persistence-mongodb.md
+    - name: Newtonsoft.Json Serialization
+      href: serialization-newtonsoft.md
     - name: Retry, Redelivery & DLQ
       href: retry-redelivery-dlq.md
     - name: Request / Reply
