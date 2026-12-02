@@ -5,6 +5,7 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
 ## [Unreleased] — Phase 10 (`1.0.0-rc.2`)
 
 ### Added
+- **`Aster.Messaging.Transport.Redis`:** New Redis Streams transport implementing `IMessageTransport`, pipelined `ITransportBatchPublisher`, `ITransportHealthProbe`, and `IDeadLetterQueueAdmin` on `StackExchange.Redis` (`3.4.35`), including short-lived startup `noeviction` probe, PEL lease heartbeat (`XCLAIM 0 JUSTID`), `XAUTOCLAIM` recovery with `MaxDeliveryCount`, `XADD`-before-`XACK` dead-lettering, safe `XTRIM MINID ~`, and atomic Lua idle consumer cleanup.
 - **`Aster.Messaging.Persistence`:** New provider-neutral outbox dispatcher package containing `OutboxDispatcher`, `OutboxDispatcherOptions` (kept in namespace `Aster.Messaging.Persistence.EntityFrameworkCore`), dispatcher telemetry/logging, and `AsterOutboxDispatcherServiceCollectionExtensions.AddAsterOutboxDispatcher` (namespace `Microsoft.Extensions.DependencyInjection`), with zero EF Core dependency.
 - **`Aster.Messaging.Persistence.EFCore` & `Aster.Messaging.Persistence.PostgreSql`:**
   - Added `AsterStoreDialect` (`SqlServer = 0`, `PostgreSql = 1`) and dialect-aware overloads on `AsterMessagingModelBuilderExtensions` (`ConfigureAsterOutboxEntities`, `ConfigureAsterInboxEntities`, `ConfigureAsterSagaEntities`), enforcing PostgreSQL's 63-byte identifier limit and annotating models with `"Aster:StoreDialect"` while keeping legacy overloads identical to SQL Server.
