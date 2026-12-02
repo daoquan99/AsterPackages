@@ -200,8 +200,8 @@ internal sealed class MessagingRuntimeConfiguration
     public IReadOnlyList<SagaRegistration> Sagas { get; init; } = [];
 }
 
-internal sealed class MessagingRuntime
-    : IMessageBusProvider, ITransportEnvelopePublisher, IMessageEnvelopeFactory, IMessageBusState, IAsyncDisposable, IDisposable
+internal sealed partial class MessagingRuntime
+    : IMessageBusProvider, ITransportEnvelopePublisher, ITransportEnvelopeBatchPublisher, IMessageEnvelopeFactory, IMessageBusState, IAsyncDisposable, IDisposable
 {
     private enum RuntimeState
     {
@@ -648,7 +648,10 @@ internal sealed class MessagingRuntime
         telemetry.RecordUnconfirmed(operation, transportName, destinationTag, contractTag, system, elapsed);
     }
 
-    public IPublishEndpoint GetPublishEndpoint(string transportName)
+    public IPublishEndpoint GetPublishEndpoint(string transportName) =>
+        CreateDefaultPublishEndpoint(transportName);
+
+    internal RuntimePublishEndpoint CreateDefaultPublishEndpoint(string transportName)
     {
         var canonical = ResolveTransportName(transportName);
         return new RuntimePublishEndpoint(this, canonical);
@@ -2170,11 +2173,18 @@ internal sealed class MessagingRuntime
         }
     }
 
-    private sealed class RuntimePublishEndpoint(MessagingRuntime runtime, string transportName) : IPublishEndpoint
+    internal sealed class RuntimePublishEndpoint(MessagingRuntime runtime, string transportName) : IPublishEndpoint, IBatchPublishEndpoint
     {
         public Task Publish<TMessage>(TMessage message, PublishOptions? options = null, CancellationToken cancellationToken = default)
             where TMessage : notnull =>
             runtime.PublishAsync(transportName, message, options, allowWhileStopping: false, cancellationToken);
+
+        public Task PublishBatch<TMessage>(
+            IReadOnlyList<TMessage> messages,
+            Func<TMessage, PublishOptions?>? options = null,
+            CancellationToken cancellationToken = default)
+            where TMessage : notnull =>
+            runtime.PublishBatchAsync(messages, options, _ => transportName, allowWhileStopping: false, cancellationToken);
     }
 
     private sealed class RuntimeSendEndpointProvider(MessagingRuntime runtime, string transportName) : ISendEndpointProvider
@@ -2422,4 +2432,14 @@ internal static partial class MessagingRuntimeLog
         string endpointName,
         string? policyType,
         string? exceptionType);
+
+    [LoggerMessage(
+        EventId = 2190,
+        Level = LogLevel.Warning,
+        Message = "Batch publish on transport '{TransportName}' partially failed ({FailureCount} of {TotalCount} items failed).")]
+    public static partial void BatchPublishPartiallyFailed(
+        ILogger logger,
+        string transportName,
+        int failureCount,
+        int totalCount);
 }

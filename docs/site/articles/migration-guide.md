@@ -54,6 +54,38 @@ builder.Services.AddAsterOutboxDispatcher(options =>
 });
 ```
 
+### Kafka Producer Tuning Properties (`Aster.Messaging.Transport.Kafka`)
+
+To ensure each tuning option has a single validated source of truth, `KafkaTransport.ClientProperties` now rejects `linger.ms`, `queue.buffering.max.ms`, `batch.size`, `compression.type`, and `compression.codec` at startup (`MessagingConfigurationException`). Use the typed properties on `KafkaTransport` instead (`ProducerLinger`, `ProducerBatchSizeBytes`, and `ProducerCompression`):
+
+#### Before (`1.0.0-rc.1`)
+
+```csharp
+messaging.AddTransport<KafkaTransport>("kafka", t =>
+{
+    t.BootstrapServers("localhost:9092");
+    t.ClientProperties["linger.ms"] = "5";
+    t.ClientProperties["batch.size"] = "65536";
+    t.ClientProperties["compression.type"] = "lz4";
+});
+```
+
+#### After (`1.0.0-rc.2`)
+
+```csharp
+messaging.AddTransport<KafkaTransport>("kafka", t =>
+{
+    t.BootstrapServers("localhost:9092");
+    t.ProducerLinger = TimeSpan.FromMilliseconds(5);
+    t.ProducerBatchSizeBytes = 65_536;
+    t.ProducerCompression = KafkaCompression.Lz4;
+});
+```
+
+### Batch Publishing Endpoint (`IBatchPublishEndpoint`)
+
+`AddAsterMessaging` registers `IBatchPublishEndpoint` backed directly by the default runtime publish endpoint (`RuntimePublishEndpoint`, sharing singleton lifetime with the default `IPublishEndpoint`). Any custom decorator or replacement registered in DI in place of `IPublishEndpoint` does **not** apply to `IBatchPublishEndpoint`; batch publishing continues to use the default runtime endpoint unless you explicitly decorate `IBatchPublishEndpoint` as well.
+
 ---
 
 ## Upgrading from `0.1.0-preview.1` to `1.0.0-rc.1`

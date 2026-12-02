@@ -65,6 +65,7 @@ internal sealed class MessagingTelemetry : IDisposable
     private readonly Counter<long>? _consumedMessages;
     private readonly Histogram<double>? _operationDuration;
     private readonly Histogram<double>? _processDuration;
+    private readonly Histogram<int>? _publishBatchSize;
     private readonly Counter<long>? _retries;
     private readonly Counter<long>? _redeliveries;
     private readonly Counter<long>? _deadLetters;
@@ -90,6 +91,7 @@ internal sealed class MessagingTelemetry : IDisposable
         _consumedMessages = Meter.CreateCounter<long>("messaging.client.consumed.messages", "{message}", "Number of deliveries handled by consumers.");
         _operationDuration = Meter.CreateHistogram<double>("messaging.client.operation.duration", "s", "Duration of publish and send operations.");
         _processDuration = Meter.CreateHistogram<double>("messaging.process.duration", "s", "Duration of processing one delivery, including immediate retries.");
+        _publishBatchSize = Meter.CreateHistogram<int>("aster.messaging.publish.batch_size", "{message}", "Number of messages in a batch publish or dispatch operation.");
         _retries = Meter.CreateCounter<long>("aster.messaging.consume.retries", "{retry}", "Number of immediate in-process consume retries.");
         _redeliveries = Meter.CreateCounter<long>("aster.messaging.redeliveries", "{message}", "Number of delayed redeliveries scheduled.");
         _deadLetters = Meter.CreateCounter<long>("aster.messaging.dead_letters", "{message}", "Number of messages handed to the transport for dead-lettering.");
@@ -352,6 +354,26 @@ internal sealed class MessagingTelemetry : IDisposable
         }
 
         _operationDuration!.Record(seconds, tags);
+    }
+
+    public void RecordBatchSize(int batchSize, string transportName, string? messagingSystem)
+    {
+        if (_publishBatchSize is null)
+        {
+            return;
+        }
+
+        var tags = new TagList
+        {
+            { OperationName, "publish" },
+            { TransportName, transportName },
+        };
+        if (messagingSystem is not null)
+        {
+            tags.Add(MessagingSystem, messagingSystem);
+        }
+
+        _publishBatchSize.Record(batchSize, tags);
     }
 
     public void RecordUnconfirmed(string operation, string transportName, string destinationTag, string contractTag, string? messagingSystem, double seconds)

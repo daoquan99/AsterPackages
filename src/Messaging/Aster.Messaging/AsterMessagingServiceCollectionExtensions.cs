@@ -69,10 +69,15 @@ public static class AsterMessagingServiceCollectionExtensions
         services.AddSingleton<IDeadLetterAdmin>(sp => new DeadLetterAdmin(sp.GetRequiredService<MessagingRuntime>()));
         services.AddSingleton<IMessageBusProvider>(sp => sp.GetRequiredService<MessagingRuntime>());
         services.AddSingleton<ITransportEnvelopePublisher>(sp => sp.GetRequiredService<MessagingRuntime>());
+        services.AddSingleton<ITransportEnvelopeBatchPublisher>(sp => sp.GetRequiredService<MessagingRuntime>());
         services.AddSingleton<IMessageEnvelopeFactory>(sp => sp.GetRequiredService<MessagingRuntime>());
         services.AddSingleton<IMessageBusState>(sp => sp.GetRequiredService<MessagingRuntime>());
+        services.AddSingleton(sp =>
+            sp.GetRequiredService<MessagingRuntime>().CreateDefaultPublishEndpoint(config.Topology.DefaultTransport));
         services.AddSingleton<IPublishEndpoint>(sp =>
-            sp.GetRequiredService<IMessageBusProvider>().GetPublishEndpoint(config.Topology.DefaultTransport));
+            sp.GetRequiredService<MessagingRuntime.RuntimePublishEndpoint>());
+        services.AddSingleton<IBatchPublishEndpoint>(sp =>
+            sp.GetRequiredService<MessagingRuntime.RuntimePublishEndpoint>());
         services.AddSingleton<ISendEndpointProvider>(sp =>
             sp.GetRequiredService<IMessageBusProvider>().GetSendEndpointProvider(config.Topology.DefaultTransport));
         services.AddSingleton<IHostedService, AsterMessagingHostedService>();

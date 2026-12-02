@@ -19,17 +19,20 @@ internal sealed class InboxOptionsHolder<TDbContext>
     {
         Schema = options.Schema;
         Consumers = new HashSet<Type>(options.Consumers);
+        DuplicateCheck = options.DuplicateCheck;
     }
 
     public string Schema { get; }
 
     public HashSet<Type> Consumers { get; }
+
+    public InboxDuplicateCheck DuplicateCheck { get; }
 }
 
 internal sealed class InboxConsumeMiddleware<TDbContext> : IConsumeMiddleware
     where TDbContext : DbContext
 {
-    private readonly HashSet<Type> _consumers;
+    private readonly Dictionary<Type, InboxDuplicateCheck> _consumers;
     private readonly IDbUniqueViolationClassifier _uniqueViolationClassifier;
     private readonly ILogger<InboxConsumeMiddleware<TDbContext>> _logger;
     private readonly TimeProvider _timeProvider;
@@ -45,12 +48,12 @@ internal sealed class InboxConsumeMiddleware<TDbContext> : IConsumeMiddleware
         ArgumentNullException.ThrowIfNull(optionsHolders);
         ArgumentNullException.ThrowIfNull(uniqueViolationClassifier);
 
-        _consumers = new HashSet<Type>();
+        _consumers = new Dictionary<Type, InboxDuplicateCheck>();
         foreach (var holder in optionsHolders)
         {
             foreach (var consumer in holder.Consumers)
             {
-                _consumers.Add(consumer);
+                _consumers.TryAdd(consumer, holder.DuplicateCheck);
             }
         }
 
@@ -69,7 +72,7 @@ internal sealed class InboxConsumeMiddleware<TDbContext> : IConsumeMiddleware
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(next);
 
-        if (!_consumers.Contains(context.ConsumerType))
+        if (!_consumers.TryGetValue(context.ConsumerType, out var duplicateCheck))
         {
             await next().ConfigureAwait(false);
             return;
@@ -77,6 +80,31 @@ internal sealed class InboxConsumeMiddleware<TDbContext> : IConsumeMiddleware
 
         var dbContext = context.Services.GetRequiredService<TDbContext>();
         var ct = context.ConsumeContext.CancellationToken;
+
+        if (duplicateCheck == InboxDuplicateCheck.CheckFirst)
+        {
+            var messageId = context.ConsumeContext.Envelope.MessageId;
+            var alreadyProcessed = await dbContext.Set<InboxMessage>()
+                .AsNoTracking()
+                .AnyAsync(
+                    m => m.ConsumerName == context.EndpointName
+                        && m.TransportName == context.TransportName
+                        && m.MessageId == messageId,
+                    ct)
+                .ConfigureAwait(false);
+
+            if (alreadyProcessed)
+            {
+                PersistenceLog.InboxDuplicateSuppressed(
+                    _logger,
+                    messageId,
+                    context.ConsumeContext.Envelope.MessageType,
+                    context.EndpointName,
+                    context.TransportName);
+                return;
+            }
+        }
+
         var strategy = dbContext.Database.CreateExecutionStrategy();
         var suppressedDuplicate = false;
 

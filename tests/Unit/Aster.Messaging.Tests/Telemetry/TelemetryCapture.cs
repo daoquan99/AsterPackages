@@ -83,6 +83,8 @@ internal sealed class TelemetryCapture : IDisposable
                     }
                 },
             };
+            _meterListener.SetMeasurementEventCallback<int>((instrument, value, tags, _) =>
+                Measurements.Enqueue(new CapturedMeasurement(instrument.Name, value, tags.ToArray())));
             _meterListener.SetMeasurementEventCallback<long>((instrument, value, tags, _) =>
                 Measurements.Enqueue(new CapturedMeasurement(instrument.Name, value, tags.ToArray())));
             _meterListener.SetMeasurementEventCallback<double>((instrument, value, tags, _) =>

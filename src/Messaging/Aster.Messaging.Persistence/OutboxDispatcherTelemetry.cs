@@ -45,6 +45,7 @@ internal sealed class OutboxDispatcherTelemetry : IDisposable
         RuntimeConfigType?.GetProperty("TelemetryEnabled", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
 
     private readonly Counter<long>? _outboxDispatched;
+    private readonly Histogram<int>? _publishBatchSize;
     private readonly ConcurrentDictionary<Type, string> _metricErrorTypes = new();
     private volatile Func<OutboxStatistics?>? _statisticsProvider;
 
@@ -69,6 +70,11 @@ internal sealed class OutboxDispatcherTelemetry : IDisposable
             "aster.messaging.outbox.dispatched",
             "{delivery}",
             "Number of outbox delivery dispatch outcomes.");
+
+        _publishBatchSize = Meter.CreateHistogram<int>(
+            "aster.messaging.publish.batch_size",
+            "{message}",
+            "Number of messages dispatched in a native transport batch.");
 
         Meter.CreateObservableGauge<long>(
             "aster.messaging.outbox.pending",
@@ -239,6 +245,26 @@ internal sealed class OutboxDispatcherTelemetry : IDisposable
         }
 
         _outboxDispatched.Add(1, tags);
+    }
+
+    public void RecordBatchSize(int batchSize, string transportTag, string? messagingSystem)
+    {
+        if (_publishBatchSize is null)
+        {
+            return;
+        }
+
+        var tags = new TagList
+        {
+            { OperationName, "dispatch" },
+            { TransportName, transportTag },
+        };
+        if (messagingSystem is not null)
+        {
+            tags.Add(MessagingSystem, messagingSystem);
+        }
+
+        _publishBatchSize.Record(batchSize, tags);
     }
 
     public static string SpanErrorType(Exception exception)

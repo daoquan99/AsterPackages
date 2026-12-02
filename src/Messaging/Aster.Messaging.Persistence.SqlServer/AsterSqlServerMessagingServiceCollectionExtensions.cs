@@ -12,7 +12,7 @@ namespace Aster.Messaging.Persistence.SqlServer;
 public static class AsterSqlServerMessagingServiceCollectionExtensions
 {
     /// <summary>
-    /// Registers SQL Server implementations of <see cref="IOutboxStore"/>, <see cref="IOutboxAdmin"/>,
+    /// Registers SQL Server implementations of <see cref="IOutboxStore"/>, <see cref="IOutboxBatchStore"/>, <see cref="IOutboxAdmin"/>,
     /// <see cref="IMessagingCleanupStore"/>, <see cref="ISagaCleanupStore"/>, and <see cref="IDbUniqueViolationClassifier"/>.
     /// </summary>
     /// <remarks>
@@ -40,6 +40,7 @@ public static class AsterSqlServerMessagingServiceCollectionExtensions
 
         services.AddSingleton(_ => new SqlServerOutboxStore(storeConnectionString, schema));
         services.AddSingleton<IOutboxStore>(sp => sp.GetRequiredService<SqlServerOutboxStore>());
+        services.AddSingleton<IOutboxBatchStore>(sp => sp.GetRequiredService<SqlServerOutboxStore>());
         services.AddSingleton<IOutboxAdmin>(sp => sp.GetRequiredService<SqlServerOutboxStore>());
         services.AddSingleton(_ => new SqlServerMessagingCleanupStore(storeConnectionString, schema));
         services.AddSingleton<IMessagingCleanupStore>(sp => sp.GetRequiredService<SqlServerMessagingCleanupStore>());

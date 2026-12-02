@@ -65,6 +65,36 @@ internal static partial class OutboxDispatcherLog
     public static partial void TransportMissingPublisherConfirms(ILogger logger, string transportNames);
 
     [LoggerMessage(
+        EventId = 3060,
+        Level = LogLevel.Information,
+        Message = "Outbox dispatcher publish concurrency {Concurrency}; claim order is preserved only per (transport, PartitionKey) and only for consecutive successes; a failure releases the rest of that key.")]
+    public static partial void PublishConcurrencyEnabled(ILogger logger, int concurrency);
+
+    [LoggerMessage(
+        EventId = 3061,
+        Level = LogLevel.Warning,
+        Message = "Outbox dispatcher MarkPublishedBatch failed with {ExceptionType}; leaving buffered leases to expire (at-least-once duplicate possible).")]
+    public static partial void BatchMarkFailed(ILogger logger, string exceptionType);
+
+    [LoggerMessage(
+        EventId = 3062,
+        Level = LogLevel.Warning,
+        Message = "Outbox dispatcher MarkPublishedBatch lost {LostCount} lease(s); skipping.")]
+    public static partial void BatchMarkLeaseLost(ILogger logger, int lostCount);
+
+    [LoggerMessage(
+        EventId = 3063,
+        Level = LogLevel.Warning,
+        Message = "Outbox dispatcher MaxPublishConcurrency={Concurrency} ignored because store does not implement IOutboxBatchStore; falling back to sequential dispatch (1).")]
+    public static partial void MissingBatchStoreFallback(ILogger logger, int concurrency);
+
+    [LoggerMessage(
+        EventId = 3064,
+        Level = LogLevel.Warning,
+        Message = "Outbox dispatcher received {ActualCount} batch result(s) for transport '{TransportName}' when {ExpectedCount} were expected; releasing chunk without attempt penalty.")]
+    public static partial void BatchResultCountMismatch(ILogger logger, string transportName, int expectedCount, int actualCount);
+
+    [LoggerMessage(
         EventId = 3204,
         Level = LogLevel.Warning,
         Message = "Outbox dispatcher failed to refresh outbox statistics snapshot with {ExceptionType}.")]
