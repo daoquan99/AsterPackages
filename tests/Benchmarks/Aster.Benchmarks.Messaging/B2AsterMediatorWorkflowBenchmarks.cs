@@ -19,6 +19,7 @@ namespace Aster.Benchmarks.Messaging;
 [GcServer(false)]
 [GcConcurrent(false)]
 [InvocationCount(128, unrollFactor: 1)]
+[BenchmarkCategory("B2")]
 public class B2AsterMediatorWorkflowBenchmarks
 {
     internal const string OrderPlacedEndpointName = "bench-b2-aster-order-placed";
@@ -28,6 +29,7 @@ public class B2AsterMediatorWorkflowBenchmarks
     private IServiceScope _scope = null!;
     private IPublishEndpoint _publishEndpoint = null!;
     private WorkflowCompletionTracker _tracker = null!;
+    private double _lastIdleAllocBytesPerMs;
 
     [GlobalSetup]
     public void Setup()
@@ -111,6 +113,7 @@ public class B2AsterMediatorWorkflowBenchmarks
 
         _tracker.AssertAndResetIteration($"{nameof(B2AsterMediatorWorkflowBenchmarks)}/Warmup");
         _tracker.ResetAfterVerification();
+        _lastIdleAllocBytesPerMs = MessagingParityAssertions.MeasureAndLogHostIdleAlloc(nameof(B2AsterMediatorWorkflowBenchmarks));
     }
 
     [IterationCleanup]
@@ -129,6 +132,8 @@ public class B2AsterMediatorWorkflowBenchmarks
             MessagingParityAssertions.StopAndDisposeHost(_host);
         }
     }
+
+    internal double LastIdleAllocBytesPerMs => _lastIdleAllocBytesPerMs;
 
     [Benchmark]
     public Task NoiseFloor() => Task.CompletedTask;

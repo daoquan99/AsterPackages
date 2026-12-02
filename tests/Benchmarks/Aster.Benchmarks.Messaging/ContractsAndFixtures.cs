@@ -17,8 +17,15 @@ namespace Aster.Benchmarks.Messaging;
 
 public sealed class EnvelopePayloadObservation
 {
+    private volatile bool _shouldInspectEnvelope = true;
     private volatile string? _contentType;
     private long _bodyLength;
+
+    public bool ShouldInspectEnvelope
+    {
+        get => _shouldInspectEnvelope;
+        set => _shouldInspectEnvelope = value;
+    }
 
     public string? ContentType => _contentType;
     public long BodyLength => Interlocked.Read(ref _bodyLength);
@@ -41,7 +48,10 @@ public sealed class A1PingConsumer(OpCompletionLatch latch, EnvelopePayloadObser
 
     public Task Consume(Aster.Messaging.ConsumeContext<A1PingMessage> context)
     {
-        observation.Record(context.Envelope.ContentType, context.Envelope.Body.Length);
+        if (observation.ShouldInspectEnvelope)
+        {
+            observation.Record(context.Envelope.ContentType, context.Envelope.Body.Length);
+        }
 
         if (context.Message.Value != ExpectedValue
             || !string.Equals(context.Message.Tag, ExpectedTag, StringComparison.Ordinal))
@@ -183,7 +193,10 @@ public sealed class B1AsterConsumer(OpCompletionLatch latch, EnvelopePayloadObse
 {
     public Task Consume(Aster.Messaging.ConsumeContext<B1AsterMessage> context)
     {
-        observation.Record(context.Envelope.ContentType, context.Envelope.Body.Length);
+        if (observation.ShouldInspectEnvelope)
+        {
+            observation.Record(context.Envelope.ContentType, context.Envelope.Body.Length);
+        }
 
         if (context.Message.Value != B1PayloadConstants.ExpectedValue
             || !string.Equals(context.Message.Tag, B1PayloadConstants.ExpectedTag, StringComparison.Ordinal))
@@ -204,9 +217,12 @@ public sealed class B1MassTransitConsumer(OpCompletionLatch latch, B1MassTransit
 {
     public Task Consume(MassTransit.ConsumeContext<B1MassTransitMessage> context)
     {
-        observation.Record(
-            context.ReceiveContext.ContentType?.MediaType,
-            context.ReceiveContext.Body.Length ?? context.ReceiveContext.Body.GetBytes().Length);
+        if (observation.ShouldInspectEnvelope)
+        {
+            observation.Record(
+                context.ReceiveContext.ContentType?.MediaType,
+                context.ReceiveContext.Body.Length ?? context.ReceiveContext.Body.GetBytes().Length);
+        }
 
         if (context.Message.Value != B1PayloadConstants.ExpectedValue
             || !string.Equals(context.Message.Tag, B1PayloadConstants.ExpectedTag, StringComparison.Ordinal))
@@ -221,8 +237,15 @@ public sealed class B1MassTransitConsumer(OpCompletionLatch latch, B1MassTransit
 
 public sealed class B1MassTransitObservation
 {
+    private volatile bool _shouldInspectEnvelope = true;
     private volatile string? _contentType;
     private long _bodyLength;
+
+    public bool ShouldInspectEnvelope
+    {
+        get => _shouldInspectEnvelope;
+        set => _shouldInspectEnvelope = value;
+    }
 
     public string? ContentType => _contentType;
     public long BodyLength => Interlocked.Read(ref _bodyLength);
@@ -241,13 +264,23 @@ public sealed class B1WolverineHandler(OpCompletionLatch latch, B1WolverineObser
     private static readonly PropertyInfo? SerializedDataIfAnyProperty =
         typeof(Envelope).GetProperty("SerializedDataIfAny", BindingFlags.Instance | BindingFlags.NonPublic);
 
+    internal static bool HasSerializedDataIfAnyProperty => SerializedDataIfAnyProperty is not null;
+
     public Task HandleAsync(B1WolverineMessage message, Envelope envelope)
     {
         if (observation.ShouldInspectEnvelope)
         {
             // Read Wolverine's internal SerializedDataIfAny during GlobalSetup verification only
             // so we never trigger Envelope.Data's lazy serialization.
-            var raw = SerializedDataIfAnyProperty?.GetValue(envelope) as byte[];
+            var prop = SerializedDataIfAnyProperty;
+            MessagingParityAssertions.Require(
+                prop is not null,
+                $"{nameof(B1WolverineHandler)}: Envelope.SerializedDataIfAny internal property was not found (inspection would be vacuous).");
+            var rawObj = prop!.GetValue(envelope);
+            MessagingParityAssertions.Require(
+                rawObj is null or byte[],
+                $"{nameof(B1WolverineHandler)}: expected Envelope.SerializedDataIfAny to be byte[] or null, got {rawObj?.GetType().FullName}.");
+            var raw = rawObj as byte[];
             observation.Record(raw?.Length ?? 0, envelope.ContentType, envelope.Destination?.ToString());
         }
 

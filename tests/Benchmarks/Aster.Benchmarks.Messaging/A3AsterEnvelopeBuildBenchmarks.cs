@@ -1,5 +1,3 @@
-using System.Text;
-using System.Text.Json;
 using Aster.Messaging;
 using Aster.Messaging.Persistence;
 using Aster.Messaging.Transport.InMemory;
@@ -10,8 +8,8 @@ using Microsoft.Extensions.Hosting;
 namespace Aster.Benchmarks.Messaging;
 
 /// <summary>
-/// A3 (ADR-030 R30-10): Pure ASTER CPU/allocation cost for building + serializing an envelope via
-/// <see cref="IMessageEnvelopeFactory"/> and calling a no-op <see cref="IOutboxStore"/>.
+/// A3 (ADR-030 R30-10): Pure ASTER CPU/allocation cost for creating + body-serializing an envelope via
+/// <see cref="IMessageEnvelopeFactory"/> ("Create envelope (serialize body) + NoOp store") and calling a no-op <see cref="IOutboxStore"/>.
 /// Not comparable to other frameworks and NOT real database outbox cost (see <c>outbox.sqlserver.*</c>,
 /// <c>outbox.postgresql.*</c>, and <c>outbox.mongodb.*</c> load scenarios for real outbox measurements).
 /// </summary>
@@ -30,6 +28,7 @@ public class A3AsterEnvelopeBuildBenchmarks
     private NoOpOutboxStore _noOpOutboxStore = null!;
     private A3EnvelopeMessage _message = null!;
     private PublishOptions _options = null!;
+    private double _lastIdleAllocBytesPerMs;
 
     [GlobalSetup]
     public void Setup()
@@ -88,6 +87,7 @@ public class A3AsterEnvelopeBuildBenchmarks
             _noOpOutboxStore.MarkPublishedCalls == 1,
             $"A3 expected 1 NoOpOutboxStore call during setup verification, observed {_noOpOutboxStore.MarkPublishedCalls}.");
         _noOpOutboxStore.ResetCallCounts();
+        _lastIdleAllocBytesPerMs = MessagingParityAssertions.MeasureAndLogHostIdleAlloc(nameof(A3AsterEnvelopeBuildBenchmarks));
     }
 
     [GlobalCleanup]
@@ -101,6 +101,8 @@ public class A3AsterEnvelopeBuildBenchmarks
 
     internal NoOpOutboxStore OutboxStoreProbe => _noOpOutboxStore;
 
+    internal double LastIdleAllocBytesPerMs => _lastIdleAllocBytesPerMs;
+
     [Benchmark]
     public Task NoiseFloor() => Task.CompletedTask;
 
@@ -111,8 +113,6 @@ public class A3AsterEnvelopeBuildBenchmarks
     public async Task<bool> EnvelopeBuildAndNoOpOutboxStore()
     {
         var envelope = _envelopeFactory.Create(_message, _options);
-        _ = Encoding.UTF8.GetString(envelope.Body.Span);
-        _ = JsonSerializer.Serialize(envelope.Headers);
         return await _outboxStore.MarkPublished(FixedDeliveryId, FixedLeaseToken);
     }
 }

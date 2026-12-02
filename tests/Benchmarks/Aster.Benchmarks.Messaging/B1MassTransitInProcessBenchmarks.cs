@@ -15,42 +15,38 @@ namespace Aster.Benchmarks.Messaging;
 [GcServer(false)]
 [GcConcurrent(false)]
 [InvocationCount(128, unrollFactor: 1)]
+[BenchmarkCategory("B1")]
 public class B1MassTransitInProcessBenchmarks
 {
     internal const string DefaultEndpointName = "bench-b1-mt-default";
     internal const string ForceSerializeEndpointName = "bench-b1-mt-forceser";
 
-    private IHost _defaultHost = null!;
-    private IServiceScope _defaultScope = null!;
-    private IPublishEndpoint _defaultPublishEndpoint = null!;
-    private OpCompletionLatch _defaultLatch = null!;
-    private B1MassTransitObservation _defaultObservation = null!;
+    private IHost? _host;
+    private IServiceScope? _scope;
+    private IPublishEndpoint _publishEndpoint = null!;
+    private OpCompletionLatch _latch = null!;
+    private B1MassTransitObservation _observation = null!;
+    private string _activeLabel = string.Empty;
+    private double _lastIdleAllocBytesPerMs;
 
-    private IHost _forceHost = null!;
-    private IServiceScope _forceScope = null!;
-    private IPublishEndpoint _forcePublishEndpoint = null!;
-    private OpCompletionLatch _forceLatch = null!;
-    private B1MassTransitObservation _forceObservation = null!;
+    [GlobalSetup(Targets = [nameof(NoiseFloor), nameof(PublishConsume_Default_Serialized)])]
+    public void SetupDefault() =>
+        SetupActiveHost(
+            DefaultEndpointName,
+            explicitStjOptions: false,
+            $"{nameof(B1MassTransitInProcessBenchmarks)}/Default_Serialized");
 
-    [GlobalSetup]
-    public void Setup()
+    [GlobalSetup(Target = nameof(PublishConsume_ForceSerialize))]
+    public void SetupForceSerialize() =>
+        SetupActiveHost(
+            ForceSerializeEndpointName,
+            explicitStjOptions: true,
+            $"{nameof(B1MassTransitInProcessBenchmarks)}/ForceSerialize");
+
+    private void SetupActiveHost(string endpointName, bool explicitStjOptions, string label)
     {
-        (_defaultHost, _defaultScope, _defaultPublishEndpoint, _defaultLatch, _defaultObservation) =
-            BuildAndStartHost(DefaultEndpointName, explicitStjOptions: false);
-        (_forceHost, _forceScope, _forcePublishEndpoint, _forceLatch, _forceObservation) =
-            BuildAndStartHost(ForceSerializeEndpointName, explicitStjOptions: true);
+        MessagingParityAssertions.Require(_host is null, $"{label}: only one host may be alive per benchmark process.");
 
-        WarmupAndVerify(_defaultPublishEndpoint, _defaultLatch, _defaultObservation, $"{nameof(B1MassTransitInProcessBenchmarks)}/Default");
-        WarmupAndVerify(_forcePublishEndpoint, _forceLatch, _forceObservation, $"{nameof(B1MassTransitInProcessBenchmarks)}/ForceSerialize");
-    }
-
-    private static (
-        IHost Host,
-        IServiceScope Scope,
-        IPublishEndpoint PublishEndpoint,
-        OpCompletionLatch Latch,
-        B1MassTransitObservation Observation) BuildAndStartHost(string endpointName, bool explicitStjOptions)
-    {
         var latch = new OpCompletionLatch();
         var observation = new B1MassTransitObservation();
 
@@ -91,10 +87,18 @@ public class B1MassTransitInProcessBenchmarks
 
         var scope = host.Services.CreateScope();
         var publishEndpoint = scope.ServiceProvider.GetRequiredService<IPublishEndpoint>();
-        return (host, scope, publishEndpoint, latch, observation);
+
+        _host = host;
+        _scope = scope;
+        _publishEndpoint = publishEndpoint;
+        _latch = latch;
+        _observation = observation;
+        _activeLabel = label;
+
+        _lastIdleAllocBytesPerMs = WarmupAndVerify(publishEndpoint, latch, observation, label);
     }
 
-    private static void WarmupAndVerify(
+    private static double WarmupAndVerify(
         IPublishEndpoint publishEndpoint,
         OpCompletionLatch latch,
         B1MassTransitObservation observation,
@@ -115,61 +119,63 @@ public class B1MassTransitInProcessBenchmarks
 
         Console.WriteLine($"[{label}] serializer=SystemTextJsonMessageSerializer(MassTransit) contentType={observation.ContentType} bodyBytes={observation.BodyLength}");
 
+        observation.ShouldInspectEnvelope = false;
         latch.AssertAndResetIteration($"{label}/Warmup");
         latch.ResetAfterVerification();
+        return MessagingParityAssertions.MeasureAndLogHostIdleAlloc(label);
     }
 
     [IterationCleanup]
-    public void IterationCleanup()
+    public void IterationCleanup() => _latch.AssertAndResetIteration(_activeLabel);
+
+    [GlobalCleanup(Targets = [nameof(NoiseFloor), nameof(PublishConsume_Default_Serialized)])]
+    public void CleanupDefault() => CleanupActiveHost();
+
+    [GlobalCleanup(Target = nameof(PublishConsume_ForceSerialize))]
+    public void CleanupForceSerialize() => CleanupActiveHost();
+
+    private void CleanupActiveHost()
     {
-        _defaultLatch.AssertAndResetIteration($"{nameof(B1MassTransitInProcessBenchmarks)}/Default");
-        _forceLatch.AssertAndResetIteration($"{nameof(B1MassTransitInProcessBenchmarks)}/ForceSerialize");
+        if (_scope is not null)
+        {
+            MessagingParityAssertions.DisposeScope(_scope);
+            _scope = null;
+        }
+
+        if (_host is not null)
+        {
+            MessagingParityAssertions.StopAndDisposeHost(_host);
+            _host = null;
+        }
+
+        _publishEndpoint = null!;
+        _latch = null!;
+        _observation = null!;
+        _activeLabel = string.Empty;
     }
 
-    [GlobalCleanup]
-    public void Cleanup()
-    {
-        if (_defaultScope is not null)
-        {
-            MessagingParityAssertions.DisposeScope(_defaultScope);
-        }
+    internal bool HasLiveHost => _host is not null;
 
-        if (_defaultHost is not null)
-        {
-            MessagingParityAssertions.StopAndDisposeHost(_defaultHost);
-        }
+    internal B1MassTransitObservation ObservationProbe => _observation;
 
-        if (_forceScope is not null)
-        {
-            MessagingParityAssertions.DisposeScope(_forceScope);
-        }
-
-        if (_forceHost is not null)
-        {
-            MessagingParityAssertions.StopAndDisposeHost(_forceHost);
-        }
-    }
-
-    internal B1MassTransitObservation DefaultObservationProbe => _defaultObservation;
-
-    internal B1MassTransitObservation ForceObservationProbe => _forceObservation;
+    internal double LastIdleAllocBytesPerMs => _lastIdleAllocBytesPerMs;
 
     [Benchmark]
     public Task NoiseFloor() => Task.CompletedTask;
 
     [Benchmark(Baseline = true)]
-    public async Task PublishConsume_Default()
+    public async Task PublishConsume_Default_Serialized()
     {
-        var done = _defaultLatch.BeginOp(out var seq);
-        await _defaultPublishEndpoint.Publish(new B1MassTransitMessage(seq, B1PayloadConstants.ExpectedValue, B1PayloadConstants.ExpectedTag));
+        var done = _latch.BeginOp(out var seq);
+        await _publishEndpoint.Publish(new B1MassTransitMessage(seq, B1PayloadConstants.ExpectedValue, B1PayloadConstants.ExpectedTag));
         await done;
     }
 
     [Benchmark]
     public async Task PublishConsume_ForceSerialize()
     {
-        var done = _forceLatch.BeginOp(out var seq);
-        await _forcePublishEndpoint.Publish(new B1MassTransitMessage(seq, B1PayloadConstants.ExpectedValue, B1PayloadConstants.ExpectedTag));
+        var done = _latch.BeginOp(out var seq);
+        await _publishEndpoint.Publish(new B1MassTransitMessage(seq, B1PayloadConstants.ExpectedValue, B1PayloadConstants.ExpectedTag));
         await done;
     }
 }

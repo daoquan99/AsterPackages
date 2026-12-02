@@ -36,6 +36,7 @@ internal static class MessagingParity
             AssertStandardBenchmarkAttributes(benchType);
         }
 
+        AssertB1AndB2FairnessAttributes();
         AssertA2OperationsPerInvoke();
 
         VerifyAsync().GetAwaiter().GetResult();
@@ -102,6 +103,127 @@ internal static class MessagingParity
         }
     }
 
+    private static void AssertB1AndB2FairnessAttributes()
+    {
+        Type[] b1Types =
+        [
+            typeof(B1AsterInProcessBenchmarks),
+            typeof(B1MassTransitInProcessBenchmarks),
+            typeof(B1WolverineInProcessBenchmarks),
+        ];
+
+        Type[] b2Types =
+        [
+            typeof(B2AsterMediatorWorkflowBenchmarks),
+            typeof(B2MassTransitMediatorWorkflowBenchmarks),
+            typeof(B2WolverineMediatorWorkflowBenchmarks),
+        ];
+
+        foreach (var type in b1Types)
+        {
+            AssertHasCategory(type, "B1");
+            MessagingParityAssertions.Require(
+                type.GetMethod("PublishConsume_Default", BindingFlags.Public | BindingFlags.Instance) is null,
+                $"{type.Name}: legacy method name PublishConsume_Default must be replaced with honest transport/pass-through name.");
+        }
+
+        foreach (var type in b2Types)
+        {
+            AssertHasCategory(type, "B2");
+        }
+
+        AssertSingleHostPerTargetSetup(
+            typeof(B1AsterInProcessBenchmarks),
+            expectedDefaultTargets: [nameof(B1AsterInProcessBenchmarks.NoiseFloor), nameof(B1AsterInProcessBenchmarks.PublishConsume_Default_Serialized)],
+            expectedForceTarget: nameof(B1AsterInProcessBenchmarks.PublishConsume_ForceSerialize));
+
+        AssertSingleHostPerTargetSetup(
+            typeof(B1MassTransitInProcessBenchmarks),
+            expectedDefaultTargets: [nameof(B1MassTransitInProcessBenchmarks.NoiseFloor), nameof(B1MassTransitInProcessBenchmarks.PublishConsume_Default_Serialized)],
+            expectedForceTarget: nameof(B1MassTransitInProcessBenchmarks.PublishConsume_ForceSerialize));
+
+        MessagingParityAssertions.Require(
+            typeof(B1WolverineInProcessBenchmarks).GetMethod(nameof(B1WolverineInProcessBenchmarks.PublishConsume_Default_ClrPassThrough)) is not null,
+            $"{nameof(B1WolverineInProcessBenchmarks)}: missing PublishConsume_Default_ClrPassThrough.");
+    }
+
+    private static void AssertHasCategory(Type benchmarkType, string expectedCategory)
+    {
+        var classCategories = benchmarkType
+            .GetCustomAttributes<BenchmarkCategoryAttribute>(inherit: true)
+            .SelectMany(a => a.Categories)
+            .ToHashSet(StringComparer.Ordinal);
+
+        var benchmarkMethods = benchmarkType
+            .GetMethods(BindingFlags.Public | BindingFlags.Instance)
+            .Where(m => m.GetCustomAttribute<BenchmarkAttribute>() is not null)
+            .ToArray();
+
+        MessagingParityAssertions.Require(benchmarkMethods.Length > 0, $"{benchmarkType.Name}: no [Benchmark] methods found.");
+
+        foreach (var method in benchmarkMethods)
+        {
+            var methodCategories = method
+                .GetCustomAttributes<BenchmarkCategoryAttribute>(inherit: true)
+                .SelectMany(a => a.Categories);
+
+            var hasExpected = classCategories.Contains(expectedCategory)
+                || methodCategories.Contains(expectedCategory, StringComparer.Ordinal);
+            MessagingParityAssertions.Require(
+                hasExpected,
+                $"{benchmarkType.Name}.{method.Name}: missing [BenchmarkCategory(\"{expectedCategory}\")].");
+        }
+    }
+
+    private static void AssertSingleHostPerTargetSetup(
+        Type benchmarkType,
+        string[] expectedDefaultTargets,
+        string expectedForceTarget)
+    {
+        var methods = benchmarkType.GetMethods(BindingFlags.Public | BindingFlags.Instance);
+        var setups = methods
+            .Select(m => (Method: m, Attr: m.GetCustomAttribute<GlobalSetupAttribute>()))
+            .Where(x => x.Attr is not null)
+            .ToArray();
+        var cleanups = methods
+            .Select(m => (Method: m, Attr: m.GetCustomAttribute<GlobalCleanupAttribute>()))
+            .Where(x => x.Attr is not null)
+            .ToArray();
+
+        MessagingParityAssertions.Require(
+            setups.Length == 2 && cleanups.Length == 2,
+            $"{benchmarkType.Name}: expected 2 targeted [GlobalSetup] and 2 targeted [GlobalCleanup] methods so only 1 host runs per measured process.");
+
+        foreach (var (method, attr) in setups)
+        {
+            var targets = attr!.Targets ?? [];
+            MessagingParityAssertions.Require(
+                targets.Length > 0,
+                $"{benchmarkType.Name}.{method.Name}: [GlobalSetup] must specify Target/Targets.");
+        }
+
+        foreach (var (method, attr) in cleanups)
+        {
+            var targets = attr!.Targets ?? [];
+            MessagingParityAssertions.Require(
+                targets.Length > 0,
+                $"{benchmarkType.Name}.{method.Name}: [GlobalCleanup] must specify Target/Targets.");
+        }
+
+        var setupTargetSets = setups.Select(s => s.Attr!.Targets ?? []).ToArray();
+        var cleanupTargetSets = cleanups.Select(c => c.Attr!.Targets ?? []).ToArray();
+
+        MessagingParityAssertions.Require(
+            setupTargetSets.Any(t => expectedDefaultTargets.All(e => t.Contains(e, StringComparer.Ordinal)))
+            && setupTargetSets.Any(t => t.SequenceEqual([expectedForceTarget], StringComparer.Ordinal)),
+            $"{benchmarkType.Name}: [GlobalSetup] targets must isolate Default (+NoiseFloor) and ForceSerialize hosts.");
+
+        MessagingParityAssertions.Require(
+            cleanupTargetSets.Any(t => expectedDefaultTargets.All(e => t.Contains(e, StringComparer.Ordinal)))
+            && cleanupTargetSets.Any(t => t.SequenceEqual([expectedForceTarget], StringComparer.Ordinal)),
+            $"{benchmarkType.Name}: [GlobalCleanup] targets must isolate Default (+NoiseFloor) and ForceSerialize hosts.");
+    }
+
     private static void AssertA2OperationsPerInvoke()
     {
         var methods = typeof(A2AsterBatchBenchmarks)
@@ -128,13 +250,22 @@ internal static class MessagingParity
         bench.Setup();
         try
         {
+            MessagingParityAssertions.Require(
+                !bench.ObservationProbe.ShouldInspectEnvelope,
+                "A1: ShouldInspectEnvelope must be disabled after GlobalSetup before measurement.");
+            MessagingParityAssertions.Require(
+                bench.LastIdleAllocBytesPerMs >= 0 && double.IsFinite(bench.LastIdleAllocBytesPerMs),
+                "A1: idleAllocBytesPerMs must be measured in GlobalSetup.");
+
+            var setupBodyLen = bench.ObservationProbe.BodyLength;
             await bench.NoiseFloor().ConfigureAwait(false);
             await bench.PublishConsume_Single().WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
             bench.IterationCleanup();
             MessagingParityAssertions.Require(
                 string.Equals(bench.ObservationProbe.ContentType, "application/json", StringComparison.Ordinal)
-                && bench.ObservationProbe.BodyLength > 0,
-                "A1: envelope observation mismatch after single-pass verification.");
+                && bench.ObservationProbe.BodyLength == setupBodyLen
+                && setupBodyLen > 0,
+                "A1: envelope observation mismatch or mutated while inspection disabled.");
         }
         finally
         {
@@ -148,6 +279,9 @@ internal static class MessagingParity
         bench.Setup();
         try
         {
+            MessagingParityAssertions.Require(
+                bench.LastIdleAllocBytesPerMs >= 0 && double.IsFinite(bench.LastIdleAllocBytesPerMs),
+                "A2: idleAllocBytesPerMs must be measured in GlobalSetup.");
             await bench.NoiseFloor().ConfigureAwait(false);
             bench.IterationCleanup();
 
@@ -169,6 +303,9 @@ internal static class MessagingParity
         bench.Setup();
         try
         {
+            MessagingParityAssertions.Require(
+                bench.LastIdleAllocBytesPerMs >= 0 && double.IsFinite(bench.LastIdleAllocBytesPerMs),
+                "A3: idleAllocBytesPerMs must be measured in GlobalSetup.");
             await bench.NoiseFloor().ConfigureAwait(false);
             var env = bench.EnvelopeBuildOnly();
             MessagingParityAssertions.Require(
@@ -224,41 +361,107 @@ internal static class MessagingParity
     private static async Task VerifyB1AsterAsync()
     {
         var bench = new B1AsterInProcessBenchmarks();
-        bench.Setup();
+        bench.SetupDefault();
         try
         {
+            MessagingParityAssertions.Require(bench.HasLiveHost, "B1Aster(Default): host should be live after SetupDefault.");
+            MessagingParityAssertions.Require(
+                !bench.ObservationProbe.ShouldInspectEnvelope,
+                "B1Aster(Default): ShouldInspectEnvelope must be disabled after GlobalSetup.");
+            MessagingParityAssertions.Require(
+                bench.LastIdleAllocBytesPerMs >= 0 && double.IsFinite(bench.LastIdleAllocBytesPerMs),
+                "B1Aster(Default): idleAllocBytesPerMs must be measured in GlobalSetup.");
+
             await bench.NoiseFloor().ConfigureAwait(false);
-            await bench.PublishConsume_Default().WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
-            await bench.PublishConsume_ForceSerialize().WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+            await bench.PublishConsume_Default_Serialized().WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
             bench.IterationCleanup();
             MessagingParityAssertions.Require(
-                bench.DefaultObservationProbe.BodyLength > 0 && bench.ForceObservationProbe.BodyLength > 0,
-                "B1Aster: expected non-empty serialized envelopes for both variants.");
+                bench.ObservationProbe.BodyLength > 0,
+                "B1Aster(Default): expected non-empty serialized envelope.");
         }
         finally
         {
-            bench.Cleanup();
+            bench.CleanupDefault();
         }
+
+        MessagingParityAssertions.Require(!bench.HasLiveHost, "B1Aster(Default): host must be stopped and cleared after CleanupDefault.");
+
+        bench.SetupForceSerialize();
+        try
+        {
+            MessagingParityAssertions.Require(bench.HasLiveHost, "B1Aster(ForceSerialize): host should be live after SetupForceSerialize.");
+            MessagingParityAssertions.Require(
+                !bench.ObservationProbe.ShouldInspectEnvelope,
+                "B1Aster(ForceSerialize): ShouldInspectEnvelope must be disabled after GlobalSetup.");
+            MessagingParityAssertions.Require(
+                bench.LastIdleAllocBytesPerMs >= 0 && double.IsFinite(bench.LastIdleAllocBytesPerMs),
+                "B1Aster(ForceSerialize): idleAllocBytesPerMs must be measured in GlobalSetup.");
+
+            await bench.PublishConsume_ForceSerialize().WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+            bench.IterationCleanup();
+            MessagingParityAssertions.Require(
+                bench.ObservationProbe.BodyLength > 0,
+                "B1Aster(ForceSerialize): expected non-empty serialized envelope.");
+        }
+        finally
+        {
+            bench.CleanupForceSerialize();
+        }
+
+        MessagingParityAssertions.Require(!bench.HasLiveHost, "B1Aster(ForceSerialize): host must be stopped and cleared after CleanupForceSerialize.");
     }
 
     private static async Task VerifyB1MassTransitAsync()
     {
         var bench = new B1MassTransitInProcessBenchmarks();
-        bench.Setup();
+        bench.SetupDefault();
         try
         {
+            MessagingParityAssertions.Require(bench.HasLiveHost, "B1MassTransit(Default): host should be live after SetupDefault.");
+            MessagingParityAssertions.Require(
+                !bench.ObservationProbe.ShouldInspectEnvelope,
+                "B1MassTransit(Default): ShouldInspectEnvelope must be disabled after GlobalSetup.");
+            MessagingParityAssertions.Require(
+                bench.LastIdleAllocBytesPerMs >= 0 && double.IsFinite(bench.LastIdleAllocBytesPerMs),
+                "B1MassTransit(Default): idleAllocBytesPerMs must be measured in GlobalSetup.");
+
             await bench.NoiseFloor().ConfigureAwait(false);
-            await bench.PublishConsume_Default().WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
-            await bench.PublishConsume_ForceSerialize().WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+            await bench.PublishConsume_Default_Serialized().WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
             bench.IterationCleanup();
             MessagingParityAssertions.Require(
-                bench.DefaultObservationProbe.BodyLength > 0 && bench.ForceObservationProbe.BodyLength > 0,
-                "B1MassTransit: expected non-empty serialized envelopes for both variants.");
+                bench.ObservationProbe.BodyLength > 0,
+                "B1MassTransit(Default): expected non-empty serialized envelope.");
         }
         finally
         {
-            bench.Cleanup();
+            bench.CleanupDefault();
         }
+
+        MessagingParityAssertions.Require(!bench.HasLiveHost, "B1MassTransit(Default): host must be stopped and cleared after CleanupDefault.");
+
+        bench.SetupForceSerialize();
+        try
+        {
+            MessagingParityAssertions.Require(bench.HasLiveHost, "B1MassTransit(ForceSerialize): host should be live after SetupForceSerialize.");
+            MessagingParityAssertions.Require(
+                !bench.ObservationProbe.ShouldInspectEnvelope,
+                "B1MassTransit(ForceSerialize): ShouldInspectEnvelope must be disabled after GlobalSetup.");
+            MessagingParityAssertions.Require(
+                bench.LastIdleAllocBytesPerMs >= 0 && double.IsFinite(bench.LastIdleAllocBytesPerMs),
+                "B1MassTransit(ForceSerialize): idleAllocBytesPerMs must be measured in GlobalSetup.");
+
+            await bench.PublishConsume_ForceSerialize().WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+            bench.IterationCleanup();
+            MessagingParityAssertions.Require(
+                bench.ObservationProbe.BodyLength > 0,
+                "B1MassTransit(ForceSerialize): expected non-empty serialized envelope.");
+        }
+        finally
+        {
+            bench.CleanupForceSerialize();
+        }
+
+        MessagingParityAssertions.Require(!bench.HasLiveHost, "B1MassTransit(ForceSerialize): host must be stopped and cleared after CleanupForceSerialize.");
     }
 
     private static async Task VerifyB1WolverineAsync()
@@ -267,8 +470,18 @@ internal static class MessagingParity
         bench.Setup();
         try
         {
+            MessagingParityAssertions.Require(
+                !bench.ObservationProbe.ShouldInspectEnvelope,
+                "B1Wolverine: ShouldInspectEnvelope must be disabled after GlobalSetup.");
+            MessagingParityAssertions.Require(
+                bench.LastIdleAllocBytesPerMs >= 0 && double.IsFinite(bench.LastIdleAllocBytesPerMs),
+                "B1Wolverine: idleAllocBytesPerMs must be measured in GlobalSetup.");
+            MessagingParityAssertions.Require(
+                B1WolverineHandler.HasSerializedDataIfAnyProperty,
+                "B1Wolverine: Envelope.SerializedDataIfAny property must exist so CLR pass-through check is non-vacuous.");
+
             await bench.NoiseFloor().ConfigureAwait(false);
-            await bench.PublishConsume_Default().WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+            await bench.PublishConsume_Default_ClrPassThrough().WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
             bench.IterationCleanup();
             MessagingParityAssertions.Require(
                 bench.ObservationProbe.SerializedDataLength == 0
@@ -287,6 +500,9 @@ internal static class MessagingParity
         bench.Setup();
         try
         {
+            MessagingParityAssertions.Require(
+                bench.LastIdleAllocBytesPerMs >= 0 && double.IsFinite(bench.LastIdleAllocBytesPerMs),
+                "B2Aster: idleAllocBytesPerMs must be measured in GlobalSetup.");
             await bench.NoiseFloor().ConfigureAwait(false);
             await bench.Workflow_ThreeStep().WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
             bench.IterationCleanup();
@@ -303,6 +519,9 @@ internal static class MessagingParity
         bench.Setup();
         try
         {
+            MessagingParityAssertions.Require(
+                bench.LastIdleAllocBytesPerMs >= 0 && double.IsFinite(bench.LastIdleAllocBytesPerMs),
+                "B2MassTransit: idleAllocBytesPerMs must be measured in GlobalSetup.");
             await bench.NoiseFloor().ConfigureAwait(false);
             await bench.Workflow_ThreeStep().WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
             bench.IterationCleanup();
@@ -319,6 +538,9 @@ internal static class MessagingParity
         bench.Setup();
         try
         {
+            MessagingParityAssertions.Require(
+                bench.LastIdleAllocBytesPerMs >= 0 && double.IsFinite(bench.LastIdleAllocBytesPerMs),
+                "B2Wolverine: idleAllocBytesPerMs must be measured in GlobalSetup.");
             await bench.NoiseFloor().ConfigureAwait(false);
             await bench.Workflow_ThreeStep().WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
             bench.IterationCleanup();

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using Aster.Messaging;
 using Aster.Messaging.Transport.InMemory;
@@ -164,6 +165,22 @@ internal static class MessagingParityAssertions
         {
             scope.Dispose();
         }
+    }
+
+    public static double MeasureAndLogHostIdleAlloc(string label, int durationMs = 1000)
+    {
+        var before = GC.GetTotalAllocatedBytes(precise: true);
+        var sw = Stopwatch.StartNew();
+        Thread.Sleep(durationMs);
+        sw.Stop();
+        var after = GC.GetTotalAllocatedBytes(precise: true);
+        var deltaBytes = Math.Max(0L, after - before);
+        var elapsedMs = Math.Max(1.0, sw.Elapsed.TotalMilliseconds);
+        var idleAllocBytesPerMs = deltaBytes / elapsedMs;
+        Console.WriteLine(
+            FormattableString.Invariant(
+                $"[{label}] idleAllocBytes={deltaBytes} idleElapsedMs={elapsedMs:F1} idleAllocBytesPerMs={idleAllocBytesPerMs:F3}"));
+        return idleAllocBytesPerMs;
     }
 }
 

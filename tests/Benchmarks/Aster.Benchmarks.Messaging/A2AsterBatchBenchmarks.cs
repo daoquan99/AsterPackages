@@ -26,6 +26,7 @@ public class A2AsterBatchBenchmarks
     private IBatchPublishEndpoint _batchEndpoint = null!;
     private BatchCompletionLatch _latch = null!;
     private A2BatchMessage[] _batchBuffer = null!;
+    private double _lastIdleAllocBytesPerMs;
 
     [GlobalSetup]
     public void Setup()
@@ -73,6 +74,7 @@ public class A2AsterBatchBenchmarks
         PublishBatch_100().WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
         _latch.AssertAndResetIteration($"{nameof(A2AsterBatchBenchmarks)}/WarmupBatch");
         _latch.ResetAfterVerification();
+        _lastIdleAllocBytesPerMs = MessagingParityAssertions.MeasureAndLogHostIdleAlloc(nameof(A2AsterBatchBenchmarks));
     }
 
     [IterationCleanup]
@@ -91,6 +93,8 @@ public class A2AsterBatchBenchmarks
             MessagingParityAssertions.StopAndDisposeHost(_host);
         }
     }
+
+    internal double LastIdleAllocBytesPerMs => _lastIdleAllocBytesPerMs;
 
     [Benchmark(OperationsPerInvoke = BatchSize)]
     public Task NoiseFloor() => Task.CompletedTask;

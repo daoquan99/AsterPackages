@@ -11,13 +11,15 @@ namespace Aster.Benchmarks.Messaging;
 /// <summary>
 /// B1 (ADR-030 §2.4, R30-5, R30-6, R30-7): WolverineFx 6.67.0 <c>LocalQueue</c> (<c>BufferedInMemory</c>)
 /// publish -> handle benchmark running in its own host/class separate from ASTER and MassTransit.
-/// Wolverine passes CLR instances directly through local queues (<see cref="Envelope.Data"/> empty) and has
-/// no built-in configuration to force in-process serialization on local queues, so the ForceSerialize case is N/A.
+/// Wolverine passes CLR instances directly through local queues (<c>Envelope.SerializedDataIfAny</c> null/empty without
+/// triggering lazy <see cref="Envelope.Data"/> serialization) and has no built-in configuration to force in-process
+/// serialization on local queues, so the ForceSerialize case is N/A.
 /// </summary>
 [MemoryDiagnoser]
 [GcServer(false)]
 [GcConcurrent(false)]
 [InvocationCount(128, unrollFactor: 1)]
+[BenchmarkCategory("B1")]
 public class B1WolverineInProcessBenchmarks
 {
     internal const string LocalQueueName = "bench-b1-wolv";
@@ -27,6 +29,7 @@ public class B1WolverineInProcessBenchmarks
     private IMessageBus _messageBus = null!;
     private OpCompletionLatch _latch = null!;
     private B1WolverineObservation _observation = null!;
+    private double _lastIdleAllocBytesPerMs;
 
     [GlobalSetup]
     public void Setup()
@@ -93,17 +96,21 @@ public class B1WolverineInProcessBenchmarks
         }
 
         MessagingParityAssertions.Require(
+            B1WolverineHandler.HasSerializedDataIfAnyProperty,
+            $"{nameof(B1WolverineInProcessBenchmarks)}: Envelope.SerializedDataIfAny property missing.");
+        MessagingParityAssertions.Require(
             _observation.SerializedDataLength == 0,
-            $"{nameof(B1WolverineInProcessBenchmarks)}: expected Wolverine LocalQueue to bypass serialization (Data length == 0), got {_observation.SerializedDataLength}.");
+            $"{nameof(B1WolverineInProcessBenchmarks)}: expected Wolverine LocalQueue to bypass serialization (SerializedDataIfAny length == 0), got {_observation.SerializedDataLength}.");
         MessagingParityAssertions.Require(
             !string.IsNullOrWhiteSpace(_observation.Destination),
             $"{nameof(B1WolverineInProcessBenchmarks)}: expected non-empty envelope Destination URI.");
 
-        Console.WriteLine($"[{nameof(B1WolverineInProcessBenchmarks)}/Default] serializer=none(in-memory CLR pass-through) dataBytes={_observation.SerializedDataLength} contentType={_observation.ContentType ?? "null"} destination={_observation.Destination} forceSerialize=N/A");
+        Console.WriteLine($"[{nameof(B1WolverineInProcessBenchmarks)}/Default_ClrPassThrough] serializer=none(in-memory CLR pass-through) dataBytes={_observation.SerializedDataLength} contentType={_observation.ContentType ?? "null"} destination={_observation.Destination} forceSerialize=N/A");
 
         _observation.ShouldInspectEnvelope = false;
         _latch.AssertAndResetIteration($"{nameof(B1WolverineInProcessBenchmarks)}/Warmup");
         _latch.ResetAfterVerification();
+        _lastIdleAllocBytesPerMs = MessagingParityAssertions.MeasureAndLogHostIdleAlloc($"{nameof(B1WolverineInProcessBenchmarks)}/Default_ClrPassThrough");
     }
 
     [IterationCleanup]
@@ -125,11 +132,13 @@ public class B1WolverineInProcessBenchmarks
 
     internal B1WolverineObservation ObservationProbe => _observation;
 
+    internal double LastIdleAllocBytesPerMs => _lastIdleAllocBytesPerMs;
+
     [Benchmark]
     public Task NoiseFloor() => Task.CompletedTask;
 
     [Benchmark(Baseline = true)]
-    public async Task PublishConsume_Default()
+    public async Task PublishConsume_Default_ClrPassThrough()
     {
         var done = _latch.BeginOp(out var seq);
         await _messageBus.PublishAsync(new B1WolverineMessage(seq, B1PayloadConstants.ExpectedValue, B1PayloadConstants.ExpectedTag));

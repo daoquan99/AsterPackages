@@ -23,6 +23,7 @@ public class A1AsterInMemoryBenchmarks
     private IPublishEndpoint _publishEndpoint = null!;
     private OpCompletionLatch _latch = null!;
     private EnvelopePayloadObservation _observation = null!;
+    private double _lastIdleAllocBytesPerMs;
 
     [GlobalSetup]
     public void Setup()
@@ -78,8 +79,10 @@ public class A1AsterInMemoryBenchmarks
             && _observation.BodyLength > 0,
             $"{nameof(A1AsterInMemoryBenchmarks)}: expected serialized JSON envelope, got contentType='{_observation.ContentType}', length={_observation.BodyLength}.");
 
+        _observation.ShouldInspectEnvelope = false;
         _latch.AssertAndResetIteration($"{nameof(A1AsterInMemoryBenchmarks)}/Warmup");
         _latch.ResetAfterVerification();
+        _lastIdleAllocBytesPerMs = MessagingParityAssertions.MeasureAndLogHostIdleAlloc(nameof(A1AsterInMemoryBenchmarks));
     }
 
     [IterationCleanup]
@@ -102,6 +105,8 @@ public class A1AsterInMemoryBenchmarks
     internal EnvelopePayloadObservation ObservationProbe => _observation;
 
     internal OpCompletionLatch Latch => _latch;
+
+    internal double LastIdleAllocBytesPerMs => _lastIdleAllocBytesPerMs;
 
     [Benchmark]
     public Task NoiseFloor() => Task.CompletedTask;
