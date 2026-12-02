@@ -55,6 +55,9 @@
    - Bỏ `[IterationSetup]` khỏi toàn bộ benchmark Mediator; chia thành `MediatorResolveOnceBenchmarks` (1 scope sống suốt benchmark) và `MediatorScopePerRequestBenchmarks` (tạo/hủy `AsyncServiceScope` mỗi invocation). `Foundatio.Mediator` cô lập trong `Aster.Benchmarks.Comparison.Foundatio`; `WolverineFx` tách bảng riêng trong `Aster.Benchmarks.Frameworks`.
    - Mọi mapping fixture không có cặp tên flatten và đã tắt flattening ở các thư viện hỗ trợ; parity JSON với `HandWritten` là điều kiện bắt buộc trong `[GlobalSetup]`.
    - Cold start (`Aster.Benchmarks.ColdStart`): publish Release một lần (không dùng ReadyToRun), chạy tuần tự **`--runs 20`** process con cho mỗi case, đo `tFirstResultMs` (từ đầu `Main` tới kết quả đầu tiên), `tSinceProcessStartMs` và `allocBytes`.
+5. **Quy tắc làm tròn & đơn vị bộ nhớ:**
+   - Mọi số liệu tổng hợp tự tính (median, min–max, tóm tắt `µs`/`KB`) dùng thống nhất quy tắc **round-half-even** (`MidpointRounding.ToEven` trên giá trị thập phân trước khi làm tròn).
+   - Đơn vị bộ nhớ trong các bảng/tóm tắt tự tính dùng hệ thập phân **`1 KB = 1,000 B`** (như `inbox.sqlserver`, tóm tắt `B1`/`B2`); riêng cột `Allocated` trích từ BenchmarkDotNet ở `Collection1000` giữ nguyên nhãn `KB` của BDN (tương đương `KiB = 1,024 B`) kèm số byte gốc (`72,112 B`, `80,656 B`).
 
 ---
 
@@ -69,7 +72,8 @@
 ## 4. Load Harness — Kết quả trước / sau (W2–W5)
 
 > **Lưu ý đọc bảng:**
-> - **Kafka "trước"** (`kafka.publish`, `kafka.e2e` ở `4daf346`) chỉ chạy **20,000 message** với `--max-duration 1800s` (do `kafka.e2e` cũ chỉ đạt ~57 msg/s); bản **"sau"** (`d24af85`) chạy đủ **100,000 message**.
+> - **Kafka "trước"** (`kafka.publish`, `kafka.e2e`, `outbox.sqlserver.kafka` ở `4daf346`) được chạy với **`20,000` message** và `--max-duration 1800s` (do `kafka.e2e` cũ chỉ đạt ~57 msg/s); bản **"sau"** (`d24af85`) chạy đủ **100,000 message**.
+> - Các giới hạn `--max-duration` (`600s` mặc định của `eng/scripts/load.ps1` cho các kịch bản không truyền tham số, `1800s` cho nhóm `kafka.*` / `outbox.sqlserver.kafka` trong script `measure-p10-load2.ps1` và toàn bộ đợt `measure-final.ps1`) được lấy trực tiếp từ **lệnh chạy (script đo)**, không suy từ log Testcontainers (log chỉ ghi thời điểm container dừng/hủy thực tế).
 > - Các kịch bản `outbox.sqlserver.rabbitmq`, `outbox.postgresql.rabbitmq`, `outbox.mongodb.rabbitmq` ở chế độ **"trước"** (`C=1`, `outbox-batch=50`, 100k message) đều vượt `--max-duration 600s` (**TIMEOUT**).
 > - `outbox.sqlserver.kafka` 100k ở `d24af85` timeout ở `1,801.06s` (mới nhận `23,800/100,000`, ~15 msg/s) và đang được xử lý tại lane `w5-outbox-kafka` — ô kết quả giữ placeholder `{{OUTBOX_KAFKA_AFTER}}`.
 
@@ -85,12 +89,12 @@
 | `redis.e2e` | **13,145.1 msg/s** (10,330.8–13,198.7) · 100k, `single` | **19,405.0 msg/s** (14,378.2–20,848.0) · `4daf346`, 100k, `batch=100` | 2,691.07 / 4,399.10 | 0 / 0 | **PASSED (3/3)** · Nhanh hơn (khoảng không chồng) |
 | `outbox.sqlserver.enqueue` | **1,454.2 msg/s** (1,338.6–1,504.1) · 100k, `C=1`, `outbox-batch=50` | **1,401.8 msg/s** (949.4–1,468.6) · `4daf346`, 100k, `C=8`, `outbox-batch=100` | 10.03 / 24.48 | 0 / 0 | **PASSED (3/3)** · Không khác biệt có ý nghĩa (chồng khoảng; 16 writer enqueue) |
 | `outbox.sqlserver.rabbitmq` | **TIMEOUT** (`>600s`, 100k, `C=1`, `outbox-batch=50`, không có JSONL) | **1,093.7 msg/s** (1,086.7–1,165.5) · `4daf346`, 100k, `C=8`, `outbox-batch=100` *(E2 tại `d24af85` ×1: **1,187.1 msg/s**)* | 69,599.23 / 90,832.90 | 0 / 0 | **PASSED (3/3)** · Từ không hoàn tất trong 600s → ~1.1k msg/s |
-| `outbox.sqlserver.kafka` | **TIMEOUT** (`~3,200s` ở `4daf346`, 100k, `C=1`, không có JSONL) | **`{{OUTBOX_KAFKA_AFTER}}`** *(Tại `d24af85`, 100k TIMEOUT ở `1,801.06s`, nhận `23,800/100k`; tham khảo 20k: `445.5 msg/s` ở `4daf346` ×3, `312.4 msg/s` ở `d24af85` E1 ×1)* | — | — | **Đang sửa ở `w5-outbox-kafka`** (xem mục Còn mở) |
+| `outbox.sqlserver.kafka` | **TIMEOUT** (≈54 phút theo `progress.log` với `--max-duration 1800s` × lặp, dừng ở `00:53:26.70` trong log Testcontainers; `4daf346`, 20k, `C=1`, không có JSONL) | **`{{OUTBOX_KAFKA_AFTER}}`** *(Tại `d24af85`, 100k TIMEOUT ở `1,801.06s`, nhận `23,800/100k`; tham khảo 20k: `445.5 msg/s` ở `4daf346` ×3, `312.4 msg/s` ở `d24af85` E1 ×1)* | — | — | **Đang sửa ở `w5-outbox-kafka`** (xem mục Còn mở) |
 | `outbox.postgresql.enqueue` | **2,322.7 msg/s** (2,314.2–2,421.2) · 100k, `C=1`, `outbox-batch=50` | **2,598.8 msg/s** (2,579.7–2,716.4) · `4daf346`, 100k, `C=8`, `outbox-batch=100` | 3.63 / 43.46 | 0 / 0 | **PASSED (3/3)** · Nhanh hơn nhẹ (khoảng không chồng) |
 | `outbox.postgresql.rabbitmq` | **TIMEOUT** (`>600s`, 100k, `C=1`, `outbox-batch=50`, không có JSONL) | **1,083.1 msg/s** (1,059.6–1,095.7) · `4daf346`, 100k, `C=8`, `outbox-batch=100` | 64,684.03 / 91,881.47 | 0 / 0 | **PASSED (3/3)** · Từ không hoàn tất trong 600s → ~1.08k msg/s |
 | `outbox.mongodb.enqueue` | **1,798.6 msg/s** (1,673.4–1,828.8) · 100k, `C=1`, `outbox-batch=50` | **1,831.4 msg/s** (1,760.6–1,842.5) · `4daf346`, 100k, `C=8`, `outbox-batch=100` | 7.91 / 24.22 | 0 / 0 | **PASSED (3/3)** · Không khác biệt có ý nghĩa (chồng khoảng) |
 | `outbox.mongodb.rabbitmq` | **TIMEOUT** (`>600s`, 100k, `C=1` và cả `C=8` với `ix_claim` cũ ở `4daf346`) | **1,035.4 msg/s** (902.1–1,233.7) · `d24af85`, 100k, `C=8`, `outbox-batch=100`, `ix_claim_v2` *(tại `aefdc07` ×3: **929.5 msg/s**, 891.5–934.1)* | 81,920.00 / 96,337.92 | 0 / 0 | **PASSED (3/3)** · Sửa nhờ `ix_claim_v2` (ADR-033) |
-| `inbox.sqlserver` (`InsertFirst` vs `CheckFirst`, 20% trùng) | `InsertFirst`: **1,218.0 msg/s** (1,198.7–1,270.3) · `d24af85`, 80k duy nhất / 20k trùng | `CheckFirst`: **1,172.9 msg/s** (1,166.4–1,201.5) · `d24af85`, 80k duy nhất / 20k trùng | `InsertFirst`: 13,451.26 / 15,220.74<br>`CheckFirst`: 16,531.46 / 17,137.66 | 60,000 (20k/lượt) / 0 | **PASSED (3/3)** · Ở tỉ lệ trùng 20%, khoảng min–max chồng lấn (`1,198.7–1,270.3` vs `1,166.4–1,201.5`): không khác biệt có ý nghĩa; `InsertFirst` ít p50/alloc hơn (`142.6` vs `150.0 KB/msg`) vì 80% msg là mới |
+| `inbox.sqlserver` (`InsertFirst` vs `CheckFirst`, 20% trùng) | `InsertFirst`: **1,218.0 msg/s** (1,198.7–1,270.3) · `d24af85`, 80k duy nhất / 20k trùng | `CheckFirst`: **1,172.9 msg/s** (1,166.4–1,201.5) · `d24af85`, 80k duy nhất / 20k trùng | `InsertFirst`: 13,451.26 / 15,220.74<br>`CheckFirst`: 16,531.46 / 17,137.66 | 60,000 (20k/lượt) / 0 | **PASSED (3/3)** · Ở tỉ lệ trùng 20%, khoảng min–max chồng lấn (`1,198.7–1,270.3` vs `1,166.4–1,201.5`): không khác biệt có ý nghĩa; `InsertFirst` ít p50/alloc hơn (`142.6` vs `150.0 KB/msg` với `1 KB = 1,000 B`, tức `142,595` vs `150,011 B` hay `139.3` vs `146.5 KiB`) vì 80% msg là mới |
 
 > **Tham chiếu thêm các lượt đo trung gian:**
 > - `kafka.publish` (`4daf346`, 20k, batch=100, linger=5ms, lz4): **35,118.0 msg/s** (19,705.2–39,567.6), `p50=44.35 ms`, `p99=86.91 ms`, 5 trùng (trên 60k tổng) / 0 thiếu.
@@ -108,7 +112,7 @@ Toàn bộ số liệu dưới đây tổng hợp từ 5 lần chạy độc l�
 | Suite | Method | Mean median (`min–max`) | Allocated median (`min–max`) | Ghi chú |
 |---|---|---:|---:|---|
 | **A1** | `NoiseFloor` | **13.28 ns** (12.48–14.50) | **0 B** (0–0) | Sàn overhead harness (`Task.CompletedTask`) |
-| **A1** | `PublishConsume_Single` | **56,231.11 ns** (52,567.13–78,427.94) | **2,176 B** (2,152–2,176) | `InMemoryTransport` 1 msg; host idle alloc median `13.07 B/ms` |
+| **A1** | `PublishConsume_Single` | **56,231.11 ns** (52,567.12–78,427.94) | **2,176 B** (2,152–2,176) | `InMemoryTransport` 1 msg; host idle alloc median `13.069 B/ms` |
 | **A2** | `NoiseFloor` | **0.48 ns** (0.45–0.52) | **0 B** (0–0) | `OperationsPerInvoke = 100` (chia theo message) |
 | **A2** | `SinglePublish_100` | **4,260.00 ns/msg** (3,783.12–4,394.82) | **1,692 B/msg** (1,692–1,692) | 100 × `Publish` đơn |
 | **A2** | `PublishBatch_100` | **5,836.46 ns/msg** (5,666.35–6,153.83) | **1,797 B/msg** (1,797–1,797) | Chậm hơn `SinglePublish_100` (khoảng không chồng; xem Còn mở) |
@@ -124,7 +128,7 @@ Toàn bộ số liệu dưới đây tổng hợp từ 5 lần chạy độc l�
 | **A4** | `Serialize_Medium_Reflection` | **3,205.25 ns** (3,138.98–3,289.54) | **2,288 B** (2,288–2,288) | Payload ~2 KB (32 line item) |
 | **A4** | `Serialize_Medium_SourceGen` | **2,012.46 ns** (1,982.28–2,060.12) | **1,976 B** (1,976–1,976) | Nhanh hơn reflection (không chồng), giảm `-312 B` |
 | **A4** | `Deserialize_Medium_Reflection` | **9,185.44 ns** (8,837.31–9,669.03) | **8,832 B** (8,832–8,832) | — |
-| **A4** | `Deserialize_Medium_SourceGen` | **9,776.76 ns** (9,336.80–10,499.26) | **8,832 B** (8,832–8,832) | Khoảng chồng lấn (`8,837.31–9,669.03` vs `9,336.80–10,499.26`) — không khác biệt có ý nghĩa |
+| **A4** | `Deserialize_Medium_SourceGen` | **9,776.75 ns** (9,336.80–10,499.26) | **8,832 B** (8,832–8,832) | Khoảng chồng lấn (`8,837.31–9,669.03` vs `9,336.80–10,499.26`) — không khác biệt có ý nghĩa |
 
 > *Ghi chú A4 (R30-12):* `A4AsterSerializerBenchmarks` kiểm chứng STJ reflection vs STJ source-gen (`A4JsonSerializerContext`) kèm đối chứng âm (type chưa đăng ký ném `NotSupportedException`/`InvalidOperationException`). Case `NewtonsoftJsonMessageSerializer` chưa được đưa vào lớp `A4AsterSerializerBenchmarks` trên nhánh này.
 
@@ -135,7 +139,7 @@ Toàn bộ số liệu dưới đây tổng hợp từ 5 lần chạy độc l�
 | Suite | Framework | Method | Mean median (`min–max`) | Allocated median (`min–max`) | Idle alloc host (`B/ms`) |
 |---|---|---|---:|---:|---:|
 | **B1** | **ASTER** | `NoiseFloor` | **12.12 ns** (11.51–12.64) | **0 B** (0–0) | — |
-| **B1** | **ASTER** | `PublishConsume_Default_Serialized` | **49,193.73 ns** (47,107.84–53,679.06) | **2,182 B** (2,180–2,184) | 13.009 |
+| **B1** | **ASTER** | `PublishConsume_Default_Serialized` | **49,193.73 ns** (47,107.84–53,679.06) | **2,182 B** (2,180–2,184) | 13.008 |
 | **B1** | **ASTER** | `PublishConsume_ForceSerialize` *(control giống Default)* | **51,200.37 ns** (25,498.38–56,997.70) | **2,182 B** (2,128–2,184) | 12.438 |
 | **B1** | **MassTransit 8.5.12** | `NoiseFloor` | **12.48 ns** (11.93–12.96) | **0 B** (0–0) | — |
 | **B1** | **MassTransit 8.5.12** | `PublishConsume_Default_Serialized` | **152,023.77 ns** (141,217.98–160,929.78) | **16,440 B** (16,439–16,440) | 0.052 |
@@ -149,6 +153,8 @@ Toàn bộ số liệu dưới đây tổng hợp từ 5 lần chạy độc l�
 | **B2** | **MassTransit 8.5.12** | `Workflow_ThreeStep` *(2 stack, 2 JSON round-trip)* | **277,512.95 ns** (273,913.56–380,997.08) | **45,264 B** (45,264–46,408) | 0.052 |
 | **B2** | **WolverineFx 6.67.0** | `NoiseFloor` | **15.96 ns** (13.61–22.74) | **0 B** (0–0) | — |
 | **B2** | **WolverineFx 6.67.0** | `Workflow_ThreeStep` *(0 JSON round-trip)* | **58,285.04 ns** (57,257.88–68,837.29) | **3,451 B** (3,406–3,451) | 0.104 |
+
+> *Ghi chú cột `Idle alloc host (B/ms)`:* Giá trị là median của toàn bộ các dòng `idleAllocBytesPerMs` tương ứng trên `rep1`..`rep5` làm tròn **round-half-even** 3 chữ số thập phân (vd. `B1 ASTER Default_Serialized` có 10 dòng, điểm giữa `(13.000 + 13.017) / 2 = 13.0085 ⇒ 13.008`; `B2 Wolverine` có 10 dòng `[0.040, 0.103×4, 0.104, 0.533, 0.608, 0.611, 0.613]` cho median `(0.103 + 0.104) / 2 = 0.1035 ⇒ 0.104`, khác với `B1 Wolverine` `0.318`).
 
 - **Kết luận B1/B2 (khoảng `min–max` không chồng):**
   - Dù phải serialize/deserialize JSON, **ASTER nhanh hơn MassTransit 8.5.12** ở cả `B1` (`49.19 µs` vs `152.02 µs`, cấp phát `2.18 KB` vs `16.44 KB`) lẫn `B2` (`83.18 µs` vs `277.51 µs`, cấp phát `4.45 KB` vs `45.26 KB`).
@@ -313,38 +319,38 @@ Toàn bộ 7 kịch bản đều vượt qua kiểm tra JSON parity ở `[Global
 | **Collection1000** | `Mapster` | 7.662 μs | 0.1519 μs | 0.3459 μs | 7.612 μs | 1.07 | 70.42 KB (`72,112 B`) |
 | **Collection1000** | `MapsterGenerated` | 9.905 μs | 1.0376 μs | 3.0594 μs | 7.977 μs | 1.38 | 70.42 KB (`72,112 B`) |
 | **Collection1000** | `HandWritten` *(baseline)* | 7.162 μs | 0.1333 μs | 0.2631 μs | 7.079 μs | 1.00 | 70.42 KB (`72,112 B`) |
-| **Wide50** | `AsterRuntime` | 86.96 ns | 2.604 ns | 7.638 ns | 85.40 ns | 1.03 | 448 B |
-| **Wide50** | `AsterGenerated` | 81.19 ns | 3.382 ns | 9.973 ns | 77.79 ns | 0.96 | 448 B |
-| **Wide50** | `AsterGeneratedDirect` | 62.96 ns | 2.596 ns | 7.613 ns | 62.26 ns | 0.75 | 448 B |
-| **Wide50** | `AutoMapper` | 121.27 ns | 4.516 ns | 13.316 ns | 121.45 ns | 1.44 | 448 B |
-| **Wide50** | `Mapperly` | 69.38 ns | 2.596 ns | 7.654 ns | 69.82 ns | 0.82 | 448 B |
-| **Wide50** | `Mapster` | 91.69 ns | 1.851 ns | 3.863 ns | 90.95 ns | 1.09 | 448 B |
-| **Wide50** | `MapsterGenerated` | 72.48 ns | 1.353 ns | 2.106 ns | 72.64 ns | 0.86 | 448 B |
-| **Wide50** | `HandWritten` *(baseline)* | 84.44 ns | 1.622 ns | 2.165 ns | 83.98 ns | 1.00 | 448 B |
-| **RecordCtor** | `AsterRuntime` | 27.00 ns | 0.629 ns | 1.470 ns | 26.86 ns | 1.55 | 80 B |
-| **RecordCtor** | `AsterGenerated` | 26.85 ns | 0.615 ns | 0.684 ns | 26.86 ns | 1.54 | 80 B |
-| **RecordCtor** | `AsterGeneratedDirect` | 12.01 ns | 0.311 ns | 0.536 ns | 11.98 ns | 0.69 | 80 B |
-| **RecordCtor** | `AutoMapper` | 74.30 ns | 1.514 ns | 1.744 ns | 74.40 ns | 4.27 | 80 B |
-| **RecordCtor** | `Mapperly` | 12.32 ns | 0.223 ns | 0.186 ns | 12.37 ns | 0.71 | 80 B |
-| **RecordCtor** | `Mapster` | 29.87 ns | 0.528 ns | 0.468 ns | 29.78 ns | 1.72 | 80 B |
-| **RecordCtor** | `MapsterGenerated` | 14.02 ns | 0.362 ns | 0.402 ns | 13.85 ns | 0.81 | 80 B |
-| **RecordCtor** | `HandWritten` *(baseline)* | 17.51 ns | 0.457 ns | 1.312 ns | 17.07 ns | 1.01 | 80 B |
+| **Wide50** | `AsterRuntime` | 86.96 ns | 2.604 ns | 7.638 ns | 88.557 ns | 1.03 | 448 B |
+| **Wide50** | `AsterGenerated` | 81.19 ns | 3.382 ns | 9.973 ns | 80.814 ns | 0.96 | 448 B |
+| **Wide50** | `AsterGeneratedDirect` | 62.96 ns | 2.596 ns | 7.613 ns | 61.553 ns | 0.75 | 448 B |
+| **Wide50** | `AutoMapper` | 121.27 ns | 4.516 ns | 13.316 ns | 121.449 ns | 1.44 | 448 B |
+| **Wide50** | `Mapperly` | 69.38 ns | 2.596 ns | 7.654 ns | 69.820 ns | 0.82 | 448 B |
+| **Wide50** | `Mapster` | 91.69 ns | 1.851 ns | 3.863 ns | 90.947 ns | 1.09 | 448 B |
+| **Wide50** | `MapsterGenerated` | 72.48 ns | 1.353 ns | 2.106 ns | 72.641 ns | 0.86 | 448 B |
+| **Wide50** | `HandWritten` *(baseline)* | 84.44 ns | 1.622 ns | 2.165 ns | 83.984 ns | 1.00 | 448 B |
+| **RecordCtor** | `AsterRuntime` | 27.00 ns | 0.629 ns | 1.470 ns | 27.039 ns | 1.55 | 80 B |
+| **RecordCtor** | `AsterGenerated` | 26.85 ns | 0.615 ns | 0.684 ns | 26.658 ns | 1.54 | 80 B |
+| **RecordCtor** | `AsterGeneratedDirect` | 12.01 ns | 0.311 ns | 0.536 ns | 12.036 ns | 0.69 | 80 B |
+| **RecordCtor** | `AutoMapper` | 74.30 ns | 1.514 ns | 1.744 ns | 73.981 ns | 4.27 | 80 B |
+| **RecordCtor** | `Mapperly` | 12.32 ns | 0.223 ns | 0.186 ns | 12.341 ns | 0.71 | 80 B |
+| **RecordCtor** | `Mapster` | 29.87 ns | 0.528 ns | 0.468 ns | 29.901 ns | 1.72 | 80 B |
+| **RecordCtor** | `MapsterGenerated` | 14.02 ns | 0.362 ns | 0.402 ns | 14.120 ns | 0.81 | 80 B |
+| **RecordCtor** | `HandWritten` *(baseline)* | 17.51 ns | 0.457 ns | 1.312 ns | 17.637 ns | 1.01 | 80 B |
 | **IntoExisting** | `AsterRuntime` | 22.368 ns | 0.2996 ns | 0.2501 ns | 22.394 ns | 1.82 | 0 B |
-| **IntoExisting** | `AsterGenerated` | 23.604 ns | 0.8336 ns | 2.4050 ns | 23.437 ns | 1.92 | 0 B |
-| **IntoExisting** | `AsterGeneratedDirect` | 9.102 ns | 0.2700 ns | 0.5201 ns | 8.983 ns | 0.74 | 0 B |
-| **IntoExisting** | `AutoMapper` | 59.879 ns | 1.2704 ns | 1.4630 ns | 59.671 ns | 4.88 | 0 B |
-| **IntoExisting** | `Mapperly` | 12.981 ns | 0.2929 ns | 0.2740 ns | 12.950 ns | 1.06 | 0 B |
-| **IntoExisting** | `Mapster` | 25.827 ns | 0.4436 ns | 0.3933 ns | 25.736 ns | 2.10 | 0 B |
-| **IntoExisting** | `MapsterGenerated` | 11.587 ns | 0.3247 ns | 0.5335 ns | 11.617 ns | 0.94 | 0 B |
-| **IntoExisting** | `HandWritten` *(baseline)* | 12.334 ns | 0.3331 ns | 0.7451 ns | 12.049 ns | 1.00 | 0 B |
-| **NullableEnum** | `AsterRuntime` | 38.95 ns | 0.780 ns | 0.730 ns | 38.80 ns | 1.75 | 96 B |
-| **NullableEnum** | `AsterGenerated` | 32.64 ns | 0.718 ns | 0.983 ns | 32.51 ns | 1.47 | 96 B |
-| **NullableEnum** | `AsterGeneratedDirect` | 19.70 ns | 0.478 ns | 0.862 ns | 19.50 ns | 0.88 | 96 B |
-| **NullableEnum** | `AutoMapper` | 188.61 ns | 2.334 ns | 2.183 ns | 188.68 ns | 8.47 | 168 B |
-| **NullableEnum** | `Mapperly` | 20.21 ns | 0.485 ns | 0.519 ns | 20.16 ns | 0.91 | 96 B |
-| **NullableEnum** | `Mapster` | 319.60 ns | 6.312 ns | 5.904 ns | 320.28 ns | 14.35 | 744 B |
-| **NullableEnum** | `MapsterGenerated` | 301.25 ns | 2.417 ns | 2.142 ns | 301.47 ns | 13.53 | 744 B |
-| **NullableEnum** | `HandWritten` *(baseline)* | 22.28 ns | 0.450 ns | 0.421 ns | 22.22 ns | 1.00 | 96 B |
+| **IntoExisting** | `AsterGenerated` | 23.604 ns | 0.8336 ns | 2.4050 ns | 23.591 ns | 1.92 | 0 B |
+| **IntoExisting** | `AsterGeneratedDirect` | 9.102 ns | 0.2700 ns | 0.5201 ns | 8.969 ns | 0.74 | 0 B |
+| **IntoExisting** | `AutoMapper` | 59.879 ns | 1.2704 ns | 1.4630 ns | 60.233 ns | 4.88 | 0 B |
+| **IntoExisting** | `Mapperly` | 12.981 ns | 0.2929 ns | 0.2740 ns | 13.007 ns | 1.06 | 0 B |
+| **IntoExisting** | `Mapster` | 25.827 ns | 0.4436 ns | 0.3933 ns | 25.863 ns | 2.10 | 0 B |
+| **IntoExisting** | `MapsterGenerated` | 11.587 ns | 0.3247 ns | 0.5335 ns | 11.485 ns | 0.94 | 0 B |
+| **IntoExisting** | `HandWritten` *(baseline)* | 12.334 ns | 0.3331 ns | 0.7451 ns | 12.458 ns | 1.00 | 0 B |
+| **NullableEnum** | `AsterRuntime` | 38.95 ns | 0.780 ns | 0.730 ns | 38.855 ns | 1.75 | 96 B |
+| **NullableEnum** | `AsterGenerated` | 32.64 ns | 0.718 ns | 0.983 ns | 32.536 ns | 1.47 | 96 B |
+| **NullableEnum** | `AsterGeneratedDirect` | 19.70 ns | 0.478 ns | 0.862 ns | 19.837 ns | 0.88 | 96 B |
+| **NullableEnum** | `AutoMapper` | 188.61 ns | 2.334 ns | 2.183 ns | 188.727 ns | 8.47 | 168 B |
+| **NullableEnum** | `Mapperly` | 20.21 ns | 0.485 ns | 0.519 ns | 20.357 ns | 0.91 | 96 B |
+| **NullableEnum** | `Mapster` | 319.60 ns | 6.312 ns | 5.904 ns | 320.739 ns | 14.35 | 744 B |
+| **NullableEnum** | `MapsterGenerated` | 301.25 ns | 2.417 ns | 2.142 ns | 301.567 ns | 13.53 | 744 B |
+| **NullableEnum** | `HandWritten` *(baseline)* | 22.28 ns | 0.450 ns | 0.421 ns | 22.311 ns | 1.00 | 96 B |
 
 ### 7.3. Bảng khác biệt ngữ nghĩa Mapping (`ADR-024`, `report-p6.md`)
 
@@ -395,8 +401,8 @@ Toàn bộ 7 kịch bản đều vượt qua kiểm tra JSON parity ở `[Global
    - *Khắc phục & kết quả:* Đổi sang hàng đợi FIFO giới hạn theo partition (`PartitionQueueCapacity = 256`), hysteresis high/low-water (`256`/`128`), `Pause` đồng bộ trên poll thread + `ReconcilePause` hội tụ, gọi `Pause`/`Resume` trực tiếp trên handle `librdkafka` và bỏ `Seek` khỏi đường chạy bình thường. Kết quả đo cuối ở `d24af85` (100k): **`39,765.1 msg/s`** (`p50 = 35.90 ms`, `p99 = 82.05 ms`, `0` mất / `0` trùng).
 2. **MongoDB Outbox claim index `ix_claim` gây quét `O(N²/batch)` (`ADR-033`):**
    - *Hiện tượng khi đo:* `outbox.mongodb.rabbitmq` 100k timeout ở `600s` (cả ở `C=1` lẫn `C=8`).
-   - *Nguyên nhân gốc:* Index cũ `ix_claim = { status: 1, nextAttemptAtUtc: 1, createdAtUtc: 1 }` đặt điều kiện bất đẳng thức `status < 2` ở đầu khóa khiến MongoDB không thể duyệt theo thứ tự sort. `explain("executionStats")` trên 20k doc xác nhận có bước `SORT` trong RAM, phải quét `19,901` keys / `19,900` docs chỉ cho 1 batch 100 (`50 ms`).
-   - *Khắc phục & kết quả:* Thay bằng `ix_claim_v2 = { nextAttemptAtUtc: 1, createdAtUtc: 1, transportName: 1, _id: 1 }` (`partialFilterExpression: { status: { $lt: 2 } }`), giữ nguyên `$expr: { $lte: ["$nextAttemptAtUtc", "$$NOW"] }`. `explain` giảm còn `100` keys / `100` docs (0 `SORT`). `outbox.mongodb.rabbitmq` 100k đạt **`929.5 msg/s`** tại `aefdc07` và **`1,035.4 msg/s`** tại `d24af85` (`0` mất / `0` trùng).
+   - *Nguyên nhân gốc:* Index cũ `ix_claim = { status: 1, nextAttemptAtUtc: 1, createdAtUtc: 1 }` đặt điều kiện bất đẳng thức `status < 2` ở đầu khóa khiến MongoDB không thể duyệt theo thứ tự sort. `explain("executionStats")` trên 20k doc (nguồn: `.factory/tasks/w5-mongo-claim-finish/handoff.md` và test `MongoClaimExplainTests` trong `tests/Integration/MongoDb/Aster.Messaging.Persistence.MongoDb.IntegrationTests/MongoClaimExplainTests.cs`, kèm `ADR-033`) xác nhận có bước `SORT` trong RAM, phải quét `19,901` keys / `19,900` docs chỉ cho 1 batch 100 (`50 ms`).
+   - *Khắc phục & kết quả:* Thay bằng `ix_claim_v2 = { nextAttemptAtUtc: 1, createdAtUtc: 1, transportName: 1, _id: 1 }` (`partialFilterExpression: { status: { $lt: 2 } }`), giữ nguyên `$expr: { $lte: ["$nextAttemptAtUtc", "$$NOW"] }`. Kết quả `MongoClaimExplainTests` (trích lại trong `.factory/tasks/w5-mongo-claim-finish/handoff.md`) xác nhận `explain` giảm còn `100` keys / `100` docs (`0` `SORT`, `executionTimeMillis = 0`). `outbox.mongodb.rabbitmq` 100k đạt **`929.5 msg/s`** tại `aefdc07` và **`1,035.4 msg/s`** tại `d24af85` (`0` mất / `0` trùng).
 3. **Nhiễu warmup TieredPGO khi gắn `InvocationCount` cố định cho A3/A4 (`ADR-030` §R2, `R10-25`):**
    - *Hiện tượng khi đo:* Với op đồng bộ dưới 1 µs (`A3`, `A4`), gắn `[InvocationCount]` cố định làm mỗi iteration chỉ kéo dài vài ms, Tiered JIT / PGO không kịp promote dẫn tới hai cụm số đo và `StdDev` 50–80%.
    - *Khắc phục & kết quả:* Gỡ `[InvocationCount]` và `[IterationCleanup]` khỏi `A3` và `A4` để BDN tự điều chỉnh số lần gọi (`MessagingParity` cưỡng chế quy tắc này). `Serialize_Small_SourceGen` ổn định ở **`241.17 ns`** (`239.89–250.09 ns`), bám sát `Baseline_StjDirect` (`235.58 ns`).
