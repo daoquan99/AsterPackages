@@ -552,22 +552,72 @@ internal sealed class KafkaTransportConsumer : ITransportConsumer
             _transport.ReplicationFactor,
             _transport.MaxMessageBytes,
             _transport.PartitionQueueCapacity,
-            _inFlightCts.Token));
+            seekWithCompletion: ExecuteSeek,
+            recordClientError: RecordConsumerClientError,
+            transportStopToken: _inFlightCts.Token));
 
     private void EnqueuePause(TopicPartition tp) => TryOnCurrentPort(p => p.Pause([tp]));
 
     private void EnqueueResume(TopicPartition tp) => TryOnCurrentPort(p => p.Resume([tp]));
 
-    private void EnqueueSeek(TopicPartitionOffset tpo)
+    private void EnqueueSeek(TopicPartitionOffset tpo) => ExecuteSeek(tpo, onExecuted: null);
+
+    private void ExecuteSeek(TopicPartitionOffset tpo, Action? onExecuted)
     {
         if (Environment.CurrentManagedThreadId == Interlocked.Read(ref _pollThreadId))
         {
-            TryOnCurrentPort(p => p.Seek(tpo));
+            TrySeekOnCurrentPort(tpo, onExecuted);
             return;
         }
 
-        _pollCommands.Enqueue(p => p.Seek(tpo));
+        _pollCommands.Enqueue(p =>
+        {
+            try
+            {
+                p.Seek(tpo);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                RecordConsumerClientError(KafkaErrorMapper.ExtractError(ex));
+            }
+            finally
+            {
+                onExecuted?.Invoke();
+            }
+        });
     }
+
+    private void TrySeekOnCurrentPort(TopicPartitionOffset tpo, Action? onExecuted)
+    {
+        IKafkaConsumerPort? port;
+        lock (_gate)
+        {
+            port = _consumerPort;
+        }
+
+        if (port is null)
+        {
+            RecordConsumerClientError(new Error(ErrorCode.Local_State));
+            onExecuted?.Invoke();
+            return;
+        }
+
+        try
+        {
+            port.Seek(tpo);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            RecordConsumerClientError(KafkaErrorMapper.ExtractError(ex));
+        }
+        finally
+        {
+            onExecuted?.Invoke();
+        }
+    }
+
+    private void RecordConsumerClientError(Error error) =>
+        _transport.RecordClientError("consumer:" + Endpoint.Name, error);
 
     private void StoreOffsetDirect(long epoch, TopicPartitionOffset tpo)
     {
