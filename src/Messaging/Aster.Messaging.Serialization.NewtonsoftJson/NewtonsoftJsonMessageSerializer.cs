@@ -99,15 +99,26 @@ public sealed class NewtonsoftJsonMessageSerializer : IMessageSerializer
             throw new MessageRejectedException(DeserializationFailedMessage);
         }
 
-        if (!MemoryMarshal.TryGetArray(body, out var segment) || segment.Array is null)
+        byte[] buffer;
+        int offset;
+        int count;
+        if (MemoryMarshal.TryGetArray(body, out var segment) && segment.Array is { } array)
         {
-            segment = new ArraySegment<byte>(body.ToArray());
+            buffer = array;
+            offset = segment.Offset;
+            count = segment.Count;
+        }
+        else
+        {
+            buffer = body.ToArray();
+            offset = 0;
+            count = buffer.Length;
         }
 
         object? result;
         try
         {
-            using var stream = new MemoryStream(segment.Array, segment.Offset, segment.Count, writable: false);
+            using var stream = new MemoryStream(buffer, offset, count, writable: false);
             using var streamReader = new StreamReader(stream, Utf8NoBomEncoding, detectEncodingFromByteOrderMarks: true);
             using var jsonReader = new JsonTextReader(streamReader);
             jsonReader.CloseInput = false;
