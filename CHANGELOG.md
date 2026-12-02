@@ -6,6 +6,11 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
 
 ### Added
 - **`Aster.Messaging.Persistence`:** New provider-neutral outbox dispatcher package containing `OutboxDispatcher`, `OutboxDispatcherOptions` (kept in namespace `Aster.Messaging.Persistence.EntityFrameworkCore`), dispatcher telemetry/logging, and `AsterOutboxDispatcherServiceCollectionExtensions.AddAsterOutboxDispatcher` (namespace `Microsoft.Extensions.DependencyInjection`), with zero EF Core dependency.
+- **`Aster.Messaging.Persistence.EFCore` & `Aster.Messaging.Persistence.PostgreSql`:**
+  - Added `AsterStoreDialect` (`SqlServer = 0`, `PostgreSql = 1`) and dialect-aware overloads on `AsterMessagingModelBuilderExtensions` (`ConfigureAsterOutboxEntities`, `ConfigureAsterInboxEntities`, `ConfigureAsterSagaEntities`), enforcing PostgreSQL's 63-byte identifier limit and annotating models with `"Aster:StoreDialect"` while keeping legacy overloads identical to SQL Server.
+  - Updated `EfCoreSagaStore` to generate/rotate 16-byte `bytea` concurrency tokens on every `Insert` and `Update` under `AsterStoreDialect.PostgreSql`.
+  - Implemented `Aster.Messaging.Persistence.PostgreSql`: `AddAsterPostgreSqlOutboxStore`, `AddAsterPostgreSqlMessagingSchema`, `AsterPostgreSqlMessagingSchemaDbContext` (`InitialPostgreSqlMessagingSchema` migration), `AsterPostgreSqlMessagingSchemaMigrator`, `PostgreSqlOutboxStore` (`FOR UPDATE SKIP LOCKED` claim, `unnest` batch mark, `IOutboxAdmin`, `40P01`/`40001` conflict retry), `PostgreSqlMessagingCleanupStore` (`IMessagingCleanupStore`, `ISagaCleanupStore`), `PostgreSqlUniqueViolationClassifier` (`23505` by constraint name), `PostgreSqlStoreSchemaValidator` (EventIds `3501`–`3504`), enforcing `Include Error Detail=false` and `Enlist=false`.
+- **Conformance & Load Harness (`Aster.Messaging.Persistence.ConformanceTests`, `Aster.LoadHarness`):** Added abstract provider conformance tests wired for both SQL Server (`SqlServerConformanceTests`) and PostgreSQL (`PostgreSqlConformanceTests`), plus PostgreSQL load scenarios (`outbox.postgresql.enqueue`, `outbox.postgresql.rabbitmq`).
 
 ### Changed
 - **`Aster.Messaging.Persistence.EFCore` (outbox dispatcher extraction):**

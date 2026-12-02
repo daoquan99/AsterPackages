@@ -112,7 +112,8 @@ internal sealed class EfCoreSagaStore<TDbContext> : ISagaStore
             CurrentState = instance.State,
             Data = dataJson,
             CompletedAtUtc = instance.CompletedAtUtc?.UtcDateTime,
-            // Leave CreatedAtUtc and UpdatedAtUtc at default so SQL Server SYSUTCDATETIME() default applies on insert.
+            Version = IsPostgreSqlDialect() ? Guid.NewGuid().ToByteArray() : [],
+            // Leave CreatedAtUtc and UpdatedAtUtc at default so DB now() / SYSUTCDATETIME() default applies on insert.
         };
 
         _dbContext.Set<SagaStateEntity>().Add(entity);
@@ -202,7 +203,15 @@ internal sealed class EfCoreSagaStore<TDbContext> : ISagaStore
         entity.CompletedAtUtc = instance.CompletedAtUtc?.UtcDateTime;
         entity.UpdatedAtUtc = _timeProvider.GetUtcNow().UtcDateTime;
 
-        // Force UPDATE and rowversion verification even when payload, state, and timestamp values match.
+        if (IsPostgreSqlDialect())
+        {
+            // PostgreSQL lacks SQL Server rowversion; rotate an opaque 16-byte token on every save
+            // while keeping OriginalValue equal to the caller's expected version for optimistic concurrency.
+            entity.Version = Guid.NewGuid().ToByteArray();
+            entry.Property(e => e.Version).IsModified = true;
+        }
+
+        // Force UPDATE and concurrency verification even when payload, state, and timestamp values match.
         entry.Property(e => e.CurrentState).IsModified = true;
         entry.Property(e => e.Data).IsModified = true;
         entry.Property(e => e.CompletedAtUtc).IsModified = true;
@@ -218,6 +227,13 @@ internal sealed class EfCoreSagaStore<TDbContext> : ISagaStore
                 "Saga concurrency conflict detected while updating saga state.",
                 ex);
         }
+    }
+
+    private bool IsPostgreSqlDialect()
+    {
+        var entityType = _dbContext.Model.FindEntityType(typeof(SagaStateEntity));
+        return entityType?.FindAnnotation(AsterMessagingModelBuilderExtensions.StoreDialectAnnotationName)?.Value
+            is (int)AsterStoreDialect.PostgreSql;
     }
 
     private EntityEntry<SagaStateEntity>? FindTrackedEntry(string sagaName, string correlationId)
