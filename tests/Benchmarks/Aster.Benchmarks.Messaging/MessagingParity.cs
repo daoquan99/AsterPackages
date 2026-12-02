@@ -74,11 +74,38 @@ internal static class MessagingParity
             gcConcurrentJob is not null && !gcConcurrentJob.Environment.Gc.Concurrent,
             $"{benchmarkType.Name}: must specify [GcConcurrent(false)] (ADR-030 R30-6).");
 
+        var requiresIterationCleanup = benchmarkType != typeof(A3AsterEnvelopeBuildBenchmarks)
+            && benchmarkType != typeof(A4AsterSerializerBenchmarks);
+
         var invocationCount = benchmarkType.GetCustomAttribute<InvocationCountAttribute>();
-        var invocationJob = invocationCount?.Config.GetJobs().FirstOrDefault();
-        MessagingParityAssertions.Require(
-            invocationJob is not null && invocationJob.Run.InvocationCount > 0 && invocationJob.Run.UnrollFactor == 1,
-            $"{benchmarkType.Name}: must specify explicit [InvocationCount(N, unrollFactor: 1)] (ADR-030 R30-6).");
+        if (requiresIterationCleanup)
+        {
+            var invocationJob = invocationCount?.Config.GetJobs().FirstOrDefault();
+            MessagingParityAssertions.Require(
+                invocationJob is not null && invocationJob.Run.InvocationCount > 0 && invocationJob.Run.UnrollFactor == 1,
+                $"{benchmarkType.Name}: must specify explicit [InvocationCount(N, unrollFactor: 1)] (ADR-030 R30-6).");
+
+            var hasCleanup = benchmarkType
+                .GetMethods(BindingFlags.Public | BindingFlags.Instance)
+                .Any(m => m.GetCustomAttribute<IterationCleanupAttribute>() is not null);
+            MessagingParityAssertions.Require(
+                hasCleanup,
+                $"{benchmarkType.Name}: missing [IterationCleanup] latch assertion (ADR-030 R30-5).");
+        }
+        else
+        {
+            MessagingParityAssertions.Require(
+                invocationCount is null,
+                $"{benchmarkType.Name}: synchronous short-op benchmarks must let BenchmarkDotNet auto-tune InvocationCount and UnrollFactor (remove [InvocationCount]).");
+
+            var hasPerIterationHooks = benchmarkType
+                .GetMethods(BindingFlags.Public | BindingFlags.Instance)
+                .Any(m => m.GetCustomAttribute<IterationSetupAttribute>() is not null
+                          || m.GetCustomAttribute<IterationCleanupAttribute>() is not null);
+            MessagingParityAssertions.Require(
+                !hasPerIterationHooks,
+                $"{benchmarkType.Name}: synchronous short-op benchmarks must not define [IterationSetup] or [IterationCleanup].");
+        }
 
         var benchmarkMethods = benchmarkType
             .GetMethods(BindingFlags.Public | BindingFlags.Instance)
@@ -88,19 +115,6 @@ internal static class MessagingParity
         MessagingParityAssertions.Require(
             benchmarkMethods.Any(m => string.Equals(m.Name, "NoiseFloor", StringComparison.Ordinal)),
             $"{benchmarkType.Name}: missing NoiseFloor [Benchmark] method (ADR-030 R30-6).");
-
-        var requiresIterationCleanup = benchmarkType != typeof(A3AsterEnvelopeBuildBenchmarks)
-            && benchmarkType != typeof(A4AsterSerializerBenchmarks);
-
-        if (requiresIterationCleanup)
-        {
-            var hasCleanup = benchmarkType
-                .GetMethods(BindingFlags.Public | BindingFlags.Instance)
-                .Any(m => m.GetCustomAttribute<IterationCleanupAttribute>() is not null);
-            MessagingParityAssertions.Require(
-                hasCleanup,
-                $"{benchmarkType.Name}: missing [IterationCleanup] latch assertion (ADR-030 R30-5).");
-        }
     }
 
     private static void AssertB1AndB2FairnessAttributes()
@@ -333,10 +347,12 @@ internal static class MessagingParity
 
         var smallReflBytes = bench.Serialize_Small_Reflection();
         var smallSgBytes = bench.Serialize_Small_SourceGen();
+        var smallDirectBytes = bench.Baseline_StjDirect();
         MessagingParityAssertions.Require(
             smallReflBytes.Length == bench.SmallPayloadBytesLength
-            && smallReflBytes.Span.SequenceEqual(smallSgBytes.Span),
-            "A4: small serialized bytes differ between reflection and source-gen.");
+            && smallReflBytes.Span.SequenceEqual(smallSgBytes.Span)
+            && smallReflBytes.Span.SequenceEqual(smallDirectBytes),
+            "A4: small serialized bytes differ between reflection, source-gen, and Baseline_StjDirect.");
 
         var medReflBytes = bench.Serialize_Medium_Reflection();
         var medSgBytes = bench.Serialize_Medium_SourceGen();

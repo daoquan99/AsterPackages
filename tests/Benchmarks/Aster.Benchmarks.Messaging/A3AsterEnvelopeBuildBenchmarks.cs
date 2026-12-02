@@ -16,7 +16,6 @@ namespace Aster.Benchmarks.Messaging;
 [MemoryDiagnoser]
 [GcServer(false)]
 [GcConcurrent(false)]
-[InvocationCount(1024, unrollFactor: 1)]
 public class A3AsterEnvelopeBuildBenchmarks
 {
     private static readonly Guid FixedDeliveryId = Guid.Parse("11111111-1111-1111-1111-111111111111");
