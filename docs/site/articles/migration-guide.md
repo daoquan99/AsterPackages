@@ -54,9 +54,10 @@ builder.Services.AddAsterOutboxDispatcher(options =>
 });
 ```
 
-### Kafka Producer Tuning Properties (`Aster.Messaging.Transport.Kafka`)
+### Kafka Producer Tuning Properties & Consumer `PartitionQueueCapacity` (`Aster.Messaging.Transport.Kafka`)
 
-To ensure each tuning option has a single validated source of truth, `KafkaTransport.ClientProperties` now rejects `linger.ms`, `queue.buffering.max.ms`, `batch.size`, `compression.type`, and `compression.codec` at startup (`MessagingConfigurationException`). Use the typed properties on `KafkaTransport` instead (`ProducerLinger`, `ProducerBatchSizeBytes`, and `ProducerCompression`):
+- **Producer tuning deny-list (`ClientProperties`):** To ensure each tuning option has a single validated source of truth, `KafkaTransport.ClientProperties` now rejects `linger.ms`, `queue.buffering.max.ms`, `batch.size`, `compression.type`, and `compression.codec` at startup (`MessagingConfigurationException`). Use the typed properties on `KafkaTransport` instead (`ProducerLinger`, `ProducerBatchSizeBytes`, and `ProducerCompression`).
+- **Consumer bounded FIFO prefetch (`PartitionQueueCapacity`):** `PartitionWorker` replaces the old 1+1 buffer with a bounded per-partition FIFO queue (`KafkaTransport.PartitionQueueCapacity`, default `256`, valid range `1..65536`) using high/low-water pause/resume hysteresis (no normal-path `Seek`, direct thread-safe `Pause`/`Resume` without waiting on `PollTimeout`), while preserving strict per-partition sequential ordering, contiguous `StoreOffset`, epoch guards, and at-least-once delivery (`ITransportCapabilities.Prefetch` remains `false`). Plan managed consumer memory as `assignedPartitions × (PartitionQueueCapacity + 1) × averageMessageBytes` (worst case `× MaxMessageBytes`) and lower `PartitionQueueCapacity` (e.g., `16`–`64`) in memory-constrained environments with large payloads.
 
 #### Before (`1.0.0-rc.1`)
 
@@ -79,12 +80,32 @@ messaging.AddTransport<KafkaTransport>("kafka", t =>
     t.ProducerLinger = TimeSpan.FromMilliseconds(5);
     t.ProducerBatchSizeBytes = 65_536;
     t.ProducerCompression = KafkaCompression.Lz4;
+    t.PartitionQueueCapacity = 256;
 });
 ```
+
+### MongoDB Outbox Claim Index Upgrade (`ix_claim` → `ix_claim_v2`)
+
+`Aster.Messaging.Persistence.MongoDb` replaces the initial `ix_claim` index (`{ status: 1, nextAttemptAtUtc: 1, createdAtUtc: 1 }`) with **`ix_claim_v2`** (`{ nextAttemptAtUtc: 1, createdAtUtc: 1, transportName: 1, _id: 1 }`, `partialFilterExpression: { status: { $lt: 2 } }`) to eliminate per-batch in-memory `SORT` operations while preserving server `$$NOW` index bounds:
+
+- **Pre-create `ix_claim_v2` on large collections before rollout:** Even when `CreateIndexes = true`, `MongoMessagingStartupValidator` awaits the index build synchronously inside `StartAsync` (which can cause container liveness/startup probes to restart pods); deployments with `CreateIndexes = false` fail fast at startup (`3603`) if `ix_claim_v2` is missing:
+
+  ```js
+  db.<prefix>outbox.createIndex({nextAttemptAtUtc:1,createdAtUtc:1,transportName:1,_id:1},{name:"ix_claim_v2",partialFilterExpression:{status:{$lt:2}}})
+  ```
+
+- **Rollback-safe `ix_claim` retention:** `MongoMessagingStartupValidator` does **not** drop an existing legacy `ix_claim` index automatically; it accepts `ix_claim` and logs Warning `3608`. Keep `ix_claim` until confident no rollback to `1.0.0-rc.1` (with `CreateIndexes = false`) is required, and only then drop it manually with `db.<prefix>outbox.dropIndex("ix_claim")`.
 
 ### Batch Publishing Endpoint (`IBatchPublishEndpoint`)
 
 `AddAsterMessaging` registers `IBatchPublishEndpoint` backed directly by the default runtime publish endpoint (`RuntimePublishEndpoint`, sharing singleton lifetime with the default `IPublishEndpoint`). Any custom decorator or replacement registered in DI in place of `IPublishEndpoint` does **not** apply to `IBatchPublishEndpoint`; batch publishing continues to use the default runtime endpoint unless you explicitly decorate `IBatchPublishEndpoint` as well.
+
+### New Packages & EF Core Dialect Additions in `1.0.0-rc.2`
+
+- **Redis Streams Transport (`Aster.Messaging.Transport.Redis`):** Clean-room adapter on `StackExchange.Redis` `3.4.35` with pipelined `PublishBatch`, PEL heartbeat (`XCLAIM 0 JUSTID`), `XAUTOCLAIM`, `noeviction` probe, and `:dlq` streams (see [Redis Streams Transport](transports-redis.md)).
+- **PostgreSQL Persistence (`Aster.Messaging.Persistence.PostgreSql` & `AsterStoreDialect`):** Adds `AsterStoreDialect` (`SqlServer = 0`, `PostgreSql = 1`) on `AsterMessagingModelBuilderExtensions` (`ConfigureAster*Entities`), app-generated 16-byte `bytea` concurrency tokens in `EfCoreSagaStore`, `FOR UPDATE SKIP LOCKED` claims, `unnest` batch marking, and `Include Error Detail=false` enforcement (see [PostgreSQL Persistence](persistence-postgresql.md)).
+- **MongoDB Persistence (`Aster.Messaging.Persistence.MongoDb`):** EF-free multi-document transaction Outbox, Inbox (`InsertFirst` / `CheckFirst` with `ReadConcern.Majority`), Saga store, and TTL index retention for Replica Sets and Sharded Clusters (see [MongoDB Persistence](persistence-mongodb.md)).
+- **Legacy `Newtonsoft.Json` Serialization (`Aster.Messaging.Serialization.NewtonsoftJson`):** Optional `IMessageSerializer` adapter (`UseNewtonsoftJson`) preserving `DefaultContractResolver` (PascalCase), `[JsonProperty]`, and custom `JsonConverter`s without adding `Newtonsoft.Json` to `Aster.Messaging` core; enforces deny-all `$type` by default with `AllowListSerializationBinder`, `MaxDepth = 64`, and strict UTF-8 / trailing-content rejection (see [Newtonsoft.Json Serialization](serialization-newtonsoft.md)).
 
 ---
 
