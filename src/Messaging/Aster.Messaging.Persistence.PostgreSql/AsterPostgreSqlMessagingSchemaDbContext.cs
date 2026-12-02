@@ -1,3 +1,4 @@
+using Aster.Messaging.Persistence.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
 
 namespace Aster.Messaging.Persistence.PostgreSql;
@@ -15,6 +16,26 @@ public sealed class AsterPostgreSqlMessagingSchemaDbContext : DbContext
     public AsterPostgreSqlMessagingSchemaDbContext(DbContextOptions<AsterPostgreSqlMessagingSchemaDbContext> options)
         : base(options)
     {
-        throw new NotImplementedException("Planned: w3-postgres");
+    }
+
+    /// <inheritdoc />
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
+    {
+        ArgumentNullException.ThrowIfNull(modelBuilder);
+
+        modelBuilder.ConfigureAsterOutboxEntities(
+            AsterStoreDialect.PostgreSql,
+            PostgreSqlSchemaValidation.DefaultSchema,
+            excludeFromMigrations: false);
+
+        modelBuilder.ConfigureAsterInboxEntities(
+            AsterStoreDialect.PostgreSql,
+            PostgreSqlSchemaValidation.DefaultSchema,
+            excludeFromMigrations: false);
+
+        modelBuilder.ConfigureAsterSagaEntities(
+            AsterStoreDialect.PostgreSql,
+            PostgreSqlSchemaValidation.DefaultSchema,
+            excludeFromMigrations: false);
     }
 }

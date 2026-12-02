@@ -10,10 +10,22 @@ internal static class SagaEntityConfiguration
     public static ModelBuilder Configure(
         ModelBuilder modelBuilder,
         string schema,
-        bool excludeFromMigrations)
+        bool excludeFromMigrations) =>
+        Configure(modelBuilder, AsterStoreDialect.SqlServer, schema, excludeFromMigrations, setDialectAnnotation: false);
+
+    public static ModelBuilder Configure(
+        ModelBuilder modelBuilder,
+        AsterStoreDialect dialect,
+        string schema,
+        bool excludeFromMigrations,
+        bool setDialectAnnotation)
     {
         ArgumentNullException.ThrowIfNull(modelBuilder);
-        PersistenceSchemaValidation.ValidateSchema(schema, nameof(schema));
+        AsterMessagingModelBuilderExtensions.ValidateDialectAndSchema(dialect, schema, nameof(schema));
+
+        var isPostgreSql = dialect == AsterStoreDialect.PostgreSql;
+        var guidSqlType = isPostgreSql ? "uuid" : "uniqueidentifier";
+        _ = guidSqlType;
 
         modelBuilder.Entity<SagaStateEntity>(entity =>
         {
@@ -25,66 +37,87 @@ internal static class SagaEntityConfiguration
                 }
             });
 
+            if (setDialectAnnotation)
+            {
+                entity.HasAnnotation(AsterMessagingModelBuilderExtensions.StoreDialectAnnotationName, (int)dialect);
+            }
+
             entity.HasKey(e => new { e.SagaName, e.CorrelationId })
                 .HasName(SagaPrimaryKeyName);
 
             entity.Property(e => e.SagaName)
                 .HasColumnName("SagaName")
-                .HasColumnType("nvarchar(200)")
+                .HasColumnType(isPostgreSql ? "varchar(200)" : "nvarchar(200)")
                 .HasMaxLength(200)
                 .IsRequired();
 
             entity.Property(e => e.CorrelationId)
                 .HasColumnName("CorrelationId")
-                .HasColumnType("nvarchar(128)")
+                .HasColumnType(isPostgreSql ? "varchar(128)" : "nvarchar(128)")
                 .HasMaxLength(128)
                 .IsRequired();
 
             entity.Property(e => e.TenantId)
                 .HasColumnName("TenantId")
-                .HasColumnType("nvarchar(128)")
+                .HasColumnType(isPostgreSql ? "varchar(128)" : "nvarchar(128)")
                 .HasMaxLength(128)
                 .IsRequired(false);
 
             entity.Property(e => e.CurrentState)
                 .HasColumnName("CurrentState")
-                .HasColumnType("nvarchar(128)")
+                .HasColumnType(isPostgreSql ? "varchar(128)" : "nvarchar(128)")
                 .HasMaxLength(128)
                 .IsRequired();
 
             entity.Property(e => e.Data)
                 .HasColumnName("Data")
-                .HasColumnType("nvarchar(max)")
+                .HasColumnType(isPostgreSql ? "text" : "nvarchar(max)")
                 .IsRequired();
 
             entity.Property(e => e.CreatedAtUtc)
                 .HasColumnName("CreatedAtUtc")
-                .HasColumnType("datetime2")
-                .HasDefaultValueSql("SYSUTCDATETIME()")
+                .HasColumnType(isPostgreSql ? "timestamptz" : "datetime2")
+                .HasDefaultValueSql(isPostgreSql ? "now()" : "SYSUTCDATETIME()")
                 .ValueGeneratedOnAdd()
                 .IsRequired();
 
             entity.Property(e => e.UpdatedAtUtc)
                 .HasColumnName("UpdatedAtUtc")
-                .HasColumnType("datetime2")
-                .HasDefaultValueSql("SYSUTCDATETIME()")
+                .HasColumnType(isPostgreSql ? "timestamptz" : "datetime2")
+                .HasDefaultValueSql(isPostgreSql ? "now()" : "SYSUTCDATETIME()")
                 .ValueGeneratedOnAdd()
                 .IsRequired();
 
             entity.Property(e => e.CompletedAtUtc)
                 .HasColumnName("CompletedAtUtc")
-                .HasColumnType("datetime2")
+                .HasColumnType(isPostgreSql ? "timestamptz" : "datetime2")
                 .IsRequired(false);
 
-            entity.Property(e => e.Version)
-                .HasColumnName("Version")
-                .HasColumnType("rowversion")
-                .IsRowVersion()
-                .IsRequired();
+            if (isPostgreSql)
+            {
+                entity.Property(e => e.Version)
+                    .HasColumnName("Version")
+                    .HasColumnType("bytea")
+                    .IsConcurrencyToken()
+                    .ValueGeneratedNever()
+                    .IsRequired();
 
-            entity.HasIndex(e => e.CompletedAtUtc)
-                .HasDatabaseName(SagaCompletedIndexName)
-                .HasFilter("[CompletedAtUtc] IS NOT NULL");
+                entity.HasIndex(e => e.CompletedAtUtc)
+                    .HasDatabaseName(SagaCompletedIndexName)
+                    .HasFilter("\"CompletedAtUtc\" IS NOT NULL");
+            }
+            else
+            {
+                entity.Property(e => e.Version)
+                    .HasColumnName("Version")
+                    .HasColumnType("rowversion")
+                    .IsRowVersion()
+                    .IsRequired();
+
+                entity.HasIndex(e => e.CompletedAtUtc)
+                    .HasDatabaseName(SagaCompletedIndexName)
+                    .HasFilter("[CompletedAtUtc] IS NOT NULL");
+            }
         });
 
         return modelBuilder;
