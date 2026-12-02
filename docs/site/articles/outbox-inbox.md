@@ -42,6 +42,7 @@ await ordersDb.SaveChangesAsync(ct);
 
 - **Scheduling (`NotBefore`):** Future timestamps are converted to UTC and written to `OutboxDelivery.NextAttemptAtUtc` using the application `TimeProvider`; values `<= now` enqueue for immediate claim using `SYSUTCDATETIME()`. Values further than 365 days in the future throw `ArgumentOutOfRangeException`. Clock skew between application nodes and SQL Server affects scheduled delivery timing.
 - **Dispatcher invariants:** Requires `Capabilities.PublisherConfirms == true` on **every** transport in the topology (fails closed at startup). Multi-transport unavailability backoff (`1 s -> 30 s`) applies across the dispatcher instance. `StatisticsInterval` periodically refreshes an in-memory `OutboxStatistics` snapshot for telemetry gauges and health checks without blocking health probes on table scans.
+- **Dispatcher diagnostics & concurrency (`EventId 3060`–`3065`):** Enabling `MaxPublishConcurrency > 1` logs Info `3060` (and requires `IOutboxBatchStore`, falling back with Warning `3063` otherwise). `MarkPublishedBatch` errors/lease losses log Warning `3061`/`3062`, result-count mismatches log Warning `3064`, and `LogLevel.Debug` emits zero-payload pass timing diagnostics (`EventId 3065`). For native-batch transports, `PublishTimeout` governs the full chunk (up to `min(BatchSize, 1000)` items), so configure `(BatchSize * averagePayloadBytes) / availableBandwidth < PublishTimeout`.
 
 ## Outbox Admin (`IOutboxAdmin`)
 

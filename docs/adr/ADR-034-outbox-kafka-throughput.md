@@ -42,7 +42,10 @@ Controlled instrumentation (`ASTER_LOAD_DIAG_LOG`, `ASTER_LOAD_NO_CONSUMER`, deb
     - **After:** **`2,623.5 msg/s`** (`38.12 s` drain, `44.82 s` seed) — **2.2× speedup**.
   - `kafka.e2e` (`--publish-mode batch --batch-size 100 --kafka-linger-ms 5 --kafka-compression lz4`, 1 run):
     - **`35,243.5 msg/s`** (`0` duplicates, `0` missing, `p50=40.13 ms`, `p99=82.30 ms`), no regression.
-- **Specification delta vs. `tech-design-p10.md` §4.3:** Native-batch `chunkLimit` follows `TransportBatch.MaxItems` (`1000`) rather than `min(MaxPublishConcurrency, TransportBatch.MaxItems)`, and in-flight item count within one native-batch chunk may exceed `MaxPublishConcurrency` (bounded by `TransportBatch.MaxItems` while permit reservation remains clamped to `MaxPublishConcurrency`).
+- **Specification delta vs. `tech-design-p10.md` §4.3 & §R1:**
+  - Native-batch `chunkLimit` follows `TransportBatch.MaxItems` (`1000`) rather than `min(MaxPublishConcurrency, TransportBatch.MaxItems)`. `MaxPublishConcurrency` (`C`) acts as the semaphore permit budget rather than a cap on in-flight items within a single native-batch chunk (which holds up to `min(BatchSize, 1000)` items per claim, reserving `min(chunk.Count, C)` permits).
+  - **Ordering / `R10-1` failure blast radius:** When an item fails with a retryable/reschedule error mid-chunk, subsequent items with the same `PartitionKey` **within the same chunk** may still publish (the `R10-1` contract guarantees claim order only for consecutive successes); the intra-chunk blast radius therefore increases from `<= C - 1` to `<= chunk` (up to `TransportBatch.MaxItems`), while subsequent chunks skip and release remaining items for that key without attempt penalty.
+  - **`PublishTimeout` applies to the full chunk:** A single `PublishTimeout` deadline governs the entire native-batch chunk of up to `min(BatchSize, 1000)` items. Configure `(BatchSize * averagePayloadBytes) / availableBandwidth < PublishTimeout` (while maintaining `PublishTimeout * 2 < LeaseDuration`).
 
 ## Rejected Alternatives
 

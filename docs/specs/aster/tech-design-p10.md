@@ -1,6 +1,6 @@
 # ASTER — Tech Design Pha 10 (`1.0.0-rc.2`): benchmark, throughput, PostgreSQL, MongoDB, Redis
 
-Tài liệu này bổ sung cho [tech-design-p6-p9.md](tech-design-p6-p9.md); §R1 và §R2 của tài liệu đó vẫn có hiệu lực. Các ADR liên quan: [024](../../adr/ADR-024-benchmark-competitors-and-methodology.md), [025](../../adr/ADR-025-load-harness.md), [026](../../adr/ADR-026-throughput-capabilities.md), [027](../../adr/ADR-027-postgresql-persistence.md), [028](../../adr/ADR-028-mongodb-persistence.md), [029](../../adr/ADR-029-redis-streams-transport.md).
+Tài liệu này bổ sung cho [tech-design-p6-p9.md](tech-design-p6-p9.md); §R1 và §R2 của tài liệu đó vẫn có hiệu lực. Các ADR liên quan: [024](../../adr/ADR-024-benchmark-competitors-and-methodology.md), [025](../../adr/ADR-025-load-harness.md), [026](../../adr/ADR-026-throughput-capabilities.md), [027](../../adr/ADR-027-postgresql-persistence.md), [028](../../adr/ADR-028-mongodb-persistence.md), [029](../../adr/ADR-029-redis-streams-transport.md), [034](../../adr/ADR-034-outbox-kafka-throughput.md).
 
 Quy ước:
 - Mọi chữ ký trong tài liệu này là **hợp đồng đóng băng**. Muốn đổi phải có ADR và Coordinator duyệt.
@@ -10,8 +10,8 @@ Quy ước:
 
 ## §R1. [ruling] Coordinator, vòng phản biện 1 (security). **Ưu tiên §R1 > thân bài**
 - **R10-1 (P1, thứ tự khi lỗi).** Trong một key lane `(T, PartitionKey)`, item lỗi bị reschedule/dead-letter/release. Mọi item **chưa bắt đầu** còn lại của lane đó bị **release mà không tính attempt** (outcome `released`).
-  - Với chunk native, item đã phát thì không thu hồi được. Khi item k lỗi, các item cùng key nằm ở **chunk sau** bị release.
-  - Bảo đảm thứ tự chỉ áp dụng cho **một chuỗi thành công liên tiếp**. Nội dung này phải có trong log 3060, `high-throughput.md`, `11-tai-cao.md` và ADR-026 §3.
+  - Với chunk native, kích thước chunk tối đa bằng `TransportBatch.MaxItems` (`1000`, refinement [ADR-034](../../adr/ADR-034-outbox-kafka-throughput.md)); item đã phát thì không thu hồi được. Khi một item lỗi reschedule giữa chunk, các item cùng `PartitionKey` phía sau **trong cùng chunk** vẫn có thể publish (phạm vi ảnh hưởng tăng từ `≤ C − 1` lên `≤ chunk`), còn các item cùng key nằm ở **chunk sau** bị release không tính attempt.
+  - Bảo đảm thứ tự chỉ áp dụng cho **một chuỗi thành công liên tiếp**. Nội dung này phải có trong log 3060, `high-throughput.md`, `11-tai-cao.md`, XML doc `OutboxDispatcherOptions.MaxPublishConcurrency` và ADR-026 §3 / ADR-034.
   - Test: `Dispatcher_SamePartitionKey_FailureMidLane_RestReleased`.
 - **R10-2 (P1, Mongo CheckFirst).** Truy vấn kiểm tra chạy với `ReadConcern.Majority` và `ReadPreference.Primary`, không cần session. Tránh được trường hợp đọc thấy bản ghi inbox chưa majority-commit rồi sau đó bị rollback.
   - Test: `Inbox_CheckFirst_Mongo_UsesMajorityPrimary` (dùng `CommandStartedEvent` để kiểm `readConcern.level == "majority"`), `Inbox_CheckFirst_Mongo_RaceBothPass_InsertDecides`.
@@ -397,11 +397,11 @@ Tham số không hợp lệ thì exit code 2. Một option chưa được implem
 
    Phần còn lại gọi là *publishable*.
 3. Nhóm các item publishable theo `TransportName`:
-   - `SupportsNativeBatch(T)`: chia thành chunk ≤ `min(C, TransportBatch.MaxItems)` theo thứ tự claim. Các chunk của **cùng** transport chạy **nối tiếp nhau**; các transport khác nhau chạy song song.
+   - `SupportsNativeBatch(T)`: chia thành chunk ≤ `TransportBatch.MaxItems` (`1000`, refinement [ADR-034](../../adr/ADR-034-outbox-kafka-throughput.md)) theo thứ tự claim và đặt chỗ `min(chunk.Count, C)` permit từ semaphore. Các chunk của **cùng** transport chạy **nối tiếp nhau**; các transport khác nhau chạy song song.
    - Ngược lại: chia thành *key lane*, với khoá là `(T, PartitionKey)` nếu `PartitionKey` khác null, còn không thì là `(T, DeliveryId)`. Item trong cùng lane chạy tuần tự; tối đa C lane chạy đồng thời. Nếu một item lỗi, phần chưa bắt đầu của lane đó bị release (R10-1).
    - `C > 1` mà store không có `IOutboxBatchStore` ⇒ Warning 3063 và chạy với `C = 1` (R10-9).
-4. **Lease budget:** chỉ được bắt đầu một chunk/item khi `elapsed + PublishTimeout < LeaseDuration − safetyMargin`, với `safetyMargin = max(1 s, 10% × LeaseDuration)` và `elapsed` tính từ **trước** `Claim` (R10-8). Chunk dùng một deadline `PublishTimeout` chung cho cả chunk.
-5. Tổng số item đang bay không vượt quá C tại mọi thời điểm. Mỗi item có một span `outbox dispatch` riêng như hiện tại.
+4. **Lease budget:** chỉ được bắt đầu một chunk/item khi `elapsed + PublishTimeout < LeaseDuration − safetyMargin`, với `safetyMargin = max(1 s, 10% × LeaseDuration)` và `elapsed` tính từ **trước** `Claim` (R10-8). Chunk dùng một deadline `PublishTimeout` chung cho tối đa `min(BatchSize, 1000)` item (khuyến nghị cấu hình `(BatchSize × payload / băng thông) < PublishTimeout`, xem ADR-034).
+5. `C` (`MaxPublishConcurrency`) là số permit đồng thời trên semaphore (và số key-lane tối đa cho transport không native-batch), không phải giới hạn số item đang bay trong một chunk native-batch; khi một item lỗi reschedule giữa chunk, các item cùng key phía sau **trong cùng chunk** vẫn có thể publish (phạm vi ảnh hưởng tăng từ `≤ C − 1` lên `≤ chunk`; chỉ chuỗi thành công liên tiếp được bảo đảm thứ tự, xem §R1 R10-1 và ADR-034). Mỗi item có một span `outbox dispatch` riêng như hiện tại.
 6. **Mark:**
    - Nếu store implement `IOutboxBatchStore`: flush khi bộ đệm ≥ 100, khi không còn item đang bay, và luôn flush trước bước release cuối.
    - Delivery trả về là "lost" thì ghi Warning 3062 (chỉ log số lượng) và outcome `lease_lost` cho đúng các delivery đó.
@@ -701,7 +701,8 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
 - Các giá trị `messaging.system` mới là `"redis"`. Store PostgreSQL và Mongo dùng chung span và metric outbox hiện có, nên không thêm tag.
 - EventId mới:
   - runtime 2190 (batch partial failure);
-  - persistence 3060–3062;
+  - persistence 3060–3065 (`3060` Info bật concurrency, `3061` Warning batch mark lỗi, `3062` Warning batch mark mất lease, `3063` Warning thiếu `IOutboxBatchStore`, `3064` Warning lệch số kết quả batch, `3065` Debug thống kê mỗi pass không payload);
+  - Kafka 2421 (Debug thống kê bộ đếm consumer định kỳ/khi dừng, không payload);
   - PostgreSQL 3500–3599;
   - Mongo 3600–3699;
   - Redis 2800–2999.

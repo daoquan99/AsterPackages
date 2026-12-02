@@ -63,6 +63,7 @@ messaging.AddTransport<KafkaTransport>("kafka", t =>
 
 - Consumers use `enable.auto.commit=true`, `enable.auto.offset.store=false`, `auto.offset.reset=earliest` (fixed—new endpoints read existing contract topics from the beginning unless retention/topic naming isolates them), `isolation.level=read_committed`, and `partition.assignment.strategy=cooperative-sticky`.
 - **Epoch-guarded offset storage:** Each partition assignment increments a local epoch; `StoreOffset(offset + 1)` only commits when the partition epoch is still current and only after handler completion or confirmed DLQ `Persisted` produce.
+- **Consumer diagnostics (`EventId 2421`, `Debug`):** Emits periodic (5 s) and shutdown counter snapshots (`consumed`, empty/EOF polls, `accepted`/`rejected`, `seeks`, `nativePauses`/`nativeResumes`, `storedOffsets`) with zero payload logging.
 - **Rebalance:** `PartitionsRevoked` drains in-flight partition handlers up to 30 s before cancelling tokens and committing stored offsets. `PartitionsLost` discards uncommitted offsets (causing at-least-once duplicates upon reassignment).
 - **DLQ produce error classification (`KafkaErrorMapper.ClassifyDeadLetterProduce`):**
   1. **Shutdown / purge (`stopRequested`):** abandons without storing offset or creating a reduced copy.

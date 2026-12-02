@@ -74,6 +74,8 @@ internal sealed class KafkaTransportConsumer : ITransportConsumer
 
     public bool IsFatalFaulted => Volatile.Read(ref _consumerFatalFaulted);
 
+    internal long PollThreadIdForTest => Interlocked.Read(ref _pollThreadId);
+
     public Task Start(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -446,12 +448,18 @@ internal sealed class KafkaTransportConsumer : ITransportConsumer
         }
         finally
         {
+            Interlocked.Exchange(ref _pollThreadId, -1);
             if (_logger.IsEnabled(LogLevel.Debug))
             {
-                EmitConsumerDiagnostics();
+                try
+                {
+                    EmitConsumerDiagnostics();
+                }
+                catch
+                {
+                    // Best-effort diagnostics on poll loop exit.
+                }
             }
-
-            Interlocked.Exchange(ref _pollThreadId, -1);
         }
     }
 

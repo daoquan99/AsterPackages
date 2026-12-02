@@ -367,8 +367,9 @@ try {
         if ($skippedScenarios.Contains($sc)) {
             continue
         }
-        $scRuns = @($allRuns | Where-Object { $_.scenario -eq $sc })
-        $validRuns = @($scRuns | Where-Object { $_.status -eq 'PASSED' -and [int64]$_.missingMessages -eq 0 })
+        $scRuns = @($allRuns | Where-Object { $_.scenario -eq $sc -or $_.scenario -eq "$sc-noconsumer" })
+        $validRuns = @($scRuns | Where-Object { ($_.status -in @('PASSED', 'PASSED_NO_CONSUMER')) -and [int64]$_.missingMessages -eq 0 })
+        $hasNoConsumer = @($scRuns | Where-Object { $_.noConsumer -eq $true -or $_.status -eq 'PASSED_NO_CONSUMER' }).Count -gt 0
         $allPassed = ($scRuns.Count -gt 0) -and ($validRuns.Count -eq $scRuns.Count)
         if (-not $allPassed) { $anyFailed = $true }
 
@@ -395,7 +396,7 @@ try {
         $cpuMed = Get-Median $cpuVals
         $allocMed = Get-Median $allocVals
 
-        $statusText = if ($allPassed) { 'PASSED' } else { 'FAILED' }
+        $statusText = if ($allPassed) { if ($hasNoConsumer) { 'PASSED_NO_CONSUMER' } else { 'PASSED' } } else { 'FAILED' }
         $tpsCell = if ($allPassed) {
             [string]::Format($inv, "{0:F1} ({1:F1}-{2:F1})", $tpsMed, $tpsMin, $tpsMax)
         }
@@ -434,7 +435,7 @@ try {
     [void]$sb.AppendLine("|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
 
     foreach ($r in $allRuns) {
-        $rOk = ($r.status -eq 'PASSED') -and ([int64]$r.missingMessages -eq 0)
+        $rOk = ($r.status -in @('PASSED', 'PASSED_NO_CONSUMER')) -and ([int64]$r.missingMessages -eq 0)
         $rStatus = if ($r.PSObject.Properties['status'] -and -not [string]::IsNullOrWhiteSpace([string]$r.status)) { [string]$r.status } elseif ($rOk) { 'PASSED' } else { 'FAILED' }
         $rTps = if ($rOk) { [string]::Format($inv, "{0:F1}", [double]$r.messagesPerSecond) } else { 'n/a' }
         [void]$sb.AppendLine([string]::Format(

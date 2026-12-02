@@ -290,6 +290,7 @@ internal static class SqlServerOutboxDrainHelper
         SqlServerLoadDatabase? db = null;
         ServiceProvider? warmupProvider = null;
         ServiceProvider? drainProvider = null;
+        DiagnosticFileLoggerProvider? diagLoggerProvider = null;
 
         try
         {
@@ -312,7 +313,7 @@ internal static class SqlServerOutboxDrainHelper
             var padding = LoadPayloadHelper.CreatePadding(options.PayloadBytes);
             var diagLogPath = Environment.GetEnvironmentVariable("ASTER_LOAD_DIAG_LOG");
             var noConsumer = string.Equals(Environment.GetEnvironmentVariable("ASTER_LOAD_NO_CONSUMER"), "1", StringComparison.Ordinal);
-            using var diagLoggerProvider = !string.IsNullOrWhiteSpace(diagLogPath)
+            diagLoggerProvider = !string.IsNullOrWhiteSpace(diagLogPath)
                 ? new DiagnosticFileLoggerProvider(diagLogPath)
                 : null;
 
@@ -346,7 +347,11 @@ internal static class SqlServerOutboxDrainHelper
                     await warmupTracker.AllUniqueReceivedTask.WaitAsync(cancellationToken).ConfigureAwait(false);
                 }
 
-                await WaitForAllDeliveriesPublishedAsync(db, options.Warmup, TimeSpan.FromMinutes(5), cancellationToken).ConfigureAwait(false);
+                await WaitForAllDeliveriesPublishedAsync(
+                    db,
+                    options.Warmup,
+                    GetWarmupPublishedTimeout(diagLoggerProvider is not null),
+                    cancellationToken).ConfigureAwait(false);
 
                 await LoadScenarioExecution.StopHostedServicesQuietlyAsync(warmupProvider).ConfigureAwait(false);
                 await LoadContainerHelpers.DisposeQuietlyAsync(warmupProvider).ConfigureAwait(false);
@@ -453,39 +458,81 @@ internal static class SqlServerOutboxDrainHelper
                 $"{measuredRunId}:%",
                 cancellationToken).ConfigureAwait(false);
 
-            var extraOk = publishedRows == options.Messages;
-            var extraReason = extraOk
-                ? null
-                : $"Expected {options.Messages} published OutboxDeliveries for run, found {publishedRows}.";
-
             var uniqueReceived = noConsumer ? publishedRows : tracker.UniqueReceived;
             var dupDeliveries = noConsumer ? 0L : tracker.DuplicateDeliveries;
 
-            var result = LoadCorrectnessTracker.EvaluateResult(
+            return BuildOutboxDrainResult(
                 scenarioId,
                 1,
                 options.Messages,
+                publishedRows,
                 uniqueReceived,
                 dupDeliveries,
                 measuredDelta,
+                measuredDrainRate,
                 latency,
                 combinedImage,
-                extraOk,
-                extraReason);
-            return result with { DrainMessagesPerSecond = result.Passed ? measuredDrainRate : null };
+                noConsumer);
         }
         finally
         {
-            await LoadScenarioExecution.StopHostedServicesQuietlyAsync(warmupProvider).ConfigureAwait(false);
-            await LoadContainerHelpers.DisposeQuietlyAsync(warmupProvider).ConfigureAwait(false);
-
-            await LoadScenarioExecution.StopHostedServicesQuietlyAsync(drainProvider).ConfigureAwait(false);
-            await LoadContainerHelpers.DisposeQuietlyAsync(drainProvider).ConfigureAwait(false);
+            await DisposeProvidersAndDiagLoggerAsync(warmupProvider, drainProvider, diagLoggerProvider).ConfigureAwait(false);
 
             await LoadContainerHelpers.DisposeQuietlyAsync(db).ConfigureAwait(false);
             await LoadContainerHelpers.DisposeQuietlyAsync(brokerContainer).ConfigureAwait(false);
             await LoadContainerHelpers.DisposeQuietlyAsync(sqlContainer).ConfigureAwait(false);
         }
+    }
+
+    internal static TimeSpan GetWarmupPublishedTimeout(bool diagEnabled) =>
+        diagEnabled ? TimeSpan.FromMinutes(5) : TimeSpan.FromMinutes(2);
+
+    internal static async Task DisposeProvidersAndDiagLoggerAsync(
+        ServiceProvider? warmupProvider,
+        ServiceProvider? drainProvider,
+        DiagnosticFileLoggerProvider? diagLoggerProvider)
+    {
+        await LoadScenarioExecution.StopHostedServicesQuietlyAsync(warmupProvider).ConfigureAwait(false);
+        await LoadContainerHelpers.DisposeQuietlyAsync(warmupProvider).ConfigureAwait(false);
+
+        await LoadScenarioExecution.StopHostedServicesQuietlyAsync(drainProvider).ConfigureAwait(false);
+        await LoadContainerHelpers.DisposeQuietlyAsync(drainProvider).ConfigureAwait(false);
+
+        diagLoggerProvider?.Dispose();
+    }
+
+    internal static LoadRunResult BuildOutboxDrainResult(
+        string scenarioId,
+        int runIndex,
+        long expectedMessages,
+        long publishedRows,
+        long uniqueReceived,
+        long duplicateDeliveries,
+        LoadRunContext.MeasurementDelta measuredDelta,
+        double measuredDrainRate,
+        (double P50Ms, double P90Ms, double P99Ms, double MaxMs) latency,
+        string? combinedImage,
+        bool noConsumer)
+    {
+        var effectiveScenarioId = noConsumer ? $"{scenarioId}-noconsumer" : scenarioId;
+        var extraOk = publishedRows == expectedMessages;
+        var extraReason = extraOk
+            ? null
+            : $"Expected {expectedMessages} published OutboxDeliveries for run, found {publishedRows}.";
+
+        var result = LoadCorrectnessTracker.EvaluateResult(
+            effectiveScenarioId,
+            runIndex,
+            expectedMessages,
+            uniqueReceived,
+            duplicateDeliveries,
+            measuredDelta,
+            latency,
+            combinedImage,
+            extraOk,
+            extraReason,
+            noConsumer);
+        return result with { DrainMessagesPerSecond = result.Passed ? measuredDrainRate : null };
     }
 
     private static ServiceProvider BuildDrainProvider(
@@ -767,10 +814,11 @@ internal static class SqlServerOutboxDrainHelper
 
     private readonly record struct MeasurementDeltaResult(LoadRunContext.MeasurementDelta Delta, double DrainMessagesPerSecond);
 
-    private sealed class DiagnosticFileLoggerProvider : ILoggerProvider
+    internal sealed class DiagnosticFileLoggerProvider : ILoggerProvider
     {
         private readonly object _gate = new();
         private readonly StreamWriter _writer;
+        private bool _disposed;
 
         public DiagnosticFileLoggerProvider(string path)
         {
@@ -790,6 +838,11 @@ internal static class SqlServerOutboxDrainHelper
             var stamp = DateTimeOffset.UtcNow.ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture);
             lock (_gate)
             {
+                if (_disposed)
+                {
+                    return;
+                }
+
                 _writer.WriteLine($"[{stamp}] {line}");
             }
         }
@@ -798,6 +851,12 @@ internal static class SqlServerOutboxDrainHelper
         {
             lock (_gate)
             {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _disposed = true;
                 _writer.Dispose();
             }
         }

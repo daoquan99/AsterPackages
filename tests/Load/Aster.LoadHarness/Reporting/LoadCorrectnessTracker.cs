@@ -149,7 +149,8 @@ public sealed class LoadCorrectnessTracker
         (double P50Ms, double P90Ms, double P99Ms, double MaxMs) latencyMs,
         string? containerImage,
         bool extraConditionPassed = true,
-        string? extraFailureReason = null)
+        string? extraFailureReason = null,
+        bool noConsumer = false)
     {
         var missing = Math.Max(0L, expectedMessages - uniqueReceivedMessages);
         var passed = extraConditionPassed && missing == 0;
@@ -167,6 +168,8 @@ public sealed class LoadCorrectnessTracker
             Scenario = scenario,
             RunIndex = runIndex,
             Passed = passed,
+            NoConsumer = noConsumer,
+            Status = passed && noConsumer ? "PASSED_NO_CONSUMER" : null,
             FailureReason = passed ? null : failureReason,
             ExpectedMessages = expectedMessages,
             UniqueReceivedMessages = uniqueReceivedMessages,
