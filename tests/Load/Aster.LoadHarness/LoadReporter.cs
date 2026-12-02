@@ -72,6 +72,7 @@ public static class LoadReporter
             Scenario: run.Scenario,
             RunIndex: run.RunIndex,
             Status: run.EffectiveStatus,
+            NoConsumer: run.NoConsumer,
             FailureReason: run.FailureReason,
             ExpectedMessages: run.ExpectedMessages,
             UniqueReceivedMessages: run.UniqueReceivedMessages,
@@ -109,6 +110,7 @@ public static class LoadReporter
         string Scenario,
         int RunIndex,
         string Status,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool NoConsumer,
         string? FailureReason,
         long ExpectedMessages,
         long UniqueReceivedMessages,
@@ -148,8 +150,17 @@ public static class LoadReporter
     {
         var sb = new StringBuilder();
         var includeDrainColumn = runs.Any(static r => r.DrainMessagesPerSecond.HasValue);
+        var hasNoConsumer = runs.Any(static r => r.NoConsumer);
+        var headerScenario = hasNoConsumer && runs.All(static r => r.NoConsumer)
+            ? runs[0].Scenario
+            : options.Scenario;
 
-        sb.AppendLine(CultureInfo.InvariantCulture, $"# ASTER Load Harness Report (`{options.Scenario}`)");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"# ASTER Load Harness Report (`{headerScenario}`)");
+        if (hasNoConsumer)
+        {
+            sb.AppendLine();
+            sb.AppendLine("> **No-consumer mode (`ASTER_LOAD_NO_CONSUMER=1`):** Outbox drain measured without consumer verification (`PASSED_NO_CONSUMER`).");
+        }
         sb.AppendLine();
         sb.AppendLine("## Environment");
         sb.AppendLine();
@@ -175,10 +186,11 @@ public static class LoadReporter
         foreach (var r in runs)
         {
             var status = r.EffectiveStatus;
-            var throughput = status == "PASSED" ? r.MessagesPerSecond.ToString("F1", CultureInfo.InvariantCulture) : "n/a";
+            var isPassedStatus = status is "PASSED" or "PASSED_NO_CONSUMER";
+            var throughput = isPassedStatus ? r.MessagesPerSecond.ToString("F1", CultureInfo.InvariantCulture) : "n/a";
             if (includeDrainColumn)
             {
-                var drainText = status == "PASSED" && r.DrainMessagesPerSecond is { } drain
+                var drainText = isPassedStatus && r.DrainMessagesPerSecond is { } drain
                     ? drain.ToString("F1", CultureInfo.InvariantCulture)
                     : "n/a";
                 sb.AppendLine(string.Create(

@@ -93,6 +93,7 @@ public sealed record LoadScenarioAggregate
     public required string Scenario { get; init; }
     public required int PassedRuns { get; init; }
     public required int TotalRuns { get; init; }
+    public bool HasNoConsumerRuns { get; init; }
     public bool AllPassed => TotalRuns > 0 && PassedRuns == TotalRuns;
     public double MedianMsgPerSec { get; init; }
     public double? MedianDrainMsgPerSec { get; init; }
@@ -163,6 +164,7 @@ public static class LoadReportSummary
             Scenario = scenario,
             PassedRuns = validRuns.Length,
             TotalRuns = runs.Count,
+            HasNoConsumerRuns = runs.Any(static r => r.NoConsumer),
             MedianMsgPerSec = validRuns.Length == runs.Count && runs.Count > 0 ? ComputeMedian(throughputValues) : 0.0,
             MedianDrainMsgPerSec = validRuns.Length == runs.Count && drainValues.Length == runs.Count && runs.Count > 0
                 ? ComputeMedian(drainValues)
@@ -240,7 +242,9 @@ public static class LoadReportSummary
 
         foreach (var s in summaries)
         {
-            var status = s.AllPassed ? "PASSED" : "FAILED";
+            var status = s.AllPassed
+                ? (s.HasNoConsumerRuns ? "PASSED_NO_CONSUMER" : "PASSED")
+                : "FAILED";
             var msgPerSec = s.AllPassed
                 ? string.Create(CultureInfo.InvariantCulture, $"{s.MedianMsgPerSec:F1} ({s.MinMsgPerSec:F1}-{s.MaxMsgPerSec:F1})")
                 : "n/a";
@@ -280,10 +284,11 @@ public static class LoadReportSummary
         foreach (var r in allRuns)
         {
             var status = r.EffectiveStatus;
-            var throughput = status == "PASSED" ? r.MessagesPerSecond.ToString("F1", CultureInfo.InvariantCulture) : "n/a";
+            var isPassedStatus = status is "PASSED" or "PASSED_NO_CONSUMER";
+            var throughput = isPassedStatus ? r.MessagesPerSecond.ToString("F1", CultureInfo.InvariantCulture) : "n/a";
             if (includeDrainColumn)
             {
-                var drainCell = status == "PASSED" && r.DrainMessagesPerSecond is { } drain
+                var drainCell = isPassedStatus && r.DrainMessagesPerSecond is { } drain
                     ? drain.ToString("F1", CultureInfo.InvariantCulture)
                     : "n/a";
                 sb.AppendLine(string.Create(

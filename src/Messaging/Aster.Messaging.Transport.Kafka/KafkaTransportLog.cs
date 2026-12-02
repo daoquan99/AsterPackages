@@ -193,4 +193,32 @@ internal static partial class KafkaTransportLog
         string transportName,
         string endpointName,
         ErrorCode errorCode);
+
+    [LoggerMessage(
+        EventId = 2421,
+        Level = LogLevel.Debug,
+        Message = "Kafka consumer diagnostics on transport '{TransportName}' endpoint '{EndpointName}': consumed={Consumed}, emptyPolls={EmptyPolls}, eofPolls={EofPolls}, accepted={Accepted}, rejected={Rejected} (guard={RejectGuard}, blocked={RejectBlocked}, overflow={RejectOverflow}, inactive={RejectInactive}), seeks={SeekAttempts} (ok={SeekSuccesses}, fail={SeekFailures}), nativePauses={NativePauses} (poll={PollPauses}, reconcile={ReconcilePauses}), nativeResumes={NativeResumes} (assigned={AssignedResumes}, reconcile={ReconcileResumes}), storedOffsets={StoredOffsets}.")]
+    public static partial void ConsumerDiagnostics(
+        ILogger logger,
+        string transportName,
+        string endpointName,
+        long consumed,
+        long emptyPolls,
+        long eofPolls,
+        long accepted,
+        long rejected,
+        long rejectGuard,
+        long rejectBlocked,
+        long rejectOverflow,
+        long rejectInactive,
+        long seekAttempts,
+        long seekSuccesses,
+        long seekFailures,
+        long nativePauses,
+        long pollPauses,
+        long reconcilePauses,
+        long nativeResumes,
+        long assignedResumes,
+        long reconcileResumes,
+        long storedOffsets);
 }

@@ -47,6 +47,7 @@ internal sealed class PartitionWorker : IDisposable
     private readonly KafkaTestHooks? _testHooks;
     private readonly CancellationToken _transportStopToken;
     private readonly string? _consumerGroup;
+    private readonly KafkaConsumerDiagnostics? _diagnostics;
 
     private readonly object _gate = new();
     private readonly object _applyGate = new();
@@ -106,6 +107,7 @@ internal sealed class PartitionWorker : IDisposable
         int queueCapacity = KafkaValidation.DefaultPartitionQueueCapacity,
         Action<TopicPartitionOffset, Action<bool>?>? seekWithCompletion = null,
         Action<Error>? recordClientError = null,
+        KafkaConsumerDiagnostics? diagnostics = null,
         CancellationToken transportStopToken = default)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(queueCapacity, KafkaValidation.MinPartitionQueueCapacity);
@@ -137,6 +139,7 @@ internal sealed class PartitionWorker : IDisposable
         _queueCapacity = queueCapacity;
         _highWater = queueCapacity;
         _lowWater = queueCapacity / 2;
+        _diagnostics = diagnostics;
     }
 
     public TopicPartition TopicPartition => _topicPartition;
@@ -229,6 +232,7 @@ internal sealed class PartitionWorker : IDisposable
         {
             if (!_assigned || _revoking || _stopRequested)
             {
+                _diagnostics?.RecordRejectInactive();
                 return false;
             }
 
@@ -241,6 +245,7 @@ internal sealed class PartitionWorker : IDisposable
 
             if (rejectForRewindGuard)
             {
+                _diagnostics?.RecordRejectGuard();
                 if (ComputeDesiredPausedLocked())
                 {
                     needSyncPause = true;
@@ -252,6 +257,7 @@ internal sealed class PartitionWorker : IDisposable
             {
                 // A record fetched before the pause took effect must not be skipped: rewind the fetch position to the
                 // smallest unaccepted offset so it is re-consumed after the dead-letter block clears (at-least-once, §3.5 / §R2 N2).
+                _diagnostics?.RecordRejectBlocked();
                 _pausedForDlq = true;
                 needSyncPause = true;
                 accepted = false;
@@ -290,10 +296,16 @@ internal sealed class PartitionWorker : IDisposable
             else
             {
                 // Safety bound if extra records arrive after Pause was requested: rewind fetch position to the smallest unaccepted offset.
+                _diagnostics?.RecordRejectOverflow();
                 _pausedForQueue = true;
                 _state = PartitionWorkerState.Paused;
                 needSyncPause = true;
                 accepted = false;
+            }
+
+            if (accepted)
+            {
+                _diagnostics?.RecordAccepted();
             }
 
             if (!accepted)
@@ -1066,6 +1078,7 @@ internal sealed class PartitionWorker : IDisposable
         var pauseSucceeded = false;
         try
         {
+            _diagnostics?.RecordPausePoll();
             _pauseAction(_topicPartition);
             pauseSucceeded = true;
         }
@@ -1151,10 +1164,12 @@ internal sealed class PartitionWorker : IDisposable
                     {
                         if (targetPaused)
                         {
+                            _diagnostics?.RecordPauseReconcile();
                             _pauseAction(_topicPartition);
                         }
                         else
                         {
+                            _diagnostics?.RecordReconcileResume();
                             _resumeAction(_topicPartition);
                         }
 
@@ -1449,4 +1464,94 @@ internal sealed class PartitionWorker : IDisposable
         {
         }
     }
+}
+
+internal sealed class KafkaConsumerDiagnostics
+{
+    private long _consumed;
+    private long _emptyPolls;
+    private long _eofPolls;
+    private long _accepted;
+    private long _rejectGuard;
+    private long _rejectBlocked;
+    private long _rejectOverflow;
+    private long _rejectInactive;
+    private long _seekAttempts;
+    private long _seekSuccesses;
+    private long _seekFailures;
+    private long _nativePauses;
+    private long _pollPauses;
+    private long _reconcilePauses;
+    private long _nativeResumes;
+    private long _assignedResumes;
+    private long _reconcileResumes;
+    private long _storedOffsets;
+
+    public void RecordConsumed() => Interlocked.Increment(ref _consumed);
+    public void RecordEmptyPoll() => Interlocked.Increment(ref _emptyPolls);
+    public void RecordEofPoll() => Interlocked.Increment(ref _eofPolls);
+    public void RecordAccepted() => Interlocked.Increment(ref _accepted);
+    public void RecordRejectGuard() => Interlocked.Increment(ref _rejectGuard);
+    public void RecordRejectBlocked() => Interlocked.Increment(ref _rejectBlocked);
+    public void RecordRejectOverflow() => Interlocked.Increment(ref _rejectOverflow);
+    public void RecordRejectInactive() => Interlocked.Increment(ref _rejectInactive);
+    public void RecordSeekAttempt() => Interlocked.Increment(ref _seekAttempts);
+    public void RecordSeekSuccess() => Interlocked.Increment(ref _seekSuccesses);
+    public void RecordSeekFailure() => Interlocked.Increment(ref _seekFailures);
+    public void RecordNativePause() => Interlocked.Increment(ref _nativePauses);
+    public void RecordPausePoll() => Interlocked.Increment(ref _pollPauses);
+    public void RecordPauseReconcile() => Interlocked.Increment(ref _reconcilePauses);
+    public void RecordNativeResume() => Interlocked.Increment(ref _nativeResumes);
+    public void RecordAssignedResume() => Interlocked.Increment(ref _assignedResumes);
+    public void RecordReconcileResume() => Interlocked.Increment(ref _reconcileResumes);
+    public void RecordStoreOffset() => Interlocked.Increment(ref _storedOffsets);
+
+    public Snapshot GetSnapshot()
+    {
+        var guard = Volatile.Read(ref _rejectGuard);
+        var blocked = Volatile.Read(ref _rejectBlocked);
+        var overflow = Volatile.Read(ref _rejectOverflow);
+        var inactive = Volatile.Read(ref _rejectInactive);
+        return new Snapshot(
+            Volatile.Read(ref _consumed),
+            Volatile.Read(ref _emptyPolls),
+            Volatile.Read(ref _eofPolls),
+            Volatile.Read(ref _accepted),
+            guard + blocked + overflow + inactive,
+            guard,
+            blocked,
+            overflow,
+            inactive,
+            Volatile.Read(ref _seekAttempts),
+            Volatile.Read(ref _seekSuccesses),
+            Volatile.Read(ref _seekFailures),
+            Volatile.Read(ref _nativePauses),
+            Volatile.Read(ref _pollPauses),
+            Volatile.Read(ref _reconcilePauses),
+            Volatile.Read(ref _nativeResumes),
+            Volatile.Read(ref _assignedResumes),
+            Volatile.Read(ref _reconcileResumes),
+            Volatile.Read(ref _storedOffsets));
+    }
+
+    internal readonly record struct Snapshot(
+        long Consumed,
+        long EmptyPolls,
+        long EofPolls,
+        long Accepted,
+        long Rejected,
+        long RejectGuard,
+        long RejectBlocked,
+        long RejectOverflow,
+        long RejectInactive,
+        long SeekAttempts,
+        long SeekSuccesses,
+        long SeekFailures,
+        long NativePauses,
+        long PollPauses,
+        long ReconcilePauses,
+        long NativeResumes,
+        long AssignedResumes,
+        long ReconcileResumes,
+        long StoredOffsets);
 }

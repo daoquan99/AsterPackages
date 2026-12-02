@@ -30,9 +30,16 @@ public sealed class OutboxDispatcherOptions
     public TimeSpan LeaseDuration { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
-    /// Gets or sets the per-delivery publish/send timeout. Defaults to 10 seconds.
+    /// Gets or sets the publish/send timeout. Defaults to 10 seconds.
     /// Must satisfy <c>PublishTimeout * 2 &lt; LeaseDuration</c>.
     /// </summary>
+    /// <remarks>
+    /// For sequential dispatch (<see cref="MaxPublishConcurrency"/> = 1) or non-native-batch transports, this timeout
+    /// applies per delivery. For native-batch transports when <see cref="MaxPublishConcurrency"/> &gt; 1, a single
+    /// <see cref="PublishTimeout"/> deadline applies to the entire chunk of up to <c>min(BatchSize, 1000)</c>
+    /// deliveries (<c>TransportBatch.MaxItems</c>); configure it so that
+    /// <c>(BatchSize * averagePayloadBytes) / availableBandwidth &lt; PublishTimeout</c>.
+    /// </remarks>
     public TimeSpan PublishTimeout { get; set; } = TimeSpan.FromSeconds(10);
 
     /// <summary>
@@ -73,9 +80,22 @@ public sealed class OutboxDispatcherOptions
     public TimeSpan StatisticsInterval { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
-    /// Gets or sets the maximum number of concurrent publish operations per dispatcher run (1 to 256).
+    /// Gets or sets the concurrency permit budget per dispatcher run (1 to 256).
     /// Defaults to 1 (sequential baseline dispatch). Values greater than 1 require an <see cref="IOutboxBatchStore"/>
     /// and preserve claim order only per consecutive success within a <c>(transport, PartitionKey)</c> lane.
     /// </summary>
+    /// <remarks>
+    /// <para>
+    /// This value (<c>C</c>) controls the semaphore permit count (and maximum concurrent key-lanes for transports
+    /// without native batching), not the in-flight item cap within a native-batch chunk. For transports supporting
+    /// native batching, each sequential chunk carries up to <c>min(BatchSize, 1000)</c> (<c>TransportBatch.MaxItems</c>)
+    /// items and reserves <c>min(chunk.Count, MaxPublishConcurrency)</c> permits.
+    /// </para>
+    /// <para>
+    /// When an item fails with a retryable error mid-chunk on a native-batch transport, later chunks skip and release
+    /// subsequent items with that <c>PartitionKey</c> without attempt penalty, while items with the same key already
+    /// submitted in the same chunk may still publish (blast radius up to the chunk size rather than <c>C - 1</c>).
+    /// </para>
+    /// </remarks>
     public int MaxPublishConcurrency { get; set; } = 1;
 }

@@ -15,8 +15,11 @@ public sealed record LoadRunResult
     public required string Scenario { get; init; }
     public required int RunIndex { get; init; }
     public required bool Passed { get; init; }
+    public bool NoConsumer { get; init; }
     public string? Status { get; init; }
-    public string EffectiveStatus => !string.IsNullOrWhiteSpace(Status) ? Status : (Passed && MissingMessages == 0 ? "PASSED" : "FAILED");
+    public string EffectiveStatus => !string.IsNullOrWhiteSpace(Status)
+        ? Status
+        : (Passed && MissingMessages == 0 ? (NoConsumer ? "PASSED_NO_CONSUMER" : "PASSED") : "FAILED");
     public string? FailureReason { get; init; }
     public long ExpectedMessages { get; init; }
     public long UniqueReceivedMessages { get; init; }
