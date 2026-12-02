@@ -13,6 +13,8 @@ internal sealed class PostgreSqlOutboxStore : IOutboxStore, IOutboxBatchStore, I
     private const int MaxBatchMarkChunkSize = 500;
     private const int MaxDeadLetterQueryCount = 1000;
     private const int MaxReplayIdsCount = 1000;
+    private const int MaxMessageIdLength = 128;
+    private const int MaxTransportNameLength = 128;
     internal const string DeadlockRetryExhaustedDataKey = "Aster.Messaging.Persistence.DeadlockRetryExhausted";
 
     private static readonly TimeSpan[] ConflictBackoffs =
@@ -258,7 +260,7 @@ internal sealed class PostgreSqlOutboxStore : IOutboxStore, IOutboxBatchStore, I
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var t in transportNames)
         {
-            if (!string.IsNullOrWhiteSpace(t) && seen.Add(t))
+            if (!string.IsNullOrWhiteSpace(t) && t.Length <= MaxTransportNameLength && seen.Add(t))
             {
                 distinctTransports.Add(t);
             }
@@ -452,8 +454,11 @@ internal sealed class PostgreSqlOutboxStore : IOutboxStore, IOutboxBatchStore, I
         string error,
         CancellationToken cancellationToken = default)
     {
-        ArgumentOutOfRangeException.ThrowIfLessThan(delay, TimeSpan.Zero);
         ArgumentNullException.ThrowIfNull(error);
+        if (delay < TimeSpan.Zero)
+        {
+            delay = TimeSpan.Zero;
+        }
 
         var truncatedError = PostgreSqlSchemaValidation.TruncateError(error);
         return ExecuteWithConflictRetry(
@@ -681,6 +686,11 @@ internal sealed class PostgreSqlOutboxStore : IOutboxStore, IOutboxBatchStore, I
             throw new ArgumentException("MessageId must not be empty or whitespace.", nameof(messageId));
         }
 
+        if (messageId.Length > MaxMessageIdLength)
+        {
+            return Task.FromResult(false);
+        }
+
         return ExecuteWithConflictRetry(
             async ct =>
             {
@@ -697,7 +707,7 @@ internal sealed class PostgreSqlOutboxStore : IOutboxStore, IOutboxBatchStore, I
                         {
                             findCmd.Transaction = tx;
                             findCmd.CommandText = _lockMessageForCancelSql;
-                            findCmd.Parameters.Add("@messageId", NpgsqlDbType.Varchar, 128).Value = messageId;
+                            findCmd.Parameters.Add("@messageId", NpgsqlDbType.Varchar, MaxMessageIdLength).Value = messageId;
                             var idObj = await findCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
                             if (idObj is not Guid foundId)
                             {
@@ -707,7 +717,6 @@ internal sealed class PostgreSqlOutboxStore : IOutboxStore, IOutboxBatchStore, I
                             outboxMsgId = foundId;
                         }
 
-                        var anyDeliveries = false;
                         var allPending = true;
                         var lockDeliveriesCmd = conn.CreateCommand();
                         await using (lockDeliveriesCmd.ConfigureAwait(false))
@@ -721,7 +730,6 @@ internal sealed class PostgreSqlOutboxStore : IOutboxStore, IOutboxBatchStore, I
                             {
                                 while (await reader.ReadAsync(ct).ConfigureAwait(false))
                                 {
-                                    anyDeliveries = true;
                                     if (reader.GetInt16(0) != (short)OutboxDeliveryStatus.Pending)
                                     {
                                         allPending = false;
@@ -731,7 +739,7 @@ internal sealed class PostgreSqlOutboxStore : IOutboxStore, IOutboxBatchStore, I
                             }
                         }
 
-                        if (!anyDeliveries || !allPending)
+                        if (!allPending)
                         {
                             return false;
                         }

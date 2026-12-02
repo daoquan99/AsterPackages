@@ -163,4 +163,27 @@ public sealed class PostgreSqlUnitTests
         Assert.Throws<ArgumentException>(() => empty.AddAsterPostgreSqlOutboxStore("Host=localhost;Database=db", new string('x', 64)));
         Assert.Throws<ArgumentException>(() => empty.AddAsterPostgreSqlMessagingSchema("Host=localhost;Database=db", "bad-schema"));
     }
+
+    [Theory]
+    [InlineData("Host=h;Database=d", false)]
+    [InlineData("Host=h;Database=d;Include Error Detail=false", true)]
+    [InlineData("Host=h;Database=d;Include Error Detail=true", false)]
+    [InlineData("Host=h;Database=d;IncludeErrorDetail=false", true)]
+    [InlineData("Host=h;Database=d;IncludeErrorDetail=true", false)]
+    [InlineData("Host=h;Database=d;include error detail=false", true)]
+    [InlineData("Host=h;Database=d;INCLUDE ERROR DETAIL=False", true)]
+    [InlineData("Host=h;Database=d; include error detail = FALSE ", true)]
+    [InlineData("Host=h;Database=d;includeerrordetail=FALSE", true)]
+    [InlineData("Host=h;Database=d;Include  Error  Detail=false", true)]
+    [InlineData("Host=h;Database=d;Include Error Detail=0", false)]
+    [InlineData("Host=h;Database=d;Include Error Detail=yes", false)]
+    [InlineData("Host=h;Database=d;Include Error Detail=", false)]
+    [InlineData("Host=h;Database=d;Include Error Detail=false;IncludeErrorDetail=true", false)]
+    [InlineData("Host=h;Database=d;Include Error Detail=true;IncludeErrorDetail=false", false)]
+    [InlineData("", false)]
+    [InlineData(null, false)]
+    public void IsIncludeErrorDetailExplicitlyFalse_ParsesRawKeywordsAccurately(string? connectionString, bool expected)
+    {
+        Assert.Equal(expected, PostgreSqlSchemaValidation.IsIncludeErrorDetailExplicitlyFalse(connectionString));
+    }
 }

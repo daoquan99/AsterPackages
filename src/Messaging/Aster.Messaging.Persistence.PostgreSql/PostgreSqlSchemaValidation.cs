@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.Text;
 using System.Text.RegularExpressions;
 using Npgsql;
@@ -62,8 +63,7 @@ internal static partial class PostgreSqlSchemaValidation
             throw new ArgumentException("PostgreSQL connection string must specify a Host.", nameof(connectionString));
         }
 
-        requestedIncludeErrorDetail =
-            builder.ContainsKey("Include Error Detail") && builder.IncludeErrorDetail;
+        requestedIncludeErrorDetail = builder.IncludeErrorDetail;
 
         builder.IncludeErrorDetail = false;
         if (disableEnlist)
@@ -83,13 +83,59 @@ internal static partial class PostgreSqlSchemaValidation
 
         try
         {
-            var builder = new NpgsqlConnectionStringBuilder(connectionString);
-            return builder.ContainsKey("Include Error Detail") && !builder.IncludeErrorDetail;
+            // NpgsqlConnectionStringBuilder.ContainsKey returns true for all known Npgsql keywords even when omitted;
+            // inspect the raw parsed keywords via DbConnectionStringBuilder so missing or non-false keys still warn 3504.
+            var rawBuilder = new DbConnectionStringBuilder
+            {
+                ConnectionString = connectionString,
+            };
+
+            var hasExplicitFalse = false;
+            foreach (string key in rawBuilder.Keys)
+            {
+                if (!IsIncludeErrorDetailKey(key))
+                {
+                    continue;
+                }
+
+                var rawValue = rawBuilder[key]?.ToString()?.Trim();
+                if (!bool.TryParse(rawValue, out var enabled) || enabled)
+                {
+                    return false;
+                }
+
+                hasExplicitFalse = true;
+            }
+
+            return hasExplicitFalse;
         }
         catch (Exception)
         {
             return false;
         }
+    }
+
+    private static bool IsIncludeErrorDetailKey(string key)
+    {
+        const string canonical = "includeerrordetail";
+        var idx = 0;
+        foreach (var ch in key)
+        {
+            if (char.IsWhiteSpace(ch))
+            {
+                continue;
+            }
+
+            var folded = ch is >= 'A' and <= 'Z' ? (char)(ch + ('a' - 'A')) : ch;
+            if (idx >= canonical.Length || folded != canonical[idx])
+            {
+                return false;
+            }
+
+            idx++;
+        }
+
+        return idx == canonical.Length;
     }
 
     public static bool TryNormalizeTarget(

@@ -360,118 +360,7 @@ public sealed class PostgreSqlIntegrationTests(PostgreSqlContainerFixture fixtur
     public async Task Statistics_NoSeqScan_After20kAnalyze()
     {
         await using var db = await fixture.CreateDatabaseAsync(migrateMessagingSchema: true);
-
-        var parentId = Guid.NewGuid();
-        await using (var conn = new NpgsqlConnection(db.ConnectionString))
-        {
-            await conn.OpenAsync();
-            await using (var msgCmd = conn.CreateCommand())
-            {
-                msgCmd.CommandText = """
-                    INSERT INTO "messaging"."OutboxMessages"
-                        ("Id", "MessageId", "MessageType", "SchemaVersion", "ContentType", "Payload", "Headers", "CreatedAtUtc")
-                    VALUES
-                        (@id, @mid, 'stat.evt', 1, 'application/json', '{}', '{}', now());
-                    """;
-                msgCmd.Parameters.Add("@id", NpgsqlDbType.Uuid).Value = parentId;
-                msgCmd.Parameters.Add("@mid", NpgsqlDbType.Varchar, 128).Value = $"stat-parent-{parentId:N}";
-                await msgCmd.ExecuteNonQueryAsync();
-            }
-
-            var baseUtc = DateTime.UtcNow;
-            await using var writer = await conn.BeginBinaryImportAsync("""
-                COPY "messaging"."OutboxDeliveries"
-                    ("Id", "OutboxMessageId", "TransportName", "Destination", "Status", "AttemptCount",
-                     "NextAttemptAtUtc", "LeaseToken", "LeaseUntilUtc", "CreatedAtUtc", "PublishedAtUtc", "DeadLetteredAtUtc")
-                FROM STDIN (FORMAT BINARY)
-                """);
-
-            for (var i = 0; i < 20_000; i++)
-            {
-                // Realistic operational distribution:
-                // 17,000 Published (2), 1,000 Pending (0), 1,000 Leased (1), 1,000 DeadLettered (3)
-                short status;
-                DateTime nextAttempt;
-                Guid? leaseToken = null;
-                DateTime? leaseUntil = null;
-                DateTime? publishedAt = null;
-                DateTime? dlqAt = null;
-
-                if (i < 17_000)
-                {
-                    status = 2;
-                    nextAttempt = baseUtc.AddMinutes(-30);
-                    publishedAt = baseUtc.AddMinutes(-30);
-                }
-                else if (i < 18_000)
-                {
-                    status = 0;
-                    nextAttempt = i < 17_500 ? baseUtc.AddSeconds(-120) : baseUtc.AddHours(2);
-                }
-                else if (i < 19_000)
-                {
-                    status = 1;
-                    nextAttempt = baseUtc.AddMinutes(5);
-                    leaseToken = Guid.NewGuid();
-                    leaseUntil = baseUtc.AddMinutes(5);
-                }
-                else
-                {
-                    status = 3;
-                    nextAttempt = baseUtc.AddMinutes(-10);
-                    dlqAt = baseUtc.AddMinutes(-10);
-                }
-
-                await writer.StartRowAsync();
-                await writer.WriteAsync(Guid.NewGuid(), NpgsqlDbType.Uuid);
-                await writer.WriteAsync(parentId, NpgsqlDbType.Uuid);
-                await writer.WriteAsync("mem", NpgsqlDbType.Varchar);
-                await writer.WriteAsync($"publish:stat.evt.{i}/v1", NpgsqlDbType.Varchar);
-                await writer.WriteAsync(status, NpgsqlDbType.Smallint);
-                await writer.WriteAsync(status == 2 ? 1 : 0, NpgsqlDbType.Integer);
-                await writer.WriteAsync(nextAttempt, NpgsqlDbType.TimestampTz);
-                if (leaseToken.HasValue)
-                {
-                    await writer.WriteAsync(leaseToken.Value, NpgsqlDbType.Uuid);
-                }
-                else
-                {
-                    await writer.WriteNullAsync();
-                }
-
-                if (leaseUntil.HasValue)
-                {
-                    await writer.WriteAsync(leaseUntil.Value, NpgsqlDbType.TimestampTz);
-                }
-                else
-                {
-                    await writer.WriteNullAsync();
-                }
-
-                await writer.WriteAsync(baseUtc.AddMinutes(-60), NpgsqlDbType.TimestampTz);
-                if (publishedAt.HasValue)
-                {
-                    await writer.WriteAsync(publishedAt.Value, NpgsqlDbType.TimestampTz);
-                }
-                else
-                {
-                    await writer.WriteNullAsync();
-                }
-
-                if (dlqAt.HasValue)
-                {
-                    await writer.WriteAsync(dlqAt.Value, NpgsqlDbType.TimestampTz);
-                }
-                else
-                {
-                    await writer.WriteNullAsync();
-                }
-            }
-
-            await writer.CompleteAsync();
-        }
-
-        await db.ExecuteSqlAsync("VACUUM ANALYZE \"messaging\".\"OutboxDeliveries\";");
+        await Seed20kDeliveriesAndVacuumAsync(db);
 
         await using var checkConn = new NpgsqlConnection(db.ConnectionString);
         await checkConn.OpenAsync();
@@ -677,6 +566,81 @@ public sealed class PostgreSqlIntegrationTests(PostgreSqlContainerFixture fixtur
             var parsed = new NpgsqlConnectionStringBuilder(safe);
             Assert.False(parsed.IncludeErrorDetail);
             Assert.False(parsed.Enlist);
+        }
+        finally
+        {
+            await host.StopAsync();
+        }
+    }
+
+    [Theory]
+    [InlineData("omit", true)]
+    [InlineData("false", false)]
+    [InlineData("no-space-false", false)]
+    [InlineData("mixed-case-space-false", false)]
+    [InlineData("true", true)]
+    public async Task Validator_IncludeErrorDetail_DbContextVariants_Logs3504Accurately(string variant, bool expectWarning)
+    {
+        await using var db = await fixture.CreateDatabaseAsync(migrateMessagingSchema: true, includeErrorDetailFalse: false);
+        var loggerProvider = new PgCapturingLoggerProvider();
+
+        var storeBuilder = new NpgsqlConnectionStringBuilder(db.ConnectionString)
+        {
+            IncludeErrorDetail = false,
+        };
+        var storeConnStr = storeBuilder.ConnectionString;
+        var password = storeBuilder.Password!;
+
+        var baseNoKey = new NpgsqlConnectionStringBuilder(db.ConnectionString);
+        baseNoKey.Remove("Include Error Detail");
+        var rawBase = baseNoKey.ConnectionString;
+
+        var dbContextConnStr = variant switch
+        {
+            "omit" => rawBase,
+            "false" => $"{rawBase};Include Error Detail=false",
+            "no-space-false" => $"{rawBase};IncludeErrorDetail=false",
+            "mixed-case-space-false" => $"{rawBase}; include error detail = FALSE ",
+            "true" => $"{rawBase};Include Error Detail=true",
+            _ => throw new ArgumentOutOfRangeException(nameof(variant), variant, null),
+        };
+
+        using var host = Host.CreateDefaultBuilder()
+            .ConfigureLogging(b =>
+            {
+                b.ClearProviders();
+                b.AddProvider(loggerProvider);
+            })
+            .ConfigureServices(services =>
+            {
+                services.AddDbContext<PgOrdersDbContext>(o => o.UseNpgsql(dbContextConnStr));
+                services.AddAsterOutbox<PgOrdersDbContext>(o => o.DefaultTransport = "mem");
+                services.AddAsterPostgreSqlOutboxStore(storeConnStr);
+            })
+            .Build();
+
+        await host.StartAsync();
+        try
+        {
+            var warning3504 = loggerProvider.Entries
+                .Where(e => e.EventId.Id == 3504 && e.Level == LogLevel.Warning)
+                .ToArray();
+
+            if (expectWarning)
+            {
+                var entry = Assert.Single(warning3504);
+                Assert.Contains($"'{nameof(PgOrdersDbContext)}'", entry.Message, StringComparison.Ordinal);
+                Assert.DoesNotContain("PostgreSqlOutboxStore", entry.Message, StringComparison.Ordinal);
+            }
+            else
+            {
+                Assert.Empty(warning3504);
+            }
+
+            foreach (var msg in loggerProvider.Messages)
+            {
+                Assert.DoesNotContain(password, msg, StringComparison.Ordinal);
+            }
         }
         finally
         {
@@ -1040,6 +1004,326 @@ public sealed class PostgreSqlIntegrationTests(PostgreSqlContainerFixture fixtur
             Assert.False(v2.AsSpan().SequenceEqual(v3));
             Assert.False(v1.AsSpan().SequenceEqual(v3));
         }
+    }
+
+    [Fact]
+    public async Task CancelScheduled_MessageIdOver128Chars_WithMatchingPrefix_ReturnsFalseAndPreservesOriginal()
+    {
+        await using var db = await fixture.CreateDatabaseAsync(migrateMessagingSchema: true);
+        var prefix128 = new string('p', 96) + Guid.NewGuid().ToString("N");
+        Assert.Equal(128, prefix128.Length);
+
+        var seed = new OutboxSeed
+        {
+            MessageId = prefix128,
+            TransportName = "mem",
+            Status = OutboxDeliveryStatus.Pending,
+            NextAttemptAtUtc = DateTime.UtcNow.AddHours(1),
+        };
+        await PostgreSqlConformanceDataHelper.SeedAsync(db.ConnectionString, [seed], CancellationToken.None);
+
+        await using var sp = PostgreSqlConformanceDataHelper.BuildStoreProvider(db.ConnectionString);
+        var admin = sp.GetRequiredService<IOutboxAdmin>();
+
+        var over128 = prefix128 + "x";
+        Assert.Equal(129, over128.Length);
+        Assert.False(await admin.CancelScheduled(over128));
+
+        var preserved = await PostgreSqlConformanceDataHelper.ReadDeliveryAsync(db.ConnectionString, seed.DeliveryId, CancellationToken.None);
+        Assert.NotNull(preserved);
+        Assert.Equal(OutboxDeliveryStatus.Pending, preserved.Status);
+
+        Assert.True(await admin.CancelScheduled(prefix128));
+        Assert.Null(await PostgreSqlConformanceDataHelper.ReadDeliveryAsync(db.ConnectionString, seed.DeliveryId, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task CancelScheduled_MessageWithoutDeliveries_ReturnsTrueAndDeletesMessage()
+    {
+        await using var db = await fixture.CreateDatabaseAsync(migrateMessagingSchema: true);
+        var msgGuid = Guid.NewGuid();
+        var messageKey = $"no-del-{Guid.NewGuid():N}";
+
+        await using (var conn = new NpgsqlConnection(db.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO "messaging"."OutboxMessages"
+                    ("Id", "MessageId", "MessageType", "SchemaVersion", "ContentType", "Payload", "Headers", "CreatedAtUtc")
+                VALUES
+                    (@id, @msgId, 'evt.orphan', 1, 'application/json', '{}', '{}', now());
+                """;
+            cmd.Parameters.Add("@id", NpgsqlDbType.Uuid).Value = msgGuid;
+            cmd.Parameters.Add("@msgId", NpgsqlDbType.Varchar, 128).Value = messageKey;
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        await using var sp = PostgreSqlConformanceDataHelper.BuildStoreProvider(db.ConnectionString);
+        var admin = sp.GetRequiredService<IOutboxAdmin>();
+
+        Assert.True(await admin.CancelScheduled(messageKey));
+        Assert.Equal(0, await db.QueryScalarAsync<int>($"""
+            SELECT COUNT(*) FROM "messaging"."OutboxMessages" WHERE "MessageId" = '{messageKey}';
+            """));
+        Assert.False(await admin.CancelScheduled(messageKey));
+    }
+
+    [Fact]
+    public async Task Reschedule_NegativeDelay_ClampsToZeroLikeSqlServer()
+    {
+        await using var db = await fixture.CreateDatabaseAsync(migrateMessagingSchema: true);
+        var seed = new OutboxSeed
+        {
+            MessageId = $"neg-delay-{Guid.NewGuid():N}",
+            TransportName = "mem",
+            NextAttemptAtUtc = DateTime.UtcNow.AddSeconds(-5),
+        };
+        await PostgreSqlConformanceDataHelper.SeedAsync(db.ConnectionString, [seed], CancellationToken.None);
+
+        await using var sp = PostgreSqlConformanceDataHelper.BuildStoreProvider(db.ConnectionString);
+        var store = sp.GetRequiredService<IOutboxStore>();
+
+        var first = Assert.Single(await store.Claim(1, TimeSpan.FromMinutes(1), ["mem"]));
+        Assert.True(await store.Reschedule(first.DeliveryId, first.LeaseToken, TimeSpan.FromSeconds(-30), "neg-delay-err"));
+
+        var snap = await PostgreSqlConformanceDataHelper.ReadDeliveryAsync(db.ConnectionString, seed.DeliveryId, CancellationToken.None);
+        Assert.NotNull(snap);
+        Assert.Equal(OutboxDeliveryStatus.Pending, snap.Status);
+        Assert.Equal("neg-delay-err", snap.LastError);
+
+        var second = Assert.Single(await store.Claim(1, TimeSpan.FromMinutes(1), ["mem"]));
+        Assert.Equal(seed.DeliveryId, second.DeliveryId);
+        Assert.Equal(2, second.AttemptCount);
+    }
+
+    [Fact]
+    public async Task Claim_TransportNameOver128Chars_WithMatchingPrefix_ReturnsEmpty()
+    {
+        await using var db = await fixture.CreateDatabaseAsync(migrateMessagingSchema: true);
+        var prefix128 = new string('t', 96) + Guid.NewGuid().ToString("N");
+        Assert.Equal(128, prefix128.Length);
+
+        var seed = new OutboxSeed
+        {
+            MessageId = $"tr-128-{Guid.NewGuid():N}",
+            TransportName = prefix128,
+            NextAttemptAtUtc = DateTime.UtcNow.AddSeconds(-5),
+        };
+        await PostgreSqlConformanceDataHelper.SeedAsync(db.ConnectionString, [seed], CancellationToken.None);
+
+        await using var sp = PostgreSqlConformanceDataHelper.BuildStoreProvider(db.ConnectionString);
+        var store = sp.GetRequiredService<IOutboxStore>();
+
+        Assert.Empty(await store.Claim(10, TimeSpan.FromMinutes(1), [prefix128 + "x"]));
+        var claimed = Assert.Single(await store.Claim(10, TimeSpan.FromMinutes(1), [prefix128]));
+        Assert.Equal(seed.DeliveryId, claimed.DeliveryId);
+    }
+
+    [Fact]
+    public async Task Claim_OrdinalTransport_UsesClaimIndex_After20kAnalyze()
+    {
+        await using var db = await fixture.CreateDatabaseAsync(migrateMessagingSchema: true);
+        await Seed20kDeliveriesAndVacuumAsync(db);
+
+        await using var conn = new NpgsqlConnection(db.ConnectionString);
+        await conn.OpenAsync();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            EXPLAIN (FORMAT JSON)
+            SELECT d."Id", d."NextAttemptAtUtc" AS "SortNextAttemptAtUtc", d."CreatedAtUtc" AS "SortCreatedAtUtc"
+            FROM "messaging"."OutboxDeliveries" d
+            WHERE d."Status" < 2
+              AND d."NextAttemptAtUtc" <= now()
+              AND d."TransportName" = ANY(@transports)
+            ORDER BY d."NextAttemptAtUtc" ASC, d."CreatedAtUtc" ASC
+            LIMIT @batchSize
+            FOR UPDATE OF d SKIP LOCKED;
+            """;
+        cmd.Parameters.Add("@batchSize", NpgsqlDbType.Integer).Value = 50;
+        cmd.Parameters.Add("@transports", NpgsqlDbType.Array | NpgsqlDbType.Varchar).Value = new[] { "mem" };
+
+        var jsonPlan = (string)(await cmd.ExecuteScalarAsync())!;
+        AssertNoSeqScanOnTable(jsonPlan, "OutboxDeliveries");
+        Assert.Contains("IX_OutboxDeliveries_Claim", jsonPlan, StringComparison.Ordinal);
+        Assert.DoesNotContain("\"Node Type\": \"Sort\"", jsonPlan, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Claim_SkipsRowLockedByAnotherTransaction_WithoutBlocking()
+    {
+        await using var db = await fixture.CreateDatabaseAsync(migrateMessagingSchema: true);
+        var now = DateTime.UtcNow;
+        var d1 = new OutboxSeed
+        {
+            MessageId = $"skip-1-{Guid.NewGuid():N}",
+            TransportName = "mem",
+            NextAttemptAtUtc = now.AddSeconds(-30),
+            CreatedAtUtc = now.AddSeconds(-60),
+        };
+        var d2 = new OutboxSeed
+        {
+            MessageId = $"skip-2-{Guid.NewGuid():N}",
+            TransportName = "mem",
+            NextAttemptAtUtc = now.AddSeconds(-20),
+            CreatedAtUtc = now.AddSeconds(-60),
+        };
+        var d3 = new OutboxSeed
+        {
+            MessageId = $"skip-3-{Guid.NewGuid():N}",
+            TransportName = "mem",
+            NextAttemptAtUtc = now.AddSeconds(-10),
+            CreatedAtUtc = now.AddSeconds(-60),
+        };
+        await PostgreSqlConformanceDataHelper.SeedAsync(db.ConnectionString, [d1, d2, d3], CancellationToken.None);
+
+        await using var sp = PostgreSqlConformanceDataHelper.BuildStoreProvider(db.ConnectionString);
+        var store = sp.GetRequiredService<IOutboxStore>();
+
+        await using var holderConn = new NpgsqlConnection(db.ConnectionString);
+        await holderConn.OpenAsync();
+        await using var holderTx = await holderConn.BeginTransactionAsync();
+
+        await using (var lockCmd = holderConn.CreateCommand())
+        {
+            lockCmd.Transaction = holderTx;
+            lockCmd.CommandText = """
+                SELECT "Id"
+                FROM "messaging"."OutboxDeliveries"
+                WHERE "Id" = @id
+                FOR UPDATE;
+                """;
+            lockCmd.Parameters.Add("@id", NpgsqlDbType.Uuid).Value = d1.DeliveryId;
+            var lockedId = await lockCmd.ExecuteScalarAsync();
+            Assert.Equal(d1.DeliveryId, lockedId);
+        }
+
+        // Must skip locked d1 and return d2, d3 immediately (without SKIP LOCKED, FOR UPDATE blocks and times out).
+        using var claimCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        var claimed = await store.Claim(10, TimeSpan.FromMinutes(1), ["mem"], claimCts.Token)
+            .WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.Equal([d2.DeliveryId, d3.DeliveryId], claimed.Select(c => c.DeliveryId).ToArray());
+
+        await holderTx.RollbackAsync();
+
+        var remaining = Assert.Single(await store.Claim(10, TimeSpan.FromMinutes(1), ["mem"]));
+        Assert.Equal(d1.DeliveryId, remaining.DeliveryId);
+    }
+
+    private static async Task Seed20kDeliveriesAndVacuumAsync(PostgreSqlTestDatabase db)
+    {
+        var parentId = Guid.NewGuid();
+        await using (var conn = new NpgsqlConnection(db.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await using (var msgCmd = conn.CreateCommand())
+            {
+                msgCmd.CommandText = """
+                    INSERT INTO "messaging"."OutboxMessages"
+                        ("Id", "MessageId", "MessageType", "SchemaVersion", "ContentType", "Payload", "Headers", "CreatedAtUtc")
+                    VALUES
+                        (@id, @mid, 'stat.evt', 1, 'application/json', '{}', '{}', now());
+                    """;
+                msgCmd.Parameters.Add("@id", NpgsqlDbType.Uuid).Value = parentId;
+                msgCmd.Parameters.Add("@mid", NpgsqlDbType.Varchar, 128).Value = $"stat-parent-{parentId:N}";
+                await msgCmd.ExecuteNonQueryAsync();
+            }
+
+            var baseUtc = DateTime.UtcNow;
+            await using var writer = await conn.BeginBinaryImportAsync("""
+                COPY "messaging"."OutboxDeliveries"
+                    ("Id", "OutboxMessageId", "TransportName", "Destination", "Status", "AttemptCount",
+                     "NextAttemptAtUtc", "LeaseToken", "LeaseUntilUtc", "CreatedAtUtc", "PublishedAtUtc", "DeadLetteredAtUtc")
+                FROM STDIN (FORMAT BINARY)
+                """);
+
+            for (var i = 0; i < 20_000; i++)
+            {
+                // Realistic operational distribution:
+                // 17,000 Published (2), 1,000 Pending (0), 1,000 Leased (1), 1,000 DeadLettered (3)
+                short status;
+                DateTime nextAttempt;
+                Guid? leaseToken = null;
+                DateTime? leaseUntil = null;
+                DateTime? publishedAt = null;
+                DateTime? dlqAt = null;
+
+                if (i < 17_000)
+                {
+                    status = 2;
+                    nextAttempt = baseUtc.AddMinutes(-30);
+                    publishedAt = baseUtc.AddMinutes(-30);
+                }
+                else if (i < 18_000)
+                {
+                    status = 0;
+                    nextAttempt = i < 17_500 ? baseUtc.AddSeconds(-120) : baseUtc.AddHours(2);
+                }
+                else if (i < 19_000)
+                {
+                    status = 1;
+                    nextAttempt = baseUtc.AddMinutes(5);
+                    leaseToken = Guid.NewGuid();
+                    leaseUntil = baseUtc.AddMinutes(5);
+                }
+                else
+                {
+                    status = 3;
+                    nextAttempt = baseUtc.AddMinutes(-10);
+                    dlqAt = baseUtc.AddMinutes(-10);
+                }
+
+                await writer.StartRowAsync();
+                await writer.WriteAsync(Guid.NewGuid(), NpgsqlDbType.Uuid);
+                await writer.WriteAsync(parentId, NpgsqlDbType.Uuid);
+                await writer.WriteAsync("mem", NpgsqlDbType.Varchar);
+                await writer.WriteAsync($"publish:stat.evt.{i}/v1", NpgsqlDbType.Varchar);
+                await writer.WriteAsync(status, NpgsqlDbType.Smallint);
+                await writer.WriteAsync(status == 2 ? 1 : 0, NpgsqlDbType.Integer);
+                await writer.WriteAsync(nextAttempt, NpgsqlDbType.TimestampTz);
+                if (leaseToken.HasValue)
+                {
+                    await writer.WriteAsync(leaseToken.Value, NpgsqlDbType.Uuid);
+                }
+                else
+                {
+                    await writer.WriteNullAsync();
+                }
+
+                if (leaseUntil.HasValue)
+                {
+                    await writer.WriteAsync(leaseUntil.Value, NpgsqlDbType.TimestampTz);
+                }
+                else
+                {
+                    await writer.WriteNullAsync();
+                }
+
+                await writer.WriteAsync(baseUtc.AddMinutes(-60), NpgsqlDbType.TimestampTz);
+                if (publishedAt.HasValue)
+                {
+                    await writer.WriteAsync(publishedAt.Value, NpgsqlDbType.TimestampTz);
+                }
+                else
+                {
+                    await writer.WriteNullAsync();
+                }
+
+                if (dlqAt.HasValue)
+                {
+                    await writer.WriteAsync(dlqAt.Value, NpgsqlDbType.TimestampTz);
+                }
+                else
+                {
+                    await writer.WriteNullAsync();
+                }
+            }
+
+            await writer.CompleteAsync();
+        }
+
+        await db.ExecuteSqlAsync("VACUUM ANALYZE \"messaging\".\"OutboxDeliveries\";");
     }
 
     private static async Task<PostgresException> ProvokeDeadlock40P01Async(string connectionString, CancellationToken ct)

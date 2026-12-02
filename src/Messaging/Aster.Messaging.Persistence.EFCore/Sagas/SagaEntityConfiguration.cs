@@ -24,8 +24,6 @@ internal static class SagaEntityConfiguration
         AsterMessagingModelBuilderExtensions.ValidateDialectAndSchema(dialect, schema, nameof(schema));
 
         var isPostgreSql = dialect == AsterStoreDialect.PostgreSql;
-        var guidSqlType = isPostgreSql ? "uuid" : "uniqueidentifier";
-        _ = guidSqlType;
 
         modelBuilder.Entity<SagaStateEntity>(entity =>
         {
