@@ -517,10 +517,44 @@ public sealed class DispatcherConcurrencyUnitTests
     [Fact]
     public async Task Dispatcher_NativeBatch_ChunksSequentialPerTransport()
     {
-        // 1. Same transport chunks strictly sequentially up to min(C, MaxItems) => [3, 3, 1].
+        // 1a. Native batch chunk size is NOT capped by MaxPublishConcurrency (10 items with C=3 => [10]).
+        var storeSmall = new BatchCapableFakeStore();
+        var kafka10 = Enumerable.Range(0, 10).Select(i => MakeDelivery($"kfs-{i}", transport: "kafka")).ToArray();
+        storeSmall.OnClaim = (_, _, _, _) => Task.FromResult<IReadOnlyList<ClaimedOutboxDelivery>>(kafka10);
+
+        var smallChunks = new List<int>();
+        var pubSmall = new FakePublisher();
+        pubSmall.NativeTransports.Add("kafka");
+        pubSmall.OnPublishBatch = (_, items, _) =>
+        {
+            lock (smallChunks)
+            {
+                smallChunks.Add(items.Count);
+            }
+
+            return Task.FromResult<IReadOnlyList<TransportBatchResult>>(
+                items.Select(static _ => new TransportBatchResult(new TransportPublishResult(true, true))).ToArray());
+        };
+
+        using (var dSmall = new OutboxDispatcher(
+            storeSmall,
+            pubSmall,
+            new SimpleTopology("kafka"),
+            new SimpleBusState(nativeBatch: true),
+            Options.Create(new OutboxDispatcherOptions { MaxPublishConcurrency = 3 }),
+            new CapturingLogger<OutboxDispatcher>(),
+            new FakeTimeProvider()))
+        {
+            var processedSmall = await dSmall.RunOnceAsync(CancellationToken.None);
+            Assert.Equal(10, processedSmall);
+            Assert.Equal([10], smallChunks);
+        }
+
+        // 1b. Same transport chunks strictly sequentially up to TransportBatch.MaxItems => [1000, 1000, 5].
         var store1 = new BatchCapableFakeStore();
-        var kafka7 = Enumerable.Range(0, 7).Select(i => MakeDelivery($"kf-{i}", transport: "kafka")).ToArray();
-        store1.OnClaim = (_, _, _, _) => Task.FromResult<IReadOnlyList<ClaimedOutboxDelivery>>(kafka7);
+        var total = (TransportBatch.MaxItems * 2) + 5;
+        var kafkaMany = Enumerable.Range(0, total).Select(i => MakeDelivery($"kf-{i}", transport: "kafka")).ToArray();
+        store1.OnClaim = (_, _, _, _) => Task.FromResult<IReadOnlyList<ClaimedOutboxDelivery>>(kafkaMany);
 
         var kafkaChunks = new List<int>();
         var kafkaActive = 0;
@@ -554,9 +588,9 @@ public sealed class DispatcherConcurrencyUnitTests
             new FakeTimeProvider()))
         {
             var processed1 = await d1.RunOnceAsync(CancellationToken.None);
-            Assert.Equal(7, processed1);
+            Assert.Equal(total, processed1);
             Assert.False(kafkaOverlap);
-            Assert.Equal([3, 3, 1], kafkaChunks);
+            Assert.Equal([TransportBatch.MaxItems, TransportBatch.MaxItems, 5], kafkaChunks);
         }
 
         // 2. Different transports execute their batch chunks concurrently when permits allow (C = 4: 2 + 2 = 4).
@@ -1501,7 +1535,8 @@ public sealed class DispatcherConcurrencyUnitTests
     {
         var store = new BatchCapableFakeStore();
         var logger = new CapturingLogger<OutboxDispatcher>();
-        var deliveries = Enumerable.Range(0, 7)
+        var total = TransportBatch.MaxItems + 2;
+        var deliveries = Enumerable.Range(0, total)
             .Select(i => MakeDelivery($"nu-{i}", transport: "kafka"))
             .ToArray();
         store.OnClaim = (_, _, _, _) => Task.FromResult<IReadOnlyList<ClaimedOutboxDelivery>>(deliveries);
@@ -1512,15 +1547,19 @@ public sealed class DispatcherConcurrencyUnitTests
         pub.OnPublishBatch = (_, items, _) =>
         {
             Interlocked.Increment(ref batchCalls);
-            Assert.Equal(5, items.Count);
-            return Task.FromResult<IReadOnlyList<TransportBatchResult>>(
-            [
-                new TransportBatchResult(new TransportPublishResult(true, true)),
-                new TransportBatchResult(new TransportUnavailableException("down-1")),
-                new TransportBatchResult(new MessageRejectedException("bad-2")),
-                new TransportBatchResult(new TransportUnavailableException("down-3")),
-                new TransportBatchResult(new TransportUnavailableException("down-4")),
-            ]);
+            Assert.Equal(TransportBatch.MaxItems, items.Count);
+            var results = new TransportBatchResult[items.Count];
+            results[0] = new TransportBatchResult(new TransportPublishResult(true, true));
+            results[1] = new TransportBatchResult(new TransportUnavailableException("down-1"));
+            results[2] = new TransportBatchResult(new MessageRejectedException("bad-2"));
+            results[3] = new TransportBatchResult(new TransportUnavailableException("down-3"));
+            results[4] = new TransportBatchResult(new TransportUnavailableException("down-4"));
+            for (var i = 5; i < results.Length; i++)
+            {
+                results[i] = new TransportBatchResult(new TransportPublishResult(true, true));
+            }
+
+            return Task.FromResult<IReadOnlyList<TransportBatchResult>>(results);
         };
 
         using var dispatcher = new OutboxDispatcher(
@@ -1535,9 +1574,11 @@ public sealed class DispatcherConcurrencyUnitTests
         var processed = await dispatcher.RunOnceAsync(CancellationToken.None);
 
         Assert.Equal(1, batchCalls);
-        Assert.Equal(2, processed); // index 0 published + index 2 dead-lettered
+        Assert.Equal(TransportBatch.MaxItems - 3, processed); // 996 published + index 2 dead-lettered; 3 unavailable released
         Assert.True(dispatcher.LastRunHitTransportUnavailable);
-        Assert.Equal(deliveries[0].DeliveryId, Assert.Single(store.BatchMarks.SelectMany(b => b)).DeliveryId);
+        var markedIds = store.BatchMarks.SelectMany(b => b).Select(r => r.DeliveryId).ToHashSet();
+        Assert.Equal(TransportBatch.MaxItems - 4, markedIds.Count);
+        Assert.Contains(deliveries[0].DeliveryId, markedIds);
         Assert.Equal(deliveries[2].DeliveryId, Assert.Single(store.DeadLetters).Id);
         Assert.Empty(store.Reschedules);
 
@@ -1546,8 +1587,8 @@ public sealed class DispatcherConcurrencyUnitTests
             deliveries[1].DeliveryId,
             deliveries[3].DeliveryId,
             deliveries[4].DeliveryId,
-            deliveries[5].DeliveryId,
-            deliveries[6].DeliveryId,
+            deliveries[TransportBatch.MaxItems].DeliveryId,
+            deliveries[TransportBatch.MaxItems + 1].DeliveryId,
         }.OrderBy(static g => g);
         Assert.Equal(expectedReleased, store.Releases.Select(r => r.Id).OrderBy(static g => g));
 
@@ -1678,6 +1719,149 @@ public sealed class DispatcherConcurrencyUnitTests
         var processed = await runTask.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(8, processed);
         Assert.Equal(4, peakInFlight);
+    }
+
+    [Fact]
+    public async Task Dispatcher_NativeBatch_PartitionKeyOrdering_PreservedBeyondConcurrencyLimit()
+    {
+        var store = new BatchCapableFakeStore();
+        const int totalPerKey = 260;
+        var keys = new[] { "k0", "k1", "k2", "k3" };
+        var deliveries = new List<ClaimedOutboxDelivery>(totalPerKey * keys.Length);
+        for (var i = 0; i < totalPerKey; i++)
+        {
+            foreach (var key in keys)
+            {
+                deliveries.Add(MakeDelivery($"{key}-{i}", transport: "kafka", partitionKey: key));
+            }
+        }
+
+        store.OnClaim = (_, _, _, _) => Task.FromResult<IReadOnlyList<ClaimedOutboxDelivery>>(deliveries);
+
+        var chunks = new List<int>();
+        var publishedPerKey = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        foreach (var key in keys)
+        {
+            publishedPerKey[key] = [];
+        }
+
+        var pub = new FakePublisher();
+        pub.NativeTransports.Add("kafka");
+        pub.OnPublishBatch = (_, items, _) =>
+        {
+            lock (chunks)
+            {
+                chunks.Add(items.Count);
+            }
+
+            foreach (var item in items)
+            {
+                var pk = item.Envelope.PartitionKey!;
+                lock (publishedPerKey)
+                {
+                    publishedPerKey[pk].Add(item.Envelope.MessageId);
+                }
+            }
+
+            return Task.FromResult<IReadOnlyList<TransportBatchResult>>(
+                items.Select(static _ => new TransportBatchResult(new TransportPublishResult(true, true))).ToArray());
+        };
+
+        using var dispatcher = new OutboxDispatcher(
+            store,
+            pub,
+            new SimpleTopology("kafka"),
+            new SimpleBusState(nativeBatch: true),
+            Options.Create(new OutboxDispatcherOptions { MaxPublishConcurrency = 4 }),
+            new CapturingLogger<OutboxDispatcher>(),
+            new FakeTimeProvider());
+
+        var processed = await dispatcher.RunOnceAsync(CancellationToken.None);
+
+        Assert.Equal(deliveries.Count, processed);
+        Assert.Equal([TransportBatch.MaxItems, deliveries.Count - TransportBatch.MaxItems], chunks);
+        foreach (var key in keys)
+        {
+            Assert.Equal(
+                Enumerable.Range(0, totalPerKey).Select(i => $"{key}-{i}").ToArray(),
+                publishedPerKey[key]);
+        }
+    }
+
+    [Fact]
+    public async Task Dispatcher_NativeBatch_MidChunkFailure_ReleasesSubsequentSameKeyAcrossChunks()
+    {
+        var store = new BatchCapableFakeStore();
+        var deliveries = new List<ClaimedOutboxDelivery>(TransportBatch.MaxItems + 4);
+        for (var i = 0; i < TransportBatch.MaxItems; i++)
+        {
+            var pk = i == 500 ? "key-fail" : i % 2 == 0 ? "key-ok" : null;
+            deliveries.Add(MakeDelivery($"c1-{i}", transport: "kafka", partitionKey: pk));
+        }
+
+        var laterFail0 = MakeDelivery("c2-fail-0", transport: "kafka", partitionKey: "key-fail");
+        var laterOk = MakeDelivery("c2-ok", transport: "kafka", partitionKey: "key-ok");
+        var laterFail1 = MakeDelivery("c2-fail-1", transport: "kafka", partitionKey: "key-fail");
+        var laterNull = MakeDelivery("c2-null", transport: "kafka", partitionKey: null);
+        deliveries.AddRange([laterFail0, laterOk, laterFail1, laterNull]);
+
+        store.OnClaim = (_, _, _, _) => Task.FromResult<IReadOnlyList<ClaimedOutboxDelivery>>(deliveries);
+
+        var chunkSizes = new List<int>();
+        var publishedIds = new List<string>();
+        var pub = new FakePublisher();
+        pub.NativeTransports.Add("kafka");
+        pub.OnPublishBatch = (_, items, _) =>
+        {
+            lock (chunkSizes)
+            {
+                chunkSizes.Add(items.Count);
+            }
+
+            var results = new TransportBatchResult[items.Count];
+            for (var i = 0; i < items.Count; i++)
+            {
+                var id = items[i].Envelope.MessageId;
+                if (id == "c1-500")
+                {
+                    results[i] = new TransportBatchResult(new MessageRejectedException("poison-mid-chunk"));
+                }
+                else
+                {
+                    lock (publishedIds)
+                    {
+                        publishedIds.Add(id);
+                    }
+
+                    results[i] = new TransportBatchResult(new TransportPublishResult(true, true));
+                }
+            }
+
+            return Task.FromResult<IReadOnlyList<TransportBatchResult>>(results);
+        };
+
+        using var dispatcher = new OutboxDispatcher(
+            store,
+            pub,
+            new SimpleTopology("kafka"),
+            new SimpleBusState(nativeBatch: true),
+            Options.Create(new OutboxDispatcherOptions { MaxPublishConcurrency = 4 }),
+            new CapturingLogger<OutboxDispatcher>(),
+            new FakeTimeProvider());
+
+        var processed = await dispatcher.RunOnceAsync(CancellationToken.None);
+
+        // Chunk 1 = 1000 items (c1-500 dead-lettered); Chunk 2 = only c2-ok & c2-null (both key-fail items skipped & released).
+        Assert.Equal([TransportBatch.MaxItems, 2], chunkSizes);
+        Assert.Equal(TransportBatch.MaxItems + 2, processed);
+        Assert.Equal(deliveries[500].DeliveryId, Assert.Single(store.DeadLetters).Id);
+        Assert.Equal(
+            new[] { laterFail0.DeliveryId, laterFail1.DeliveryId }.OrderBy(static g => g),
+            store.Releases.Select(r => r.Id).OrderBy(static g => g));
+        Assert.DoesNotContain("c2-fail-0", publishedIds);
+        Assert.DoesNotContain("c2-fail-1", publishedIds);
+        Assert.Contains("c2-ok", publishedIds);
+        Assert.Contains("c2-null", publishedIds);
     }
 
     private sealed class LimitedHeaderNativeTransport : IMessageTransport

@@ -33,6 +33,7 @@ internal sealed class KafkaTransportConsumer : ITransportConsumer
     private readonly SemaphoreSlim _concurrencyGate;
     private readonly ConcurrentDictionary<TopicPartition, PartitionWorker> _workers = new();
     private readonly ConcurrentQueue<Action<IKafkaConsumerPort>> _pollCommands = new();
+    private readonly KafkaConsumerDiagnostics _diagnostics = new();
     private readonly object _gate = new();
     private readonly object _commitGate = new();
     private readonly CancellationTokenSource _pollCts = new();
@@ -339,11 +340,20 @@ internal sealed class KafkaTransportConsumer : ITransportConsumer
     {
         Interlocked.Exchange(ref _pollThreadId, Environment.CurrentManagedThreadId);
         var backoff = InitialRecoveryBackoff;
+        var diagInterval = TimeSpan.FromSeconds(5);
+        var lastDiagTimestamp = _transport.TimeProvider.GetTimestamp();
 
         try
         {
             while (!_pollCts.IsCancellationRequested)
             {
+                if (_logger.IsEnabled(LogLevel.Debug)
+                    && _transport.TimeProvider.GetElapsedTime(lastDiagTimestamp) >= diagInterval)
+                {
+                    lastDiagTimestamp = _transport.TimeProvider.GetTimestamp();
+                    EmitConsumerDiagnostics();
+                }
+
                 IKafkaConsumerPort? port;
                 lock (_gate)
                 {
@@ -417,19 +427,60 @@ internal sealed class KafkaTransportConsumer : ITransportConsumer
                     backoff = InitialRecoveryBackoff;
                 }
 
-                if (result is null || result.IsPartitionEOF)
+                if (result is null)
                 {
+                    _diagnostics.RecordEmptyPoll();
                     continue;
                 }
 
+                if (result.IsPartitionEOF)
+                {
+                    _diagnostics.RecordEofPoll();
+                    continue;
+                }
+
+                _diagnostics.RecordConsumed();
                 _transport.RecordHealthyTraffic();
                 DispatchResult(result);
             }
         }
         finally
         {
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                EmitConsumerDiagnostics();
+            }
+
             Interlocked.Exchange(ref _pollThreadId, -1);
         }
+    }
+
+    private void EmitConsumerDiagnostics()
+    {
+        var snap = _diagnostics.GetSnapshot();
+        KafkaTransportLog.ConsumerDiagnostics(
+            _logger,
+            _transport.TransportName,
+            Endpoint.Name,
+            snap.Consumed,
+            snap.EmptyPolls,
+            snap.EofPolls,
+            snap.Accepted,
+            snap.Rejected,
+            snap.RejectGuard,
+            snap.RejectBlocked,
+            snap.RejectOverflow,
+            snap.RejectInactive,
+            snap.SeekAttempts,
+            snap.SeekSuccesses,
+            snap.SeekFailures,
+            snap.NativePauses,
+            snap.PollPauses,
+            snap.ReconcilePauses,
+            snap.NativeResumes,
+            snap.AssignedResumes,
+            snap.ReconcileResumes,
+            snap.StoredOffsets);
     }
 
     private void DrainPollCommands(IKafkaConsumerPort port)
@@ -554,11 +605,20 @@ internal sealed class KafkaTransportConsumer : ITransportConsumer
             _transport.PartitionQueueCapacity,
             seekWithCompletion: ExecuteSeek,
             recordClientError: RecordConsumerClientError,
+            diagnostics: _diagnostics,
             transportStopToken: _inFlightCts.Token));
 
-    private void EnqueuePause(TopicPartition tp) => TryOnCurrentPort(p => p.Pause([tp]));
+    private void EnqueuePause(TopicPartition tp) => TryOnCurrentPort(p =>
+    {
+        _diagnostics.RecordNativePause();
+        p.Pause([tp]);
+    });
 
-    private void EnqueueResume(TopicPartition tp) => TryOnCurrentPort(p => p.Resume([tp]));
+    private void EnqueueResume(TopicPartition tp) => TryOnCurrentPort(p =>
+    {
+        _diagnostics.RecordNativeResume();
+        p.Resume([tp]);
+    });
 
     private void EnqueueSeek(TopicPartitionOffset tpo) => ExecuteSeek(tpo, onExecuted: null);
 
@@ -572,14 +632,17 @@ internal sealed class KafkaTransportConsumer : ITransportConsumer
 
         _pollCommands.Enqueue(p =>
         {
+            _diagnostics.RecordSeekAttempt();
             var succeeded = false;
             try
             {
                 p.Seek(tpo);
                 succeeded = true;
+                _diagnostics.RecordSeekSuccess();
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                _diagnostics.RecordSeekFailure();
                 RecordConsumerClientError(KafkaErrorMapper.ExtractError(ex));
             }
             finally
@@ -591,6 +654,7 @@ internal sealed class KafkaTransportConsumer : ITransportConsumer
 
     private void TrySeekOnCurrentPort(TopicPartitionOffset tpo, Action<bool>? onExecuted)
     {
+        _diagnostics.RecordSeekAttempt();
         IKafkaConsumerPort? port;
         lock (_gate)
         {
@@ -599,6 +663,7 @@ internal sealed class KafkaTransportConsumer : ITransportConsumer
 
         if (port is null)
         {
+            _diagnostics.RecordSeekFailure();
             RecordConsumerClientError(new Error(ErrorCode.Local_State));
             onExecuted?.Invoke(false);
             return;
@@ -609,9 +674,11 @@ internal sealed class KafkaTransportConsumer : ITransportConsumer
         {
             port.Seek(tpo);
             succeeded = true;
+            _diagnostics.RecordSeekSuccess();
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            _diagnostics.RecordSeekFailure();
             RecordConsumerClientError(KafkaErrorMapper.ExtractError(ex));
         }
         finally
@@ -642,6 +709,7 @@ internal sealed class KafkaTransportConsumer : ITransportConsumer
             try
             {
                 port.StoreOffset(tpo);
+                _diagnostics.RecordStoreOffset();
             }
             catch (ObjectDisposedException)
             {
@@ -700,7 +768,12 @@ internal sealed class KafkaTransportConsumer : ITransportConsumer
 
         if (partitions.Count > 0)
         {
-            TryOnCurrentPort(p => p.Resume(partitions));
+            TryOnCurrentPort(p =>
+            {
+                _diagnostics.RecordAssignedResume();
+                _diagnostics.RecordNativeResume();
+                p.Resume(partitions);
+            });
         }
 
         var pairs = partitions.Select(p => (p.Topic, p.Partition.Value)).ToArray();

@@ -95,6 +95,23 @@ internal static partial class OutboxDispatcherLog
     public static partial void BatchResultCountMismatch(ILogger logger, string transportName, int expectedCount, int actualCount);
 
     [LoggerMessage(
+        EventId = 3065,
+        Level = LogLevel.Debug,
+        Message = "Outbox dispatcher pass {PassNumber} (concurrency={Concurrency}, claimed={ClaimedCount}, processed={ProcessedCount}, chunks={ChunkCount}): claim={ClaimMs:F1}ms, publish={PublishMs:F1}ms, mark={MarkMs:F1}ms, release={ReleaseMs:F1}ms, total={TotalMs:F1}ms.")]
+    public static partial void PassDiagnostics(
+        ILogger logger,
+        long passNumber,
+        int concurrency,
+        int claimedCount,
+        int processedCount,
+        int chunkCount,
+        double claimMs,
+        double publishMs,
+        double markMs,
+        double releaseMs,
+        double totalMs);
+
+    [LoggerMessage(
         EventId = 3204,
         Level = LogLevel.Warning,
         Message = "Outbox dispatcher failed to refresh outbox statistics snapshot with {ExceptionType}.")]

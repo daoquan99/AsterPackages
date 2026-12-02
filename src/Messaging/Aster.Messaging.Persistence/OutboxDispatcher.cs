@@ -61,6 +61,7 @@ internal sealed class OutboxDispatcher : BackgroundService
     private bool _lastRunHitTransportUnavailable;
     private bool _capabilitiesValidated;
     private int _loggedMissingBatchStore;
+    private long _passNumber;
 
     public OutboxDispatcher(
         IOutboxStore store,
@@ -232,12 +233,13 @@ internal sealed class OutboxDispatcher : BackgroundService
         }
 
         var batchStartTimestamp = _timeProvider.GetTimestamp();
+        var passNumber = Interlocked.Increment(ref _passNumber);
 
         if (_options.MaxPublishConcurrency > 1)
         {
             if (_store is IOutboxBatchStore batchStore)
             {
-                return await RunConcurrentOnceAsync(batchStore, transports, batchStartTimestamp, cancellationToken).ConfigureAwait(false);
+                return await RunConcurrentOnceAsync(batchStore, transports, batchStartTimestamp, passNumber, cancellationToken).ConfigureAwait(false);
             }
 
             if (Interlocked.Exchange(ref _loggedMissingBatchStore, 1) == 0)
@@ -246,24 +248,32 @@ internal sealed class OutboxDispatcher : BackgroundService
             }
         }
 
+        var claimStart = _timeProvider.GetTimestamp();
         var batch = await _store.Claim(_options.BatchSize, _options.LeaseDuration, transports, cancellationToken).ConfigureAwait(false);
+        var claimTicks = _timeProvider.GetTimestamp() - claimStart;
         if (batch.Count == 0)
         {
             return 0;
         }
 
-        return await RunSequentialOnceAsync(batch, batchStartTimestamp, cancellationToken).ConfigureAwait(false);
+        return await RunSequentialOnceAsync(batch, batchStartTimestamp, claimTicks, passNumber, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<int> RunSequentialOnceAsync(
         IReadOnlyList<ClaimedOutboxDelivery> batch,
         long batchStartTimestamp,
+        long claimTicks,
+        long passNumber,
         CancellationToken cancellationToken)
     {
 
         var safetyMargin = ComputeLeaseSafetyMargin(_options.LeaseDuration, _options.PublishTimeout);
         var processed = 0;
         var nextUnprocessedIndex = 0;
+        long publishTicks = 0;
+        long markTicks = 0;
+        long releaseTicks = 0;
+        var publishCalls = 0;
 
         try
         {
@@ -340,9 +350,18 @@ internal sealed class OutboxDispatcher : BackgroundService
 
                 try
                 {
-                    result = isSend
-                        ? await _publisher.Send(delivery.TransportName, targetEndpoint!, delivery.Envelope, linkedCts.Token).ConfigureAwait(false)
-                        : await _publisher.Publish(delivery.TransportName, delivery.Envelope, linkedCts.Token).ConfigureAwait(false);
+                    publishCalls++;
+                    var pubStart = _timeProvider.GetTimestamp();
+                    try
+                    {
+                        result = isSend
+                            ? await _publisher.Send(delivery.TransportName, targetEndpoint!, delivery.Envelope, linkedCts.Token).ConfigureAwait(false)
+                            : await _publisher.Publish(delivery.TransportName, delivery.Envelope, linkedCts.Token).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        publishTicks += _timeProvider.GetTimestamp() - pubStart;
+                    }
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
@@ -403,7 +422,16 @@ internal sealed class OutboxDispatcher : BackgroundService
                     try
                     {
                         using var markCts = new CancellationTokenSource(CompletionTimeout);
-                        var marked = await _store.MarkPublished(delivery.DeliveryId, delivery.LeaseToken, markCts.Token).ConfigureAwait(false);
+                        var markStart = _timeProvider.GetTimestamp();
+                        bool marked;
+                        try
+                        {
+                            marked = await _store.MarkPublished(delivery.DeliveryId, delivery.LeaseToken, markCts.Token).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            markTicks += _timeProvider.GetTimestamp() - markStart;
+                        }
                         if (!marked)
                         {
                             OutboxDispatcherLog.LeaseLost(_logger, delivery.DeliveryId, delivery.TransportName, nameof(IOutboxStore.MarkPublished));
@@ -444,7 +472,14 @@ internal sealed class OutboxDispatcher : BackgroundService
         {
             if (nextUnprocessedIndex < batch.Count)
             {
+                var releaseStart = _timeProvider.GetTimestamp();
                 await ReleaseRemainingAsync(batch, nextUnprocessedIndex).ConfigureAwait(false);
+                releaseTicks = _timeProvider.GetTimestamp() - releaseStart;
+            }
+
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                LogPassDiagnostics(passNumber, 1, batch.Count, processed, publishCalls, claimTicks, publishTicks, markTicks, releaseTicks, _timeProvider.GetTimestamp() - batchStartTimestamp);
             }
         }
 
@@ -455,9 +490,12 @@ internal sealed class OutboxDispatcher : BackgroundService
         IOutboxBatchStore batchStore,
         IReadOnlyList<string> transports,
         long batchStartTimestamp,
+        long passNumber,
         CancellationToken cancellationToken)
     {
+        var claimStart = _timeProvider.GetTimestamp();
         var batch = await _store.Claim(_options.BatchSize, _options.LeaseDuration, transports, cancellationToken).ConfigureAwait(false);
+        var claimTicks = _timeProvider.GetTimestamp() - claimStart;
         if (batch.Count == 0)
         {
             return 0;
@@ -468,6 +506,8 @@ internal sealed class OutboxDispatcher : BackgroundService
         var itemStates = new int[batch.Count]; // 0 = Unstarted/NeedsRelease, 1 = Completed/AlreadyHandled
         var publishableByTransport = new Dictionary<string, List<DeliveryEntry>>(StringComparer.OrdinalIgnoreCase);
         var processed = 0;
+        long releaseTicks = 0;
+        ConcurrentRunContext? diagCtx = null;
 
         try
         {
@@ -555,6 +595,7 @@ internal sealed class OutboxDispatcher : BackgroundService
                     markGate,
                     [],
                     cancellationToken);
+                diagCtx = ctx;
 
                 try
                 {
@@ -605,7 +646,24 @@ internal sealed class OutboxDispatcher : BackgroundService
         }
         finally
         {
+            var releaseStart = _timeProvider.GetTimestamp();
             await ReleaseRemainingMarkedZeroAsync(batch, entries, itemStates).ConfigureAwait(false);
+            releaseTicks = _timeProvider.GetTimestamp() - releaseStart;
+
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                LogPassDiagnostics(
+                    passNumber,
+                    _options.MaxPublishConcurrency,
+                    batch.Count,
+                    processed,
+                    diagCtx?.ChunkCount ?? 0,
+                    claimTicks,
+                    diagCtx?.PublishTicks ?? 0,
+                    diagCtx?.MarkTicks ?? 0,
+                    releaseTicks,
+                    _timeProvider.GetTimestamp() - batchStartTimestamp);
+            }
         }
 
         return processed;
@@ -617,7 +675,9 @@ internal sealed class OutboxDispatcher : BackgroundService
         ITransportEnvelopeBatchPublisher batchPublisher,
         ConcurrentRunContext ctx)
     {
-        var chunkLimit = Math.Min(ctx.Concurrency, TransportBatch.MaxItems);
+        // Do not cap native batch chunks by MaxPublishConcurrency (a batch of 100 would fracture into 13 sequential round-trips);
+        // cap at TransportBatch.MaxItems and clamp permit reservation to Concurrency so large chunks never deadlock on C permits.
+        const int chunkLimit = TransportBatch.MaxItems;
         var failedKeys = new HashSet<string>(StringComparer.Ordinal);
         var offset = 0;
 
@@ -643,7 +703,8 @@ internal sealed class OutboxDispatcher : BackgroundService
                     continue;
                 }
 
-                var permitsAcquired = await TryAcquirePermitsAsync(chunk.Count, ctx.PermitReservationGate, ctx.InFlightPermits, ctx.HaltCts.Token).ConfigureAwait(false);
+                var permitsNeeded = Math.Min(chunk.Count, ctx.Concurrency);
+                var permitsAcquired = await TryAcquirePermitsAsync(permitsNeeded, ctx.PermitReservationGate, ctx.InFlightPermits, ctx.HaltCts.Token).ConfigureAwait(false);
                 if (permitsAcquired == 0)
                 {
                     break;
@@ -710,7 +771,16 @@ internal sealed class OutboxDispatcher : BackgroundService
                         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.HostCancellationToken, timeoutCts.Token);
                         try
                         {
-                            batchResults = await batchPublisher.PublishBatch(transportName, transportItems, linkedCts.Token).ConfigureAwait(false);
+                            ctx.IncrementChunkCount();
+                            var pubStart = _timeProvider.GetTimestamp();
+                            try
+                            {
+                                batchResults = await batchPublisher.PublishBatch(transportName, transportItems, linkedCts.Token).ConfigureAwait(false);
+                            }
+                            finally
+                            {
+                                ctx.AddPublishTicks(_timeProvider.GetTimestamp() - pubStart);
+                            }
                         }
                         catch (OperationCanceledException) when (ctx.HostCancellationToken.IsCancellationRequested)
                         {
@@ -904,9 +974,18 @@ internal sealed class OutboxDispatcher : BackgroundService
 
                     try
                     {
-                        result = entry.IsSend
-                            ? await _publisher.Send(entry.Delivery.TransportName, entry.TargetEndpoint!, entry.Delivery.Envelope, linkedCts.Token).ConfigureAwait(false)
-                            : await _publisher.Publish(entry.Delivery.TransportName, entry.Delivery.Envelope, linkedCts.Token).ConfigureAwait(false);
+                        ctx.IncrementChunkCount();
+                        var pubStart = _timeProvider.GetTimestamp();
+                        try
+                        {
+                            result = entry.IsSend
+                                ? await _publisher.Send(entry.Delivery.TransportName, entry.TargetEndpoint!, entry.Delivery.Envelope, linkedCts.Token).ConfigureAwait(false)
+                                : await _publisher.Publish(entry.Delivery.TransportName, entry.Delivery.Envelope, linkedCts.Token).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            ctx.AddPublishTicks(_timeProvider.GetTimestamp() - pubStart);
+                        }
                     }
                     catch (OperationCanceledException) when (ctx.HostCancellationToken.IsCancellationRequested)
                     {
@@ -1029,7 +1108,7 @@ internal sealed class OutboxDispatcher : BackgroundService
 
             if (toFlush is not null)
             {
-                await ExecuteBatchMarkFlushAsync(ctx.BatchStore, toFlush).ConfigureAwait(false);
+                await ExecuteBatchMarkFlushAsync(ctx.BatchStore, toFlush, ctx).ConfigureAwait(false);
             }
 
             return true;
@@ -1066,13 +1145,14 @@ internal sealed class OutboxDispatcher : BackgroundService
 
         if (snapshot is not null)
         {
-            await ExecuteBatchMarkFlushAsync(ctx.BatchStore, snapshot).ConfigureAwait(false);
+            await ExecuteBatchMarkFlushAsync(ctx.BatchStore, snapshot, ctx).ConfigureAwait(false);
         }
     }
 
     private async Task ExecuteBatchMarkFlushAsync(
         IOutboxBatchStore batchStore,
-        List<ConfirmedMarkEntry> batchToFlush)
+        List<ConfirmedMarkEntry> batchToFlush,
+        ConcurrentRunContext ctx)
     {
         var refs = new OutboxLeaseRef[batchToFlush.Count];
         for (var i = 0; i < batchToFlush.Count; i++)
@@ -1089,7 +1169,16 @@ internal sealed class OutboxDispatcher : BackgroundService
             }
 
             using var markCts = new CancellationTokenSource(CompletionTimeout);
-            var lostIds = await batchStore.MarkPublishedBatch(refs, markCts.Token).ConfigureAwait(false);
+            var markStart = _timeProvider.GetTimestamp();
+            IReadOnlyList<Guid> lostIds;
+            try
+            {
+                lostIds = await batchStore.MarkPublishedBatch(refs, markCts.Token).ConfigureAwait(false);
+            }
+            finally
+            {
+                ctx.AddMarkTicks(_timeProvider.GetTimestamp() - markStart);
+            }
 
             if (lostIds.Count == 0)
             {
@@ -1292,6 +1381,9 @@ internal sealed class OutboxDispatcher : BackgroundService
         CancellationToken hostCancellationToken)
     {
         private int _budgetLogged;
+        private long _publishTicks;
+        private long _markTicks;
+        private int _chunkCount;
 
         public IOutboxBatchStore BatchStore { get; } = batchStore;
         public int Concurrency { get; } = concurrency;
@@ -1304,6 +1396,13 @@ internal sealed class OutboxDispatcher : BackgroundService
         public SemaphoreSlim MarkGate { get; } = markGate;
         public List<ConfirmedMarkEntry> MarkBuffer { get; } = markBuffer;
         public CancellationToken HostCancellationToken { get; } = hostCancellationToken;
+        public long PublishTicks => Volatile.Read(ref _publishTicks);
+        public long MarkTicks => Volatile.Read(ref _markTicks);
+        public int ChunkCount => Volatile.Read(ref _chunkCount);
+
+        public void AddPublishTicks(long ticks) => Interlocked.Add(ref _publishTicks, ticks);
+        public void AddMarkTicks(long ticks) => Interlocked.Add(ref _markTicks, ticks);
+        public void IncrementChunkCount() => Interlocked.Increment(ref _chunkCount);
 
         public void LogLeaseBudgetExhaustedOnce(ILogger<OutboxDispatcher> logger, long elapsedMs, int remainingCount)
         {
@@ -1312,6 +1411,33 @@ internal sealed class OutboxDispatcher : BackgroundService
                 OutboxDispatcherLog.LeaseBudgetExhausted(logger, elapsedMs, remainingCount);
             }
         }
+    }
+
+    private void LogPassDiagnostics(
+        long passNumber,
+        int concurrency,
+        int claimedCount,
+        int processedCount,
+        int chunkCount,
+        long claimTicks,
+        long publishTicks,
+        long markTicks,
+        long releaseTicks,
+        long totalTicks)
+    {
+        var freq = (double)_timeProvider.TimestampFrequency;
+        OutboxDispatcherLog.PassDiagnostics(
+            _logger,
+            passNumber,
+            concurrency,
+            claimedCount,
+            processedCount,
+            chunkCount,
+            claimTicks * 1000.0 / freq,
+            publishTicks * 1000.0 / freq,
+            markTicks * 1000.0 / freq,
+            releaseTicks * 1000.0 / freq,
+            totalTicks * 1000.0 / freq);
     }
 
     private void ValidateTransportCapabilities()
