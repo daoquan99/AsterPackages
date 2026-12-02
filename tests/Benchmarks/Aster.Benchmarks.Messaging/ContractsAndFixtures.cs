@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
@@ -33,12 +34,12 @@ public sealed class EnvelopePayloadObservation
 public sealed record A1PingMessage(long Seq, int Value, string Tag);
 
 [WolverineIgnore]
-public sealed class A1PingConsumer(OpCompletionLatch latch, EnvelopePayloadObservation observation) : IConsumer<A1PingMessage>
+public sealed class A1PingConsumer(OpCompletionLatch latch, EnvelopePayloadObservation observation) : Aster.Messaging.IConsumer<A1PingMessage>
 {
     public const int ExpectedValue = 42;
     public const string ExpectedTag = "aster-a1";
 
-    public Task Consume(ConsumeContext<A1PingMessage> context)
+    public Task Consume(Aster.Messaging.ConsumeContext<A1PingMessage> context)
     {
         observation.Record(context.Envelope.ContentType, context.Envelope.Body.Length);
 
@@ -61,11 +62,11 @@ public sealed class A1PingConsumer(OpCompletionLatch latch, EnvelopePayloadObser
 public sealed record A2BatchMessage(long BatchId, int Index, int Value);
 
 [WolverineIgnore]
-public sealed class A2BatchConsumer(BatchCompletionLatch latch) : IConsumer<A2BatchMessage>
+public sealed class A2BatchConsumer(BatchCompletionLatch latch) : Aster.Messaging.IConsumer<A2BatchMessage>
 {
     public const int ExpectedValue = 42;
 
-    public Task Consume(ConsumeContext<A2BatchMessage> context)
+    public Task Consume(Aster.Messaging.ConsumeContext<A2BatchMessage> context)
     {
         var valid = context.Message.Value == ExpectedValue;
         latch.CompleteItem(context.Message.BatchId, context.Message.Index, valid);
@@ -178,9 +179,9 @@ public sealed record B1AsterMessage(long Seq, int Value, string Tag);
 
 [WolverineIgnore]
 public sealed class B1AsterConsumer(OpCompletionLatch latch, EnvelopePayloadObservation observation)
-    : IConsumer<B1AsterMessage>
+    : Aster.Messaging.IConsumer<B1AsterMessage>
 {
-    public Task Consume(ConsumeContext<B1AsterMessage> context)
+    public Task Consume(Aster.Messaging.ConsumeContext<B1AsterMessage> context)
     {
         observation.Record(context.Envelope.ContentType, context.Envelope.Body.Length);
 
@@ -199,11 +200,13 @@ public sealed record B1MassTransitMessage(long Seq, int Value, string Tag);
 
 [WolverineIgnore]
 public sealed class B1MassTransitConsumer(OpCompletionLatch latch, B1MassTransitObservation observation)
-    : IConsumer<B1MassTransitMessage>
+    : MassTransit.IConsumer<B1MassTransitMessage>
 {
-    public Task Consume(ConsumeContext<B1MassTransitMessage> context)
+    public Task Consume(MassTransit.ConsumeContext<B1MassTransitMessage> context)
     {
-        observation.Record(context.ReceiveContext.ContentType?.MediaType, context.ReceiveContext.Body.Length);
+        observation.Record(
+            context.ReceiveContext.ContentType?.MediaType,
+            context.ReceiveContext.Body.Length ?? context.ReceiveContext.Body.GetBytes().Length);
 
         if (context.Message.Value != B1PayloadConstants.ExpectedValue
             || !string.Equals(context.Message.Tag, B1PayloadConstants.ExpectedTag, StringComparison.Ordinal))
@@ -235,9 +238,18 @@ public sealed record B1WolverineMessage(long Seq, int Value, string Tag);
 
 public sealed class B1WolverineHandler(OpCompletionLatch latch, B1WolverineObservation observation)
 {
+    private static readonly PropertyInfo? SerializedDataIfAnyProperty =
+        typeof(Envelope).GetProperty("SerializedDataIfAny", BindingFlags.Instance | BindingFlags.NonPublic);
+
     public Task HandleAsync(B1WolverineMessage message, Envelope envelope)
     {
-        observation.Record(envelope.Data?.Length ?? 0, envelope.Destination?.ToString());
+        if (observation.ShouldInspectEnvelope)
+        {
+            // Read Wolverine's internal SerializedDataIfAny during GlobalSetup verification only
+            // so we never trigger Envelope.Data's lazy serialization.
+            var raw = SerializedDataIfAnyProperty?.GetValue(envelope) as byte[];
+            observation.Record(raw?.Length ?? 0, envelope.ContentType, envelope.Destination?.ToString());
+        }
 
         if (message.Value != B1PayloadConstants.ExpectedValue
             || !string.Equals(message.Tag, B1PayloadConstants.ExpectedTag, StringComparison.Ordinal))
@@ -252,15 +264,25 @@ public sealed class B1WolverineHandler(OpCompletionLatch latch, B1WolverineObser
 
 public sealed class B1WolverineObservation
 {
-    private volatile int _serializedDataLength;
+    private volatile bool _shouldInspectEnvelope = true;
+    private volatile int _serializedDataLength = -1;
+    private volatile string? _contentType;
     private volatile string? _destination;
 
+    public bool ShouldInspectEnvelope
+    {
+        get => _shouldInspectEnvelope;
+        set => _shouldInspectEnvelope = value;
+    }
+
     public int SerializedDataLength => _serializedDataLength;
+    public string? ContentType => _contentType;
     public string? Destination => _destination;
 
-    public void Record(int serializedDataLength, string? destination)
+    public void Record(int serializedDataLength, string? contentType, string? destination)
     {
         _serializedDataLength = serializedDataLength;
+        _contentType = contentType;
         _destination = destination;
     }
 }
@@ -291,9 +313,9 @@ public sealed record B2AsterStockReserved(long Seq, string OrderId, int Qty);
 public sealed class B2AsterOrderPlacedConsumer(
     Aster.Mediator.IMediator mediator,
     WorkflowCompletionTracker tracker)
-    : IConsumer<B2AsterOrderPlaced>
+    : Aster.Messaging.IConsumer<B2AsterOrderPlaced>
 {
-    public async Task Consume(ConsumeContext<B2AsterOrderPlaced> context)
+    public async Task Consume(Aster.Messaging.ConsumeContext<B2AsterOrderPlaced> context)
     {
         var msg = context.Message;
         if (!string.Equals(msg.OrderId, B2WorkflowConstants.ExpectedOrderId, StringComparison.Ordinal)
@@ -315,6 +337,7 @@ public sealed class B2AsterOrderPlacedConsumer(
 
         await context.PublishEndpoint.Publish(
             new B2AsterStockReserved(msg.Seq, msg.OrderId, reservation.Qty),
+            options: null,
             context.CancellationToken);
     }
 }
@@ -338,9 +361,9 @@ public sealed class B2AsterReserveStockHandler(WorkflowCompletionTracker tracker
 
 [WolverineIgnore]
 public sealed class B2AsterStockReservedConsumer(WorkflowCompletionTracker tracker)
-    : IConsumer<B2AsterStockReserved>
+    : Aster.Messaging.IConsumer<B2AsterStockReserved>
 {
-    public Task Consume(ConsumeContext<B2AsterStockReserved> context)
+    public Task Consume(Aster.Messaging.ConsumeContext<B2AsterStockReserved> context)
     {
         var msg = context.Message;
         if (!string.Equals(msg.OrderId, B2WorkflowConstants.ExpectedOrderId, StringComparison.Ordinal)
@@ -366,9 +389,9 @@ public sealed record B2MassTransitStockReserved(long Seq, string OrderId, int Qt
 public sealed class B2MassTransitOrderPlacedConsumer(
     IScopedMediator scopedMediator,
     WorkflowCompletionTracker tracker)
-    : IConsumer<B2MassTransitOrderPlaced>
+    : MassTransit.IConsumer<B2MassTransitOrderPlaced>
 {
-    public async Task Consume(ConsumeContext<B2MassTransitOrderPlaced> context)
+    public async Task Consume(MassTransit.ConsumeContext<B2MassTransitOrderPlaced> context)
     {
         var msg = context.Message;
         if (!string.Equals(msg.OrderId, B2WorkflowConstants.ExpectedOrderId, StringComparison.Ordinal)
@@ -397,9 +420,9 @@ public sealed class B2MassTransitOrderPlacedConsumer(
 
 [WolverineIgnore]
 public sealed class B2MassTransitReserveStockConsumer(WorkflowCompletionTracker tracker)
-    : IConsumer<B2MassTransitReserveStock>
+    : MassTransit.IConsumer<B2MassTransitReserveStock>
 {
-    public Task Consume(ConsumeContext<B2MassTransitReserveStock> context)
+    public Task Consume(MassTransit.ConsumeContext<B2MassTransitReserveStock> context)
     {
         var msg = context.Message;
         if (!string.Equals(msg.OrderId, B2WorkflowConstants.ExpectedOrderId, StringComparison.Ordinal)
@@ -415,9 +438,9 @@ public sealed class B2MassTransitReserveStockConsumer(WorkflowCompletionTracker 
 
 [WolverineIgnore]
 public sealed class B2MassTransitStockReservedConsumer(WorkflowCompletionTracker tracker)
-    : IConsumer<B2MassTransitStockReserved>
+    : MassTransit.IConsumer<B2MassTransitStockReserved>
 {
-    public Task Consume(ConsumeContext<B2MassTransitStockReserved> context)
+    public Task Consume(MassTransit.ConsumeContext<B2MassTransitStockReserved> context)
     {
         var msg = context.Message;
         if (!string.Equals(msg.OrderId, B2WorkflowConstants.ExpectedOrderId, StringComparison.Ordinal)

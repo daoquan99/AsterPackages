@@ -99,8 +99,9 @@ public class B1WolverineInProcessBenchmarks
             !string.IsNullOrWhiteSpace(_observation.Destination),
             $"{nameof(B1WolverineInProcessBenchmarks)}: expected non-empty envelope Destination URI.");
 
-        Console.WriteLine($"[{nameof(B1WolverineInProcessBenchmarks)}/Default] serializer=none(in-memory CLR pass-through) dataBytes={_observation.SerializedDataLength} destination={_observation.Destination} forceSerialize=N/A");
+        Console.WriteLine($"[{nameof(B1WolverineInProcessBenchmarks)}/Default] serializer=none(in-memory CLR pass-through) dataBytes={_observation.SerializedDataLength} contentType={_observation.ContentType ?? "null"} destination={_observation.Destination} forceSerialize=N/A");
 
+        _observation.ShouldInspectEnvelope = false;
         _latch.AssertAndResetIteration($"{nameof(B1WolverineInProcessBenchmarks)}/Warmup");
         _latch.ResetAfterVerification();
     }

@@ -62,18 +62,21 @@ internal static class MessagingParity
             $"{benchmarkType.Name}: missing [MemoryDiagnoser].");
 
         var gcServer = benchmarkType.GetCustomAttribute<GcServerAttribute>();
+        var gcServerJob = gcServer?.Config.GetJobs().FirstOrDefault();
         MessagingParityAssertions.Require(
-            gcServer is not null && !gcServer.Value,
+            gcServerJob is not null && !gcServerJob.Environment.Gc.Server,
             $"{benchmarkType.Name}: must specify [GcServer(false)] (ADR-030 R30-6).");
 
         var gcConcurrent = benchmarkType.GetCustomAttribute<GcConcurrentAttribute>();
+        var gcConcurrentJob = gcConcurrent?.Config.GetJobs().FirstOrDefault();
         MessagingParityAssertions.Require(
-            gcConcurrent is not null && !gcConcurrent.Value,
+            gcConcurrentJob is not null && !gcConcurrentJob.Environment.Gc.Concurrent,
             $"{benchmarkType.Name}: must specify [GcConcurrent(false)] (ADR-030 R30-6).");
 
         var invocationCount = benchmarkType.GetCustomAttribute<InvocationCountAttribute>();
+        var invocationJob = invocationCount?.Config.GetJobs().FirstOrDefault();
         MessagingParityAssertions.Require(
-            invocationCount is not null && invocationCount.InvocationCount > 0 && invocationCount.UnrollFactor == 1,
+            invocationJob is not null && invocationJob.Run.InvocationCount > 0 && invocationJob.Run.UnrollFactor == 1,
             $"{benchmarkType.Name}: must specify explicit [InvocationCount(N, unrollFactor: 1)] (ADR-030 R30-6).");
 
         var benchmarkMethods = benchmarkType
