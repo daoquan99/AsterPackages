@@ -26,7 +26,7 @@ public sealed class RedisScaffoldTests
         Assert.Equal(TimeSpan.FromSeconds(60), transport.ClaimIdleTime);
         Assert.Equal(TimeSpan.FromSeconds(5), transport.ClaimInterval);
         Assert.Equal(20, transport.MaxDeliveryCount);
-        Assert.Equal(1_048_576, transport.MaxMessageBytes);
+        Assert.Equal(4_202_496, transport.MaxMessageBytes);
         Assert.Equal(TimeSpan.FromSeconds(30), transport.TrimInterval);
         Assert.Null(transport.DeadLetterMaxLength);
         Assert.Equal(TimeSpan.FromSeconds(10), transport.HealthInterval);
@@ -70,7 +70,7 @@ public sealed class RedisScaffoldTests
         Assert.True(caps.ConcurrentConsumers);
         Assert.False(caps.DelayedRedelivery);
         Assert.False(caps.TemporaryEndpoints);
-        Assert.Equal(1_048_576 - 8_192, caps.MaxPayloadBytes);
+        Assert.Equal(4_202_496 - 8_192, caps.MaxPayloadBytes);
         Assert.Equal(64, caps.MaxHeaderCount);
         Assert.Equal("redis", caps.MessagingSystem);
     }

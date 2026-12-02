@@ -296,6 +296,16 @@ public sealed class RedisTransportTests(RedisSharedContainerFixture fixture)
         Assert.Single(emptyRead);
         await db.StreamAcknowledgeAsync(streamKey, epName, emptyRead[0].Id);
 
+        // Direct Lua execution against consumer WITH pending entry MUST refuse deletion (0) and keep consumer;
+        // if Lua omitted XPENDING, this assertion fails even without C# filtering.
+        var busyLuaResult = await db.ScriptEvaluateAsync(
+            RedisStreamMath.DelConsumerLuaScript,
+            [(RedisKey)streamKey],
+            [epName, "busy-consumer"]);
+        Assert.Equal(0L, (long)busyLuaResult);
+        var consumersBeforeCleanup = await db.StreamConsumerInfoAsync(streamKey, epName);
+        Assert.Contains(consumersBeforeCleanup, c => c.Name == "busy-consumer" && c.PendingMessageCount == 1);
+
         // Execute consumer cleanup via transport trim seam with minIdle override (production default is 1 hour).
         var deleted = await transport.RunConsumerCleanupOnceAsync(TimeSpan.Zero);
         Assert.Equal(1, deleted);
@@ -626,6 +636,125 @@ public sealed class RedisTransportTests(RedisSharedContainerFixture fixture)
     }
 
     [Fact]
+    public async Task Redis_TrimIfNoGroupsLua_PreservesMessagesWhenGroupExists()
+    {
+        var prefix = RedisSharedContainerFixture.NewPrefix();
+        var contract = new MessageContractId("orders.trim-lua", 1);
+        var streamKey = RedisValidation.FormatContractStreamKey(prefix, contract);
+        const string groupName = "lua-ep";
+
+        await using var transport = fixture.CreateTransport(prefix);
+        await transport.Start("redis");
+
+        await using var admin = await fixture.ConnectAdminAsync();
+        var db = admin.GetDatabase();
+
+        // Missing stream key returns 0 cleanly without ERR no such key.
+        var missingResult = await db.ScriptEvaluateAsync(
+            RedisStreamMath.TrimIfNoGroupsLuaScript,
+            [(RedisKey)streamKey],
+            []);
+        Assert.Equal(0L, (long)missingResult);
+
+        // Stream WITH a group must return 0 and preserve messages.
+        await db.StreamCreateConsumerGroupAsync(streamKey, groupName, StreamPosition.NewMessages, createStream: true);
+        await transport.Publisher.Publish(CreateEnvelope(contract.Name, messageId: "lua-keep"));
+
+        var withGroupResult = await db.ScriptEvaluateAsync(
+            RedisStreamMath.TrimIfNoGroupsLuaScript,
+            [(RedisKey)streamKey],
+            []);
+        Assert.Equal(0L, (long)withGroupResult);
+        Assert.Equal(1, (await db.StreamInfoAsync(streamKey)).Length);
+
+        // After destroying the only group, Lua trim empties the stream cleanly.
+        await db.StreamDeleteConsumerGroupAsync(streamKey, groupName);
+        await transport.RunTrimOnceAsync();
+        Assert.Equal(0, (await db.StreamInfoAsync(streamKey)).Length);
+
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task Redis_ReadGroup_NoGroup_RecreatesGroupAndRecovers()
+    {
+        var prefix = RedisSharedContainerFixture.NewPrefix();
+        var contract = new MessageContractId("orders.nogroup-it", 1);
+        const string epName = "ep-nogroup-it";
+        var endpoint = new EndpointDefinition(epName, "redis", [contract], 4, 1, true);
+        var endpointStream = RedisValidation.FormatEndpointStreamKey(prefix, epName);
+
+        var loggerProvider = new CapturingLoggerProvider();
+        await using var transport = fixture.CreateTransport(prefix, loggerProvider.For<RedisTransport>());
+        await transport.Start("redis");
+        await transport.Provisioner.Provision(endpoint);
+
+        var firstDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var consumer = transport.CreateConsumer(endpoint, (msg, _) =>
+        {
+            if (msg.Envelope.MessageId == "ng-1")
+            {
+                firstDone.TrySetResult();
+            }
+            else if (msg.Envelope.MessageId == "ng-2")
+            {
+                secondDone.TrySetResult();
+            }
+
+            return Task.CompletedTask;
+        });
+        await consumer.Start();
+
+        await transport.Publisher.Send(CreateEnvelope(contract.Name, messageId: "ng-1"), epName);
+        await firstDone.Task.WaitAsync(SafetyTimeout);
+
+        // Destroy the consumer group on Redis while consumer is actively polling.
+        await using (var admin = await fixture.ConnectAdminAsync())
+        {
+            var destroyed = await admin.GetDatabase().StreamDeleteConsumerGroupAsync(endpointStream, epName);
+            Assert.True(destroyed);
+        }
+
+        // Wait until Warning 2812 is logged and group is recreated on Redis.
+        var deadline = DateTime.UtcNow + SafetyTimeout;
+        var recreated = false;
+        while (DateTime.UtcNow < deadline)
+        {
+            var hasWarn = loggerProvider.Entries.Any(e => e.Level == LogLevel.Warning && e.EventId.Id == 2812);
+            if (hasWarn)
+            {
+                await using var admin = await fixture.ConnectAdminAsync();
+                try
+                {
+                    var groups = await admin.GetDatabase().StreamGroupInfoAsync(endpointStream);
+                    if (groups.Any(g => g.Name == epName))
+                    {
+                        recreated = true;
+                        break;
+                    }
+                }
+                catch
+                {
+                    // Stream/group not yet recreated.
+                }
+            }
+
+            await Task.Delay(50);
+        }
+
+        Assert.True(recreated, "Expected Warning 2812 and automatic consumer group recreation after NOGROUP.");
+
+        await transport.Publisher.Send(CreateEnvelope(contract.Name, messageId: "ng-2"), epName);
+        await secondDone.Task.WaitAsync(SafetyTimeout);
+        Assert.Equal(TransportHealthStatus.Healthy, transport.GetHealth().Status);
+
+        await consumer.Stop();
+        await transport.Stop();
+    }
+
+    [Fact]
     public async Task Redis_Send_UnknownEndpoint_RoutedFalse_NegativeCache1s()
     {
         var prefix = RedisSharedContainerFixture.NewPrefix();
@@ -815,7 +944,6 @@ public sealed class RedisTransportTests(RedisSharedContainerFixture fixture)
             {
                 services.AddAsterMessaging(m =>
                 {
-                    m.MaxMessageBodyBytes = 1_040_384;
                     m.AddTransport<RedisTransport>("redis", t =>
                     {
                         t.EndPoints(fixture.EndPoint);
@@ -847,7 +975,6 @@ public sealed class RedisTransportTests(RedisSharedContainerFixture fixture)
             {
                 services.AddAsterMessaging(m =>
                 {
-                    m.MaxMessageBodyBytes = 1_040_384;
                     m.AddTransport<RedisTransport>("redis", t =>
                     {
                         t.EndPoints(fixture.EndPoint);
@@ -1086,7 +1213,6 @@ public sealed class RedisTransportTests(RedisSharedContainerFixture fixture)
 
                 services.AddAsterMessaging(m =>
                 {
-                    m.MaxMessageBodyBytes = 1_040_384;
                     m.AddTransport<RedisTransport>("redis", t =>
                     {
                         t.EndPoints(fixture.EndPoint);

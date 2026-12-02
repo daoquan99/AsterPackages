@@ -147,11 +147,11 @@ internal sealed class RedisTransportConsumer : ITransportConsumer
                 await WaitTaskQuietlyAsync(dispatchTask, cancellationToken).ConfigureAwait(false);
             }
 
-            // Wait for any executing in-flight handler tasks (including async finally cleanup).
+            // Wait for any executing in-flight handler tasks (including async finally cleanup), respecting caller cancellationToken.
             var activeTasks = _inFlightTasks.Keys.ToArray();
             if (activeTasks.Length > 0)
             {
-                await Task.WhenAll(activeTasks).ConfigureAwait(false);
+                await WaitTaskQuietlyAsync(Task.WhenAll(activeTasks), cancellationToken).ConfigureAwait(false);
             }
         }
         finally
@@ -205,7 +205,11 @@ internal sealed class RedisTransportConsumer : ITransportConsumer
         }
     }
 
-    internal bool TryEnqueueReclaimed(string streamKey, StreamEntry entry, int deliveryCount)
+    internal bool TryEnqueueReclaimed(
+        string streamKey,
+        StreamEntry entry,
+        int deliveryCount,
+        string? deadLetterReason = null)
     {
         if (Volatile.Read(ref _state) != 1)
         {
@@ -213,20 +217,18 @@ internal sealed class RedisTransportConsumer : ITransportConsumer
         }
 
         var entryId = entry.Id.ToString();
-        _ownedPendingIds.TryAdd((streamKey, entryId), 0);
-        if (!_reclaimChannel.Writer.TryWrite(new WorkItem(streamKey, entry, deliveryCount, HoldsPrefetchSlot: false)))
+        if (!_ownedPendingIds.TryAdd((streamKey, entryId), 0))
+        {
+            return false;
+        }
+
+        if (!_reclaimChannel.Writer.TryWrite(new WorkItem(streamKey, entry, deliveryCount, HoldsPrefetchSlot: false, deadLetterReason)))
         {
             _ownedPendingIds.TryRemove((streamKey, entryId), out _);
             return false;
         }
 
         return true;
-    }
-
-    internal async Task DeadLetterDeliveryLimitExceededAsync(string streamKey, StreamEntry entry, CancellationToken ct)
-    {
-        var messageId = ExtractMessageIdForLog(entry);
-        await DeadLetterAndAckAsync(streamKey, entry, messageId, "delivery-limit", exceptionType: null, ct).ConfigureAwait(false);
     }
 
     private async Task PollLoopAsync(CancellationToken pollCt)
@@ -278,11 +280,21 @@ internal sealed class RedisTransportConsumer : ITransportConsumer
                             StreamPosition.NewMessages,
                             acquired)
                         .ConfigureAwait(false);
+                    _transport.ClearConsumerGroupMissing(streamKey, Endpoint.Name);
                 }
                 catch (OperationCanceledException) when (pollCt.IsCancellationRequested)
                 {
                     _prefetchSlots.Release(acquired);
                     return;
+                }
+                catch (RedisServerException ex) when (StackExchangeRedisDatabasePort.IsNoGroupOrNoKey(ex))
+                {
+                    _prefetchSlots.Release(acquired);
+                    RedisTransportLog.ConsumerGroupMissing(_logger, _transport.TransportName, Endpoint.Name);
+                    _transport.ReportConsumerGroupMissing(streamKey, Endpoint.Name);
+                    await _transport.TryRecreateConsumerGroupAsync(Endpoint, streamKey, pollCt).ConfigureAwait(false);
+                    await DelaySafeAsync(TimeSpan.FromMilliseconds(100), pollCt).ConfigureAwait(false);
+                    continue;
                 }
                 catch (Exception ex) when (ex is RedisConnectionException or RedisTimeoutException or RedisCommandException or RedisException)
                 {
@@ -309,7 +321,11 @@ internal sealed class RedisTransportConsumer : ITransportConsumer
                     {
                         var entry = entries[j];
                         var entryId = entry.Id.ToString();
-                        _ownedPendingIds.TryAdd((streamKey, entryId), 0);
+                        if (!_ownedPendingIds.TryAdd((streamKey, entryId), 0))
+                        {
+                            _prefetchSlots.Release();
+                            continue;
+                        }
 
                         if (pollCt.IsCancellationRequested ||
                             !_workChannel.Writer.TryWrite(new WorkItem(streamKey, entry, DeliveryCount: 1, HoldsPrefetchSlot: true)))
@@ -434,10 +450,31 @@ internal sealed class RedisTransportConsumer : ITransportConsumer
                 return;
             }
 
+            if (!_ownedPendingIds.ContainsKey((item.StreamKey, entryId)))
+            {
+                abandoned = true;
+                RedisTransportLog.MessageAbandoned(_logger, _transport.TransportName, Endpoint.Name, messageIdForLog, "ownership-lost");
+                return;
+            }
+
+            if (item.DeadLetterReason is { } deadLetterReason)
+            {
+                await DeadLetterAndAckAsync(
+                        item.StreamKey,
+                        item.Entry,
+                        messageIdForLog,
+                        deadLetterReason,
+                        exceptionType: null,
+                        inFlightCt)
+                    .ConfigureAwait(false);
+                settled = true;
+                return;
+            }
+
             TransportMessage transportMessage;
             try
             {
-                var mapped = RedisEnvelopeMapper.FromStreamEntry(item.Entry);
+                var mapped = RedisEnvelopeMapper.FromStreamEntry(item.Entry, _transport.MaxMessageBytes);
                 messageIdForLog = RedisTransportLog.SanitizeForLog(mapped.Envelope.MessageId);
                 transportMessage = new TransportMessage(
                     mapped.Envelope,
@@ -457,7 +494,7 @@ internal sealed class RedisTransportConsumer : ITransportConsumer
                         messageIdForLog,
                         "rejected",
                         ex.GetType().FullName,
-                        CancellationToken.None)
+                        inFlightCt)
                     .ConfigureAwait(false);
                 settled = true;
                 return;
@@ -527,12 +564,31 @@ internal sealed class RedisTransportConsumer : ITransportConsumer
                 _ownedPendingIds.TryRemove((item.StreamKey, entryId), out _);
             }
 
-            if (item.HoldsPrefetchSlot)
+            if (settled)
             {
-                _prefetchSlots.Release();
+                _transport.ClearKnownDeliveryCount(item.StreamKey, entryId);
             }
 
-            _concurrencyGate.Release();
+            if (item.HoldsPrefetchSlot)
+            {
+                try
+                {
+                    _prefetchSlots.Release();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Consumer was disposed after Stop(cancellationToken) timed out on an uncooperative handler.
+                }
+            }
+
+            try
+            {
+                _concurrencyGate.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Consumer was disposed after Stop(cancellationToken) timed out on an uncooperative handler.
+            }
         }
     }
 
@@ -605,8 +661,24 @@ internal sealed class RedisTransportConsumer : ITransportConsumer
                     await db.StreamAddAsync(_deadLetterStreamKey, dlqEntries).ConfigureAwait(false);
                     if (_transport.DeadLetterMaxLength is { } maxDlq)
                     {
-                        await db.StreamTrimAsync(_deadLetterStreamKey, maxDlq, useApproximateMaxLength: true)
-                            .ConfigureAwait(false);
+                        try
+                        {
+                            await db.StreamTrimAsync(_deadLetterStreamKey, maxDlq, useApproximateMaxLength: true)
+                                .ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (inFlightCt.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception trimEx)
+                        {
+                            // XADD already succeeded; never retry XADD (which would duplicate DLQ entry) when best-effort XTRIM fails.
+                            RedisTransportLog.DeadLetterTrimFailed(
+                                _logger,
+                                _transport.TransportName,
+                                Endpoint.Name,
+                                trimEx.GetType().FullName ?? trimEx.GetType().Name);
+                        }
                     }
 
                     if (markedBlocked)
@@ -721,5 +793,6 @@ internal sealed class RedisTransportConsumer : ITransportConsumer
         string StreamKey,
         StreamEntry Entry,
         int DeliveryCount,
-        bool HoldsPrefetchSlot);
+        bool HoldsPrefetchSlot,
+        string? DeadLetterReason = null);
 }

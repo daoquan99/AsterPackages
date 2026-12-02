@@ -72,6 +72,20 @@ internal static class RedisStreamMath
         + "end\n"
         + "return 0";
 
+    /// <summary>
+    /// Atomically verifies that stream KEYS[1] exists and has zero consumer groups
+    /// before executing XTRIM MAXLEN 0. Prevents TOCTOU loss if a group and XADD arrive concurrently.
+    /// </summary>
+    public const string TrimIfNoGroupsLuaScript =
+        "if redis.call('EXISTS', KEYS[1]) == 0 then\n"
+        + "    return 0\n"
+        + "end\n"
+        + "local groups = redis.call('XINFO', 'GROUPS', KEYS[1])\n"
+        + "if #groups == 0 then\n"
+        + "    return redis.call('XTRIM', KEYS[1], 'MAXLEN', 0)\n"
+        + "end\n"
+        + "return 0";
+
     public static RedisTrimTarget ComputeTrimTarget(
         IReadOnlyList<RedisStreamGroupMetadata> groups,
         IReadOnlyDictionary<string, RedisPendingSummary> pendingByGroup)

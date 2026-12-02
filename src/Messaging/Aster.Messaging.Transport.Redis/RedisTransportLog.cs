@@ -101,6 +101,16 @@ internal static partial class RedisTransportLog
         string exceptionType);
 
     [LoggerMessage(
+        EventId = 2809,
+        Level = LogLevel.Warning,
+        Message = "Redis transport '{TransportName}' background maintenance step '{StepName}' failed ({ExceptionType}).")]
+    public static partial void BackgroundMaintenanceStepFailed(
+        ILogger logger,
+        string transportName,
+        string stepName,
+        string exceptionType);
+
+    [LoggerMessage(
         EventId = 2810,
         Level = LogLevel.Warning,
         Message = "Redis transport '{TransportName}' dead-lettered message '{MessageId}' on endpoint '{EndpointName}' with reason '{Reason}' ({ExceptionType}).")]
@@ -124,6 +134,25 @@ internal static partial class RedisTransportLog
         string exceptionType);
 
     [LoggerMessage(
+        EventId = 2812,
+        Level = LogLevel.Warning,
+        Message = "Redis transport '{TransportName}' consumer on endpoint '{EndpointName}' detected missing consumer group (NOGROUP); attempting recreation.")]
+    public static partial void ConsumerGroupMissing(
+        ILogger logger,
+        string transportName,
+        string endpointName);
+
+    [LoggerMessage(
+        EventId = 2813,
+        Level = LogLevel.Warning,
+        Message = "Redis transport '{TransportName}' failed to recreate consumer group for endpoint '{EndpointName}' ({ExceptionType}).")]
+    public static partial void ConsumerGroupRecreateFailed(
+        ILogger logger,
+        string transportName,
+        string endpointName,
+        string exceptionType);
+
+    [LoggerMessage(
         EventId = 2820,
         Level = LogLevel.Debug,
         Message = "Redis transport '{TransportName}' trim sweep checked {StreamsChecked} stream(s) and deleted {DeletedCount} entry(ies).")]
@@ -134,6 +163,16 @@ internal static partial class RedisTransportLog
         int deletedCount);
 
     [LoggerMessage(
+        EventId = 2821,
+        Level = LogLevel.Warning,
+        Message = "Redis transport '{TransportName}' best-effort dead-letter trim failed for endpoint '{EndpointName}' ({ExceptionType}).")]
+    public static partial void DeadLetterTrimFailed(
+        ILogger logger,
+        string transportName,
+        string endpointName,
+        string exceptionType);
+
+    [LoggerMessage(
         EventId = 2830,
         Level = LogLevel.Information,
         Message = "Redis transport '{TransportName}' auto-claimed {ClaimedCount} pending message(s) for endpoint '{EndpointName}'.")]
@@ -142,4 +181,14 @@ internal static partial class RedisTransportLog
         string transportName,
         string endpointName,
         int claimedCount);
+
+    [LoggerMessage(
+        EventId = 2831,
+        Level = LogLevel.Warning,
+        Message = "Redis transport '{TransportName}' could not determine delivery count from XPENDING for reclaimed entry on endpoint '{EndpointName}'; using safe bound {FallbackCount}.")]
+    public static partial void DeliveryCountLookupMissing(
+        ILogger logger,
+        string transportName,
+        string endpointName,
+        int fallbackCount);
 }

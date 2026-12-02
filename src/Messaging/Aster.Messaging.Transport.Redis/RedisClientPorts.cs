@@ -36,6 +36,10 @@ internal readonly record struct RedisStreamMetadata(
     long Length,
     RedisValue LastGeneratedId);
 
+internal readonly record struct RedisBatchWriteResult(
+    RedisValue EntryId,
+    Exception? Error);
+
 internal interface IRedisPortFactory
 {
     Task<IRedisConnectionPort> ConnectAsync(ConfigurationOptions options, CancellationToken cancellationToken);
@@ -54,7 +58,7 @@ internal interface IRedisDatabasePort
 {
     Task<RedisValue> StreamAddAsync(RedisKey key, NameValueEntry[] entries);
 
-    Task<IReadOnlyList<RedisValue>> StreamAddBatchAsync(IReadOnlyList<(RedisKey Key, NameValueEntry[] Entries)> items);
+    Task<IReadOnlyList<RedisBatchWriteResult>> StreamAddBatchAsync(IReadOnlyList<(RedisKey Key, NameValueEntry[] Entries)> items);
 
     Task StreamCreateConsumerGroupAsync(RedisKey key, RedisValue groupName, RedisValue position, bool createStream);
 
@@ -143,7 +147,7 @@ internal sealed class StackExchangeRedisDatabasePort(IDatabase db) : IRedisDatab
     public Task<RedisValue> StreamAddAsync(RedisKey key, NameValueEntry[] entries) =>
         db.StreamAddAsync(key, entries);
 
-    public async Task<IReadOnlyList<RedisValue>> StreamAddBatchAsync(
+    public async Task<IReadOnlyList<RedisBatchWriteResult>> StreamAddBatchAsync(
         IReadOnlyList<(RedisKey Key, NameValueEntry[] Entries)> items)
     {
         if (items.Count == 0)
@@ -159,7 +163,34 @@ internal sealed class StackExchangeRedisDatabasePort(IDatabase db) : IRedisDatab
         }
 
         batch.Execute();
-        return await Task.WhenAll(tasks).ConfigureAwait(false);
+        try
+        {
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Inspect each task individually so per-index successes and failures are preserved (ADR-026 I2).
+        }
+
+        var results = new RedisBatchWriteResult[items.Count];
+        for (var i = 0; i < tasks.Length; i++)
+        {
+            var t = tasks[i];
+            if (t.IsCompletedSuccessfully)
+            {
+                results[i] = new RedisBatchWriteResult(t.Result, null);
+            }
+            else if (t.IsFaulted)
+            {
+                results[i] = new RedisBatchWriteResult(RedisValue.Null, t.Exception?.InnerException ?? t.Exception);
+            }
+            else
+            {
+                results[i] = new RedisBatchWriteResult(RedisValue.Null, new TaskCanceledException(t));
+            }
+        }
+
+        return results;
     }
 
     public async Task StreamCreateConsumerGroupAsync(
@@ -178,22 +209,13 @@ internal sealed class StackExchangeRedisDatabasePort(IDatabase db) : IRedisDatab
         }
     }
 
-    public async Task<StreamEntry[]> StreamReadGroupAsync(
+    public Task<StreamEntry[]> StreamReadGroupAsync(
         RedisKey key,
         RedisValue groupName,
         RedisValue consumerName,
         RedisValue position,
-        int count)
-    {
-        try
-        {
-            return await db.StreamReadGroupAsync(key, groupName, consumerName, position, count: count).ConfigureAwait(false);
-        }
-        catch (RedisServerException ex) when (IsNoGroupOrNoKey(ex))
-        {
-            return [];
-        }
-    }
+        int count) =>
+        db.StreamReadGroupAsync(key, groupName, consumerName, position, count: count);
 
     public Task<long> StreamAcknowledgeAsync(RedisKey key, RedisValue groupName, RedisValue messageId) =>
         db.StreamAcknowledgeAsync(key, groupName, messageId);
@@ -221,13 +243,28 @@ internal sealed class StackExchangeRedisDatabasePort(IDatabase db) : IRedisDatab
         }
     }
 
-    public Task<RedisValue[]> StreamClaimIdsOnlyAsync(
+    public async Task<RedisValue[]> StreamClaimIdsOnlyAsync(
         RedisKey key,
         RedisValue groupName,
         RedisValue consumerName,
         long minIdleTimeInMs,
-        RedisValue[] messageIds) =>
-        db.StreamClaimIdsOnlyAsync(key, groupName, consumerName, minIdleTimeInMs, messageIds);
+        RedisValue[] messageIds)
+    {
+        if (messageIds.Length == 0)
+        {
+            return [];
+        }
+
+        try
+        {
+            return await db.StreamClaimIdsOnlyAsync(key, groupName, consumerName, minIdleTimeInMs, messageIds)
+                .ConfigureAwait(false);
+        }
+        catch (RedisServerException ex) when (IsNoGroupOrNoKey(ex))
+        {
+            return [];
+        }
+    }
 
     public async Task<RedisPendingSummary> StreamPendingAsync(RedisKey key, RedisValue groupName)
     {
@@ -389,7 +426,7 @@ internal sealed class StackExchangeRedisDatabasePort(IDatabase db) : IRedisDatab
 
     public Task<TimeSpan> PingAsync() => db.PingAsync();
 
-    private static bool IsNoGroupOrNoKey(RedisServerException ex) =>
+    internal static bool IsNoGroupOrNoKey(RedisServerException ex) =>
         ex.Message.Contains("NOGROUP", StringComparison.Ordinal)
         || ex.Message.Contains("no such key", StringComparison.OrdinalIgnoreCase);
 }

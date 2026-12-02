@@ -322,18 +322,18 @@ internal sealed class FakeDatabasePort : IRedisDatabasePort
         return Task.FromResult<RedisValue>($"1000-{id}");
     }
 
-    public Task<IReadOnlyList<RedisValue>> StreamAddBatchAsync(IReadOnlyList<(RedisKey Key, NameValueEntry[] Entries)> items)
+    public Task<IReadOnlyList<RedisBatchWriteResult>> StreamAddBatchAsync(IReadOnlyList<(RedisKey Key, NameValueEntry[] Entries)> items)
     {
         BatchExecuteCalls++;
         LastBatchItemCount = items.Count;
-        var ids = new RedisValue[items.Count];
+        var results = new RedisBatchWriteResult[items.Count];
         for (var i = 0; i < items.Count; i++)
         {
             var id = Interlocked.Increment(ref _seq);
-            ids[i] = $"1000-{id}";
+            results[i] = new RedisBatchWriteResult($"1000-{id}", null);
         }
 
-        return Task.FromResult<IReadOnlyList<RedisValue>>(ids);
+        return Task.FromResult<IReadOnlyList<RedisBatchWriteResult>>(results);
     }
 
     public Task StreamCreateConsumerGroupAsync(RedisKey key, RedisValue groupName, RedisValue position, bool createStream)

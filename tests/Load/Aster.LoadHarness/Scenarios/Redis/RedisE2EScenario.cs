@@ -46,7 +46,6 @@ public sealed class RedisE2EScenario : ILoadScenario
                 m.AddTransport<RedisTransport>("redis", t =>
                 {
                     t.EndPoints(endpointAddress);
-                    t.MaxMessageBytes = 4_250_000;
                 });
                 m.AddConsumer<LoadTestConsumer>();
                 m.ConfigureEndpoint<LoadTestConsumer>(e =>

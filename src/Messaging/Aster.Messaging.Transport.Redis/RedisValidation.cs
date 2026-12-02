@@ -6,6 +6,16 @@ using StackExchange.Redis;
 
 namespace Aster.Messaging.Transport.Redis;
 
+internal sealed record ResolvedRedisSecurity(
+    string? User,
+    string? Password,
+    bool UseTls,
+    string? TlsHost,
+    string? CaCertificatePath,
+    string? ClientCertificatePath,
+    string? ClientCertificatePassword,
+    bool AllowPlaintextCredentials);
+
 internal static partial class RedisValidation
 {
     public const int MaxKeyPrefixLength = 32;
@@ -235,14 +245,9 @@ internal static partial class RedisValidation
         }
     }
 
-    public static ConfigurationOptions BuildConfigurationOptions(
+    public static ResolvedRedisSecurity? ResolveAndValidateSecurity(
         IReadOnlyList<RedisEndpointSpec> endpoints,
-        RedisSecurityOptions? security,
-        int database,
-        string? clientName,
-        TimeSpan connectTimeout,
-        TimeSpan publishTimeout,
-        bool allowAdmin)
+        RedisSecurityOptions? security)
     {
         if (endpoints.Count == 0)
         {
@@ -282,9 +287,45 @@ internal static partial class RedisValidation
             }
         }
 
+        string? clientCertPassword = null;
+        if (security is { UseTls: true } && !string.IsNullOrWhiteSpace(security.ClientCertificatePath))
+        {
+            clientCertPassword = security.ClientCertificatePasswordProvider?.Invoke();
+        }
+
         if (errors.Count > 0)
         {
             throw new MessagingConfigurationException(errors);
+        }
+
+        if (security is null)
+        {
+            return null;
+        }
+
+        return new ResolvedRedisSecurity(
+            security.User,
+            password,
+            security.UseTls,
+            security.TlsHost,
+            security.CaCertificatePath,
+            security.ClientCertificatePath,
+            clientCertPassword,
+            security.AllowPlaintextCredentials);
+    }
+
+    public static ConfigurationOptions BuildConfigurationOptions(
+        IReadOnlyList<RedisEndpointSpec> endpoints,
+        ResolvedRedisSecurity? security,
+        int database,
+        string? clientName,
+        TimeSpan connectTimeout,
+        TimeSpan publishTimeout,
+        bool allowAdmin)
+    {
+        if (endpoints.Count == 0)
+        {
+            throw new MessagingConfigurationException(["Redis EndPoints must be configured before calling Start."]);
         }
 
         var options = new ConfigurationOptions
@@ -298,7 +339,7 @@ internal static partial class RedisValidation
             AbortOnConnectFail = false,
             AllowAdmin = allowAdmin,
             User = security?.User,
-            Password = password,
+            Password = security?.Password,
         };
 
         for (var i = 0; i < endpoints.Count; i++)
@@ -320,8 +361,7 @@ internal static partial class RedisValidation
 
             if (!string.IsNullOrWhiteSpace(security.ClientCertificatePath))
             {
-                var certPassword = security.ClientCertificatePasswordProvider?.Invoke();
-                options.SetUserPfxCertificate(security.ClientCertificatePath, certPassword);
+                options.SetUserPfxCertificate(security.ClientCertificatePath, security.ClientCertificatePassword);
             }
         }
 

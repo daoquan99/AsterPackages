@@ -88,11 +88,26 @@ internal static class RedisEnvelopeMapper
         return list.ToArray();
     }
 
-    public static MappedRedisEnvelope FromStreamEntry(StreamEntry entry)
+    public static MappedRedisEnvelope FromStreamEntry(StreamEntry entry, int? maxMessageBytes = null)
     {
         if (entry.Values is null || entry.Values.Length == 0)
         {
             throw new MessageRejectedException("Redis stream entry contains no fields.");
+        }
+
+        if (maxMessageBytes is { } limit)
+        {
+            long totalWireBytes = 0;
+            for (var i = 0; i < entry.Values.Length; i++)
+            {
+                var nv = entry.Values[i];
+                totalWireBytes += GetRedisValueByteLength(nv.Name) + GetRedisValueByteLength(nv.Value);
+                if (totalWireBytes > limit)
+                {
+                    throw new MessageRejectedException(
+                        $"Redis stream entry size exceeds configured MaxMessageBytes ({limit}).");
+                }
+            }
         }
 
         var seenFields = new HashSet<string>(StringComparer.Ordinal);
@@ -403,5 +418,16 @@ internal static class RedisEnvelopeMapper
         {
             return null;
         }
+    }
+
+    private static long GetRedisValueByteLength(RedisValue value)
+    {
+        if (value.IsNull)
+        {
+            return 0;
+        }
+
+        byte[]? bytes = value;
+        return bytes?.Length ?? 0;
     }
 }

@@ -59,7 +59,6 @@ public sealed class RedisPublishScenario : ILoadScenario
                 m.AddTransport<RedisTransport>("redis", t =>
                 {
                     t.EndPoints(endpointAddress);
-                    t.MaxMessageBytes = 4_250_000;
                 });
             });
 

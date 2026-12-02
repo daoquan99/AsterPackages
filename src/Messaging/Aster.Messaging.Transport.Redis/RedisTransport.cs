@@ -12,8 +12,10 @@ namespace Aster.Messaging.Transport.Redis;
 /// </summary>
 public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, IDeadLetterQueueAdmin
 {
-    private const int DefaultMaxMessageBytes = 1_048_576;
+    private const int DefaultMaxMessageBytes = 4_202_496;
     private const int MaxClaimBatchIds = 100;
+    private const int MaintenanceDegradedThreshold = 2;
+    private const int MaxKnownDeliveryCountCache = 10_000;
     private static readonly TimeSpan PositiveRouteCacheTtl = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan NegativeRouteCacheTtl = TimeSpan.FromSeconds(1);
 
@@ -26,12 +28,15 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
     private readonly ConcurrentDictionary<string, MessageContractId[]> _provisionedEndpoints = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _knownStreamKeys = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<(string StreamKey, string GroupName), byte> _knownGroups = new();
+    private readonly ConcurrentDictionary<(string StreamKey, string GroupName), byte> _missingGroups = new();
+    private readonly ConcurrentDictionary<(string StreamKey, string EntryId), int> _lastKnownDeliveryCounts = new();
     private readonly ConcurrentDictionary<string, CachedRouteEntry> _sendRouteCache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _dlqAdminLocks = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<RedisTransportConsumer, byte> _consumers = new();
 
     private IReadOnlyList<RedisEndpointSpec> _endpoints = [];
     private Action<RedisSecurityOptions>? _configureSecurity;
+    private ResolvedRedisSecurity? _resolvedSecurity;
 
     private string _keyPrefix = "aster";
     private int _database;
@@ -60,6 +65,10 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
     private int _evictionState = (int)EvictionPolicyState.Unknown;
     private int _pingHealthy;
     private long _lastSuccessfulPingTicks;
+    private int _consecutiveHeartbeatFailures;
+    private int _consecutiveClaimFailures;
+    private int _consecutiveTrimFailures;
+    private int _authFatalError;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="RedisTransport"/> class.
@@ -396,6 +405,7 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
         ArgumentException.ThrowIfNullOrEmpty(transportName);
 
         RedisSecurityOptions? securityOptions = null;
+        ResolvedRedisSecurity? resolvedSecurity;
         IReadOnlyList<RedisEndpointSpec> endpoints;
 
         lock (_stateLock)
@@ -419,16 +429,18 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
 
             endpoints = _endpoints;
 
-            // Validate configuration and build options before transitioning state so failed Start remains clean.
+            // Resolve credentials once at Start and cache in memory across reconnects and admin probe (§7.1).
+            resolvedSecurity = RedisValidation.ResolveAndValidateSecurity(endpoints, securityOptions);
             _ = RedisValidation.BuildConfigurationOptions(
                 endpoints,
-                securityOptions,
+                resolvedSecurity,
                 _database,
                 _clientName,
                 _connectTimeout,
                 _publishTimeout,
                 allowAdmin: false);
 
+            _resolvedSecurity = resolvedSecurity;
             _state = LifecycleState.Starting;
             _transportName = transportName;
             _consumerPrefix = $"aster-{Guid.NewGuid():N}";
@@ -437,12 +449,13 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
 
         if (_startupConnectMode == RedisStartupConnectMode.Block)
         {
-            var ok = await TryEstablishConnectionAndProbeAsync(securityOptions, cancellationToken).ConfigureAwait(false);
+            var ok = await TryEstablishConnectionAndProbeAsync(resolvedSecurity, cancellationToken).ConfigureAwait(false);
             if (!ok)
             {
                 lock (_stateLock)
                 {
                     _state = LifecycleState.Created;
+                    _resolvedSecurity = null;
                 }
 
                 _backgroundCts?.Dispose();
@@ -461,7 +474,7 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
             _state = LifecycleState.Started;
         }
 
-        _backgroundLoopTask = Task.Run(() => RunBackgroundMaintenanceAsync(securityOptions, _backgroundCts!.Token), CancellationToken.None);
+        _backgroundLoopTask = Task.Run(() => RunBackgroundMaintenanceAsync(resolvedSecurity, _backgroundCts!.Token), CancellationToken.None);
     }
 
     /// <inheritdoc />
@@ -494,7 +507,18 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
             var consumerSnapshot = _consumers.Keys.ToArray();
             for (var i = 0; i < consumerSnapshot.Length; i++)
             {
-                await consumerSnapshot[i].Stop(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    await consumerSnapshot[i].Stop(cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    // Continue stopping remaining consumers cleanly.
+                }
+                catch (Exception ex)
+                {
+                    RedisTransportLog.BackgroundMaintenanceStepFailed(_logger, _transportName, "consumer-stop", ex.GetType().Name);
+                }
             }
 
             bgCts?.Cancel();
@@ -508,13 +532,27 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
                 {
                     // Expected during Stop.
                 }
+                catch (Exception ex)
+                {
+                    // Never propagate background maintenance faults from Stop.
+                    RedisTransportLog.BackgroundMaintenanceStepFailed(_logger, _transportName, "maintenance-loop", ex.GetType().Name);
+                }
             }
 
             // Wait briefly for in-flight publish operations that entered while Started before tearing down multiplexer.
             var deadline = _timeProvider.GetUtcNow() + TimeSpan.FromSeconds(5);
-            while (Volatile.Read(ref _inFlightPublishCount) > 0 && _timeProvider.GetUtcNow() < deadline)
+            while (Volatile.Read(ref _inFlightPublishCount) > 0
+                && _timeProvider.GetUtcNow() < deadline
+                && !cancellationToken.IsCancellationRequested)
             {
-                await Task.Delay(TimeSpan.FromMilliseconds(10), _timeProvider, CancellationToken.None).ConfigureAwait(false);
+                try
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(10), _timeProvider, cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
             }
         }
         finally
@@ -523,12 +561,20 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
             {
                 conn = _connection;
                 _connection = null;
+                _resolvedSecurity = null;
                 _state = LifecycleState.Stopped;
             }
 
             if (conn is not null)
             {
-                await conn.DisposeAsync().ConfigureAwait(false);
+                try
+                {
+                    await conn.DisposeAsync().ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    RedisTransportLog.BackgroundMaintenanceStepFailed(_logger, _transportName, "connection-dispose", ex.GetType().Name);
+                }
             }
         }
     }
@@ -569,23 +615,43 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
         }
 
         var consumers = _consumers.Keys.ToArray();
-        await Stop().ConfigureAwait(false);
-
-        for (var i = 0; i < consumers.Length; i++)
+        try
         {
-            await consumers[i].DisposeAsync().ConfigureAwait(false);
+            try
+            {
+                await Stop().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                RedisTransportLog.BackgroundMaintenanceStepFailed(_logger, _transportName, "stop-on-dispose", ex.GetType().Name);
+            }
+
+            for (var i = 0; i < consumers.Length; i++)
+            {
+                try
+                {
+                    await consumers[i].DisposeAsync().ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    RedisTransportLog.BackgroundMaintenanceStepFailed(_logger, _transportName, "consumer-dispose", ex.GetType().Name);
+                }
+            }
         }
-
-        _backgroundCts?.Dispose();
-        _connectGate.Dispose();
-        foreach (var sem in _dlqAdminLocks.Values)
+        finally
         {
-            sem.Dispose();
-        }
+            _backgroundCts?.Dispose();
+            _connectGate.Dispose();
+            foreach (var sem in _dlqAdminLocks.Values)
+            {
+                sem.Dispose();
+            }
 
-        lock (_stateLock)
-        {
-            _state = LifecycleState.Disposed;
+            lock (_stateLock)
+            {
+                _resolvedSecurity = null;
+                _state = LifecycleState.Disposed;
+            }
         }
     }
 
@@ -638,6 +704,23 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
         if (_timeProvider.GetUtcNow().UtcTicks - lastPingTicks > _healthInterval.Ticks * 2)
         {
             return new TransportHealth(TransportHealthStatus.Degraded, "ping-stale");
+        }
+
+        if (Volatile.Read(ref _authFatalError) != 0)
+        {
+            return new TransportHealth(TransportHealthStatus.Unhealthy, "auth-failed");
+        }
+
+        if (!_missingGroups.IsEmpty)
+        {
+            return new TransportHealth(TransportHealthStatus.Degraded, "consumer-group-missing");
+        }
+
+        if (Volatile.Read(ref _consecutiveHeartbeatFailures) >= MaintenanceDegradedThreshold
+            || Volatile.Read(ref _consecutiveClaimFailures) >= MaintenanceDegradedThreshold
+            || Volatile.Read(ref _consecutiveTrimFailures) >= MaintenanceDegradedThreshold)
+        {
+            return new TransportHealth(TransportHealthStatus.Degraded, "maintenance-degraded");
         }
 
         return (EvictionPolicyState)Volatile.Read(ref _evictionState) switch
@@ -770,6 +853,7 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
         var bgToken = _backgroundCts?.Token ?? CancellationToken.None;
         var minIdleMs = (long)_claimIdleTime.TotalMilliseconds;
         var consumers = _consumers.Keys.ToArray();
+        var hadError = false;
 
         for (var i = 0; i < consumers.Length; i++)
         {
@@ -791,6 +875,7 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
                 for (var page = 0; page < 10; page++)
                 {
                     RedisAutoClaimBatch batch;
+                    Dictionary<string, int> deliveryCounts;
                     try
                     {
                         batch = await db.StreamAutoClaimAsync(
@@ -801,45 +886,73 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
                                 startAt,
                                 count: 100)
                             .ConfigureAwait(false);
+
+                        if (batch.DeletedIds.Length > 0)
+                        {
+                            consumer.DropOwnedIds(streamKey, batch.DeletedIds);
+                            ClearKnownDeliveryCounts(streamKey, batch.DeletedIds);
+                        }
+
+                        if (batch.ClaimedEntries.Length == 0)
+                        {
+                            break;
+                        }
+
+                        deliveryCounts = await LookupDeliveryCountsAsync(
+                                db,
+                                streamKey,
+                                groupName,
+                                consumer.ConsumerName,
+                                batch.ClaimedEntries)
+                            .ConfigureAwait(false);
                     }
-                    catch (Exception ex) when (IsTransientRedisException(ex))
+                    catch (OperationCanceledException) when (bgToken.IsCancellationRequested)
                     {
+                        return;
+                    }
+                    catch (Exception ex) when (!bgToken.IsCancellationRequested)
+                    {
+                        hadError = true;
+                        RecordAuthFatalIfApplicable(ex);
+                        RedisTransportLog.BackgroundMaintenanceStepFailed(_logger, _transportName, "claim", ex.GetType().Name);
                         break;
                     }
 
-                    if (batch.DeletedIds.Length > 0)
+                    var batchMax = 0;
+                    foreach (var value in deliveryCounts.Values)
                     {
-                        consumer.DropOwnedIds(streamKey, batch.DeletedIds);
+                        if (value > batchMax)
+                        {
+                            batchMax = value;
+                        }
                     }
-
-                    if (batch.ClaimedEntries.Length == 0)
-                    {
-                        break;
-                    }
-
-                    var deliveryCounts = await LookupDeliveryCountsAsync(
-                            db,
-                            streamKey,
-                            groupName,
-                            consumer.ConsumerName,
-                            batch.ClaimedEntries)
-                        .ConfigureAwait(false);
 
                     for (var c = 0; c < batch.ClaimedEntries.Length; c++)
                     {
                         var entry = batch.ClaimedEntries[c];
                         var entryId = entry.Id.ToString();
-                        var deliveryCount = deliveryCounts.TryGetValue(entryId, out var dc)
-                            ? Math.Max(1, dc)
-                            : 2;
+                        int deliveryCount;
+                        if (deliveryCounts.TryGetValue(entryId, out var dc))
+                        {
+                            deliveryCount = Math.Max(1, dc);
+                        }
+                        else
+                        {
+                            var prevPlusOne = _lastKnownDeliveryCounts.TryGetValue((streamKey, entryId), out var prev)
+                                ? prev + 1
+                                : 0;
+                            var highestKnown = Math.Max(batchMax, prevPlusOne);
+                            deliveryCount = highestKnown > 0 ? highestKnown : _maxDeliveryCount + 1;
+                            RedisTransportLog.DeliveryCountLookupMissing(_logger, _transportName, groupName, deliveryCount);
+                        }
 
+                        RecordKnownDeliveryCount(streamKey, entryId, deliveryCount);
                         TestHooks?.OnAutoClaim?.Invoke(entryId);
                         claimedForStream++;
 
                         if (deliveryCount > _maxDeliveryCount)
                         {
-                            await consumer.DeadLetterDeliveryLimitExceededAsync(streamKey, entry, bgToken)
-                                .ConfigureAwait(false);
+                            consumer.TryEnqueueReclaimed(streamKey, entry, deliveryCount, deadLetterReason: "delivery-limit");
                         }
                         else
                         {
@@ -861,6 +974,16 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
                 }
             }
         }
+
+        if (hadError)
+        {
+            Interlocked.Increment(ref _consecutiveClaimFailures);
+        }
+        else
+        {
+            Interlocked.Exchange(ref _consecutiveClaimFailures, 0);
+            Interlocked.Exchange(ref _authFatalError, 0);
+        }
     }
 
     internal async Task RunTrimOnceAsync()
@@ -870,8 +993,10 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
             return;
         }
 
+        var bgToken = _backgroundCts?.Token ?? CancellationToken.None;
         var streamKeys = _knownStreamKeys.Keys.ToArray();
         var totalDeleted = 0L;
+        var hadError = false;
 
         for (var i = 0; i < streamKeys.Length; i++)
         {
@@ -881,9 +1006,12 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
                 var groups = await db.StreamGroupInfoAsync(streamKey).ConfigureAwait(false);
                 if (groups.Length == 0)
                 {
-                    var deleted = await db.StreamTrimAsync(streamKey, 0, useApproximateMaxLength: false)
+                    var deletedResult = await db.ScriptEvaluateAsync(
+                            RedisStreamMath.TrimIfNoGroupsLuaScript,
+                            [(RedisKey)streamKey],
+                            [])
                         .ConfigureAwait(false);
-                    totalDeleted += deleted;
+                    totalDeleted += (long)deletedResult;
                     continue;
                 }
 
@@ -909,13 +1037,27 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
                     totalDeleted += deleted;
                 }
             }
-            catch (Exception ex) when (IsTransientRedisException(ex))
+            catch (OperationCanceledException) when (bgToken.IsCancellationRequested)
             {
-                // Ignore transient errors during periodic trim; next sweep catches up.
+                return;
+            }
+            catch (Exception ex) when (!bgToken.IsCancellationRequested)
+            {
+                hadError = true;
+                RecordAuthFatalIfApplicable(ex);
+                RedisTransportLog.BackgroundMaintenanceStepFailed(_logger, _transportName, "trim", ex.GetType().Name);
             }
         }
 
-        await RunConsumerCleanupOnceAsync(TimeSpan.FromHours(1)).ConfigureAwait(false);
+        var (_, cleanupHadError) = await RunConsumerCleanupCoreAsync(TimeSpan.FromHours(1), bgToken).ConfigureAwait(false);
+        if (hadError || cleanupHadError)
+        {
+            Interlocked.Increment(ref _consecutiveTrimFailures);
+        }
+        else
+        {
+            Interlocked.Exchange(ref _consecutiveTrimFailures, 0);
+        }
 
         var deletedInt = (int)Math.Min(totalDeleted, int.MaxValue);
         TestHooks?.OnTrim?.Invoke(deletedInt);
@@ -924,9 +1066,16 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
 
     internal async Task<int> RunConsumerCleanupOnceAsync(TimeSpan minIdleDuration)
     {
+        var bgToken = _backgroundCts?.Token ?? CancellationToken.None;
+        var (deleted, _) = await RunConsumerCleanupCoreAsync(minIdleDuration, bgToken).ConfigureAwait(false);
+        return deleted;
+    }
+
+    private async Task<(int Deleted, bool HadError)> RunConsumerCleanupCoreAsync(TimeSpan minIdleDuration, CancellationToken ct)
+    {
         if (!TryGetDatabase(out var db) || db is null)
         {
-            return 0;
+            return (0, false);
         }
 
         var minIdleMs = (long)minIdleDuration.TotalMilliseconds;
@@ -935,6 +1084,7 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
             StringComparer.Ordinal);
 
         var deletedTotal = 0;
+        var hadError = false;
         var streamKeys = _knownStreamKeys.Keys.ToArray();
 
         for (var i = 0; i < streamKeys.Length; i++)
@@ -945,8 +1095,15 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
             {
                 groups = await db.StreamGroupInfoAsync(streamKey).ConfigureAwait(false);
             }
-            catch (Exception ex) when (IsTransientRedisException(ex))
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
+                return (deletedTotal, hadError);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                hadError = true;
+                RecordAuthFatalIfApplicable(ex);
+                RedisTransportLog.BackgroundMaintenanceStepFailed(_logger, _transportName, "consumer-cleanup-groups", ex.GetType().Name);
                 continue;
             }
 
@@ -958,8 +1115,15 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
                 {
                     consumers = await db.StreamConsumerInfoAsync(streamKey, groupName).ConfigureAwait(false);
                 }
-                catch (Exception ex) when (IsTransientRedisException(ex))
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
+                    return (deletedTotal, hadError);
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    hadError = true;
+                    RecordAuthFatalIfApplicable(ex);
+                    RedisTransportLog.BackgroundMaintenanceStepFailed(_logger, _transportName, "consumer-cleanup-info", ex.GetType().Name);
                     continue;
                 }
 
@@ -973,22 +1137,35 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
                         continue;
                     }
 
-                    var result = await db.ScriptEvaluateAsync(
-                            RedisStreamMath.DelConsumerLuaScript,
-                            [(RedisKey)streamKey],
-                            [groupName, consumer.Name])
-                        .ConfigureAwait(false);
-
-                    if ((long)result == 1)
+                    try
                     {
-                        deletedTotal++;
-                        RedisTransportLog.IdleConsumerDeleted(_logger, _transportName, groupName);
+                        var result = await db.ScriptEvaluateAsync(
+                                RedisStreamMath.DelConsumerLuaScript,
+                                [(RedisKey)streamKey],
+                                [groupName, consumer.Name])
+                            .ConfigureAwait(false);
+
+                        if ((long)result == 1)
+                        {
+                            deletedTotal++;
+                            RedisTransportLog.IdleConsumerDeleted(_logger, _transportName, groupName);
+                        }
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        return (deletedTotal, hadError);
+                    }
+                    catch (Exception ex) when (!ct.IsCancellationRequested)
+                    {
+                        hadError = true;
+                        RecordAuthFatalIfApplicable(ex);
+                        RedisTransportLog.BackgroundMaintenanceStepFailed(_logger, _transportName, "consumer-cleanup-lua", ex.GetType().Name);
                     }
                 }
             }
         }
 
-        return deletedTotal;
+        return (deletedTotal, hadError);
     }
 
     private LifecycleState ReadState()
@@ -1012,7 +1189,7 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
     {
         lock (_stateLock)
         {
-            if (_state != LifecycleState.Started || _connection is null)
+            if (_state is not (LifecycleState.Started or LifecycleState.Stopping) || _connection is null)
             {
                 db = null;
                 return false;
@@ -1063,6 +1240,105 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
             ExpiresAtUtcTicks: _timeProvider.GetUtcNow().UtcTicks + PositiveRouteCacheTtl.Ticks);
     }
 
+    internal void ReportConsumerGroupMissing(string streamKey, string endpointName) =>
+        _missingGroups.TryAdd((streamKey, endpointName), 0);
+
+    internal void ClearConsumerGroupMissing(string streamKey, string endpointName)
+    {
+        if (!_missingGroups.IsEmpty)
+        {
+            _missingGroups.TryRemove((streamKey, endpointName), out _);
+        }
+    }
+
+    internal async Task<bool> TryRecreateConsumerGroupAsync(
+        EndpointDefinition endpoint,
+        string streamKey,
+        CancellationToken ct)
+    {
+        if (!TryGetDatabase(out var db) || db is null)
+        {
+            return false;
+        }
+
+        if (_provisionedEndpoints.TryGetValue(endpoint.Name, out var existingContracts)
+            && !RedisEndpointProvisioner.SameContractSet(existingContracts, endpoint.MessageTypes))
+        {
+            return false;
+        }
+
+        var pair = (streamKey, endpoint.Name);
+        _knownGroups.TryRemove(pair, out _);
+
+        try
+        {
+            await WaitWithTimeoutAsync(
+                    db.StreamCreateConsumerGroupAsync(
+                        streamKey,
+                        endpoint.Name,
+                        StreamPosition.NewMessages,
+                        createStream: true),
+                    _publishTimeout,
+                    ct)
+                .ConfigureAwait(false);
+            _knownGroups.TryAdd(pair, 0);
+            _knownStreamKeys.TryAdd(streamKey, 0);
+            _sendRouteCache[endpoint.Name] = new CachedRouteEntry(
+                Exists: true,
+                ExpiresAtUtcTicks: _timeProvider.GetUtcNow().UtcTicks + PositiveRouteCacheTtl.Ticks);
+            return true;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            RedisTransportLog.ConsumerGroupRecreateFailed(_logger, _transportName, endpoint.Name, ex.GetType().Name);
+            return false;
+        }
+    }
+
+    internal void ClearKnownDeliveryCount(string streamKey, string entryId)
+    {
+        if (!_lastKnownDeliveryCounts.IsEmpty)
+        {
+            _lastKnownDeliveryCounts.TryRemove((streamKey, entryId), out _);
+        }
+    }
+
+    private void ClearKnownDeliveryCounts(string streamKey, IReadOnlyCollection<RedisValue> ids)
+    {
+        if (_lastKnownDeliveryCounts.IsEmpty)
+        {
+            return;
+        }
+
+        foreach (var id in ids)
+        {
+            _lastKnownDeliveryCounts.TryRemove((streamKey, id.ToString()), out _);
+        }
+    }
+
+    private void RecordKnownDeliveryCount(string streamKey, string entryId, int deliveryCount)
+    {
+        if (_lastKnownDeliveryCounts.Count >= MaxKnownDeliveryCountCache
+            && !_lastKnownDeliveryCounts.ContainsKey((streamKey, entryId)))
+        {
+            _lastKnownDeliveryCounts.Clear();
+        }
+
+        _lastKnownDeliveryCounts[(streamKey, entryId)] = deliveryCount;
+    }
+
+    private void RecordAuthFatalIfApplicable(Exception ex)
+    {
+        if (ex is RedisServerException { Kind: RedisErrorKind.NoAuth or RedisErrorKind.WrongPass })
+        {
+            Interlocked.Exchange(ref _authFatalError, 1);
+        }
+    }
+
     internal void UnregisterConsumer(RedisTransportConsumer consumer)
     {
         _consumers.TryRemove(consumer, out _);
@@ -1102,7 +1378,7 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
     }
 
     private async Task<bool> TryEstablishConnectionAndProbeAsync(
-        RedisSecurityOptions? securityOptions,
+        ResolvedRedisSecurity? resolvedSecurity,
         CancellationToken cancellationToken)
     {
         await _connectGate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -1115,7 +1391,7 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
 
             var mainOptions = RedisValidation.BuildConfigurationOptions(
                 _endpoints,
-                securityOptions,
+                resolvedSecurity,
                 _database,
                 _clientName,
                 _connectTimeout,
@@ -1162,7 +1438,7 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
                 return false;
             }
 
-            await ProbeEvictionPolicyWithShortLivedAdminAsync(securityOptions, cancellationToken).ConfigureAwait(false);
+            await ProbeEvictionPolicyWithShortLivedAdminAsync(resolvedSecurity, cancellationToken).ConfigureAwait(false);
             return true;
         }
         finally
@@ -1172,7 +1448,7 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
     }
 
     private async Task ProbeEvictionPolicyWithShortLivedAdminAsync(
-        RedisSecurityOptions? securityOptions,
+        ResolvedRedisSecurity? resolvedSecurity,
         CancellationToken cancellationToken)
     {
         IRedisConnectionPort? adminMux = null;
@@ -1180,7 +1456,7 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
         {
             var adminOptions = RedisValidation.BuildConfigurationOptions(
                 _endpoints,
-                securityOptions,
+                resolvedSecurity,
                 _database,
                 _clientName,
                 _connectTimeout,
@@ -1253,7 +1529,7 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
         }
     }
 
-    private async Task RunBackgroundMaintenanceAsync(RedisSecurityOptions? securityOptions, CancellationToken ct)
+    private async Task RunBackgroundMaintenanceAsync(ResolvedRedisSecurity? resolvedSecurity, CancellationToken ct)
     {
         var heartbeatInterval = TimeSpan.FromTicks(Math.Max(TimeSpan.FromMilliseconds(200).Ticks, _claimIdleTime.Ticks / 3));
         var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
@@ -1266,7 +1542,16 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
         {
             if (_connection is null)
             {
-                _ = await TryEstablishConnectionAndProbeAsync(securityOptions, ct).ConfigureAwait(false);
+                await ExecuteMaintenanceStepAsync(
+                        "connect",
+                        () => TryEstablishConnectionAndProbeAsync(resolvedSecurity, ct),
+                        ct)
+                    .ConfigureAwait(false);
+                if (ct.IsCancellationRequested)
+                {
+                    break;
+                }
+
                 if (_connection is null)
                 {
                     await DelayQuietlyAsync(TimeSpan.FromMilliseconds(500), ct).ConfigureAwait(false);
@@ -1297,37 +1582,57 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
             if (nowTicks >= nextHeartbeatTicks)
             {
                 nextHeartbeatTicks = nowTicks + heartbeatInterval.Ticks;
-                await RunHeartbeatOnceAsync().ConfigureAwait(false);
+                await ExecuteMaintenanceStepAsync("heartbeat", RunHeartbeatOnceAsync, ct).ConfigureAwait(false);
             }
 
             if (nowTicks >= nextClaimTicks)
             {
                 nextClaimTicks = nowTicks + _claimInterval.Ticks;
-                await RunClaimOnceAsync().ConfigureAwait(false);
+                await ExecuteMaintenanceStepAsync("claim", RunClaimOnceAsync, ct).ConfigureAwait(false);
             }
 
             if (nowTicks >= nextTrimTicks && _trimInterval > TimeSpan.Zero)
             {
                 nextTrimTicks = nowTicks + _trimInterval.Ticks;
-                await RunTrimOnceAsync().ConfigureAwait(false);
+                await ExecuteMaintenanceStepAsync("trim", RunTrimOnceAsync, ct).ConfigureAwait(false);
             }
 
             if (nowTicks >= nextHealthTicks)
             {
                 nextHealthTicks = nowTicks + _healthInterval.Ticks;
-                await RunHealthPingOnceAsync().ConfigureAwait(false);
+                await ExecuteMaintenanceStepAsync("health-ping", RunHealthPingOnceAsync, ct).ConfigureAwait(false);
             }
         }
     }
 
-    private async Task RunHeartbeatOnceAsync()
+    private async Task ExecuteMaintenanceStepAsync(string stepName, Func<Task> step, CancellationToken ct)
+    {
+        try
+        {
+            await step().ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Normal shutdown transition.
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            RecordAuthFatalIfApplicable(ex);
+            RedisTransportLog.BackgroundMaintenanceStepFailed(_logger, _transportName, stepName, ex.GetType().Name);
+        }
+    }
+
+    internal async Task RunHeartbeatOnceAsync()
     {
         if (!TryGetDatabase(out var db) || db is null)
         {
             return;
         }
 
+        var bgToken = _backgroundCts?.Token ?? CancellationToken.None;
         var consumers = _consumers.Keys.ToArray();
+        var hadError = false;
+
         for (var i = 0; i < consumers.Length; i++)
         {
             var consumer = consumers[i];
@@ -1355,32 +1660,118 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
 
                     try
                     {
+                        // Heartbeat XCLAIM only for IDs still visible in our own consumer PEL (R10-4).
+                        var (minId, maxId) = GetMinMaxStreamIds(chunk);
+                        var queryLimit = Math.Max(chunk.Length * 2, 200);
+                        var pelEntries = await db.StreamPendingMessagesAsync(
+                                streamKey,
+                                consumer.Endpoint.Name,
+                                queryLimit,
+                                consumer.ConsumerName,
+                                minId,
+                                maxId)
+                            .ConfigureAwait(false);
+
+                        var ownedInPel = new HashSet<string>(pelEntries.Length, StringComparer.Ordinal);
+                        for (var p = 0; p < pelEntries.Length; p++)
+                        {
+                            ownedInPel.Add(pelEntries[p].MessageId.ToString());
+                        }
+
+                        if (pelEntries.Length >= queryLimit)
+                        {
+                            for (var k = 0; k < chunk.Length; k++)
+                            {
+                                var idStr = chunk[k].ToString();
+                                if (ownedInPel.Contains(idStr))
+                                {
+                                    continue;
+                                }
+
+                                var perId = await db.StreamPendingMessagesAsync(
+                                        streamKey,
+                                        consumer.Endpoint.Name,
+                                        1,
+                                        consumer.ConsumerName,
+                                        chunk[k],
+                                        chunk[k])
+                                    .ConfigureAwait(false);
+                                if (perId.Length > 0)
+                                {
+                                    ownedInPel.Add(idStr);
+                                }
+                            }
+                        }
+
+                        var stillMine = new List<RedisValue>(chunk.Length);
+                        var lost = new List<RedisValue>();
+                        for (var k = 0; k < chunk.Length; k++)
+                        {
+                            if (ownedInPel.Contains(chunk[k].ToString()))
+                            {
+                                stillMine.Add(chunk[k]);
+                            }
+                            else
+                            {
+                                lost.Add(chunk[k]);
+                            }
+                        }
+
+                        if (lost.Count > 0)
+                        {
+                            consumer.DropOwnedIds(streamKey, lost);
+                            ClearKnownDeliveryCounts(streamKey, lost);
+                        }
+
+                        if (stillMine.Count == 0)
+                        {
+                            continue;
+                        }
+
+                        var stillMineArray = stillMine.ToArray();
                         var claimed = await db.StreamClaimIdsOnlyAsync(
                                 streamKey,
                                 consumer.Endpoint.Name,
                                 consumer.ConsumerName,
                                 minIdleTimeInMs: 0,
-                                chunk)
+                                stillMineArray)
                             .ConfigureAwait(false);
 
                         TestHooks?.OnHeartbeat?.Invoke(streamKey);
 
-                        if (claimed.Length < chunk.Length)
+                        if (claimed.Length < stillMineArray.Length)
                         {
                             var claimedSet = new HashSet<RedisValue>(claimed);
-                            var missing = chunk.Where(id => !claimedSet.Contains(id)).ToArray();
+                            var missing = stillMineArray.Where(id => !claimedSet.Contains(id)).ToArray();
                             if (missing.Length > 0)
                             {
                                 consumer.DropOwnedIds(streamKey, missing);
+                                ClearKnownDeliveryCounts(streamKey, missing);
                             }
                         }
                     }
-                    catch (Exception ex) when (IsTransientRedisException(ex))
+                    catch (OperationCanceledException) when (bgToken.IsCancellationRequested)
                     {
+                        return;
+                    }
+                    catch (Exception ex) when (!bgToken.IsCancellationRequested)
+                    {
+                        hadError = true;
+                        RecordAuthFatalIfApplicable(ex);
+                        RedisTransportLog.BackgroundMaintenanceStepFailed(_logger, _transportName, "heartbeat", ex.GetType().Name);
                         break;
                     }
                 }
             }
+        }
+
+        if (hadError)
+        {
+            Interlocked.Increment(ref _consecutiveHeartbeatFailures);
+        }
+        else
+        {
+            Interlocked.Exchange(ref _consecutiveHeartbeatFailures, 0);
         }
     }
 
@@ -1398,10 +1789,12 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
             _ = await WaitWithTimeoutAsync(db.PingAsync(), _publishTimeout, stopToken).ConfigureAwait(false);
             Volatile.Write(ref _pingHealthy, 1);
             Volatile.Write(ref _lastSuccessfulPingTicks, _timeProvider.GetUtcNow().UtcTicks);
+            Interlocked.Exchange(ref _authFatalError, 0);
         }
         catch (Exception ex)
         {
             Volatile.Write(ref _pingHealthy, 0);
+            RecordAuthFatalIfApplicable(ex);
             RedisTransportLog.HealthPingFailed(_logger, _transportName, ex.GetType().Name);
         }
     }
@@ -1419,12 +1812,12 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
             return counts;
         }
 
-        var minId = claimedEntries[0].Id;
-        var maxId = claimedEntries[^1].Id;
+        var (minId, maxId) = GetMinMaxEntryIds(claimedEntries);
+        var queryCount = Math.Max(claimedEntries.Length * 2, 100);
         var pending = await db.StreamPendingMessagesAsync(
                 streamKey,
                 groupName,
-                claimedEntries.Length,
+                queryCount,
                 consumerName,
                 minId,
                 maxId)
@@ -1435,7 +1828,84 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
             counts[pending[i].MessageId.ToString()] = pending[i].DeliveryCount;
         }
 
+        for (var i = 0; i < claimedEntries.Length; i++)
+        {
+            var entryId = claimedEntries[i].Id;
+            var entryIdStr = entryId.ToString();
+            if (counts.ContainsKey(entryIdStr))
+            {
+                continue;
+            }
+
+            var perId = await db.StreamPendingMessagesAsync(
+                    streamKey,
+                    groupName,
+                    1,
+                    consumerName,
+                    entryId,
+                    entryId)
+                .ConfigureAwait(false);
+
+            if (perId.Length > 0)
+            {
+                counts[entryIdStr] = perId[0].DeliveryCount;
+            }
+        }
+
         return counts;
+    }
+
+    private static (RedisValue MinId, RedisValue MaxId) GetMinMaxEntryIds(StreamEntry[] entries)
+    {
+        var ids = new RedisValue[entries.Length];
+        for (var i = 0; i < entries.Length; i++)
+        {
+            ids[i] = entries[i].Id;
+        }
+
+        return GetMinMaxStreamIds(ids);
+    }
+
+    private static (RedisValue MinId, RedisValue MaxId) GetMinMaxStreamIds(RedisValue[] ids)
+    {
+        var minValue = ids[0];
+        var maxValue = ids[0];
+        var hasParsed = RedisStreamId.TryParse(minValue.ToString(), out var minParsed);
+        var maxParsed = minParsed;
+
+        for (var i = 1; i < ids.Length; i++)
+        {
+            var current = ids[i];
+            if (hasParsed && RedisStreamId.TryParse(current.ToString(), out var currentParsed))
+            {
+                if (currentParsed < minParsed)
+                {
+                    minParsed = currentParsed;
+                    minValue = current;
+                }
+
+                if (currentParsed > maxParsed)
+                {
+                    maxParsed = currentParsed;
+                    maxValue = current;
+                }
+            }
+            else
+            {
+                hasParsed = false;
+                if (string.CompareOrdinal(current.ToString(), minValue.ToString()) < 0)
+                {
+                    minValue = current;
+                }
+
+                if (string.CompareOrdinal(current.ToString(), maxValue.ToString()) > 0)
+                {
+                    maxValue = current;
+                }
+            }
+        }
+
+        return (minValue, maxValue);
     }
 
     private async Task<bool> CheckEndpointRouteExistsAsync(
@@ -1543,7 +2013,40 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
         or RedisTimeoutException
         or TimeoutException
         or ObjectDisposedException
-        or RedisCommandException;
+        or RedisCommandException
+        || (ex is RedisServerException serverEx && IsTransientServerError(serverEx));
+
+    private static bool IsTransientServerError(RedisServerException ex)
+    {
+        if (ex.Kind is RedisErrorKind.Loading
+            or RedisErrorKind.ReadOnly
+            or RedisErrorKind.ClusterDown
+            or RedisErrorKind.MasterDown
+            or RedisErrorKind.TryAgain
+            or RedisErrorKind.Busy
+            or RedisErrorKind.NoReplicas
+            or RedisErrorKind.MaxClients
+            or RedisErrorKind.OutOfMemory
+            or RedisErrorKind.ConnectionFault
+            or RedisErrorKind.Timeout)
+        {
+            return true;
+        }
+
+        if (ex.Kind is RedisErrorKind.Unknown or RedisErrorKind.None)
+        {
+            var msg = ex.Message;
+            return msg.Contains("LOADING", StringComparison.OrdinalIgnoreCase)
+                || msg.Contains("READONLY", StringComparison.OrdinalIgnoreCase)
+                || msg.Contains("TRYAGAIN", StringComparison.OrdinalIgnoreCase)
+                || msg.Contains("CLUSTERDOWN", StringComparison.OrdinalIgnoreCase)
+                || msg.Contains("MASTERDOWN", StringComparison.OrdinalIgnoreCase)
+                || msg.Contains("BUSY", StringComparison.OrdinalIgnoreCase)
+                || msg.Contains("OOM", StringComparison.OrdinalIgnoreCase);
+        }
+
+        return false;
+    }
 
     private enum LifecycleState
     {
@@ -1738,7 +2241,7 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
 
                     try
                     {
-                        _ = await owner.WaitWithTimeoutAsync(
+                        var writeResults = await owner.WaitWithTimeoutAsync(
                                 db.StreamAddBatchAsync(batchPayload),
                                 owner._publishTimeout,
                                 cancellationToken)
@@ -1747,9 +2250,20 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
                         for (var w = 0; w < pendingWrites.Count; w++)
                         {
                             var idx = pendingWrites[w].Index;
-                            var keyStr = pendingWrites[w].StreamKey.ToString();
-                            owner._knownStreamKeys.TryAdd(keyStr, 0);
-                            results[idx] = new TransportBatchResult(new TransportPublishResult(Confirmed: true, Routed: true));
+                            var writeResult = writeResults[w];
+                            if (writeResult.Error is null)
+                            {
+                                var keyStr = pendingWrites[w].StreamKey.ToString();
+                                owner._knownStreamKeys.TryAdd(keyStr, 0);
+                                results[idx] = new TransportBatchResult(new TransportPublishResult(Confirmed: true, Routed: true));
+                            }
+                            else
+                            {
+                                var mappedEx = IsTransientRedisException(writeResult.Error)
+                                    ? new TransportUnavailableException("Redis transport unavailable during PublishBatch.")
+                                    : writeResult.Error;
+                                results[idx] = new TransportBatchResult(mappedEx);
+                            }
                         }
                     }
                     catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -1800,7 +2314,7 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
             owner._provisionedEndpoints.TryAdd(validated.Name, validated.MessageTypes is null ? [] : [.. validated.MessageTypes]);
         }
 
-        private static bool SameContractSet(
+        internal static bool SameContractSet(
             IReadOnlyList<MessageContractId> first,
             IReadOnlyList<MessageContractId>? second)
         {

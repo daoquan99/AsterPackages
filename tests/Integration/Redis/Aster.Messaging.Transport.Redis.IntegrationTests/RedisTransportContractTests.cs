@@ -228,24 +228,86 @@ public sealed class RedisTransportContractTests(RedisSharedContainerFixture fixt
     {
         var contract = new MessageContractId("orders.redis.stop-redeliver", 1);
         const string endpointName = "stop-redeliver-ep";
+        var contractStreamKey = RedisValidation.FormatContractStreamKey(_keyPrefix, contract);
 
-        await using var t1 = fixture.CreateTransport(_keyPrefix);
+        var t1Handled = new ConcurrentQueue<string>();
+        var firstEntered = NewTcs();
+        var releaseFirst = NewTcs();
+
+        await using var t1 = CreateTransport();
         await t1.Start("redis");
-        var endpoint = new EndpointDefinition(endpointName, "redis", [contract], 4, 1, true);
+        var endpoint = new EndpointDefinition(endpointName, "redis", [contract], PrefetchCount: 4, ConcurrentMessageLimit: 1, Durable: true);
         await t1.Provisioner.Provision(endpoint);
 
-        // Publish 2 messages while consumer is created (after group creation) but NOT started.
-        var published = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        await t1.Publisher.Publish(CreateEnvelope(contract.Name, contract.Version, messageId: "q-1"));
-        await t1.Publisher.Publish(CreateEnvelope(contract.Name, contract.Version, messageId: "q-2"));
+        // Create and start consumer on t1 so prefetched entries actually enter t1's PEL while queued (not started).
+        var c1 = t1.CreateConsumer(endpoint, async (msg, _) =>
+        {
+            t1Handled.Enqueue(msg.Envelope.MessageId);
+            if (msg.Envelope.MessageId == "inflight-1")
+            {
+                firstEntered.TrySetResult();
+                await releaseFirst.Task;
+            }
+        });
+        await c1.Start();
 
-        await t1.Stop();
+        await t1.Publisher.Publish(CreateEnvelope(contract.Name, contract.Version, messageId: "inflight-1"));
+        await firstEntered.Task.WaitAsync(RedisSafetyTimeout);
 
-        // Start a fresh transport against the same key prefix and consumer group; both messages remain durable on the stream.
+        await t1.Publisher.Publish(CreateEnvelope(contract.Name, contract.Version, messageId: "queued-1"));
+        await t1.Publisher.Publish(CreateEnvelope(contract.Name, contract.Version, messageId: "queued-2"));
+
+        // Wait until all 3 entries are read into t1's PEL (1 in-flight + 2 prefetched queued-not-started).
+        await using (var admin = await fixture.ConnectAdminAsync())
+        {
+            var db = admin.GetDatabase();
+            var pelDeadline = DateTime.UtcNow + RedisSafetyTimeout;
+            while (DateTime.UtcNow < pelDeadline)
+            {
+                var pending = await db.StreamPendingAsync(contractStreamKey, endpointName);
+                if (pending.PendingMessageCount >= 3)
+                {
+                    break;
+                }
+
+                await Task.Delay(25);
+            }
+
+            Assert.Equal(3, (await db.StreamPendingAsync(contractStreamKey, endpointName)).PendingMessageCount);
+        }
+
+        // Stop t1 while releasing inflight-1; queued-1 and queued-2 must NOT run on t1 and stay in PEL.
+        var stopTask = t1.Stop();
+        releaseFirst.TrySetResult();
+        await stopTask.WaitAsync(RedisSafetyTimeout);
+
+        Assert.Equal(["inflight-1"], t1Handled.ToArray());
+
+        // Advance PEL idle time past ClaimIdleTime (R10-15) while keeping entries on t1's consumer in PEL.
+        await using (var admin = await fixture.ConnectAdminAsync())
+        {
+            var db = admin.GetDatabase();
+            var remaining = await db.StreamPendingMessagesAsync(contractStreamKey, endpointName, 10, RedisValue.Null);
+            Assert.Equal(2, remaining.Length);
+            foreach (var entry in remaining)
+            {
+                await db.ExecuteAsync(
+                    "XCLAIM",
+                    contractStreamKey,
+                    endpointName,
+                    entry.ConsumerName!,
+                    0,
+                    entry.MessageId,
+                    "IDLE",
+                    10_000);
+            }
+        }
+
+        // Start a fresh transport against the same key prefix and consumer group; both PEL entries are reclaimed and delivered.
         var delivered = new ConcurrentQueue<string>();
         var allDelivered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        await using var t2 = fixture.CreateTransport(_keyPrefix);
+        await using var t2 = CreateTransport();
         await t2.Start("redis");
         await t2.Provisioner.Provision(endpoint);
         var consumer = t2.CreateConsumer(endpoint, (msg, _) =>
@@ -260,11 +322,12 @@ public sealed class RedisTransportContractTests(RedisSharedContainerFixture fixt
         });
 
         await consumer.Start();
+        await ((RedisTransport)t2).RunClaimOnceAsync();
         await allDelivered.Task.WaitAsync(RedisSafetyTimeout);
         await consumer.Stop();
         await t2.Stop();
 
-        Assert.Equal(["q-1", "q-2"], delivered.ToArray());
+        Assert.Equal(["queued-1", "queued-2"], delivered.ToArray());
     }
 
     [Fact]
