@@ -1,3 +1,5 @@
+using System.Buffers;
+
 namespace Aster.Messaging;
 
 internal static class EnvelopeValidation
@@ -13,6 +15,12 @@ internal static class EnvelopeValidation
     private const string ReservedPrefix = "aster-";
     private const string TraceParentHeader = "traceparent";
     private const string TraceStateHeader = "tracestate";
+
+    private static readonly SearchValues<char> ControlChars = SearchValues.Create(
+        "\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\u0008\u0009\u000A\u000B\u000C\u000D\u000E\u000F" +
+        "\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001A\u001B\u001C\u001D\u001E\u001F" +
+        "\u007F\u0080\u0081\u0082\u0083\u0084\u0085\u0086\u0087\u0088\u0089\u008A\u008B\u008C\u008D\u008E\u008F" +
+        "\u0090\u0091\u0092\u0093\u0094\u0095\u0096\u0097\u0098\u0099\u009A\u009B\u009C\u009D\u009E\u009F");
 
     /// <summary>
     /// Returns <see langword="true"/> when <paramref name="key"/> is forbidden in caller-supplied <see cref="MessageOptions.Headers"/>.
@@ -96,6 +104,101 @@ internal static class EnvelopeValidation
         }
     }
 
+    internal static void ValidateBuiltOutgoing(
+        MessageEnvelope envelope,
+        int maxBodyBytes,
+        int? transportMaxHeaders,
+        bool validateMessageId,
+        bool validateContentType,
+        bool validateHeaders)
+    {
+        if (envelope.Body.Length > maxBodyBytes)
+        {
+            throw new ArgumentException($"Message body size ({envelope.Body.Length} bytes) exceeds MaxMessageBodyBytes ({maxBodyBytes}).", nameof(envelope));
+        }
+
+        if (validateMessageId)
+        {
+            ValidateRequiredString(envelope.MessageId, MaxMessageIdLength, nameof(MessageEnvelope.MessageId));
+        }
+
+        if (validateContentType)
+        {
+            ValidateContentType(envelope.ContentType);
+        }
+
+        if (envelope.CorrelationId is not null)
+        {
+            ValidateOptionalString(envelope.CorrelationId, MaxShortMetadataLength, nameof(MessageEnvelope.CorrelationId));
+        }
+
+        if (envelope.CausationId is not null)
+        {
+            ValidateOptionalString(envelope.CausationId, MaxShortMetadataLength, nameof(MessageEnvelope.CausationId));
+        }
+
+        if (envelope.TenantId is not null)
+        {
+            ValidateOptionalString(envelope.TenantId, MaxShortMetadataLength, nameof(MessageEnvelope.TenantId));
+        }
+
+        if (envelope.TraceParent is not null)
+        {
+            ValidateOptionalString(envelope.TraceParent, MaxLongMetadataLength, nameof(MessageEnvelope.TraceParent));
+        }
+
+        if (envelope.PartitionKey is not null)
+        {
+            ValidateOptionalString(envelope.PartitionKey, MaxLongMetadataLength, nameof(MessageEnvelope.PartitionKey));
+        }
+
+        if (validateHeaders)
+        {
+            ValidateOutgoingHeaders(envelope, transportMaxHeaders);
+        }
+    }
+
+    private static void ValidateOutgoingHeaders(MessageEnvelope envelope, int? transportMaxHeaders)
+    {
+        var headers = envelope.Headers;
+        var effectiveMaxHeaders = transportMaxHeaders.HasValue
+            ? Math.Min(MaxHeaderCount, transportMaxHeaders.Value)
+            : MaxHeaderCount;
+
+        if (headers.Count > effectiveMaxHeaders)
+        {
+            throw new ArgumentException($"Header count ({headers.Count}) exceeds maximum allowed ({effectiveMaxHeaders}).", nameof(envelope));
+        }
+
+        foreach (var kvp in headers)
+        {
+            if (kvp.Key is null)
+            {
+                throw new ArgumentException("Header key cannot be null.", nameof(envelope));
+            }
+
+            if (kvp.Key.Length is 0 or > MaxHeaderKeyLength || ContainsControlChar(kvp.Key))
+            {
+                throw new ArgumentException($"Header key must be 1..{MaxHeaderKeyLength} characters without control characters.", nameof(envelope));
+            }
+
+            if (IsReservedEnvelopeHeader(kvp.Key))
+            {
+                throw new ArgumentException($"Header key '{kvp.Key}' is reserved and cannot be used.", nameof(envelope));
+            }
+
+            if (kvp.Value is null)
+            {
+                throw new ArgumentException("Header value cannot be null.", nameof(envelope));
+            }
+
+            if (kvp.Value.Length > MaxHeaderValueLength || ContainsControlChar(kvp.Value))
+            {
+                throw new ArgumentException($"Header value must be at most {MaxHeaderValueLength} characters without control characters.", nameof(envelope));
+            }
+        }
+    }
+
     public static bool IsValidIncoming(MessageEnvelope? envelope, int maxBodyBytes)
     {
         if (envelope is null)
@@ -120,7 +223,18 @@ internal static class EnvelopeValidation
             return false;
         }
 
-        if (envelope.Headers is null || envelope.Headers.Count > MaxHeaderCount)
+        if (envelope.Headers is null)
+        {
+            return false;
+        }
+
+        var headerCount = envelope.Headers.Count;
+        if (headerCount == 0)
+        {
+            return true;
+        }
+
+        if (headerCount > MaxHeaderCount)
         {
             return false;
         }
@@ -146,15 +260,28 @@ internal static class EnvelopeValidation
             return false;
         }
 
-        var expectedMediaType = ExtractMediaType(expectedContentType);
+        var expectedSemi = expectedContentType.IndexOf(';', StringComparison.Ordinal);
+        if (ReferenceEquals(incomingContentType, expectedContentType) && expectedSemi < 0)
+        {
+            return true;
+        }
+
         var semiIndex = incomingContentType.IndexOf(';', StringComparison.Ordinal);
+        if (semiIndex < 0 && expectedSemi < 0)
+        {
+            return incomingContentType.AsSpan().Trim().Equals(expectedContentType.AsSpan().Trim(), StringComparison.OrdinalIgnoreCase);
+        }
+
+        var expectedMediaType = expectedSemi < 0
+            ? expectedContentType.AsSpan().Trim()
+            : expectedContentType.AsSpan(0, expectedSemi).Trim();
         if (semiIndex < 0)
         {
-            return string.Equals(incomingContentType.Trim(), expectedMediaType, StringComparison.OrdinalIgnoreCase);
+            return incomingContentType.AsSpan().Trim().Equals(expectedMediaType, StringComparison.OrdinalIgnoreCase);
         }
 
         var incomingMediaType = incomingContentType.AsSpan(0, semiIndex).Trim();
-        if (!incomingMediaType.Equals(expectedMediaType.AsSpan(), StringComparison.OrdinalIgnoreCase))
+        if (!incomingMediaType.Equals(expectedMediaType, StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }
@@ -223,12 +350,6 @@ internal static class EnvelopeValidation
         return true;
     }
 
-    private static string ExtractMediaType(string contentType)
-    {
-        var semi = contentType.IndexOf(';', StringComparison.Ordinal);
-        return semi < 0 ? contentType.Trim() : contentType[..semi].Trim();
-    }
-
     private static void ValidateRequiredString(string value, int maxLength, string fieldName)
     {
         if (string.IsNullOrWhiteSpace(value) || value.Length > maxLength || ContainsControlChar(value))
@@ -237,7 +358,7 @@ internal static class EnvelopeValidation
         }
     }
 
-    private static void ValidateContentType(string contentType)
+    internal static void ValidateContentType(string contentType)
     {
         ValidateRequiredString(contentType, MaxLongMetadataLength, nameof(MessageEnvelope.ContentType));
 
@@ -342,16 +463,6 @@ internal static class EnvelopeValidation
     private static bool IsValidOptional(string? value, int maxLength) =>
         value is null || (value.Length <= maxLength && !ContainsControlChar(value));
 
-    private static bool ContainsControlChar(string value)
-    {
-        for (var i = 0; i < value.Length; i++)
-        {
-            if (char.IsControl(value[i]))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
+    private static bool ContainsControlChar(string value) =>
+        value.AsSpan().ContainsAny(ControlChars);
 }

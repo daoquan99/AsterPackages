@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.ExceptionServices;
 using Aster.Messaging.Transport;
 
 namespace Aster.Messaging;
@@ -131,81 +132,135 @@ internal sealed partial class MessagingRuntime
         return Array.ConvertAll(results, static r => r!);
     }
 
-    internal async Task PublishBatchAsync<TMessage>(
+    internal Task PublishBatchAsync<TMessage>(
         IReadOnlyList<TMessage> messages,
         Func<TMessage, PublishOptions?>? options,
         Func<TMessage, string> transportSelector,
         bool allowWhileStopping,
         CancellationToken cancellationToken)
+        where TMessage : notnull =>
+        PublishBatchAsync(messages, options, fixedTransportName: null, transportSelector, allowWhileStopping, cancellationToken);
+
+    internal Task PublishBatchAsync<TMessage>(
+        IReadOnlyList<TMessage> messages,
+        Func<TMessage, PublishOptions?>? options,
+        string? fixedTransportName,
+        Func<TMessage, string>? transportSelector,
+        bool allowWhileStopping,
+        CancellationToken cancellationToken)
         where TMessage : notnull
     {
-        ArgumentNullException.ThrowIfNull(messages);
-        ArgumentNullException.ThrowIfNull(transportSelector);
+        if (messages is null)
+        {
+            return Task.FromException(new ArgumentNullException(nameof(messages)));
+        }
+
+        if (fixedTransportName is null && transportSelector is null)
+        {
+            return Task.FromException(new ArgumentNullException(nameof(transportSelector)));
+        }
 
         if (messages.Count is 0 or > TransportBatch.MaxItems)
         {
-            throw new ArgumentOutOfRangeException(
+            return Task.FromException(new ArgumentOutOfRangeException(
                 nameof(messages),
                 messages.Count,
-                $"PublishBatch accepts between 1 and {TransportBatch.MaxItems} messages.");
+                $"PublishBatch accepts between 1 and {TransportBatch.MaxItems} messages."));
         }
 
-        string? canonicalTransport = null;
-        IMessageTransport? transport = null;
-        var built = new (MessageEnvelope Envelope, MessageContractId ContractId)[messages.Count];
-        var seenMessageIds = new HashSet<string>(messages.Count, StringComparer.Ordinal);
-
-        for (var i = 0; i < messages.Count; i++)
-        {
-            var msg = messages[i];
-            if (msg is null)
-            {
-                throw new ArgumentNullException(nameof(messages), $"Message at index {i} is null.");
-            }
-
-            var itemTransport = ResolveTransportName(transportSelector(msg));
-            if (canonicalTransport is null)
-            {
-                canonicalTransport = itemTransport;
-                transport = GetTransportForPublish(canonicalTransport, allowWhileStopping);
-            }
-            else if (!string.Equals(canonicalTransport, itemTransport, StringComparison.OrdinalIgnoreCase))
-            {
-                throw new ArgumentException("All messages in a batch must target the same transport.");
-            }
-
-            var itemOptions = options?.Invoke(msg);
-            var envelope = BuildOutgoingEnvelope(msg, itemOptions, transport!.Capabilities.MaxHeaderCount);
-            if (!seenMessageIds.Add(envelope.MessageId))
-            {
-                throw new ArgumentException($"Duplicate MessageId '{envelope.MessageId}' in batch.", nameof(messages));
-            }
-
-            var contractId = GetContractId(msg.GetType())
-                ?? new MessageContractId(envelope.MessageType, envelope.SchemaVersion);
-            built[i] = (envelope, contractId);
-        }
-
-        var transportItems = new TransportBatchItem[messages.Count];
-        var telemetry = _telemetry;
-        Activity?[]? activities = telemetry.Enabled ? new Activity?[messages.Count] : null;
-        var system = transport!.Capabilities.MessagingSystem;
-        var startTimestamps = telemetry.Enabled ? new long[messages.Count] : null;
-
-        var outerActivity = Activity.Current;
+        var count = messages.Count;
+        string? canonicalTransport = fixedTransportName;
+        IMessageTransport? transport;
         try
         {
-            for (var i = 0; i < built.Length; i++)
+            transport = canonicalTransport is not null
+                ? GetTransportForPublish(canonicalTransport, allowWhileStopping)
+                : null;
+        }
+        catch (Exception ex)
+        {
+            return Task.FromException(ex);
+        }
+
+        var telemetry = _telemetry;
+        var telemetryEnabled = telemetry.Enabled;
+        var transportItems = new TransportBatchItem[count];
+        var contractIds = telemetryEnabled ? new MessageContractId[count] : null;
+        HashSet<string>? seenMessageIds = null;
+
+        try
+        {
+            for (var i = 0; i < count; i++)
             {
-                var (envelope, contractId) = built[i];
-                if (telemetry.Enabled)
+                var msg = messages[i];
+                if (msg is null)
+                {
+                    throw new ArgumentNullException(nameof(messages), $"Message at index {i} is null.");
+                }
+
+                if (fixedTransportName is null)
+                {
+                    var itemTransport = ResolveTransportName(transportSelector!(msg));
+                    if (canonicalTransport is null)
+                    {
+                        canonicalTransport = itemTransport;
+                        transport = GetTransportForPublish(canonicalTransport, allowWhileStopping);
+                    }
+                    else if (!string.Equals(canonicalTransport, itemTransport, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new ArgumentException("All messages in a batch must target the same transport.");
+                    }
+                }
+
+                var itemOptions = options?.Invoke(msg);
+                var envelope = BuildOutgoingEnvelope(msg, itemOptions, transport!.Capabilities.MaxHeaderCount, out var contractId);
+
+                if (seenMessageIds is null && itemOptions?.MessageId is not null)
+                {
+                    seenMessageIds = new HashSet<string>(count, StringComparer.Ordinal);
+                    for (var j = 0; j < i; j++)
+                    {
+                        seenMessageIds.Add(transportItems[j].Envelope.MessageId);
+                    }
+                }
+
+                if (seenMessageIds is not null && !seenMessageIds.Add(envelope.MessageId))
+                {
+                    throw new ArgumentException($"Duplicate MessageId '{envelope.MessageId}' in batch.", nameof(messages));
+                }
+
+                transportItems[i] = new TransportBatchItem(envelope, Destination: null);
+                if (contractIds is not null)
+                {
+                    contractIds[i] = contractId;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            return Task.FromException(ex);
+        }
+
+        Activity?[]? activities = null;
+        long[]? startTimestamps = null;
+        if (telemetryEnabled)
+        {
+            activities = new Activity?[count];
+            startTimestamps = new long[count];
+            var system = transport!.Capabilities.MessagingSystem;
+            var outerActivity = Activity.Current;
+            try
+            {
+                for (var i = 0; i < count; i++)
                 {
                     Activity.Current = outerActivity;
+                    var envelope = transportItems[i].Envelope;
+                    var contractId = contractIds![i];
                     var contractTag = telemetry.ContractTag(contractId);
                     var act = telemetry.StartProducer("publish", contractId.ToString(), canonicalTransport!, contractTag, contractTag, system);
                     if (act is not null)
                     {
-                        activities![i] = act;
+                        activities[i] = act;
                         if (act.IdFormat == ActivityIdFormat.W3C)
                         {
                             Dictionary<string, string>? updatedHeaders = null;
@@ -222,32 +277,61 @@ internal sealed partial class MessagingRuntime
                                 TraceParent = act.Id,
                                 Headers = updatedHeaders ?? envelope.Headers,
                             };
+                            transportItems[i] = new TransportBatchItem(envelope, Destination: null);
                         }
 
                         MessagingTelemetry.EnrichProducer(act, envelope);
                     }
 
-                    startTimestamps![i] = Stopwatch.GetTimestamp();
+                    startTimestamps[i] = Stopwatch.GetTimestamp();
                 }
-
-                transportItems[i] = new TransportBatchItem(envelope, Destination: null);
+            }
+            finally
+            {
+                Activity.Current = outerActivity;
             }
         }
-        finally
-        {
-            Activity.Current = outerActivity;
-        }
 
-        var results = await ExecuteBatchCoreAsync(
+        var batchTask = ExecuteBatchCoreAsync(
             canonicalTransport!,
-            transport,
+            transport!,
             transportItems,
             activities,
             startTimestamps,
             rethrowTransportUnavailable: false,
             requireRoutedForPublish: true,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken);
 
+        if (batchTask.IsCompletedSuccessfully)
+        {
+            try
+            {
+                ValidateAndThrowBatchFailures(canonicalTransport!, transportItems, batchTask.Result);
+                return Task.CompletedTask;
+            }
+            catch (Exception ex)
+            {
+                return Task.FromException(ex);
+            }
+        }
+
+        return AwaitPublishBatchResultsAsync(canonicalTransport!, transportItems, batchTask);
+    }
+
+    private async Task AwaitPublishBatchResultsAsync(
+        string canonicalTransport,
+        TransportBatchItem[] transportItems,
+        Task<IReadOnlyList<TransportBatchResult>> batchTask)
+    {
+        var results = await batchTask.ConfigureAwait(false);
+        ValidateAndThrowBatchFailures(canonicalTransport, transportItems, results);
+    }
+
+    private void ValidateAndThrowBatchFailures(
+        string canonicalTransport,
+        TransportBatchItem[] transportItems,
+        IReadOnlyList<TransportBatchResult> results)
+    {
         List<BatchPublishFailure>? failures = null;
         for (var i = 0; i < results.Count; i++)
         {
@@ -285,11 +369,11 @@ internal sealed partial class MessagingRuntime
 
         if (failures is { Count: > 0 })
         {
-            MessagingRuntimeLog.BatchPublishPartiallyFailed(_logger, canonicalTransport!, failures.Count, messages.Count);
+            MessagingRuntimeLog.BatchPublishPartiallyFailed(_logger, canonicalTransport, failures.Count, transportItems.Length);
             throw new BatchPublishException(
                 "One or more messages in the batch failed to publish.",
                 failures,
-                messages.Count - failures.Count);
+                transportItems.Length - failures.Count);
         }
     }
 
@@ -355,7 +439,167 @@ internal sealed partial class MessagingRuntime
             cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task<IReadOnlyList<TransportBatchResult>> ExecuteBatchCoreAsync(
+    private Task<IReadOnlyList<TransportBatchResult>> ExecuteBatchCoreAsync(
+        string transportName,
+        IMessageTransport transport,
+        IReadOnlyList<TransportBatchItem> items,
+        Activity?[]? activities,
+        long[]? startTimestamps,
+        bool rethrowTransportUnavailable,
+        bool requireRoutedForPublish,
+        CancellationToken cancellationToken)
+    {
+        if (!_telemetry.Enabled && transport.Publisher is ITransportBatchPublisher nativeBatch)
+        {
+            Task<IReadOnlyList<TransportBatchResult>> nativeTask;
+            try
+            {
+                nativeTask = nativeBatch.PublishBatch(items, cancellationToken);
+            }
+            catch (Exception ex)
+            {
+                if (ex is OperationCanceledException && cancellationToken.IsCancellationRequested)
+                {
+                    return Task.FromCanceled<IReadOnlyList<TransportBatchResult>>(cancellationToken);
+                }
+
+                if (ex is TransportUnavailableException && rethrowTransportUnavailable)
+                {
+                    return Task.FromException<IReadOnlyList<TransportBatchResult>>(ex);
+                }
+
+                if (ex is InvalidOperationException && rethrowTransportUnavailable)
+                {
+                    return Task.FromException<IReadOnlyList<TransportBatchResult>>(
+                        new TransportUnavailableException($"Transport '{transportName}' is not currently ready to accept publish operations.", ex));
+                }
+
+                return Task.FromResult<IReadOnlyList<TransportBatchResult>>(
+                    HandleNativeBatchException(ex, transportName, items.Count, rethrowTransportUnavailable, cancellationToken));
+            }
+
+            if (nativeTask.IsCompletedSuccessfully)
+            {
+                return Task.FromResult<IReadOnlyList<TransportBatchResult>>(
+                    NormalizeNativeBatchResults(transportName, items.Count, nativeTask.Result));
+            }
+
+            return AwaitNativeBatchNoTelemetryAsync(transportName, items.Count, nativeTask, rethrowTransportUnavailable, cancellationToken);
+        }
+
+        return ExecuteBatchCoreSlowAsync(
+            transportName,
+            transport,
+            items,
+            activities,
+            startTimestamps,
+            rethrowTransportUnavailable,
+            requireRoutedForPublish,
+            cancellationToken);
+    }
+
+    private static async Task<IReadOnlyList<TransportBatchResult>> AwaitNativeBatchNoTelemetryAsync(
+        string transportName,
+        int count,
+        Task<IReadOnlyList<TransportBatchResult>> nativeTask,
+        bool rethrowTransportUnavailable,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyList<TransportBatchResult> nativeResults;
+        try
+        {
+            nativeResults = await nativeTask.ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            return HandleNativeBatchException(ex, transportName, count, rethrowTransportUnavailable, cancellationToken);
+        }
+
+        return NormalizeNativeBatchResults(transportName, count, nativeResults);
+    }
+
+    private static TransportBatchResult[] HandleNativeBatchException(
+        Exception ex,
+        string transportName,
+        int count,
+        bool rethrowTransportUnavailable,
+        CancellationToken cancellationToken)
+    {
+        if (ex is OperationCanceledException && cancellationToken.IsCancellationRequested)
+        {
+            ExceptionDispatchInfo.Throw(ex);
+        }
+
+        if (ex is TransportUnavailableException && rethrowTransportUnavailable)
+        {
+            ExceptionDispatchInfo.Throw(ex);
+        }
+
+        if (ex is InvalidOperationException && rethrowTransportUnavailable)
+        {
+            throw new TransportUnavailableException($"Transport '{transportName}' is not currently ready to accept publish operations.", ex);
+        }
+
+        var wrapped = ex is InvalidOperationException
+            ? new TransportUnavailableException($"Transport '{transportName}' is not currently ready to accept publish operations.", ex)
+            : ex;
+        var results = new TransportBatchResult[count];
+        var errResult = new TransportBatchResult(wrapped);
+        Array.Fill(results, errResult);
+        return results;
+    }
+
+    private static TransportBatchResult[] NormalizeNativeBatchResults(
+        string transportName,
+        int count,
+        IReadOnlyList<TransportBatchResult>? nativeResults)
+    {
+        if (nativeResults is null || nativeResults.Count != count)
+        {
+            var mismatch = new TransportUnavailableException(
+                $"Transport '{transportName}' returned {nativeResults?.Count ?? 0} batch result(s) when {count} were expected.");
+            var results = new TransportBatchResult[count];
+            Array.Fill(results, new TransportBatchResult(mismatch));
+            return results;
+        }
+
+        if (nativeResults is TransportBatchResult[] array)
+        {
+            TransportUnavailableException? nullElementError = null;
+            for (var i = 0; i < array.Length; i++)
+            {
+                if (array[i] is null)
+                {
+                    nullElementError ??= new TransportUnavailableException(
+                        $"Transport '{transportName}' returned a null batch result.");
+                    array[i] = new TransportBatchResult(nullElementError);
+                }
+            }
+
+            return array;
+        }
+
+        var copied = new TransportBatchResult[count];
+        TransportUnavailableException? nullError = null;
+        for (var i = 0; i < count; i++)
+        {
+            var itemResult = nativeResults[i];
+            if (itemResult is null)
+            {
+                nullError ??= new TransportUnavailableException(
+                    $"Transport '{transportName}' returned a null batch result.");
+                copied[i] = new TransportBatchResult(nullError);
+            }
+            else
+            {
+                copied[i] = itemResult;
+            }
+        }
+
+        return copied;
+    }
+
+    private async Task<IReadOnlyList<TransportBatchResult>> ExecuteBatchCoreSlowAsync(
         string transportName,
         IMessageTransport transport,
         IReadOnlyList<TransportBatchItem> items,

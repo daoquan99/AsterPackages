@@ -418,8 +418,8 @@ internal sealed class SagaConsumerInvoker<TSaga, TData, TMessage>(
     public ConsumeContext CreateContext(
         object message,
         MessageEnvelope envelope,
-        IPublishEndpoint publishEndpoint,
-        ISendEndpointProvider sendEndpointProvider,
+        IPublishEndpoint? publishEndpoint,
+        ISendEndpointProvider? sendEndpointProvider,
         DeliveryInfo delivery,
         CancellationToken cancellationToken) =>
         new DefaultConsumeContext<TMessage>(

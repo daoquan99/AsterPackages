@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.Collections.Concurrent;
+using System.Collections.Frozen;
 using System.Text;
 using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
@@ -58,6 +60,23 @@ public sealed class InMemoryTransport
         TemporaryEndpoints = true,
         MessagingSystem = "aster_inmemory",
     };
+
+    private static readonly IReadOnlyDictionary<string, string> EmptyHeaders = FrozenDictionary<string, string>.Empty;
+    private static readonly TransportPublishResult RoutedResult = new(Confirmed: true, Routed: true);
+    private static readonly TransportPublishResult UnroutedResult = new(Confirmed: true, Routed: false);
+    private static readonly TransportPublishResult UnknownDestinationResult = new(Confirmed: true, Routed: false, Reason: "Destination endpoint not found.");
+    private static readonly Task<TransportPublishResult> CompletedRoutedResultTask = Task.FromResult(RoutedResult);
+    private static readonly Task<TransportPublishResult> CompletedUnroutedResultTask = Task.FromResult(UnroutedResult);
+    private static readonly Task<TransportPublishResult> CompletedUnknownDestinationResultTask = Task.FromResult(UnknownDestinationResult);
+    private static readonly TransportBatchResult CachedRoutedBatchResult = new(RoutedResult);
+    private static readonly TransportBatchResult CachedUnroutedBatchResult = new(UnroutedResult);
+    private static readonly TransportBatchResult CachedUnknownDestinationBatchResult = new(UnknownDestinationResult);
+
+    private readonly struct ResolvedBatchTarget(EndpointQueue? singleTarget, EndpointQueue[]? fanOutTargets)
+    {
+        public EndpointQueue? SingleTarget { get; } = singleTarget;
+        public EndpointQueue[]? FanOutTargets { get; } = fanOutTargets;
+    }
 
     private readonly ILogger<InMemoryTransport> _logger;
     private readonly object _gate = new();
@@ -793,32 +812,75 @@ public sealed class InMemoryTransport
         return Task.CompletedTask;
     }
 
-    private async Task<TransportPublishResult> PublishCore(MessageEnvelope envelope, CancellationToken cancellationToken)
+    private Task<TransportPublishResult> PublishCore(MessageEnvelope envelope, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(envelope);
-        cancellationToken.ThrowIfCancellationRequested();
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return Task.FromCanceled<TransportPublishResult>(cancellationToken);
+        }
 
         EndpointQueue[]? targets;
         string transportName;
 
         lock (_gate)
         {
-            EnsureStartedLocked();
+            if (_state != TransportState.Started)
+            {
+                return Task.FromException<TransportPublishResult>(
+                    new InvalidOperationException($"InMemoryTransport is in state '{_state}' and is not accepting operations."));
+            }
+
             transportName = _transportName;
-            var key = new MessageContractId(envelope.MessageType, envelope.SchemaVersion);
-            _bindings.TryGetValue(key, out targets);
+            _bindings.TryGetValue(new MessageContractId(envelope.MessageType, envelope.SchemaVersion), out targets);
         }
 
-        ValidateReservedHeaders(envelope);
+        if (TryValidateReservedHeaders(envelope) is { } headerError)
+        {
+            return Task.FromException<TransportPublishResult>(headerError);
+        }
 
         if (targets is null || targets.Length == 0)
         {
-            return new TransportPublishResult(Confirmed: true, Routed: false);
+            return CompletedUnroutedResultTask;
         }
 
-        foreach (var target in targets)
+        if (targets.Length == 1)
         {
+            var target = targets[0];
             var transportMessage = CreateDeliveredMessage(envelope, transportName, target.Name);
+            return target.Channel.Writer.TryWrite(transportMessage)
+                ? CompletedRoutedResultTask
+                : PublishSlowAsync(targets, 0, transportMessage, envelope, transportName, cancellationToken);
+        }
+
+        for (var i = 0; i < targets.Length; i++)
+        {
+            var target = targets[i];
+            var transportMessage = CreateDeliveredMessage(envelope, transportName, target.Name);
+            if (!target.Channel.Writer.TryWrite(transportMessage))
+            {
+                return PublishSlowAsync(targets, i, transportMessage, envelope, transportName, cancellationToken);
+            }
+        }
+
+        return CompletedRoutedResultTask;
+    }
+
+    private async Task<TransportPublishResult> PublishSlowAsync(
+        EndpointQueue[] targets,
+        int startIndex,
+        TransportMessage pendingMessage,
+        MessageEnvelope envelope,
+        string transportName,
+        CancellationToken cancellationToken)
+    {
+        for (var i = startIndex; i < targets.Length; i++)
+        {
+            var target = targets[i];
+            var transportMessage = i == startIndex
+                ? pendingMessage
+                : CreateDeliveredMessage(envelope, transportName, target.Name);
             try
             {
                 await target.Channel.Writer.WriteAsync(transportMessage, cancellationToken).ConfigureAwait(false);
@@ -835,33 +897,54 @@ public sealed class InMemoryTransport
             }
         }
 
-        return new TransportPublishResult(Confirmed: true, Routed: true);
+        return RoutedResult;
     }
 
-    private async Task<TransportPublishResult> SendCore(MessageEnvelope envelope, string destination, CancellationToken cancellationToken)
+    private Task<TransportPublishResult> SendCore(MessageEnvelope envelope, string destination, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(envelope);
         ArgumentException.ThrowIfNullOrEmpty(destination);
-        cancellationToken.ThrowIfCancellationRequested();
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return Task.FromCanceled<TransportPublishResult>(cancellationToken);
+        }
 
         EndpointQueue? target;
         string transportName;
 
         lock (_gate)
         {
-            EnsureStartedLocked();
+            if (_state != TransportState.Started)
+            {
+                return Task.FromException<TransportPublishResult>(
+                    new InvalidOperationException($"InMemoryTransport is in state '{_state}' and is not accepting operations."));
+            }
+
             transportName = _transportName;
             _endpoints.TryGetValue(destination, out target);
         }
 
-        ValidateReservedHeaders(envelope);
+        if (TryValidateReservedHeaders(envelope) is { } headerError)
+        {
+            return Task.FromException<TransportPublishResult>(headerError);
+        }
 
         if (target is null)
         {
-            return new TransportPublishResult(Confirmed: true, Routed: false, Reason: "Destination endpoint not found.");
+            return CompletedUnknownDestinationResultTask;
         }
 
         var transportMessage = CreateDeliveredMessage(envelope, transportName, target.Name);
+        return target.Channel.Writer.TryWrite(transportMessage)
+            ? CompletedRoutedResultTask
+            : SendSlowAsync(target, transportMessage, cancellationToken);
+    }
+
+    private async Task<TransportPublishResult> SendSlowAsync(
+        EndpointQueue target,
+        TransportMessage transportMessage,
+        CancellationToken cancellationToken)
+    {
         try
         {
             await target.Channel.Writer.WriteAsync(transportMessage, cancellationToken).ConfigureAwait(false);
@@ -877,14 +960,262 @@ public sealed class InMemoryTransport
             target.RecordDiscardedWhileStopping();
         }
 
-        return new TransportPublishResult(Confirmed: true, Routed: true);
+        return RoutedResult;
     }
 
-    private static void ValidateReservedHeaders(MessageEnvelope envelope)
+    private Task<IReadOnlyList<TransportBatchResult>> PublishBatchCore(
+        IReadOnlyList<TransportBatchItem> items,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        if (items.Count is 0 or > TransportBatch.MaxItems)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(items),
+                items.Count,
+                $"PublishBatch accepts between 1 and {TransportBatch.MaxItems} items.");
+        }
+
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return Task.FromCanceled<IReadOnlyList<TransportBatchResult>>(cancellationToken);
+        }
+
+        var count = items.Count;
+        var results = new TransportBatchResult?[count];
+        var resolvedTargets = ArrayPool<ResolvedBatchTarget>.Shared.Rent(count);
+        var transferredToSlowPath = false;
+
+        try
+        {
+            string transportName;
+            lock (_gate)
+            {
+                if (_state != TransportState.Started)
+                {
+                    return Task.FromException<IReadOnlyList<TransportBatchResult>>(
+                        new InvalidOperationException($"InMemoryTransport is in state '{_state}' and is not accepting operations."));
+                }
+
+                transportName = _transportName;
+                string? lastMessageType = null;
+                var lastSchemaVersion = 0;
+                EndpointQueue[]? lastFanOutTargets = null;
+                var hasCachedPublish = false;
+
+                string? lastDestination = null;
+                EndpointQueue? lastSendTarget = null;
+
+                for (var i = 0; i < count; i++)
+                {
+                    var item = items[i];
+                    if (item.Envelope is null)
+                    {
+                        results[i] = new TransportBatchResult(
+                            new ArgumentNullException(nameof(items), $"Batch item at index {i} has a null envelope."));
+                        continue;
+                    }
+
+                    if (TryValidateReservedHeaders(item.Envelope) is { } headerError)
+                    {
+                        results[i] = new TransportBatchResult(headerError);
+                        continue;
+                    }
+
+                    if (item.Destination is { } destination)
+                    {
+                        if (destination.Length == 0)
+                        {
+                            results[i] = new TransportBatchResult(
+                                new ArgumentException("The value cannot be an empty string.", nameof(items)));
+                            continue;
+                        }
+
+                        if (!string.Equals(destination, lastDestination, StringComparison.Ordinal))
+                        {
+                            _endpoints.TryGetValue(destination, out lastSendTarget);
+                            lastDestination = destination;
+                        }
+
+                        resolvedTargets[i] = new ResolvedBatchTarget(lastSendTarget, null);
+                    }
+                    else
+                    {
+                        var env = item.Envelope;
+                        if (!hasCachedPublish
+                            || env.SchemaVersion != lastSchemaVersion
+                            || !string.Equals(env.MessageType, lastMessageType, StringComparison.Ordinal))
+                        {
+                            _bindings.TryGetValue(new MessageContractId(env.MessageType, env.SchemaVersion), out lastFanOutTargets);
+                            lastMessageType = env.MessageType;
+                            lastSchemaVersion = env.SchemaVersion;
+                            hasCachedPublish = true;
+                        }
+
+                        resolvedTargets[i] = new ResolvedBatchTarget(null, lastFanOutTargets);
+                    }
+                }
+            }
+
+            for (var i = 0; i < count; i++)
+            {
+                if (results[i] is not null)
+                {
+                    continue;
+                }
+
+                var item = items[i];
+                var resolved = resolvedTargets[i];
+
+                if (item.Destination is not null)
+                {
+                    if (resolved.SingleTarget is not { } target)
+                    {
+                        results[i] = CachedUnknownDestinationBatchResult;
+                        continue;
+                    }
+
+                    var tm = CreateDeliveredMessage(item.Envelope, transportName, target.Name);
+                    if (target.Channel.Writer.TryWrite(tm))
+                    {
+                        results[i] = CachedRoutedBatchResult;
+                        continue;
+                    }
+
+                    transferredToSlowPath = true;
+                    return PublishBatchSlowAsync(items, results, resolvedTargets, count, i, 0, tm, transportName, cancellationToken);
+                }
+
+                var targets = resolved.FanOutTargets;
+                if (targets is null || targets.Length == 0)
+                {
+                    results[i] = CachedUnroutedBatchResult;
+                    continue;
+                }
+
+                for (var t = 0; t < targets.Length; t++)
+                {
+                    var target = targets[t];
+                    var tm = CreateDeliveredMessage(item.Envelope, transportName, target.Name);
+                    if (!target.Channel.Writer.TryWrite(tm))
+                    {
+                        transferredToSlowPath = true;
+                        return PublishBatchSlowAsync(items, results, resolvedTargets, count, i, t, tm, transportName, cancellationToken);
+                    }
+                }
+
+                results[i] = CachedRoutedBatchResult;
+            }
+
+            return Task.FromResult<IReadOnlyList<TransportBatchResult>>(results!);
+        }
+        finally
+        {
+            if (!transferredToSlowPath)
+            {
+                ArrayPool<ResolvedBatchTarget>.Shared.Return(resolvedTargets, clearArray: true);
+            }
+        }
+    }
+
+    private async Task<IReadOnlyList<TransportBatchResult>> PublishBatchSlowAsync(
+        IReadOnlyList<TransportBatchItem> items,
+        TransportBatchResult?[] results,
+        ResolvedBatchTarget[] resolvedTargets,
+        int count,
+        int startIndex,
+        int startTargetIndex,
+        TransportMessage pendingMessage,
+        string transportName,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            for (var i = startIndex; i < count; i++)
+            {
+                if (results[i] is not null)
+                {
+                    continue;
+                }
+
+                var item = items[i];
+                var resolved = resolvedTargets[i];
+
+                if (item.Destination is not null)
+                {
+                    if (resolved.SingleTarget is not { } target)
+                    {
+                        results[i] = CachedUnknownDestinationBatchResult;
+                        continue;
+                    }
+
+                    var tm = i == startIndex
+                        ? pendingMessage
+                        : CreateDeliveredMessage(item.Envelope, transportName, target.Name);
+                    try
+                    {
+                        await target.Channel.Writer.WriteAsync(tm, cancellationToken).ConfigureAwait(false);
+                        results[i] = CachedRoutedBatchResult;
+                    }
+                    catch (ChannelClosedException)
+                    {
+                        if (IsDisposed())
+                        {
+                            throw new InvalidOperationException("InMemoryTransport has been disposed.");
+                        }
+
+                        target.RecordDiscardedWhileStopping();
+                        results[i] = CachedRoutedBatchResult;
+                    }
+
+                    continue;
+                }
+
+                var targets = resolved.FanOutTargets;
+                if (targets is null || targets.Length == 0)
+                {
+                    results[i] = CachedUnroutedBatchResult;
+                    continue;
+                }
+
+                var firstTarget = i == startIndex ? startTargetIndex : 0;
+                for (var t = firstTarget; t < targets.Length; t++)
+                {
+                    var target = targets[t];
+                    var tm = i == startIndex && t == startTargetIndex
+                        ? pendingMessage
+                        : CreateDeliveredMessage(item.Envelope, transportName, target.Name);
+                    try
+                    {
+                        await target.Channel.Writer.WriteAsync(tm, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (ChannelClosedException)
+                    {
+                        if (IsDisposed())
+                        {
+                            throw new InvalidOperationException("InMemoryTransport has been disposed.");
+                        }
+
+                        target.RecordDiscardedWhileStopping();
+                    }
+                }
+
+                results[i] = CachedRoutedBatchResult;
+            }
+
+            return results!;
+        }
+        finally
+        {
+            ArrayPool<ResolvedBatchTarget>.Shared.Return(resolvedTargets, clearArray: true);
+        }
+    }
+
+    private static ArgumentException? TryValidateReservedHeaders(MessageEnvelope envelope)
     {
         if (envelope.Headers is null || envelope.Headers.Count == 0)
         {
-            return;
+            return null;
         }
 
         foreach (var kvp in envelope.Headers)
@@ -899,7 +1230,7 @@ public sealed class InMemoryTransport
             {
                 if (kvp.Value is null || ContainsControlChar(kvp.Value))
                 {
-                    throw new ArgumentException(
+                    return new ArgumentException(
                         $"Header '{kvp.Key}' must have a non-null value without control characters.",
                         nameof(envelope));
                 }
@@ -910,11 +1241,13 @@ public sealed class InMemoryTransport
             if (kvp.Key.StartsWith("aster-", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(kvp.Key, "traceparent", StringComparison.OrdinalIgnoreCase))
             {
-                throw new ArgumentException(
+                return new ArgumentException(
                     $"Header key '{kvp.Key}' is reserved and cannot be used in message headers.",
                     nameof(envelope));
             }
         }
+
+        return null;
     }
 
     private static bool ContainsControlChar(string value)
@@ -953,12 +1286,12 @@ public sealed class InMemoryTransport
         {
             return source with
             {
-                Headers = new Dictionary<string, string>(StringComparer.Ordinal),
+                Headers = EmptyHeaders,
                 Body = bodyCopy,
             };
         }
 
-        var headersCopy = new Dictionary<string, string>(source.Headers.Count, StringComparer.Ordinal);
+        Dictionary<string, string>? headersCopy = null;
         foreach (var kvp in source.Headers)
         {
             if (string.Equals(kvp.Key, AsterHeaders.ReplyTo, StringComparison.Ordinal))
@@ -981,12 +1314,13 @@ public sealed class InMemoryTransport
                 continue;
             }
 
+            headersCopy ??= new Dictionary<string, string>(source.Headers.Count, StringComparer.Ordinal);
             headersCopy[kvp.Key] = kvp.Value;
         }
 
         return source with
         {
-            Headers = headersCopy,
+            Headers = (IReadOnlyDictionary<string, string>?)headersCopy ?? EmptyHeaders,
             Body = bodyCopy,
         };
     }
@@ -995,7 +1329,7 @@ public sealed class InMemoryTransport
     {
         var bodyCopy = source.Body.ToArray();
         var headersCopy = source.Headers is null || source.Headers.Count == 0
-            ? (IReadOnlyDictionary<string, string>)new Dictionary<string, string>(StringComparer.Ordinal)
+            ? EmptyHeaders
             : new Dictionary<string, string>(source.Headers, StringComparer.Ordinal);
 
         return source with
@@ -1127,13 +1461,18 @@ public sealed class InMemoryTransport
         return sb.ToString();
     }
 
-    private sealed class InMemoryTransportPublisher(InMemoryTransport owner) : ITransportPublisher
+    private sealed class InMemoryTransportPublisher(InMemoryTransport owner) : ITransportPublisher, ITransportBatchPublisher
     {
         public Task<TransportPublishResult> Publish(MessageEnvelope envelope, CancellationToken cancellationToken = default) =>
             owner.PublishCore(envelope, cancellationToken);
 
         public Task<TransportPublishResult> Send(MessageEnvelope envelope, string destination, CancellationToken cancellationToken = default) =>
             owner.SendCore(envelope, destination, cancellationToken);
+
+        public Task<IReadOnlyList<TransportBatchResult>> PublishBatch(
+            IReadOnlyList<TransportBatchItem> items,
+            CancellationToken cancellationToken = default) =>
+            owner.PublishBatchCore(items, cancellationToken);
     }
 
     private sealed class InMemoryEndpointProvisioner(InMemoryTransport owner) : IEndpointProvisioner
@@ -1237,6 +1576,7 @@ public sealed class InMemoryTransport
         private readonly LinkedList<DeadLetteredMessage> _deadLetters = new();
         private readonly ConcurrentQueue<TransportMessage> _overflowRedeliveries = new();
         private readonly int _deadLetterCapacity;
+        private int _overflowCount;
         private int _discardedWhileStopping;
         private int _exclusiveConsumerClaimed;
 
@@ -1276,10 +1616,28 @@ public sealed class InMemoryTransport
 
         public void CompleteWriter() => Channel.Writer.TryComplete();
 
-        public void EnqueueOverflowRedelivery(TransportMessage message) => _overflowRedeliveries.Enqueue(message);
+        public void EnqueueOverflowRedelivery(TransportMessage message)
+        {
+            _overflowRedeliveries.Enqueue(message);
+            Interlocked.Increment(ref _overflowCount);
+        }
 
-        public bool TryDequeueOverflowRedelivery(out TransportMessage message) =>
-            _overflowRedeliveries.TryDequeue(out message!);
+        public bool TryDequeueOverflowRedelivery(out TransportMessage message)
+        {
+            if (Volatile.Read(ref _overflowCount) == 0)
+            {
+                message = null!;
+                return false;
+            }
+
+            if (_overflowRedeliveries.TryDequeue(out message!))
+            {
+                Interlocked.Decrement(ref _overflowCount);
+                return true;
+            }
+
+            return false;
+        }
 
         public void RecordDiscardedWhileStopping() => Interlocked.Increment(ref _discardedWhileStopping);
 
@@ -1288,6 +1646,7 @@ public sealed class InMemoryTransport
             var count = Interlocked.Exchange(ref _discardedWhileStopping, 0);
             while (_overflowRedeliveries.TryDequeue(out _))
             {
+                Interlocked.Decrement(ref _overflowCount);
                 count++;
             }
 
@@ -1410,7 +1769,24 @@ public sealed class InMemoryTransport
         private readonly string _transportName;
         private readonly EndpointQueue _queue;
         private readonly TransportMessageHandler _handler;
-        private readonly ILogger<InMemoryTransport> _logger;
+        private static readonly IReadOnlyDictionary<string, string> EmptyHeaders = FrozenDictionary<string, string>.Empty;
+    private static readonly TransportPublishResult RoutedResult = new(Confirmed: true, Routed: true);
+    private static readonly TransportPublishResult UnroutedResult = new(Confirmed: true, Routed: false);
+    private static readonly TransportPublishResult UnknownDestinationResult = new(Confirmed: true, Routed: false, Reason: "Destination endpoint not found.");
+    private static readonly Task<TransportPublishResult> CompletedRoutedResultTask = Task.FromResult(RoutedResult);
+    private static readonly Task<TransportPublishResult> CompletedUnroutedResultTask = Task.FromResult(UnroutedResult);
+    private static readonly Task<TransportPublishResult> CompletedUnknownDestinationResultTask = Task.FromResult(UnknownDestinationResult);
+    private static readonly TransportBatchResult CachedRoutedBatchResult = new(RoutedResult);
+    private static readonly TransportBatchResult CachedUnroutedBatchResult = new(UnroutedResult);
+    private static readonly TransportBatchResult CachedUnknownDestinationBatchResult = new(UnknownDestinationResult);
+
+    private readonly struct ResolvedBatchTarget(EndpointQueue? singleTarget, EndpointQueue[]? fanOutTargets)
+    {
+        public EndpointQueue? SingleTarget { get; } = singleTarget;
+        public EndpointQueue[]? FanOutTargets { get; } = fanOutTargets;
+    }
+
+    private readonly ILogger<InMemoryTransport> _logger;
         private readonly TimeSpan _workerDisposeTimeout;
         private readonly object _gate = new();
         private readonly CancellationTokenSource _readLoopCts = new();
@@ -1646,7 +2022,11 @@ public sealed class InMemoryTransport
                             break;
                         }
 
-                        await ProcessMessageAsync(redelivered).ConfigureAwait(false);
+                        var redeliveryTask = ProcessMessageAsync(redelivered);
+                        if (!redeliveryTask.IsCompletedSuccessfully)
+                        {
+                            await redeliveryTask.ConfigureAwait(false);
+                        }
                     }
 
                     if (_stopReading || !await reader.WaitToReadAsync(_readLoopToken).ConfigureAwait(false))
@@ -1664,7 +2044,12 @@ public sealed class InMemoryTransport
                                 break;
                             }
 
-                            await ProcessMessageAsync(redelivered).ConfigureAwait(false);
+                            var redeliveryTask = ProcessMessageAsync(redelivered);
+                            if (!redeliveryTask.IsCompletedSuccessfully)
+                            {
+                                await redeliveryTask.ConfigureAwait(false);
+                            }
+
                             continue;
                         }
 
@@ -1679,7 +2064,11 @@ public sealed class InMemoryTransport
                             break;
                         }
 
-                        await ProcessMessageAsync(message).ConfigureAwait(false);
+                        var processTask = ProcessMessageAsync(message);
+                        if (!processTask.IsCompletedSuccessfully)
+                        {
+                            await processTask.ConfigureAwait(false);
+                        }
                     }
                 }
             }
@@ -1693,21 +2082,49 @@ public sealed class InMemoryTransport
             }
         }
 
-        private async Task ProcessMessageAsync(TransportMessage message)
+        private Task ProcessMessageAsync(TransportMessage message)
+        {
+            Task handlerTask;
+            try
+            {
+                handlerTask = _handler(message, _inFlightToken);
+            }
+            catch (Exception ex)
+            {
+                HandleMessageException(message, ex);
+                return Task.CompletedTask;
+            }
+
+            return handlerTask.IsCompletedSuccessfully
+                ? Task.CompletedTask
+                : AwaitProcessMessageAsync(message, handlerTask);
+        }
+
+        private async Task AwaitProcessMessageAsync(TransportMessage message, Task handlerTask)
         {
             try
             {
-                await _handler(message, _inFlightToken).ConfigureAwait(false);
+                await handlerTask.ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (_inFlightToken.IsCancellationRequested)
+            catch (Exception ex)
+            {
+                HandleMessageException(message, ex);
+            }
+        }
+
+        private void HandleMessageException(TransportMessage message, Exception ex)
+        {
+            if (ex is OperationCanceledException && _inFlightToken.IsCancellationRequested)
             {
                 // Transport stop cancelled in-flight handling: abandon (non-durable InMemory discards without dead-lettering).
                 SafeLog(() => InMemoryTransportLog.MessageAbandoned(
                     _logger,
                     message.TransportName,
                     message.EndpointName));
+                return;
             }
-            catch (Exception ex) when (ex is SimulatedCrashException)
+
+            if (ex is SimulatedCrashException)
             {
                 // Test-only seam (tech-design-p4-p5 §6.5): simulate crash before ACK — neither ack nor dead-letter; requeue with DeliveryCount + 1.
                 if (!_stopReading && !_inFlightToken.IsCancellationRequested)
@@ -1728,8 +2145,11 @@ public sealed class InMemoryTransport
                         _queue.EnqueueOverflowRedelivery(redelivery);
                     }
                 }
+
+                return;
             }
-            catch (MessageRejectedException ex)
+
+            if (ex is MessageRejectedException)
             {
                 var exType = ex.GetType().FullName;
                 if (_queue.IsTemporary)
@@ -1750,31 +2170,30 @@ public sealed class InMemoryTransport
                     message.EndpointName,
                     "rejected",
                     exType));
+                return;
             }
-            catch (Exception ex)
-            {
-                var exType = ex.GetType().FullName;
-                if (_queue.IsTemporary)
-                {
-                    SafeLog(() => InMemoryTransportLog.TemporaryMessageDiscarded(
-                        _logger,
-                        message.TransportName,
-                        message.EndpointName,
-                        "consumer-faulted",
-                        exType));
-                    return;
-                }
 
-                _queue.AddDeadLetter(new DeadLetteredMessage(message, "consumer-faulted", exType));
-                var safeId = SanitizeForLog(message.Envelope.MessageId);
-                SafeLog(() => InMemoryTransportLog.MessageFaultedDeadLettered(
+            var faultedType = ex.GetType().FullName;
+            if (_queue.IsTemporary)
+            {
+                SafeLog(() => InMemoryTransportLog.TemporaryMessageDiscarded(
                     _logger,
                     message.TransportName,
                     message.EndpointName,
-                    safeId,
                     "consumer-faulted",
-                    exType));
+                    faultedType));
+                return;
             }
+
+            _queue.AddDeadLetter(new DeadLetteredMessage(message, "consumer-faulted", faultedType));
+            var safeId = SanitizeForLog(message.Envelope.MessageId);
+            SafeLog(() => InMemoryTransportLog.MessageFaultedDeadLettered(
+                _logger,
+                message.TransportName,
+                message.EndpointName,
+                safeId,
+                "consumer-faulted",
+                faultedType));
         }
     }
 }
