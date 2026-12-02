@@ -142,6 +142,7 @@ public sealed class PartitionWorkerAndPortTests
                     blockedEntered.TrySetResult();
                 }
             },
+            queueCapacity: 1,
             transportStopToken: stopCts.Token);
 
         Assert.Equal(PartitionWorkerState.Idle, worker.State);

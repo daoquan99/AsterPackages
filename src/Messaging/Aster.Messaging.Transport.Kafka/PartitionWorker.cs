@@ -13,9 +13,10 @@ internal enum PartitionWorkerState
 }
 
 /// <summary>
-/// Per-partition sequential execution state machine (tech-design-p6-p9 §3.5, §R1.5 B6/NIT11/Q2.3, §R2 N2).
-/// Guarantees strict FIFO processing within one partition, bounded 1-item read-ahead queue + 1 in-flight slot,
-/// epoch-guarded <c>StoreOffset</c>, and pause/backoff isolation on dead-letter produce failures.
+/// Per-partition sequential execution state machine (tech-design-p6-p9 §3.5, §R1.5 B6/NIT11/Q2.3, §R2 N2, ADR-032).
+/// Guarantees strict FIFO processing within one partition, bounded per-partition prefetch queue with high/low-water
+/// pause/resume hysteresis + 1 in-flight slot, epoch-guarded <c>StoreOffset</c>, and pause/backoff isolation on
+/// dead-letter produce failures.
 /// </summary>
 internal sealed class PartitionWorker : IDisposable
 {
@@ -48,6 +49,10 @@ internal sealed class PartitionWorker : IDisposable
     private readonly object _gate = new();
     private readonly ConcurrentDictionary<long, int> _localCrashDeliveryCounts = new();
     private readonly CancellationTokenSource _dlqSleepCts = new();
+    private readonly Queue<ConsumeResult<byte[]?, byte[]>> _queue = new();
+    private readonly int _queueCapacity;
+    private readonly int _highWater;
+    private readonly int _lowWater;
 
     private PartitionWorkerState _state = PartitionWorkerState.Idle;
     private long _epoch;
@@ -55,12 +60,10 @@ internal sealed class PartitionWorker : IDisposable
     private bool _revoking;
     private bool _stopRequested;
     private bool _pausedForQueue;
-    private bool _pausedForConcurrency;
     private bool _pausedForDlq;
     private bool _isBlocked;
 
     private ConsumeResult<byte[]?, byte[]>? _inFlightItem;
-    private ConsumeResult<byte[]?, byte[]>? _queuedItem;
     private Task? _inFlightTask;
     private CancellationTokenSource? _itemCts;
 
@@ -85,8 +88,12 @@ internal sealed class PartitionWorker : IDisposable
         int defaultPartitions = 3,
         short replicationFactor = -1,
         int maxMessageBytes = 4_521_984,
+        int queueCapacity = KafkaValidation.DefaultPartitionQueueCapacity,
         CancellationToken transportStopToken = default)
     {
+        ArgumentOutOfRangeException.ThrowIfLessThan(queueCapacity, KafkaValidation.MinPartitionQueueCapacity);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(queueCapacity, KafkaValidation.MaxPartitionQueueCapacity);
+
         _topicPartition = topicPartition;
         _transportName = transportName;
         _endpointName = endpointName;
@@ -108,6 +115,9 @@ internal sealed class PartitionWorker : IDisposable
         _defaultPartitions = defaultPartitions;
         _replicationFactor = replicationFactor;
         _maxMessageBytes = maxMessageBytes;
+        _queueCapacity = queueCapacity;
+        _highWater = queueCapacity;
+        _lowWater = queueCapacity == 1 ? 0 : queueCapacity / 2;
     }
 
     public TopicPartition TopicPartition => _topicPartition;
@@ -163,14 +173,13 @@ internal sealed class PartitionWorker : IDisposable
             _epoch++;
             _assigned = true;
             _revoking = false;
-            _queuedItem = null;
+            _queue.Clear();
 
             // A handler abandoned by a revoke drain timeout may still be unwinding under the previous epoch; it no longer
             // owns the slot (its StoreOffset/Seek are epoch-guarded), so the new assignment starts from a clean state.
             _inFlightItem = null;
             _inFlightTask = null;
             _pausedForQueue = false;
-            _pausedForConcurrency = false;
             _pausedForDlq = false;
             _state = PartitionWorkerState.Idle;
         }
@@ -212,25 +221,25 @@ internal sealed class PartitionWorker : IDisposable
             if (_inFlightItem is null)
             {
                 _inFlightItem = result;
-                _state = PartitionWorkerState.Processing;
+                _state = _pausedForDlq || _pausedForQueue ? PartitionWorkerState.Paused : PartitionWorkerState.Processing;
                 _itemCts?.Dispose();
                 _itemCts = CancellationTokenSource.CreateLinkedTokenSource(_transportStopToken);
                 startTask = true;
             }
-            else if (_queuedItem is null)
+            else if (_queue.Count < _queueCapacity)
             {
-                _queuedItem = result;
-                _state = PartitionWorkerState.Paused;
-                if (!_pausedForQueue)
+                _queue.Enqueue(result);
+                if (_queue.Count >= _highWater && !_pausedForQueue)
                 {
                     _pausedForQueue = true;
-                    shouldPause = true;
+                    _state = PartitionWorkerState.Paused;
+                    shouldPause = !_pausedForDlq;
                 }
             }
             else
             {
-                // Bounded 1-item queue already full: seek back so the extra fetched offset will be re-consumed after Resume.
-                shouldPause = !_pausedForQueue;
+                // Safety bound if extra records arrive after Pause was requested: rewind fetch position to the overflow offset.
+                shouldPause = !_pausedForQueue && !_pausedForDlq;
                 _pausedForQueue = true;
                 _state = PartitionWorkerState.Paused;
                 _seekAction(new TopicPartitionOffset(result.TopicPartition, result.Offset));
@@ -331,9 +340,8 @@ internal sealed class PartitionWorker : IDisposable
         lock (_gate)
         {
             _revoking = true;
-            _queuedItem = null;
+            _queue.Clear();
             _pausedForQueue = false;
-            _pausedForConcurrency = false;
             task = _inFlightTask;
             if (_state == PartitionWorkerState.Blocked || _pausedForDlq)
             {
@@ -405,9 +413,8 @@ internal sealed class PartitionWorker : IDisposable
             _epoch++;
             _assigned = false;
             _revoking = false;
-            _queuedItem = null;
+            _queue.Clear();
             _pausedForQueue = false;
-            _pausedForConcurrency = false;
             _pausedForDlq = false;
             _state = PartitionWorkerState.Idle;
             cts = _itemCts;
@@ -445,7 +452,8 @@ internal sealed class PartitionWorker : IDisposable
 
                 var shouldResumeForQueue = false;
                 var exitLoop = false;
-                ConsumeResult<byte[]?, byte[]>? abandonedQueued = null;
+                var hasNextItem = false;
+                ConsumeResult<byte[]?, byte[]>? abandonedQueuedHead = null;
                 lock (_gate)
                 {
                     if (_epoch != assignedEpoch)
@@ -456,12 +464,12 @@ internal sealed class PartitionWorker : IDisposable
                     else if (!shouldContinue || !_assigned || _epoch != assignedEpoch || _revoking || _stopRequested || _state == PartitionWorkerState.Blocked)
                     {
                         _inFlightItem = null;
-                        if (shouldContinue && _assigned && _epoch == assignedEpoch && !_revoking && _queuedItem is not null)
+                        if (shouldContinue && _assigned && _epoch == assignedEpoch && !_revoking && _queue.Count > 0)
                         {
-                            abandonedQueued = _queuedItem;
+                            abandonedQueuedHead = _queue.Peek();
                         }
 
-                        _queuedItem = null;
+                        _queue.Clear();
                         if (_state != PartitionWorkerState.Blocked)
                         {
                             _state = PartitionWorkerState.Idle;
@@ -470,7 +478,7 @@ internal sealed class PartitionWorker : IDisposable
                         if (_pausedForQueue)
                         {
                             _pausedForQueue = false;
-                            if (_assigned && !_revoking && !_stopRequested && _state != PartitionWorkerState.Blocked)
+                            if (_assigned && !_revoking && !_stopRequested && _state != PartitionWorkerState.Blocked && !_pausedForDlq)
                             {
                                 shouldResumeForQueue = true;
                             }
@@ -478,16 +486,20 @@ internal sealed class PartitionWorker : IDisposable
 
                         exitLoop = true;
                     }
-                    else if (_queuedItem is not null)
+                    else if (_queue.TryDequeue(out var nextItem))
                     {
-                        _inFlightItem = _queuedItem;
-                        _queuedItem = null;
-                        _state = PartitionWorkerState.Processing;
-                        if (_pausedForQueue)
+                        _inFlightItem = nextItem;
+                        hasNextItem = true;
+                        if (_pausedForQueue && _queue.Count <= _lowWater)
                         {
                             _pausedForQueue = false;
-                            shouldResumeForQueue = true;
+                            if (!_pausedForDlq)
+                            {
+                                shouldResumeForQueue = true;
+                            }
                         }
+
+                        _state = _pausedForQueue || _pausedForDlq ? PartitionWorkerState.Paused : PartitionWorkerState.Processing;
                     }
                     else
                     {
@@ -496,14 +508,17 @@ internal sealed class PartitionWorker : IDisposable
                         if (_pausedForQueue)
                         {
                             _pausedForQueue = false;
-                            shouldResumeForQueue = true;
+                            if (!_pausedForDlq)
+                            {
+                                shouldResumeForQueue = true;
+                            }
                         }
                     }
                 }
 
-                if (abandonedQueued is not null)
+                if (abandonedQueuedHead is not null)
                 {
-                    _seekAction(new TopicPartitionOffset(abandonedQueued.TopicPartition, abandonedQueued.Offset));
+                    _seekAction(new TopicPartitionOffset(abandonedQueuedHead.TopicPartition, abandonedQueuedHead.Offset));
                 }
 
                 if (shouldResumeForQueue)
@@ -511,7 +526,7 @@ internal sealed class PartitionWorker : IDisposable
                     _resumeAction(_topicPartition);
                 }
 
-                if (exitLoop || _inFlightItem is null)
+                if (exitLoop || !hasNextItem)
                 {
                     break;
                 }
@@ -659,22 +674,6 @@ internal sealed class PartitionWorker : IDisposable
     {
         if (!_concurrencyGate.Wait(0, CancellationToken.None))
         {
-            var pauseNow = false;
-            lock (_gate)
-            {
-                if (_assigned && _epoch == assignedEpoch && !_revoking && !_stopRequested && !_pausedForConcurrency && !_pausedForQueue && !_pausedForDlq)
-                {
-                    _pausedForConcurrency = true;
-                    _state = PartitionWorkerState.Paused;
-                    pauseNow = true;
-                }
-            }
-
-            if (pauseNow)
-            {
-                _pauseAction(_topicPartition);
-            }
-
             try
             {
                 await _concurrencyGate.WaitAsync(itemToken).ConfigureAwait(false);
@@ -685,7 +684,6 @@ internal sealed class PartitionWorker : IDisposable
             }
         }
 
-        var resumeNow = false;
         lock (_gate)
         {
             if (!_assigned || _epoch != assignedEpoch || _revoking || _stopRequested)
@@ -693,21 +691,6 @@ internal sealed class PartitionWorker : IDisposable
                 _concurrencyGate.Release();
                 return false;
             }
-
-            if (_pausedForConcurrency)
-            {
-                _pausedForConcurrency = false;
-                if (!_pausedForQueue && !_pausedForDlq && _state != PartitionWorkerState.Blocked)
-                {
-                    _state = PartitionWorkerState.Processing;
-                    resumeNow = true;
-                }
-            }
-        }
-
-        if (resumeNow)
-        {
-            _resumeAction(_topicPartition);
         }
 
         return true;
@@ -946,16 +929,16 @@ internal sealed class PartitionWorker : IDisposable
             }
 
             // The in-flight record has now been dead-lettered, so the partition is no longer blocked even when another
-            // pause reason (queued read-ahead) keeps it paused; leaving Blocked here would strand the queued record.
+            // pause reason (queued read-ahead) keeps it paused; leaving Blocked here would strand the queued records.
             if (_state == PartitionWorkerState.Blocked)
             {
-                _state = PartitionWorkerState.Processing;
+                _state = _pausedForQueue ? PartitionWorkerState.Paused : PartitionWorkerState.Processing;
             }
 
             if (_pausedForDlq)
             {
                 _pausedForDlq = false;
-                if (_assigned && _epoch == assignedEpoch && !_revoking && !_stopRequested && !_pausedForQueue && !_pausedForConcurrency)
+                if (_assigned && _epoch == assignedEpoch && !_revoking && !_stopRequested && !_pausedForQueue)
                 {
                     _state = PartitionWorkerState.Processing;
                     shouldResume = true;
@@ -1015,7 +998,7 @@ internal sealed class PartitionWorker : IDisposable
 
     private void SeekBackIfActive(long assignedEpoch, ConsumeResult<byte[]?, byte[]> item, bool clearDlqState = false)
     {
-        ConsumeResult<byte[]?, byte[]>? queued = null;
+        ConsumeResult<byte[]?, byte[]>? latestQueued = null;
         var clearedBlocked = false;
         var shouldResume = false;
         var shouldSeek = false;
@@ -1040,12 +1023,15 @@ internal sealed class PartitionWorker : IDisposable
             if (_assigned && _epoch == assignedEpoch && !_revoking)
             {
                 shouldSeek = true;
-                queued = _queuedItem;
-                _queuedItem = null;
+                while (_queue.TryDequeue(out var nextQueued))
+                {
+                    latestQueued = nextQueued;
+                }
+
                 if (_pausedForQueue)
                 {
                     _pausedForQueue = false;
-                    if (!_stopRequested && !_pausedForDlq && !_pausedForConcurrency && _state != PartitionWorkerState.Blocked)
+                    if (!_stopRequested && !_pausedForDlq && _state != PartitionWorkerState.Blocked)
                     {
                         shouldResume = true;
                     }
@@ -1065,10 +1051,10 @@ internal sealed class PartitionWorker : IDisposable
 
         if (shouldSeek)
         {
-            // Seek queued item first and the earlier in-flight item last so consumer fetch position rewinds to the earliest offset.
-            if (queued is not null && queued.Offset.Value > item.Offset.Value)
+            // Seek the latest queued item first and the earliest in-flight item last so fetch position rewinds to item.Offset.
+            if (latestQueued is not null && latestQueued.Offset.Value > item.Offset.Value)
             {
-                _seekAction(new TopicPartitionOffset(queued.TopicPartition, queued.Offset));
+                _seekAction(new TopicPartitionOffset(latestQueued.TopicPartition, latestQueued.Offset));
             }
 
             _seekAction(new TopicPartitionOffset(item.TopicPartition, item.Offset));

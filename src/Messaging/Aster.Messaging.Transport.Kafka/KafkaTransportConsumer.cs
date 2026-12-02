@@ -551,29 +551,12 @@ internal sealed class KafkaTransportConsumer : ITransportConsumer
             _transport.DefaultPartitionCount,
             _transport.ReplicationFactor,
             _transport.MaxMessageBytes,
+            _transport.PartitionQueueCapacity,
             _inFlightCts.Token));
 
-    private void EnqueuePause(TopicPartition tp)
-    {
-        if (Environment.CurrentManagedThreadId == Interlocked.Read(ref _pollThreadId))
-        {
-            TryOnCurrentPort(p => p.Pause([tp]));
-            return;
-        }
+    private void EnqueuePause(TopicPartition tp) => TryOnCurrentPort(p => p.Pause([tp]));
 
-        _pollCommands.Enqueue(p => p.Pause([tp]));
-    }
-
-    private void EnqueueResume(TopicPartition tp)
-    {
-        if (Environment.CurrentManagedThreadId == Interlocked.Read(ref _pollThreadId))
-        {
-            TryOnCurrentPort(p => p.Resume([tp]));
-            return;
-        }
-
-        _pollCommands.Enqueue(p => p.Resume([tp]));
-    }
+    private void EnqueueResume(TopicPartition tp) => TryOnCurrentPort(p => p.Resume([tp]));
 
     private void EnqueueSeek(TopicPartitionOffset tpo)
     {

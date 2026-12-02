@@ -69,6 +69,7 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
     private TimeSpan? _producerLinger;
     private int? _producerBatchSizeBytes;
     private KafkaCompression _producerCompression = KafkaCompression.None;
+    private int _partitionQueueCapacity = KafkaValidation.DefaultPartitionQueueCapacity;
 
     private TransportState _state = TransportState.Created;
     private string _transportName = "kafka";
@@ -476,6 +477,39 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
         }
     }
 
+    /// <summary>
+    /// Gets or sets the maximum number of prefetched records buffered per assigned partition before pausing consumption
+    /// (1 to 65,536; defaults to 256). Consumption pauses when the per-partition queue reaches this high-water mark and
+    /// resumes once it drains to half capacity (low-water hysteresis). Increasing this value improves throughput at the
+    /// cost of additional in-memory buffering per assigned partition.
+    /// </summary>
+    public int PartitionQueueCapacity
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _partitionQueueCapacity;
+            }
+        }
+        set
+        {
+            if (value is < KafkaValidation.MinPartitionQueueCapacity or > KafkaValidation.MaxPartitionQueueCapacity)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(value),
+                    value,
+                    $"PartitionQueueCapacity must be between {KafkaValidation.MinPartitionQueueCapacity} and {KafkaValidation.MaxPartitionQueueCapacity}.");
+            }
+
+            lock (_gate)
+            {
+                EnsureCreatedLocked();
+                _partitionQueueCapacity = value;
+            }
+        }
+    }
+
     internal KafkaTestHooks? TestHooks { get; set; }
 
     internal IKafkaPortFactory PortFactory { get; set; } = DefaultKafkaPortFactory.Instance;
@@ -540,6 +574,7 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
         TimeSpan? producerLinger;
         int? producerBatchSizeBytes;
         KafkaCompression producerCompression;
+        int partitionQueueCapacity;
 
         lock (_gate)
         {
@@ -566,6 +601,7 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
             producerLinger = _producerLinger;
             producerBatchSizeBytes = _producerBatchSizeBytes;
             producerCompression = _producerCompression;
+            partitionQueueCapacity = _partitionQueueCapacity;
         }
 
         var propsDict = clientPropsSnapshot.ToDictionary(static kvp => kvp.Key, static kvp => kvp.Value, StringComparer.Ordinal);
@@ -592,7 +628,8 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
                 out debugEnabled,
                 producerLinger,
                 producerBatchSizeBytes,
-                producerCompression);
+                producerCompression,
+                partitionQueueCapacity);
 
             var adminCfg = BuildAdminConfig(bootstrapServers, clientId, securitySnapshot, propsDict, saslPassword, sslKeyPassword);
             var producerCfg = BuildProducerConfig(
