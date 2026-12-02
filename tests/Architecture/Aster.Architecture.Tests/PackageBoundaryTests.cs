@@ -12,7 +12,7 @@ public sealed class PackageBoundaryTests
     [
         "RabbitMQ", "Microsoft.EntityFrameworkCore", "Microsoft.Data.SqlClient", "Autofac",
         "Confluent", "OpenTelemetry", "Microsoft.Extensions.Diagnostics.HealthChecks", "Microsoft.CodeAnalysis",
-        "Npgsql", "MongoDB", "StackExchange.Redis",
+        "Npgsql", "MongoDB", "StackExchange.Redis", "Newtonsoft.Json",
     ];
 
     /// <summary>Allowed Aster.* references per assembly: derived from the single source of truth in <see cref="ProjectDependencyTests.Allowed"/>.</summary>
@@ -37,6 +37,9 @@ public sealed class PackageBoundaryTests
         ["Aster.Messaging.Persistence.PostgreSql"] = (["Microsoft.EntityFrameworkCore", "Npgsql"], ["Microsoft.EntityFrameworkCore"]),
         ["Aster.Messaging.Persistence.MongoDb"] = (["MongoDB"], ["MongoDB"]),
         ["Aster.Messaging.Transport.Redis"] = (["StackExchange.Redis"], []),
+
+        // Optional Newtonsoft.Json serializer adapter (ADR-031): exposes JsonSerializerSettings and ISerializationBinder for legacy interop.
+        ["Aster.Messaging.Serialization.NewtonsoftJson"] = (["Newtonsoft.Json"], ["Newtonsoft.Json"]),
     };
 
     private static string[] ForbiddenReferencesFor(string assembly) =>
@@ -189,6 +192,43 @@ public sealed class PackageBoundaryTests
         var newExtension = typeof(Microsoft.Extensions.DependencyInjection.AsterOutboxDispatcherServiceCollectionExtensions).GetMethod("AddAsterOutboxDispatcher");
         Assert.NotNull(newExtension);
         Assert.Equal(persistenceAssembly, newExtension!.DeclaringType!.Assembly);
+    }
+
+    [Fact]
+    public void NewtonsoftJsonAdapter_DoesNotReferenceEfCoreOrConcreteTransports()
+    {
+        const string packageName = "Aster.Messaging.Serialization.NewtonsoftJson";
+
+        var csprojPath = ProjectDependencyTests.SrcProjects()
+            .Single(p => Path.GetFileNameWithoutExtension(p) == packageName);
+        var doc = XDocument.Load(csprojPath);
+        var projectRefs = doc.Descendants("ProjectReference")
+            .Select(e => Path.GetFileNameWithoutExtension(e.Attribute("Include")!.Value.Replace('\\', '/')))
+            .ToArray();
+        var packageRefs = doc.Descendants("PackageReference")
+            .Select(e => e.Attribute("Include")?.Value)
+            .OfType<string>()
+            .ToArray();
+
+        Assert.DoesNotContain(projectRefs, p => p.StartsWith("Aster.Messaging.Persistence", StringComparison.Ordinal));
+        Assert.DoesNotContain(projectRefs, p => p.StartsWith("Aster.Messaging.Transport.", StringComparison.Ordinal));
+        Assert.DoesNotContain(packageRefs, p => p.StartsWith("Microsoft.EntityFrameworkCore", StringComparison.OrdinalIgnoreCase));
+
+        var closure = ProjectDependencyTests.AllowedProjectClosure(packageName);
+        Assert.DoesNotContain(closure, p => p.StartsWith("Aster.Messaging.Persistence", StringComparison.Ordinal));
+        Assert.DoesNotContain(
+            closure,
+            p => p.StartsWith("Aster.Messaging.Transport.", StringComparison.Ordinal)
+                 && !string.Equals(p, "Aster.Messaging.Transport.Abstractions", StringComparison.Ordinal));
+
+        var assembly = Assembly.Load(packageName);
+        var assemblyRefs = assembly.GetReferencedAssemblies().Select(r => r.Name!).ToArray();
+        Assert.DoesNotContain(assemblyRefs, r => r.StartsWith("Microsoft.EntityFrameworkCore", StringComparison.Ordinal));
+        Assert.DoesNotContain(assemblyRefs, r => r.StartsWith("Aster.Messaging.Persistence", StringComparison.Ordinal));
+        Assert.DoesNotContain(
+            assemblyRefs,
+            r => r.StartsWith("Aster.Messaging.Transport.", StringComparison.Ordinal)
+                 && !string.Equals(r, "Aster.Messaging.Transport.Abstractions", StringComparison.Ordinal));
     }
 
     /// <summary>
