@@ -167,9 +167,12 @@ public static class LoadReporter
         var topology = CpuTopologyDetector.Detect();
         var affinityRes = ResolveAffinitySafe(options.Affinity, topology);
         var power = CpuTopologyDetector.GetPowerSource();
+        var groupNote = topology.IsGroup0Only
+            ? $" (group 0 only: {topology.TotalLogicalCount}/{topology.SystemLogicalCount} logical CPUs across {topology.GroupCount} groups)"
+            : string.Empty;
         var hybridText = topology.IsHybrid
-            ? $"yes ({topology.PCorePhysicalCount}P/{topology.PCoreLogicalCount}T P-mask {topology.PCoreHexMask}, {topology.ECorePhysicalCount}E/{topology.ECoreLogicalCount}T E-mask {topology.ECoreHexMask})"
-            : "no";
+            ? $"yes ({topology.PCorePhysicalCount}P/{topology.PCoreLogicalCount}T P-mask {topology.PCoreHexMask}, {topology.ECorePhysicalCount}E/{topology.ECoreLogicalCount}T E-mask {topology.ECoreHexMask}){groupNote}"
+            : $"no{groupNote}";
         var affinityText = affinityRes.Applied
             ? $"{affinityRes.Mode} -> {affinityRes.HexMask} ({affinityRes.Reason})"
             : $"{affinityRes.Mode} -> none ({affinityRes.Reason})";
@@ -226,6 +229,7 @@ public static class LoadReporter
         sb.AppendLine();
         sb.AppendLine("- Measured on a single workstation with Docker Desktop (VM/WSL2); client and broker share the same host and virtual network.");
         sb.AppendLine("- Broker container CPU is not reported by Testcontainers (client process CPU% only).");
+        sb.AppendLine("- Process affinity is applied after startup; .NET ThreadPool sizing reflects the startup logical processor count (`Environment.ProcessorCount`).");
         sb.AppendLine("- Numbers are not production capacity claims; compare only before/after runs on the same machine and configuration.");
         sb.AppendLine();
         sb.AppendLine("## Reproduce");

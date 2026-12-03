@@ -20,6 +20,9 @@ public sealed record CpuTopologyInfo
     public int PCoreLogicalCount { get; init; }
     public int ECoreLogicalCount { get; init; }
     public int TotalLogicalCount { get; init; }
+    public int GroupCount { get; init; } = 1;
+    public int SystemLogicalCount { get; init; }
+    public bool IsGroup0Only => GroupCount > 1 || SystemLogicalCount > 64;
     public byte MaxEfficiencyClass { get; init; }
     public byte MinEfficiencyClass { get; init; }
     public string PCoreHexMask => $"0x{PCoreMask:X}";
@@ -58,17 +61,18 @@ public static partial class CpuTopologyDetector
                 var cpuSetTopology = ComputeTopology(cpuSetCores);
                 if (cpuSetTopology.IsHybrid)
                 {
-                    return cpuSetTopology;
+                    return ReconcileSystemProcessorCount(cpuSetTopology);
                 }
             }
 
             if (topology.TotalLogicalCount > 0)
             {
-                return topology;
+                return ReconcileSystemProcessorCount(topology);
             }
         }
 
-        var count = Math.Clamp(Environment.ProcessorCount, 1, 64);
+        var systemCount = Math.Max(Environment.ProcessorCount, 1);
+        var count = Math.Clamp(systemCount, 1, 64);
         var fallbackMask = count == 64 ? ulong.MaxValue : (1UL << count) - 1UL;
         return new CpuTopologyInfo
         {
@@ -81,8 +85,25 @@ public static partial class CpuTopologyDetector
             PCoreLogicalCount = count,
             ECoreLogicalCount = 0,
             TotalLogicalCount = count,
+            GroupCount = (systemCount + 63) / 64,
+            SystemLogicalCount = systemCount,
             MaxEfficiencyClass = 0,
             MinEfficiencyClass = 0,
+        };
+    }
+
+    private static CpuTopologyInfo ReconcileSystemProcessorCount(CpuTopologyInfo topology)
+    {
+        var systemCount = Environment.ProcessorCount;
+        if (systemCount <= 64 || topology.SystemLogicalCount >= systemCount)
+        {
+            return topology;
+        }
+
+        return topology with
+        {
+            SystemLogicalCount = systemCount,
+            GroupCount = Math.Max(topology.GroupCount, (systemCount + 63) / 64),
         };
     }
 
@@ -90,11 +111,21 @@ public static partial class CpuTopologyDetector
     {
         ArgumentNullException.ThrowIfNull(cores);
 
-        var group0 = cores.Where(static c => c.Group == 0 && c.Mask != 0UL).ToArray();
+        var activeCores = cores.Where(static c => c.Mask != 0UL).ToArray();
+        var group0 = activeCores.Where(static c => c.Group == 0).ToArray();
         if (group0.Length == 0)
         {
             return new CpuTopologyInfo();
         }
+
+        var groupMasks = new Dictionary<int, ulong>();
+        foreach (var core in activeCores)
+        {
+            groupMasks[core.Group] = groupMasks.GetValueOrDefault(core.Group) | core.Mask;
+        }
+
+        var groupCount = groupMasks.Count;
+        var systemLogicalCount = groupMasks.Values.Sum(static m => BitOperations.PopCount(m));
 
         var maxEff = group0.Max(static c => c.EfficiencyClass);
         var minEff = group0.Min(static c => c.EfficiencyClass);
@@ -132,6 +163,8 @@ public static partial class CpuTopologyDetector
             PCoreLogicalCount = BitOperations.PopCount(pCoreMask),
             ECoreLogicalCount = BitOperations.PopCount(eCoreMask),
             TotalLogicalCount = BitOperations.PopCount(allMask),
+            GroupCount = groupCount,
+            SystemLogicalCount = systemLogicalCount,
             MaxEfficiencyClass = maxEff,
             MinEfficiencyClass = minEff,
         };
@@ -290,7 +323,8 @@ public static partial class CpuTopologyDetector
                 return false;
             }
 
-            Process.GetCurrentProcess().ProcessorAffinity = (nint)mask;
+            using var currentProcess = Process.GetCurrentProcess();
+            currentProcess.ProcessorAffinity = (nint)mask;
             error = null;
             return true;
         }
@@ -304,58 +338,78 @@ public static partial class CpuTopologyDetector
     [SupportedOSPlatform("windows")]
     private static List<CpuCoreInfo> QueryWindowsLogicalProcessorCores()
     {
+        const int ErrorInsufficientBuffer = 122;
+        const int MaxAttempts = 4;
+
         var result = new List<CpuCoreInfo>();
         uint len = 0;
-        _ = NativeMethods.GetLogicalProcessorInformationEx(RelationProcessorCore, IntPtr.Zero, ref len);
-        if (len == 0)
+        if (!NativeMethods.GetLogicalProcessorInformationEx(RelationProcessorCore, IntPtr.Zero, ref len))
         {
-            return result;
+            if (Marshal.GetLastPInvokeError() != ErrorInsufficientBuffer || len == 0)
+            {
+                return result;
+            }
         }
 
-        var buffer = Marshal.AllocHGlobal((int)len);
-        try
+        for (var attempt = 0; attempt < MaxAttempts; attempt++)
         {
-            if (!NativeMethods.GetLogicalProcessorInformationEx(RelationProcessorCore, buffer, ref len))
+            if (len == 0 || len > int.MaxValue)
             {
                 return result;
             }
 
-            var offset = 0;
-            var groupAffinitySize = Marshal.SizeOf<GROUP_AFFINITY>();
-            while (offset < (int)len)
+            var buffer = Marshal.AllocHGlobal((int)len);
+            try
             {
-                var relationship = Marshal.ReadInt32(buffer, offset);
-                var size = Marshal.ReadInt32(buffer, offset + 4);
-                if (size <= 0)
+                if (!NativeMethods.GetLogicalProcessorInformationEx(RelationProcessorCore, buffer, ref len))
                 {
-                    break;
-                }
-
-                if (relationship == RelationProcessorCore)
-                {
-                    var flags = Marshal.ReadByte(buffer, offset + 8);
-                    var efficiencyClass = Marshal.ReadByte(buffer, offset + 9);
-                    var groupCount = (ushort)Marshal.ReadInt16(buffer, offset + 30);
-                    var isSmt = (flags & FlagSmt) != 0;
-
-                    for (var g = 0; g < groupCount; g++)
+                    if (Marshal.GetLastPInvokeError() == ErrorInsufficientBuffer)
                     {
-                        var gaPtr = IntPtr.Add(buffer, offset + 32 + (g * groupAffinitySize));
-                        var ga = Marshal.PtrToStructure<GROUP_AFFINITY>(gaPtr);
-                        result.Add(new CpuCoreInfo(
-                            Group: ga.Group,
-                            Mask: ga.Mask.ToUInt64(),
-                            EfficiencyClass: efficiencyClass,
-                            IsSmt: isSmt));
+                        continue;
                     }
+
+                    return result;
                 }
 
-                offset += size;
+                var offset = 0;
+                var groupAffinitySize = Marshal.SizeOf<GROUP_AFFINITY>();
+                while (offset < (int)len)
+                {
+                    var relationship = Marshal.ReadInt32(buffer, offset);
+                    var size = Marshal.ReadInt32(buffer, offset + 4);
+                    if (size <= 0)
+                    {
+                        break;
+                    }
+
+                    if (relationship == RelationProcessorCore)
+                    {
+                        var flags = Marshal.ReadByte(buffer, offset + 8);
+                        var efficiencyClass = Marshal.ReadByte(buffer, offset + 9);
+                        var groupCount = (ushort)Marshal.ReadInt16(buffer, offset + 30);
+                        var isSmt = (flags & FlagSmt) != 0;
+
+                        for (var g = 0; g < groupCount; g++)
+                        {
+                            var gaPtr = IntPtr.Add(buffer, offset + 32 + (g * groupAffinitySize));
+                            var ga = Marshal.PtrToStructure<GROUP_AFFINITY>(gaPtr);
+                            result.Add(new CpuCoreInfo(
+                                Group: ga.Group,
+                                Mask: ga.Mask.ToUInt64(),
+                                EfficiencyClass: efficiencyClass,
+                                IsSmt: isSmt));
+                        }
+                    }
+
+                    offset += size;
+                }
+
+                return result;
             }
-        }
-        finally
-        {
-            Marshal.FreeHGlobal(buffer);
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
         }
 
         return result;
@@ -364,50 +418,70 @@ public static partial class CpuTopologyDetector
     [SupportedOSPlatform("windows")]
     private static IReadOnlyList<CpuCoreInfo> QueryWindowsCpuSetCores()
     {
+        const int ErrorInsufficientBuffer = 122;
+        const int MaxAttempts = 4;
+
         uint len = 0;
-        _ = NativeMethods.GetSystemCpuSetInformation(IntPtr.Zero, 0, out len, IntPtr.Zero, 0);
-        if (len == 0)
+        if (!NativeMethods.GetSystemCpuSetInformation(IntPtr.Zero, 0, out len, IntPtr.Zero, 0))
         {
-            return [];
+            if (Marshal.GetLastPInvokeError() != ErrorInsufficientBuffer || len == 0)
+            {
+                return [];
+            }
         }
 
-        var records = new List<(ushort Group, byte LogicalProcessorIndex, byte CoreIndex, byte EfficiencyClass)>();
-        var buffer = Marshal.AllocHGlobal((int)len);
-        try
+        for (var attempt = 0; attempt < MaxAttempts; attempt++)
         {
-            if (!NativeMethods.GetSystemCpuSetInformation(buffer, len, out len, IntPtr.Zero, 0))
+            if (len == 0 || len > int.MaxValue)
             {
                 return [];
             }
 
-            var offset = 0;
-            while (offset < (int)len)
+            var records = new List<(ushort Group, byte LogicalProcessorIndex, byte CoreIndex, byte EfficiencyClass)>();
+            var buffer = Marshal.AllocHGlobal((int)len);
+            try
             {
-                var size = Marshal.ReadInt32(buffer, offset);
-                var type = Marshal.ReadInt32(buffer, offset + 4);
-                if (size <= 0)
+                if (!NativeMethods.GetSystemCpuSetInformation(buffer, len, out len, IntPtr.Zero, 0))
                 {
-                    break;
+                    if (Marshal.GetLastPInvokeError() == ErrorInsufficientBuffer)
+                    {
+                        continue;
+                    }
+
+                    return [];
                 }
 
-                if (type == CpuSetInformationType)
+                var offset = 0;
+                while (offset < (int)len)
                 {
-                    var group = (ushort)Marshal.ReadInt16(buffer, offset + 12);
-                    var lpIndex = Marshal.ReadByte(buffer, offset + 14);
-                    var coreIndex = Marshal.ReadByte(buffer, offset + 15);
-                    var efficiencyClass = Marshal.ReadByte(buffer, offset + 18);
-                    records.Add((group, lpIndex, coreIndex, efficiencyClass));
+                    var size = Marshal.ReadInt32(buffer, offset);
+                    var type = Marshal.ReadInt32(buffer, offset + 4);
+                    if (size <= 0)
+                    {
+                        break;
+                    }
+
+                    if (type == CpuSetInformationType)
+                    {
+                        var group = (ushort)Marshal.ReadInt16(buffer, offset + 12);
+                        var lpIndex = Marshal.ReadByte(buffer, offset + 14);
+                        var coreIndex = Marshal.ReadByte(buffer, offset + 15);
+                        var efficiencyClass = Marshal.ReadByte(buffer, offset + 18);
+                        records.Add((group, lpIndex, coreIndex, efficiencyClass));
+                    }
+
+                    offset += size;
                 }
 
-                offset += size;
+                return ParseCpuSetRecords(records);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
             }
         }
-        finally
-        {
-            Marshal.FreeHGlobal(buffer);
-        }
 
-        return ParseCpuSetRecords(records);
+        return [];
     }
 
     [StructLayout(LayoutKind.Sequential)]

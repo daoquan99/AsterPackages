@@ -330,6 +330,7 @@ public static class LoadReportSummary
         sb.AppendLine();
         sb.AppendLine("- Measured on a single laptop with Docker Desktop (VM/WSL2); client and broker share the same host and virtual network.");
         sb.AppendLine("- Broker and database container CPU usage is not reported by Testcontainers (client process CPU% only).");
+        sb.AppendLine("- Process affinity is applied after startup; .NET ThreadPool sizing reflects the startup logical processor count (`Environment.ProcessorCount`).");
         sb.AppendLine("- Numbers are not production capacity claims; compare only before/after runs on the same machine and configuration.");
         sb.AppendLine();
         sb.AppendLine("## Reproduce");

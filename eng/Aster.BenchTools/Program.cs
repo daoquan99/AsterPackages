@@ -97,6 +97,9 @@ internal static class Program
                 topology.PCoreLogicalCount,
                 topology.ECoreLogicalCount,
                 topology.TotalLogicalCount,
+                topology.GroupCount,
+                topology.SystemLogicalCount,
+                topology.IsGroup0Only,
                 topology.MaxEfficiencyClass,
                 topology.MinEfficiencyClass,
                 powerSource = power.DisplayText,
@@ -117,7 +120,7 @@ internal static class Program
         Console.WriteLine($"Hybrid CPU: {(topology.IsHybrid ? "yes" : "no")} (P-cores: {topology.PCorePhysicalCount} physical / {topology.PCoreLogicalCount} logical [Eff={topology.MaxEfficiencyClass}], E-cores: {topology.ECorePhysicalCount} physical / {topology.ECoreLogicalCount} logical [Eff={topology.MinEfficiencyClass}])");
         Console.WriteLine($"P-Core Affinity Mask: {topology.PCoreHexMask} ({topology.PCoreMask})");
         Console.WriteLine($"E-Core Affinity Mask: {topology.ECoreHexMask} ({topology.ECoreMask})");
-        Console.WriteLine($"All Logical Mask: {topology.AllHexMask} ({topology.TotalLogicalCount} logical)");
+        Console.WriteLine($"All Logical Mask: {topology.AllHexMask} ({topology.TotalLogicalCount} logical{(topology.IsGroup0Only ? $"; group 0 only out of {topology.SystemLogicalCount} across {topology.GroupCount} groups" : string.Empty)})");
         Console.WriteLine($"Power Source: {power.DisplayText}");
         Console.WriteLine($"Resolved ({resolution.RequestedSpec}): applied={resolution.Applied}, mask={resolution.HexMask ?? "none"}, bdn={resolution.BdnAffinityArg?.ToString(CultureInfo.InvariantCulture) ?? "none"} ({resolution.Reason})");
         return 0;

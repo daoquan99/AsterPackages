@@ -500,6 +500,7 @@ try {
     [void]$sb.AppendLine()
     [void]$sb.AppendLine("- Measured on a single laptop with Docker Desktop (VM/WSL2); client and broker share the same host and virtual network.")
     [void]$sb.AppendLine("- Broker and database container CPU usage is not reported by Testcontainers (client process CPU% only).")
+    [void]$sb.AppendLine("- Process affinity is applied after startup; .NET ThreadPool sizing reflects the startup logical processor count (``Environment.ProcessorCount``).")
     [void]$sb.AppendLine("- Numbers are not production capacity claims; compare only before/after runs on the same machine and configuration.")
     [void]$sb.AppendLine()
     [void]$sb.AppendLine("## Reproduce")

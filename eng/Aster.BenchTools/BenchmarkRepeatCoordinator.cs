@@ -66,14 +66,37 @@ public static class BenchmarkRepeatCoordinator
             return schedule;
         }
 
-        var rng = new Random(seed);
+        var state = unchecked((ulong)(long)seed);
         for (var i = schedule.Count - 1; i > 0; i--)
         {
-            var j = rng.Next(i + 1);
+            var j = NextBounded(ref state, i + 1);
             (schedule[i], schedule[j]) = (schedule[j], schedule[i]);
         }
 
         return schedule;
+    }
+
+    private static int NextBounded(ref ulong state, int upperExclusive)
+    {
+        var bound = (ulong)upperExclusive;
+        var threshold = (0UL - bound) % bound;
+        while (true)
+        {
+            var r = NextSplitMix64(ref state);
+            if (r >= threshold)
+            {
+                return (int)(r % bound);
+            }
+        }
+    }
+
+    private static ulong NextSplitMix64(ref ulong state)
+    {
+        state += 0x9E3779B97F4A7C15UL;
+        var z = state;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBUL;
+        return z ^ (z >> 31);
     }
 
     public static double ComputeMedian(IReadOnlyList<double> values)
@@ -139,24 +162,17 @@ public static class BenchmarkRepeatCoordinator
                     continue;
                 }
 
-                var mean = stats.TryGetProperty("Mean", out var meanEl) && meanEl.TryGetDouble(out var meanVal) ? meanVal : 0.0;
-                var median = stats.TryGetProperty("Median", out var medEl) && medEl.TryGetDouble(out var medVal) ? medVal : mean;
-                var margin = 0.0;
-                if (stats.TryGetProperty("ConfidenceInterval", out var ci)
-                    && ci.TryGetProperty("Margin", out var marginEl)
-                    && marginEl.TryGetDouble(out var marginVal))
-                {
-                    margin = marginVal;
-                }
+                var mean = TryReadDouble(stats, "Mean", out var meanVal) ? meanVal : 0.0;
+                var median = TryReadDouble(stats, "Median", out var medVal) ? medVal : mean;
+                var margin = stats.TryGetProperty("ConfidenceInterval", out var ci)
+                    && TryReadDouble(ci, "Margin", out var marginVal)
+                    ? marginVal
+                    : 0.0;
 
-                var alloc = 0.0;
-                if (b.TryGetProperty("Memory", out var mem)
-                    && mem.ValueKind == JsonValueKind.Object
-                    && mem.TryGetProperty("BytesAllocatedPerOperation", out var allocEl)
-                    && allocEl.TryGetDouble(out var allocVal))
-                {
-                    alloc = allocVal;
-                }
+                var alloc = b.TryGetProperty("Memory", out var mem)
+                    && TryReadDouble(mem, "BytesAllocatedPerOperation", out var allocVal)
+                    ? allocVal
+                    : 0.0;
 
                 var nextCount = runCounterByMethod.GetValueOrDefault(key, 0) + 1;
                 runCounterByMethod[key] = nextCount;
@@ -211,12 +227,12 @@ public static class BenchmarkRepeatCoordinator
             rows.Add(row);
 
             if (row.RunCount >= 2
-                && string.Equals(row.MethodName, driftBenchmarkName, StringComparison.Ordinal)
+                && string.Equals(GetBaseMethodName(row.MethodName), driftBenchmarkName, StringComparison.Ordinal)
                 && row.SpreadPercent > thresholdPct)
             {
                 warnings.Add(string.Create(
                     CultureInfo.InvariantCulture,
-                    $"{driftBenchmarkName} spread {row.SpreadPercent:F1}% ({FormatDuration(row.MinMeanNs)} - {FormatDuration(row.MaxMeanNs)}) exceeds {thresholdPct:F1}% threshold across {row.RunCount} runs."));
+                    $"{row.MethodName} spread {row.SpreadPercent:F1}% ({FormatDuration(row.MinMeanNs)} - {FormatDuration(row.MaxMeanNs)}) exceeds {thresholdPct:F1}% threshold across {row.RunCount} runs."));
             }
         }
 
@@ -301,17 +317,37 @@ public static class BenchmarkRepeatCoordinator
         };
     }
 
-    private static int? InferRunIndexFromPath(string path)
+    public static int? InferRunIndexFromPath(string path)
     {
+        ArgumentNullException.ThrowIfNull(path);
+
         var normalized = path.Replace('\\', '/');
-        foreach (var segment in normalized.Split('/'))
+        var segments = normalized.Split('/', StringSplitOptions.RemoveEmptyEntries);
+
+        var lastRunsIndex = -1;
+        for (var i = segments.Length - 2; i >= 0; i--)
         {
+            if (string.Equals(segments[i], "runs", StringComparison.OrdinalIgnoreCase))
+            {
+                lastRunsIndex = i;
+                break;
+            }
+        }
+
+        if (lastRunsIndex < 0)
+        {
+            return null;
+        }
+
+        for (var i = lastRunsIndex + 1; i < segments.Length; i++)
+        {
+            var segment = segments[i];
             if (segment.StartsWith("run-", StringComparison.OrdinalIgnoreCase))
             {
                 var rest = segment[4..];
                 var dashIdx = rest.IndexOf('-', StringComparison.Ordinal);
                 var numPart = dashIdx > 0 ? rest[..dashIdx] : rest;
-                if (int.TryParse(numPart, NumberStyles.Integer, CultureInfo.InvariantCulture, out var run))
+                if (int.TryParse(numPart, NumberStyles.None, CultureInfo.InvariantCulture, out var run) && run > 0)
                 {
                     return run;
                 }
@@ -319,5 +355,25 @@ public static class BenchmarkRepeatCoordinator
         }
 
         return null;
+    }
+
+    private static bool TryReadDouble(JsonElement element, string propertyName, out double value)
+    {
+        if (element.ValueKind == JsonValueKind.Object
+            && element.TryGetProperty(propertyName, out var prop)
+            && prop.ValueKind == JsonValueKind.Number
+            && prop.TryGetDouble(out value))
+        {
+            return true;
+        }
+
+        value = 0.0;
+        return false;
+    }
+
+    private static string GetBaseMethodName(string methodName)
+    {
+        var bracketIdx = methodName.IndexOf('[', StringComparison.Ordinal);
+        return bracketIdx >= 0 ? methodName[..bracketIdx].TrimEnd() : methodName;
     }
 }

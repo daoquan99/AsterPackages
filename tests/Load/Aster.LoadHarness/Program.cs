@@ -54,28 +54,6 @@ internal static class Program
             return 2;
         }
 
-        nint? previousAffinity = null;
-        if (affinityResolution.Applied && affinityResolution.Mask is { } affinityMask)
-        {
-            if (OperatingSystem.IsWindows() || OperatingSystem.IsLinux())
-            {
-                try
-                {
-                    previousAffinity = Process.GetCurrentProcess().ProcessorAffinity;
-                }
-                catch
-                {
-                    previousAffinity = null;
-                }
-            }
-
-            if (!CpuTopologyDetector.TryApplyCurrentProcessAffinity(affinityMask, out var affinityErr))
-            {
-                await error.WriteLineAsync($"Warning: failed to set process affinity {affinityResolution.HexMask}: {affinityErr}").ConfigureAwait(false);
-                previousAffinity = null;
-            }
-        }
-
         var sha = ResolveCommitShortSha();
         var outDir = options.OutDirectory ?? Path.Combine(FindRepoRoot(), "artifacts", "load", sha);
         var reproduce = "dotnet run -c Release --project tests/Load/Aster.LoadHarness -- " + string.Join(' ', args);
@@ -90,16 +68,39 @@ internal static class Program
             Interlocked.Exchange(ref cancelledByUser, 1);
             userCancelCts.Cancel();
         };
-        Console.CancelKeyPress += cancelHandler;
 
+        nint? previousAffinity = null;
         var results = new List<LoadRunResult>(options.Repeat);
         var currentRunIndex = 1;
         var currentRunStart = Stopwatch.GetTimestamp();
         var cancelled = false;
 
         await using var context = new LoadRunContext();
+        Console.CancelKeyPress += cancelHandler;
         try
         {
+            if (affinityResolution.Applied && affinityResolution.Mask is { } affinityMask)
+            {
+                if (OperatingSystem.IsWindows() || OperatingSystem.IsLinux())
+                {
+                    try
+                    {
+                        using var currentProcess = Process.GetCurrentProcess();
+                        previousAffinity = currentProcess.ProcessorAffinity;
+                    }
+                    catch
+                    {
+                        previousAffinity = null;
+                    }
+                }
+
+                if (!CpuTopologyDetector.TryApplyCurrentProcessAffinity(affinityMask, out var affinityErr))
+                {
+                    await error.WriteLineAsync($"Warning: failed to set process affinity {affinityResolution.HexMask}: {affinityErr}").ConfigureAwait(false);
+                    previousAffinity = null;
+                }
+            }
+
             var scenario = (ILoadScenario)Activator.CreateInstance(scenarioType)!;
             LoadReporter.InitializeJsonLinesFile(outDir, options.Scenario);
 
@@ -181,7 +182,8 @@ internal static class Program
             {
                 try
                 {
-                    Process.GetCurrentProcess().ProcessorAffinity = restoreAffinity;
+                    using var currentProcess = Process.GetCurrentProcess();
+                    currentProcess.ProcessorAffinity = restoreAffinity;
                 }
                 catch
                 {

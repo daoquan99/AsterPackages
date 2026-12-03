@@ -79,6 +79,32 @@ public sealed class CpuTopologyAndAffinityTests
         Assert.Equal(0x3UL, topo.PCoreMask);
         Assert.Equal(0x4UL, topo.ECoreMask);
         Assert.Equal(0x7UL, topo.AllMask);
+        Assert.Equal(2, topo.GroupCount);
+        Assert.Equal(11, topo.SystemLogicalCount);
+        Assert.True(topo.IsGroup0Only);
+    }
+
+    [Fact]
+    public void ComputeTopology_MoreThan64LogicalProcessorsAcrossGroups_MarksGroup0Only()
+    {
+        var cores = new List<CpuCoreInfo>();
+        for (var i = 0; i < 32; i++)
+        {
+            cores.Add(new CpuCoreInfo(Group: 0, Mask: 0b11UL << (i * 2), EfficiencyClass: 0, IsSmt: true));
+        }
+
+        for (var i = 0; i < 16; i++)
+        {
+            cores.Add(new CpuCoreInfo(Group: 1, Mask: 0b11UL << (i * 2), EfficiencyClass: 0, IsSmt: true));
+        }
+
+        var topo = CpuTopologyDetector.ComputeTopology(cores);
+
+        Assert.Equal(2, topo.GroupCount);
+        Assert.Equal(64, topo.TotalLogicalCount);
+        Assert.Equal(96, topo.SystemLogicalCount);
+        Assert.True(topo.IsGroup0Only);
+        Assert.Equal(ulong.MaxValue, topo.AllMask);
     }
 
     [Fact]
@@ -200,9 +226,30 @@ public sealed class CpuTopologyAndAffinityTests
         var classes = new[] { "ClassA", "ClassB", "ClassC" };
         var s1 = BenchmarkRepeatCoordinator.BuildShuffledSchedule(classes, repeat: 3, seed: 20261203);
         var s2 = BenchmarkRepeatCoordinator.BuildShuffledSchedule(classes, repeat: 3, seed: 20261203);
+        var otherSeed = BenchmarkRepeatCoordinator.BuildShuffledSchedule(classes, repeat: 3, seed: 20261204);
+        var zeroSeed = BenchmarkRepeatCoordinator.BuildShuffledSchedule(classes, repeat: 3, seed: 0);
+        var negativeSeed = BenchmarkRepeatCoordinator.BuildShuffledSchedule(classes, repeat: 3, seed: -42);
 
         Assert.Equal(9, s1.Count);
         Assert.Equal(s1, s2);
+        Assert.NotEqual(s1, otherSeed);
+        Assert.Equal(zeroSeed, BenchmarkRepeatCoordinator.BuildShuffledSchedule(classes, repeat: 3, seed: 0));
+        Assert.Equal(negativeSeed, BenchmarkRepeatCoordinator.BuildShuffledSchedule(classes, repeat: 3, seed: -42));
+
+        // Golden SplitMix64 Fisher-Yates order for seed 20261203 (ensures PRNG is runtime-independent).
+        BenchmarkScheduledRun[] expected =
+        [
+            new(1, "ClassC"),
+            new(1, "ClassA"),
+            new(1, "ClassB"),
+            new(3, "ClassA"),
+            new(2, "ClassB"),
+            new(3, "ClassB"),
+            new(3, "ClassC"),
+            new(2, "ClassC"),
+            new(2, "ClassA"),
+        ];
+        Assert.Equal(expected, s1);
 
         foreach (var cls in classes)
         {
@@ -256,6 +303,97 @@ public sealed class CpuTopologyAndAffinityTests
         Assert.Empty(summary.Warnings);
         var row = Assert.Single(summary.Rows);
         Assert.Equal(10.0, row.SpreadPercent, precision: 2);
+    }
+
+    [Fact]
+    public void AggregatePoints_MatchesParameterizedBaselineStjDirect_ByBaseMethodName()
+    {
+        var points = new List<(string FullName, string ClassName, string MethodName, BenchmarkRunPoint Point)>
+        {
+            ("A4.Baseline_StjDirect(Size: Small)", "A4", "Baseline_StjDirect [Size: Small]", new(1, "A4", 200.0, 2.0, 200.0, 192.0)),
+            ("A4.Baseline_StjDirect(Size: Small)", "A4", "Baseline_StjDirect [Size: Small]", new(2, "A4", 260.0, 2.0, 260.0, 192.0)),
+            ("A4.Baseline_StjDirect_Variant", "A4", "Baseline_StjDirect_Variant [Size: Small]", new(1, "A4", 100.0, 1.0, 100.0, 64.0)),
+            ("A4.Baseline_StjDirect_Variant", "A4", "Baseline_StjDirect_Variant [Size: Small]", new(2, "A4", 200.0, 1.0, 200.0, 64.0)),
+        };
+
+        var summary = BenchmarkRepeatCoordinator.AggregatePoints(points, driftThresholdRatio: 0.20);
+
+        var warning = Assert.Single(summary.Warnings);
+        Assert.Contains("Baseline_StjDirect", warning, StringComparison.Ordinal);
+        Assert.DoesNotContain("Baseline_StjDirect_Variant", warning, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void InferRunIndexFromPath_OnlyInspectsSegmentsUnderRunsDirectory_WithNumericSha()
+    {
+        Assert.Null(BenchmarkRepeatCoordinator.InferRunIndexFromPath(@"D:\repo\artifacts\bench\run-1234567\A4-report-full.json"));
+        Assert.Null(BenchmarkRepeatCoordinator.InferRunIndexFromPath(@"D:\repo\artifacts\bench\run-1234567\run-999-foo\A4-report-full.json"));
+        Assert.Equal(2, BenchmarkRepeatCoordinator.InferRunIndexFromPath(@"D:\repo\artifacts\bench\run-1234567\runs\run-02-A4AsterSerializerBenchmarks\A4-report-full.json"));
+        Assert.Equal(3, BenchmarkRepeatCoordinator.InferRunIndexFromPath(@"/runs/bench/run-9876543/runs/run-03-A4/results/A4-report-full.json"));
+    }
+
+    [Fact]
+    public void AggregateReports_IgnoresNumericShaInParentDirectory_AndReadsRunsSubdirectory()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"aster-bdn-numsha-{Guid.NewGuid():N}");
+        var numericLabelDir = Path.Combine(tempDir, "run-1234567");
+        var run1Dir = Path.Combine(numericLabelDir, "runs", "run-01-A4");
+        var run2Dir = Path.Combine(numericLabelDir, "runs", "run-02-A4");
+        Directory.CreateDirectory(run1Dir);
+        Directory.CreateDirectory(run2Dir);
+        try
+        {
+            var run1 = Path.Combine(run1Dir, "A4-report-full.json");
+            var run2 = Path.Combine(run2Dir, "A4-report-full.json");
+            File.WriteAllText(run1, CreateSampleBdnJson("Baseline_StjDirect", mean: 200.0, margin: 2.0, median: 199.0, alloc: 192.0));
+            File.WriteAllText(run2, CreateSampleBdnJson("Baseline_StjDirect", mean: 260.0, margin: 4.0, median: 259.0, alloc: 192.0));
+
+            var summary = BenchmarkRepeatCoordinator.AggregateReports([run1, run2], driftThresholdRatio: 0.20);
+
+            var row = Assert.Single(summary.Rows);
+            Assert.Equal([1, 2], row.Runs.Select(r => r.RunIndex).ToArray());
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void AggregateReports_HandlesDryJobEmptyStringMargin()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"aster-bdn-dry-{Guid.NewGuid():N}");
+        var run1Dir = Path.Combine(tempDir, "runs", "run-01-A4");
+        var run2Dir = Path.Combine(tempDir, "runs", "run-02-A4");
+        Directory.CreateDirectory(run1Dir);
+        Directory.CreateDirectory(run2Dir);
+        try
+        {
+            var dryJson1 = CreateSampleBdnJson("Baseline_StjDirect", mean: 489700.0, margin: 0.0, median: 489700.0, alloc: 8832.0)
+                .Replace("\"Margin\": 0", "\"Margin\": \"\"", StringComparison.Ordinal);
+            var dryJson2 = CreateSampleBdnJson("Baseline_StjDirect", mean: 500000.0, margin: 0.0, median: 500000.0, alloc: 8832.0)
+                .Replace("\"Margin\": 0", "\"Margin\": \"\"", StringComparison.Ordinal);
+            var run1 = Path.Combine(run1Dir, "A4-report-full.json");
+            var run2 = Path.Combine(run2Dir, "A4-report-full.json");
+            File.WriteAllText(run1, dryJson1);
+            File.WriteAllText(run2, dryJson2);
+
+            var summary = BenchmarkRepeatCoordinator.AggregateReports([run1, run2], driftThresholdRatio: 0.20);
+
+            var row = Assert.Single(summary.Rows);
+            Assert.Equal(2, row.RunCount);
+            Assert.Equal(0.0, row.MedianErrorNs, precision: 3);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
     }
 
     [Fact]
@@ -361,6 +499,11 @@ public sealed class CpuTopologyAndAffinityTests
         Assert.Contains("AC (100%)", md, StringComparison.Ordinal);
         Assert.Contains("High performance", md, StringComparison.Ordinal);
         Assert.Contains("affinity=auto", md, StringComparison.Ordinal);
+        Assert.Contains("ThreadPool", md, StringComparison.Ordinal);
+
+        var singleMd = LoadReporter.BuildSummaryMarkdown("99abc65", options, [run], "repro");
+        Assert.Contains("ThreadPool", singleMd, StringComparison.Ordinal);
+        Assert.Contains("Environment.ProcessorCount", singleMd, StringComparison.Ordinal);
 
         var json = LoadReportSummary.FormatJsonReport(env, options, [summary], [run]);
         using var doc = JsonDocument.Parse(json);

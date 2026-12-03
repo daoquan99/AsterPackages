@@ -127,11 +127,9 @@ try {
 
     $benchToolsProj = Join-Path $repoRoot (Join-Path 'eng' (Join-Path 'Aster.BenchTools' 'Aster.BenchTools.csproj'))
     $benchToolsDll = Join-Path $repoRoot (Join-Path 'eng' (Join-Path 'Aster.BenchTools' (Join-Path 'bin' (Join-Path 'Release' (Join-Path 'net10.0' 'Aster.BenchTools.dll')))))
-    if (-not (Test-Path $benchToolsDll)) {
-        & dotnet build $benchToolsProj -c Release --nologo -v q
-        if ($LASTEXITCODE -ne 0) {
-            throw "Failed to build $benchToolsProj (exit code $LASTEXITCODE)."
-        }
+    & dotnet build $benchToolsProj -c Release --nologo -v q
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to build $benchToolsProj (exit code $LASTEXITCODE)."
     }
 
     $topoJson = (& dotnet $benchToolsDll affinity --resolve $Affinity --json) -join "`n"
@@ -140,11 +138,18 @@ try {
     }
     $topo = $topoJson | ConvertFrom-Json
 
-    $hybridSummary = if ($topo.isHybrid) {
-        "yes ($($topo.pCorePhysicalCount)P/$($topo.pCoreLogicalCount)T P-mask $($topo.pCoreHexMask), $($topo.eCorePhysicalCount)E/$($topo.eCoreLogicalCount)T E-mask $($topo.eCoreHexMask))"
+    $groupNote = if ($topo.isGroup0Only) {
+        " (group 0 only: $($topo.totalLogicalCount)/$($topo.systemLogicalCount) logical CPUs across $($topo.groupCount) groups)"
     }
     else {
-        "no ($($topo.totalLogicalCount) logical CPUs, mask $($topo.allHexMask))"
+        ''
+    }
+
+    $hybridSummary = if ($topo.isHybrid) {
+        "yes ($($topo.pCorePhysicalCount)P/$($topo.pCoreLogicalCount)T P-mask $($topo.pCoreHexMask), $($topo.eCorePhysicalCount)E/$($topo.eCoreLogicalCount)T E-mask $($topo.eCoreHexMask))$groupNote"
+    }
+    else {
+        "no ($($topo.totalLogicalCount) logical CPUs, mask $($topo.allHexMask))$groupNote"
     }
 
     $affinitySummary = if ($topo.applied) {
@@ -242,7 +247,24 @@ try {
             throw "Failed to list benchmarks for filter '$Filter' (exit code $LASTEXITCODE)."
         }
 
-        $matchedMethods = @($listOutput | Where-Object { $_ -match '^[^\s:]+\.[^\s:]+$' })
+        $matchedMethods = [System.Collections.Generic.List[string]]::new()
+        $unparsedLines = [System.Collections.Generic.List[string]]::new()
+        foreach ($rawLine in $listOutput) {
+            if ([string]::IsNullOrWhiteSpace([string]$rawLine)) {
+                continue
+            }
+            $trimmed = ([string]$rawLine).Trim()
+            if ($trimmed -match '^(?<fullName>(?:[^\s:(\[<]|<[^>\r\n]*>)+(?:\.(?:[^\s:(\[<]|<[^>\r\n]*>)+)+)(?:\s*(?:\(.*\)|\[.*\]))?$') {
+                $matchedMethods.Add($Matches['fullName'])
+            }
+            else {
+                $unparsedLines.Add($trimmed)
+            }
+        }
+
+        if ($unparsedLines.Count -gt 0) {
+            throw "Failed to parse benchmark list from '--list flat' for filter '$Filter' in ${Project}: unexpected line(s): $($unparsedLines -join '; ')"
+        }
         if ($matchedMethods.Count -eq 0) {
             throw "No benchmarks matched filter '$Filter' in $Project."
         }
@@ -254,7 +276,9 @@ try {
             if (-not $methodsByClass.Contains($cls)) {
                 $methodsByClass[$cls] = [System.Collections.Generic.List[string]]::new()
             }
-            $methodsByClass[$cls].Add($m)
+            if (-not $methodsByClass[$cls].Contains($m)) {
+                $methodsByClass[$cls].Add($m)
+            }
         }
 
         $classList = @($methodsByClass.Keys)
@@ -326,15 +350,30 @@ try {
         } | Select-Object -First 1)
 
     $driftWarnings = @()
+    $summarizeFailure = $null
     if ($exitCode -eq 0) {
         $sumJson = (& dotnet $benchToolsDll summarize --dir $outDir --title "Benchmark Summary ($Project, $Job)" --repeat $Repeat --seed $Seed --affinity-summary $affinitySummary --power-summary "$powerSource | $power") -join "`n"
-        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($sumJson)) {
-            $sumObj = $sumJson | ConvertFrom-Json
-            if ($null -ne $sumObj.warnings) {
-                $driftWarnings = @($sumObj.warnings)
-                foreach ($w in $driftWarnings) {
-                    Write-Warning $w
+        if ($LASTEXITCODE -ne 0) {
+            $summarizeFailure = "Aster.BenchTools summarize failed with exit code $LASTEXITCODE."
+            $exitCode = $LASTEXITCODE
+        }
+        elseif ([string]::IsNullOrWhiteSpace($sumJson)) {
+            $summarizeFailure = "Aster.BenchTools summarize returned empty output."
+            $exitCode = 1
+        }
+        else {
+            try {
+                $sumObj = $sumJson | ConvertFrom-Json
+                if ($null -ne $sumObj.warnings) {
+                    $driftWarnings = @($sumObj.warnings)
+                    foreach ($w in $driftWarnings) {
+                        Write-Warning $w
+                    }
                 }
+            }
+            catch {
+                $summarizeFailure = "Failed to parse Aster.BenchTools summarize JSON output: $_"
+                $exitCode = 1
             }
         }
     }
@@ -355,6 +394,11 @@ $($scheduleRows -join "`n")
     if ($driftWarnings.Count -gt 0) {
         $warningLines = $driftWarnings | ForEach-Object { "> **WARNING:** $_" }
         $warningSection = "`n$($warningLines -join "`n")`n"
+    }
+
+    $groupScopeSection = ''
+    if ($topo.isGroup0Only) {
+        $groupScopeSection = "`n> **CPU group note:** System has $($topo.systemLogicalCount) logical processors (> 64 LP across $($topo.groupCount) processor groups); CPU topology and affinity masks cover processor group 0 only (up to 64 LPs).`n"
     }
 
     $reproRepeatPart = if ($Repeat -gt 1) { " -Repeat $Repeat -Seed $Seed" } else { '' }
@@ -381,7 +425,7 @@ $($scheduleRows -join "`n")
 
 Machine idle note: run on a developer workstation; no other benchmark was running, background load not controlled.
 Reporting rule (§R1.12): only state a result is faster when the ``Mean +/- Error`` intervals do not overlap; otherwise report no meaningful difference.
-$warningSection$scheduleSection
+$warningSection$groupScopeSection$scheduleSection
 ## BenchmarkDotNet host environment
 
 ``````
@@ -407,6 +451,10 @@ $dotnetInfo
 ``````
 "@
     Set-Content -Path (Join-Path $outDir 'environment.md') -Value $envMd -Encoding utf8NoBOM
+
+    if ($summarizeFailure) {
+        throw $summarizeFailure
+    }
 
     if ($exitCode -ne 0) {
         throw "Benchmark run failed with exit code $exitCode (see $log)."
