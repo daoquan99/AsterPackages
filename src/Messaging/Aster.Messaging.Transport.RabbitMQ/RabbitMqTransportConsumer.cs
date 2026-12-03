@@ -634,7 +634,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                 }
 
                 var rejected = (batcher is null || batcher.IsGenerationActive(deliveryGen))
-                    && await BasicRejectSafeAsync(channel, ea.DeliveryTag, requeue: false).ConfigureAwait(false);
+                    && await BasicRejectSafeAsync(channel, batcher, deliveryGen, ea.DeliveryTag, requeue: false).ConfigureAwait(false);
                 if (rejected)
                 {
                     batcher?.MarkSettledNonAck(ea.DeliveryTag, deliveryGen);
@@ -693,7 +693,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             {
                 // Test-only seam (§6.5): neither ack nor dead-letter; requeue so broker redelivers (skip if channel generation already ended).
                 var nacked = (batcher is null || batcher.IsGenerationActive(deliveryGen))
-                    && await BasicNackSafeAsync(channel, ea.DeliveryTag, requeue: true).ConfigureAwait(false);
+                    && await BasicNackSafeAsync(channel, batcher, deliveryGen, ea.DeliveryTag, requeue: true).ConfigureAwait(false);
                 if (nacked)
                 {
                     batcher?.MarkSettledNonAck(ea.DeliveryTag, deliveryGen);
@@ -715,7 +715,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                     transportMessage.Envelope.MessageType);
 
                 var nacked = (batcher is null || batcher.IsGenerationActive(deliveryGen))
-                    && await BasicNackSafeAsync(channel, ea.DeliveryTag, requeue: true).ConfigureAwait(false);
+                    && await BasicNackSafeAsync(channel, batcher, deliveryGen, ea.DeliveryTag, requeue: true).ConfigureAwait(false);
                 if (nacked)
                 {
                     batcher?.MarkSettledNonAck(ea.DeliveryTag, deliveryGen);
@@ -766,7 +766,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                 catch (SimulatedCrashException)
                 {
                     var nacked = (batcher is null || batcher.IsGenerationActive(deliveryGen))
-                        && await BasicNackSafeAsync(channel, ea.DeliveryTag, requeue: true).ConfigureAwait(false);
+                        && await BasicNackSafeAsync(channel, batcher, deliveryGen, ea.DeliveryTag, requeue: true).ConfigureAwait(false);
                     if (nacked)
                     {
                         batcher?.MarkSettledNonAck(ea.DeliveryTag, deliveryGen);
@@ -839,7 +839,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         if (Endpoint.Temporary)
         {
             var settled = (batcher is null || batcher.IsGenerationActive(deliveryGen))
-                && await BasicRejectSafeAsync(channel, ea.DeliveryTag, requeue: false).ConfigureAwait(false);
+                && await BasicRejectSafeAsync(channel, batcher, deliveryGen, ea.DeliveryTag, requeue: false).ConfigureAwait(false);
             if (settled)
             {
                 batcher?.MarkSettledNonAck(ea.DeliveryTag, deliveryGen);
@@ -867,7 +867,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             // Confirmed DLQ publish runs on the transport's publish/DLQ connection; only ack consumer delivery afterwards (at-least-once).
             await _transport.PublishDeadLetterAsync(Endpoint.Name, dlqProps, body, CancellationToken.None).ConfigureAwait(false);
             var acked = (batcher is null || batcher.IsGenerationActive(deliveryGen))
-                && await BasicAckSafeAsync(channel, ea.DeliveryTag).ConfigureAwait(false);
+                && await BasicAckSafeAsync(channel, batcher, deliveryGen, ea.DeliveryTag).ConfigureAwait(false);
             if (acked)
             {
                 batcher?.MarkSettledNonAck(ea.DeliveryTag, deliveryGen);
@@ -882,7 +882,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             // Republish to DLQ failed: fall back to BasicReject(requeue: false) so broker DLX dead-letters atomically without hot-loop.
             RabbitMqTransportLog.DeadLetterRepublishFailed(_logger, _transport.TransportName, Endpoint.Name, dlqEx.GetType().FullName);
             var rejected = (batcher is null || batcher.IsGenerationActive(deliveryGen))
-                && await BasicRejectSafeAsync(channel, ea.DeliveryTag, requeue: false).ConfigureAwait(false);
+                && await BasicRejectSafeAsync(channel, batcher, deliveryGen, ea.DeliveryTag, requeue: false).ConfigureAwait(false);
             if (rejected)
             {
                 batcher?.MarkSettledNonAck(ea.DeliveryTag, deliveryGen);
@@ -1112,7 +1112,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         }
     }
 
-    private async Task<bool> BasicAckSafeAsync(IChannel channel, ulong deliveryTag)
+    private async Task<bool> BasicAckSafeAsync(IChannel channel, ChannelAckBatcher? batcher, int deliveryGen, ulong deliveryTag)
     {
         if (!channel.IsOpen)
         {
@@ -1130,6 +1130,11 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
 
         try
         {
+            if (batcher is not null && !batcher.IsGenerationActive(deliveryGen))
+            {
+                return false;
+            }
+
             if (channel.IsOpen)
             {
                 await channel.BasicAckAsync(deliveryTag, multiple: false, CancellationToken.None).ConfigureAwait(false);
@@ -1158,7 +1163,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         }
     }
 
-    private async Task<bool> BasicNackSafeAsync(IChannel channel, ulong deliveryTag, bool requeue)
+    private async Task<bool> BasicNackSafeAsync(IChannel channel, ChannelAckBatcher? batcher, int deliveryGen, ulong deliveryTag, bool requeue)
     {
         if (!channel.IsOpen)
         {
@@ -1176,6 +1181,11 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
 
         try
         {
+            if (batcher is not null && !batcher.IsGenerationActive(deliveryGen))
+            {
+                return false;
+            }
+
             if (channel.IsOpen)
             {
                 await channel.BasicNackAsync(deliveryTag, multiple: false, requeue: requeue, CancellationToken.None).ConfigureAwait(false);
@@ -1204,7 +1214,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         }
     }
 
-    private async Task<bool> BasicRejectSafeAsync(IChannel channel, ulong deliveryTag, bool requeue)
+    private async Task<bool> BasicRejectSafeAsync(IChannel channel, ChannelAckBatcher? batcher, int deliveryGen, ulong deliveryTag, bool requeue)
     {
         if (!channel.IsOpen)
         {
@@ -1222,6 +1232,11 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
 
         try
         {
+            if (batcher is not null && !batcher.IsGenerationActive(deliveryGen))
+            {
+                return false;
+            }
+
             if (channel.IsOpen)
             {
                 await channel.BasicRejectAsync(deliveryTag, requeue: requeue, CancellationToken.None).ConfigureAwait(false);
