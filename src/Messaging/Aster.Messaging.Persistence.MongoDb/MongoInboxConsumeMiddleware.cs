@@ -17,6 +17,12 @@ internal sealed class MongoConsumeSessionAccessor : IMongoConsumeSession
 
 internal sealed class MongoInboxConsumeMiddleware : IConsumeMiddleware
 {
+    private static readonly BsonDocument IdOnlyProjection = new("_id", 1);
+    private static readonly TransactionOptions DefaultTransactionOptions = new(
+        readConcern: ReadConcern.Snapshot,
+        writeConcern: WriteConcern.WMajority,
+        readPreference: ReadPreference.Primary);
+
     private readonly IMongoClient _client;
     private readonly AsterMongoMessagingOptions _messagingOptions;
     private readonly AsterMongoInboxOptions _inboxOptions;
@@ -24,7 +30,8 @@ internal sealed class MongoInboxConsumeMiddleware : IConsumeMiddleware
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<MongoInboxConsumeMiddleware> _logger;
     private readonly MongoTestHooks? _hooks;
-    private readonly string _inboxCollectionName;
+    private readonly IMongoCollection<BsonDocument>? _txCollection;
+    private readonly IMongoCollection<BsonDocument>? _checkCollection;
 
     public MongoInboxConsumeMiddleware(
         IMongoClient client,
@@ -47,7 +54,15 @@ internal sealed class MongoInboxConsumeMiddleware : IConsumeMiddleware
         _timeProvider = timeProvider ?? TimeProvider.System;
         _logger = logger ?? NullLogger<MongoInboxConsumeMiddleware>.Instance;
         _hooks = hooks;
-        _inboxCollectionName = MongoCollectionNames.Inbox(_messagingOptions.CollectionPrefix);
+
+        if (!string.IsNullOrWhiteSpace(_messagingOptions.DatabaseName))
+        {
+            var inboxCollectionName = MongoCollectionNames.Inbox(_messagingOptions.CollectionPrefix);
+            _txCollection = _client.GetDatabase(_messagingOptions.DatabaseName).GetCollection<BsonDocument>(inboxCollectionName);
+            _checkCollection = _txCollection
+                .WithReadConcern(ReadConcern.Majority)
+                .WithReadPreference(ReadPreference.Primary);
+        }
     }
 
     public async Task Invoke(ConsumeMiddlewareContext context, Func<Task> next)
@@ -72,18 +87,18 @@ internal sealed class MongoInboxConsumeMiddleware : IConsumeMiddleware
         var transportName = context.TransportName;
         var messageId = envelope.MessageId;
         var inboxId = MongoDocumentMapper.BuildInboxId(consumerName, transportName, messageId);
-        var db = _client.GetDatabase(_messagingOptions.DatabaseName!);
-        var txCollection = db.GetCollection<BsonDocument>(_inboxCollectionName);
+        var txCollection = _txCollection
+            ?? _client.GetDatabase(_messagingOptions.DatabaseName!).GetCollection<BsonDocument>(MongoCollectionNames.Inbox(_messagingOptions.CollectionPrefix));
 
         if (_inboxOptions.DuplicateCheck == InboxDuplicateCheck.CheckFirst)
         {
-            var checkCollection = txCollection
+            var checkCollection = _checkCollection ?? txCollection
                 .WithReadConcern(ReadConcern.Majority)
                 .WithReadPreference(ReadPreference.Primary);
 
             var exists = await checkCollection
                 .Find(new BsonDocument("_id", inboxId))
-                .Project(new BsonDocument("_id", 1))
+                .Project(IdOnlyProjection)
                 .Limit(1)
                 .AnyAsync(ct)
                 .ConfigureAwait(false);
@@ -96,10 +111,7 @@ internal sealed class MongoInboxConsumeMiddleware : IConsumeMiddleware
         }
 
         using var session = await _client.StartSessionAsync(cancellationToken: ct).ConfigureAwait(false);
-        session.StartTransaction(new TransactionOptions(
-            readConcern: ReadConcern.Snapshot,
-            writeConcern: WriteConcern.WMajority,
-            readPreference: ReadPreference.Primary));
+        session.StartTransaction(DefaultTransactionOptions);
 
         _sessionAccessor.ActiveSession = session;
         try
