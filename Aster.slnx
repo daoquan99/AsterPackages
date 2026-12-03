@@ -80,6 +80,7 @@
     <Project Path="samples/ModularMonolith.Sample/ModularMonolith.Sample.csproj" />
   </Folder>
   <Folder Name="/eng/">
+    <Project Path="eng/Aster.BenchTools/Aster.BenchTools.csproj" />
     <Project Path="eng/Aster.Messaging.Migrations.Design/Aster.Messaging.Migrations.Design.csproj" />
   </Folder>
   <Folder Name="/Solution Items/">

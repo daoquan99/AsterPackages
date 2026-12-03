@@ -1,4 +1,5 @@
 using System.Globalization;
+using Aster.BenchTools;
 
 namespace Aster.LoadHarness;
 
@@ -43,6 +44,7 @@ public sealed record LoadOptions
     public KafkaCompressionMode KafkaCompression { get; init; } = KafkaCompressionMode.None;
     public double InboxDuplicates { get; init; }
     public InboxCheckMode InboxCheck { get; init; } = InboxCheckMode.InsertFirst;
+    public string Affinity { get; init; } = "auto";
     public string? OutDirectory { get; init; }
 }
 
@@ -98,6 +100,7 @@ public sealed record ParseResult(ParseOutcome Outcome, LoadOptions? Options, str
         var kafkaCompression = KafkaCompressionMode.None;
         var inboxDuplicates = 0.0;
         var inboxCheck = InboxCheckMode.InsertFirst;
+        var affinity = "auto";
         string? outDir = null;
 
         for (var i = 0; i < args.Length; i++)
@@ -194,6 +197,17 @@ public sealed record ParseResult(ParseOutcome Outcome, LoadOptions? Options, str
                     };
                     if (!Enum.IsDefined(inboxCheck)) return Invalid($"Invalid --inbox-check '{val}' (expected insert-first|check-first).");
                     break;
+                case "--affinity":
+                    try
+                    {
+                        _ = CpuTopologyDetector.ResolveAffinity(val, new CpuTopologyInfo());
+                        affinity = val.Trim();
+                    }
+                    catch (ArgumentException ex)
+                    {
+                        return Invalid(ex.Message);
+                    }
+                    break;
                 case "--out":
                     if (string.IsNullOrWhiteSpace(val)) return Invalid("--out cannot be empty.");
                     outDir = val;
@@ -230,6 +244,7 @@ public sealed record ParseResult(ParseOutcome Outcome, LoadOptions? Options, str
                 KafkaCompression = kafkaCompression,
                 InboxDuplicates = inboxDuplicates,
                 InboxCheck = inboxCheck,
+                Affinity = affinity,
                 OutDirectory = outDir,
             },
             null);

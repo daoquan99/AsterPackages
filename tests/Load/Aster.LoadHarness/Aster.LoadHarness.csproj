@@ -1,5 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
+    <ProjectReference Include="..\..\..\eng\Aster.BenchTools\Aster.BenchTools.csproj" />
     <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging\Aster.Messaging.csproj" />
     <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.Abstractions\Aster.Messaging.Abstractions.csproj" />
     <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.Transport.Abstractions\Aster.Messaging.Transport.Abstractions.csproj" />

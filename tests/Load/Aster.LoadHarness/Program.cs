@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Reflection;
+using Aster.BenchTools;
 
 namespace Aster.LoadHarness;
 
@@ -41,6 +42,18 @@ internal static class Program
             return 2;
         }
 
+        var topology = CpuTopologyDetector.Detect();
+        AffinityResolution affinityResolution;
+        try
+        {
+            affinityResolution = CpuTopologyDetector.ResolveAffinity(options.Affinity, topology);
+        }
+        catch (ArgumentException ex)
+        {
+            await error.WriteLineAsync($"Invalid --affinity: {ex.Message}").ConfigureAwait(false);
+            return 2;
+        }
+
         var sha = ResolveCommitShortSha();
         var outDir = options.OutDirectory ?? Path.Combine(FindRepoRoot(), "artifacts", "load", sha);
         var reproduce = "dotnet run -c Release --project tests/Load/Aster.LoadHarness -- " + string.Join(' ', args);
@@ -55,16 +68,39 @@ internal static class Program
             Interlocked.Exchange(ref cancelledByUser, 1);
             userCancelCts.Cancel();
         };
-        Console.CancelKeyPress += cancelHandler;
 
+        nint? previousAffinity = null;
         var results = new List<LoadRunResult>(options.Repeat);
         var currentRunIndex = 1;
         var currentRunStart = Stopwatch.GetTimestamp();
         var cancelled = false;
 
         await using var context = new LoadRunContext();
+        Console.CancelKeyPress += cancelHandler;
         try
         {
+            if (affinityResolution.Applied && affinityResolution.Mask is { } affinityMask)
+            {
+                if (OperatingSystem.IsWindows() || OperatingSystem.IsLinux())
+                {
+                    try
+                    {
+                        using var currentProcess = Process.GetCurrentProcess();
+                        previousAffinity = currentProcess.ProcessorAffinity;
+                    }
+                    catch
+                    {
+                        previousAffinity = null;
+                    }
+                }
+
+                if (!CpuTopologyDetector.TryApplyCurrentProcessAffinity(affinityMask, out var affinityErr))
+                {
+                    await error.WriteLineAsync($"Warning: failed to set process affinity {affinityResolution.HexMask}: {affinityErr}").ConfigureAwait(false);
+                    previousAffinity = null;
+                }
+            }
+
             var scenario = (ILoadScenario)Activator.CreateInstance(scenarioType)!;
             LoadReporter.InitializeJsonLinesFile(outDir, options.Scenario);
 
@@ -142,6 +178,18 @@ internal static class Program
         finally
         {
             Console.CancelKeyPress -= cancelHandler;
+            if (previousAffinity is { } restoreAffinity && (OperatingSystem.IsWindows() || OperatingSystem.IsLinux()))
+            {
+                try
+                {
+                    using var currentProcess = Process.GetCurrentProcess();
+                    currentProcess.ProcessorAffinity = restoreAffinity;
+                }
+                catch
+                {
+                    // Best-effort restore.
+                }
+            }
             await context.DisposeAsync().ConfigureAwait(false);
         }
 
@@ -193,7 +241,7 @@ internal static class Program
         output.WriteLine("    [--consumer-concurrency 16] [--prefetch 64] [--repeat 3] [--max-duration 600s]");
         output.WriteLine("    [--publish-mode single|batch] [--batch-size 100] [--outbox-concurrency 1] [--outbox-batch 50]");
         output.WriteLine("    [--kafka-linger-ms <n>] [--kafka-batch-bytes <n>] [--kafka-compression none|lz4|zstd|gzip|snappy]");
-        output.WriteLine("    [--inbox-duplicates 0.0] [--inbox-check insert-first|check-first] [--out artifacts/load/<sha>]");
+        output.WriteLine("    [--inbox-duplicates 0.0] [--inbox-check insert-first|check-first] [--affinity auto|none|<hexmask>] [--out artifacts/load/<sha>]");
         output.WriteLine();
         var discovered = DiscoverScenarios().Keys.OrderBy(k => k, StringComparer.Ordinal).ToArray();
         output.WriteLine($"Implemented scenarios ({discovered.Length}): {(discovered.Length == 0 ? "(none)" : string.Join(", ", discovered))}");

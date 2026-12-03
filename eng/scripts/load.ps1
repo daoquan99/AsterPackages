@@ -19,6 +19,8 @@
     Explicit Markdown output path. Defaults to docs/benchmarks/load-<label>-<sha>.md (or inside ArtifactsDir under -Smoke).
 .PARAMETER ArtifactsDir
     Directory for raw JSONL and per-scenario summary files. Defaults to artifacts/load/<sha> (or artifacts/load/smoke-<sha> under -Smoke).
+.PARAMETER Affinity
+    CPU affinity mode for the LoadHarness process: 'auto' (default: pin to P-core mask on hybrid CPUs, else none), 'none', or a non-zero hex mask (e.g. '0xFFF'). Docker containers are not pinned.
 .PARAMETER NoBuild
     Skips the initial dotnet build of Aster.LoadHarness.
 #>
@@ -55,6 +57,9 @@ param(
 
     [ValidateSet('insert-first', 'check-first')]
     [string] $InboxCheck = 'insert-first',
+
+    [ValidatePattern('^(auto|none|(0[xX])?[0-9a-fA-F]+)$')]
+    [string] $Affinity = 'auto',
 
     [string] $ArtifactsDir,
     [string] $OutputPath,
@@ -215,16 +220,46 @@ try {
     $frameworkDesc = [System.Runtime.InteropServices.RuntimeInformation]::FrameworkDescription
     $cpu = 'unknown'
     $ram = 'unknown'
+    $powerPlan = 'n/a'
     if ($IsWindows -or $env:OS -eq 'Windows_NT') {
         $proc = Get-CimInstance -ClassName Win32_Processor | Select-Object -First 1
         $cpu = "$($proc.Name.Trim()) ($($proc.NumberOfCores) cores / $($proc.NumberOfLogicalProcessors) logical, max $($proc.MaxClockSpeed) MHz)"
         $ram = '{0:N1} GiB' -f ((Get-CimInstance -ClassName Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
+        $powerPlan = ((powercfg /getactivescheme) -join ' ').Trim()
     }
     elseif (Test-Path '/proc/cpuinfo') {
         $cpu = ((Get-Content '/proc/cpuinfo' | Where-Object { $_ -like 'model name*' } | Select-Object -First 1) -replace '^model name\s*:\s*', '') +
             " ($([Environment]::ProcessorCount) logical)"
         $ram = ((Get-Content '/proc/meminfo' | Select-Object -First 1) -replace '^MemTotal:\s*', '')
     }
+
+    $benchToolsProj = Join-Path $repoRoot (Join-Path 'eng' (Join-Path 'Aster.BenchTools' 'Aster.BenchTools.csproj'))
+    $benchToolsDll = Join-Path $repoRoot (Join-Path 'eng' (Join-Path 'Aster.BenchTools' (Join-Path 'bin' (Join-Path 'Release' (Join-Path 'net10.0' 'Aster.BenchTools.dll')))))
+    if (-not (Test-Path $benchToolsDll)) {
+        & dotnet build $benchToolsProj -c Release --nologo -v q
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to build $benchToolsProj (exit code $LASTEXITCODE)."
+        }
+    }
+    $topoJson = (& dotnet $benchToolsDll affinity --resolve $Affinity --json) -join "`n"
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to resolve CPU topology/affinity via Aster.BenchTools."
+    }
+    $topo = $topoJson | ConvertFrom-Json
+    $isHybridCpu = [bool]$topo.isHybrid
+    $hybridDisplay = if ($isHybridCpu) {
+        "yes ($($topo.pCorePhysicalCount)P/$($topo.pCoreLogicalCount)T P-mask $($topo.pCoreHexMask), $($topo.eCorePhysicalCount)E/$($topo.eCoreLogicalCount)T E-mask $($topo.eCoreHexMask))"
+    }
+    else {
+        "no ($($topo.totalLogicalCount) logical CPUs)"
+    }
+    $affinityDisplay = if ($topo.applied) {
+        "$($topo.mode) -> $($topo.hexMask) ($($topo.reason))"
+    }
+    else {
+        "$($topo.mode) -> none ($($topo.reason))"
+    }
+    $powerSource = [string]$topo.powerSource
 
     $dockerVersion = 'unknown'
     $wslKernel = 'unknown'
@@ -267,6 +302,7 @@ try {
             '--kafka-compression', $KafkaCompression,
             '--inbox-duplicates', $InboxDuplicates.ToString('0.###', $inv),
             '--inbox-check', $InboxCheck,
+            '--affinity', $Affinity,
             '--out', $scOutDir
         )
 
@@ -324,7 +360,7 @@ try {
     }
 
     $images = @($allRuns | ForEach-Object { $_.containerImage } | Where-Object { $_ } | Select-Object -Unique)
-    $reproArgs = @("pwsh eng/scripts/load.ps1 -Scenario $($selectedScenarios -join ',') -Label $Label -Messages $Messages -Warmup $Warmup -PayloadBytes $PayloadBytes -Producers $Producers -ConsumerConcurrency $ConsumerConcurrency -Prefetch $Prefetch -Repeat $Repeat -MaxDuration $MaxDuration -PublishMode $PublishMode -BatchSize $BatchSize -OutboxConcurrency $OutboxConcurrency -OutboxBatch $OutboxBatch -KafkaCompression $KafkaCompression -InboxDuplicates $($InboxDuplicates.ToString('0.###', $inv)) -InboxCheck $InboxCheck")
+    $reproArgs = @("pwsh eng/scripts/load.ps1 -Scenario $($selectedScenarios -join ',') -Label $Label -Messages $Messages -Warmup $Warmup -PayloadBytes $PayloadBytes -Producers $Producers -ConsumerConcurrency $ConsumerConcurrency -Prefetch $Prefetch -Repeat $Repeat -MaxDuration $MaxDuration -PublishMode $PublishMode -BatchSize $BatchSize -OutboxConcurrency $OutboxConcurrency -OutboxBatch $OutboxBatch -KafkaCompression $KafkaCompression -InboxDuplicates $($InboxDuplicates.ToString('0.###', $inv)) -InboxCheck $InboxCheck -Affinity $Affinity")
     if ($null -ne $KafkaLingerMs) { $reproArgs += "-KafkaLingerMs $([int]$KafkaLingerMs)" }
     if ($null -ne $KafkaBatchBytes) { $reproArgs += "-KafkaBatchBytes $([int]$KafkaBatchBytes)" }
     $reproCmd = $reproArgs -join ' '
@@ -340,13 +376,16 @@ try {
     [void]$sb.AppendLine()
     [void]$sb.AppendLine("- **Commit:** ``$fullSha``$dirtyNote")
     [void]$sb.AppendLine("- **CPU:** $cpu")
+    [void]$sb.AppendLine("- **Hybrid CPU:** $hybridDisplay")
+    [void]$sb.AppendLine("- **Process affinity:** $affinityDisplay (Docker containers unchanged)")
+    [void]$sb.AppendLine("- **Power source / plan:** $powerSource / $powerPlan")
     [void]$sb.AppendLine("- **RAM:** $ram")
     [void]$sb.AppendLine("- **OS:** $osDesc ($osArch)")
     [void]$sb.AppendLine("- **.NET SDK / Runtime:** $sdkVersion (pinned: $pinnedSdk) / $frameworkDesc")
     [void]$sb.AppendLine("- **Docker Engine / Desktop:** $dockerVersion")
     [void]$sb.AppendLine("- **WSL2 Kernel:** $wslKernel")
     [void]$sb.AppendLine("- **Container limits:** 2 CPU (``NanoCPUs=2000000000``), 2 GiB RAM (``Memory=2147483648``; ``MSSQL_MEMORY_LIMIT_MB=2048`` for SQL Server); Ryuk enabled")
-    [void]$sb.AppendLine("- **Knobs:** ``messages=$Messages``, ``warmup=$Warmup``, ``payload-bytes=$PayloadBytes``, ``producers=$Producers``, ``consumer-concurrency=$ConsumerConcurrency``, ``prefetch=$Prefetch``, ``repeat=$Repeat``, ``publish-mode=$PublishMode``, ``batch-size=$BatchSize``, ``outbox-concurrency=$OutboxConcurrency``, ``outbox-batch=$OutboxBatch``, ``kafka-linger-ms=$lingerDisplay``, ``kafka-batch-bytes=$batchBytesDisplay``, ``kafka-compression=$KafkaCompression``, ``inbox-duplicates=$($InboxDuplicates.ToString('0.###', $inv))``, ``inbox-check=$InboxCheck``")
+    [void]$sb.AppendLine("- **Knobs:** ``messages=$Messages``, ``warmup=$Warmup``, ``payload-bytes=$PayloadBytes``, ``producers=$Producers``, ``consumer-concurrency=$ConsumerConcurrency``, ``prefetch=$Prefetch``, ``repeat=$Repeat``, ``publish-mode=$PublishMode``, ``batch-size=$BatchSize``, ``outbox-concurrency=$OutboxConcurrency``, ``outbox-batch=$OutboxBatch``, ``kafka-linger-ms=$lingerDisplay``, ``kafka-batch-bytes=$batchBytesDisplay``, ``kafka-compression=$KafkaCompression``, ``inbox-duplicates=$($InboxDuplicates.ToString('0.###', $inv))``, ``inbox-check=$InboxCheck``, ``affinity=$Affinity``")
     if ($images.Count -gt 0) {
         [void]$sb.AppendLine("- **Container images (with digests):**")
         foreach ($img in $images) {
@@ -461,6 +500,7 @@ try {
     [void]$sb.AppendLine()
     [void]$sb.AppendLine("- Measured on a single laptop with Docker Desktop (VM/WSL2); client and broker share the same host and virtual network.")
     [void]$sb.AppendLine("- Broker and database container CPU usage is not reported by Testcontainers (client process CPU% only).")
+    [void]$sb.AppendLine("- Process affinity is applied after startup; .NET ThreadPool sizing reflects the startup logical processor count (``Environment.ProcessorCount``).")
     [void]$sb.AppendLine("- Numbers are not production capacity claims; compare only before/after runs on the same machine and configuration.")
     [void]$sb.AppendLine()
     [void]$sb.AppendLine("## Reproduce")
@@ -484,6 +524,10 @@ try {
         label = $Label
         environment = [ordered]@{
             cpu = $cpu
+            isHybridCpu = $isHybridCpu
+            affinity = $affinityDisplay
+            powerSource = $powerSource
+            powerPlan = $powerPlan
             ram = $ram
             os = "$osDesc ($osArch)"
             dotnetSdk = $sdkVersion

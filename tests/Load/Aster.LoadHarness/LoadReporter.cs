@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Aster.BenchTools;
 
 namespace Aster.LoadHarness;
 
@@ -100,7 +101,8 @@ public static class LoadReporter
                 KafkaBatchBytes: options.KafkaBatchBytes,
                 KafkaCompression: options.KafkaCompression.ToString().ToLowerInvariant(),
                 InboxDuplicates: options.InboxDuplicates,
-                InboxCheck: options.InboxCheck == InboxCheckMode.CheckFirst ? "check-first" : "insert-first"));
+                InboxCheck: options.InboxCheck == InboxCheckMode.CheckFirst ? "check-first" : "insert-first",
+                Affinity: options.Affinity));
 
         return JsonSerializer.Serialize(dto, JsonOptions);
     }
@@ -140,7 +142,8 @@ public static class LoadReporter
         int? KafkaBatchBytes,
         string KafkaCompression,
         double InboxDuplicates,
-        string InboxCheck);
+        string InboxCheck,
+        string Affinity);
 
     public static string BuildSummaryMarkdown(
         string commitSha,
@@ -161,14 +164,30 @@ public static class LoadReporter
             sb.AppendLine();
             sb.AppendLine("> **No-consumer mode (`ASTER_LOAD_NO_CONSUMER=1`):** Outbox drain measured without consumer verification (`PASSED_NO_CONSUMER`).");
         }
+        var topology = CpuTopologyDetector.Detect();
+        var affinityRes = ResolveAffinitySafe(options.Affinity, topology);
+        var power = CpuTopologyDetector.GetPowerSource();
+        var groupNote = topology.IsGroup0Only
+            ? $" (group 0 only: {topology.TotalLogicalCount}/{topology.SystemLogicalCount} logical CPUs across {topology.GroupCount} groups)"
+            : string.Empty;
+        var hybridText = topology.IsHybrid
+            ? $"yes ({topology.PCorePhysicalCount}P/{topology.PCoreLogicalCount}T P-mask {topology.PCoreHexMask}, {topology.ECorePhysicalCount}E/{topology.ECoreLogicalCount}T E-mask {topology.ECoreHexMask}){groupNote}"
+            : $"no{groupNote}";
+        var affinityText = affinityRes.Applied
+            ? $"{affinityRes.Mode} -> {affinityRes.HexMask} ({affinityRes.Reason})"
+            : $"{affinityRes.Mode} -> none ({affinityRes.Reason})";
+
         sb.AppendLine();
         sb.AppendLine("## Environment");
         sb.AppendLine();
         sb.AppendLine(CultureInfo.InvariantCulture, $"- **Commit:** `{commitSha}`");
         sb.AppendLine(CultureInfo.InvariantCulture, $"- **OS:** {RuntimeInformation.OSDescription} ({RuntimeInformation.OSArchitecture})");
         sb.AppendLine(CultureInfo.InvariantCulture, $"- **.NET Runtime:** {RuntimeInformation.FrameworkDescription} (logical CPUs: {Environment.ProcessorCount})");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"- **Hybrid CPU:** {hybridText}");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"- **Process affinity:** {affinityText}");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"- **Power source:** {power.DisplayText}");
         sb.AppendLine("- **Container limits:** 2 CPU (`NanoCPUs=2000000000`), 2 GiB RAM (`MSSQL_MEMORY_LIMIT_MB=2048` for SQL Server)");
-        sb.AppendLine(CultureInfo.InvariantCulture, $"- **Knobs:** `publish-mode={(options.PublishMode == PublishMode.Batch ? "batch" : "single")}`, `batch-size={options.BatchSize}`, `outbox-concurrency={options.OutboxConcurrency}`, `outbox-batch={options.OutboxBatch}`, `kafka-linger-ms={options.KafkaLingerMs?.ToString(CultureInfo.InvariantCulture) ?? "default"}`, `kafka-batch-bytes={options.KafkaBatchBytes?.ToString(CultureInfo.InvariantCulture) ?? "default"}`, `kafka-compression={options.KafkaCompression.ToString().ToLowerInvariant()}`, `inbox-check={(options.InboxCheck == InboxCheckMode.CheckFirst ? "check-first" : "insert-first")}`");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"- **Knobs:** `publish-mode={(options.PublishMode == PublishMode.Batch ? "batch" : "single")}`, `batch-size={options.BatchSize}`, `outbox-concurrency={options.OutboxConcurrency}`, `outbox-batch={options.OutboxBatch}`, `kafka-linger-ms={options.KafkaLingerMs?.ToString(CultureInfo.InvariantCulture) ?? "default"}`, `kafka-batch-bytes={options.KafkaBatchBytes?.ToString(CultureInfo.InvariantCulture) ?? "default"}`, `kafka-compression={options.KafkaCompression.ToString().ToLowerInvariant()}`, `inbox-check={(options.InboxCheck == InboxCheckMode.CheckFirst ? "check-first" : "insert-first")}`, `affinity={options.Affinity}`");
         sb.AppendLine();
         sb.AppendLine("## Results");
         sb.AppendLine();
@@ -210,6 +229,7 @@ public static class LoadReporter
         sb.AppendLine();
         sb.AppendLine("- Measured on a single workstation with Docker Desktop (VM/WSL2); client and broker share the same host and virtual network.");
         sb.AppendLine("- Broker container CPU is not reported by Testcontainers (client process CPU% only).");
+        sb.AppendLine("- Process affinity is applied after startup; .NET ThreadPool sizing reflects the startup logical processor count (`Environment.ProcessorCount`).");
         sb.AppendLine("- Numbers are not production capacity claims; compare only before/after runs on the same machine and configuration.");
         sb.AppendLine();
         sb.AppendLine("## Reproduce");
@@ -219,5 +239,24 @@ public static class LoadReporter
         sb.AppendLine("```");
 
         return sb.ToString();
+    }
+
+    private static AffinityResolution ResolveAffinitySafe(string spec, CpuTopologyInfo topology)
+    {
+        try
+        {
+            return CpuTopologyDetector.ResolveAffinity(spec, topology);
+        }
+        catch (ArgumentException ex)
+        {
+            return new AffinityResolution
+            {
+                RequestedSpec = spec,
+                Mode = "invalid",
+                Applied = false,
+                Mask = null,
+                Reason = ex.Message,
+            };
+        }
     }
 }
