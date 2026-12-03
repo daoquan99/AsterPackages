@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Aster.Mediator.Internal;
@@ -15,31 +16,29 @@ internal sealed class PipelineInvocation<TRequest, TResponse>
 
     private readonly TRequest _request;
     private readonly IServiceProvider _serviceProvider;
+    private readonly RequestDispatcher<TRequest, TResponse> _dispatcher;
     private readonly CancellationToken _ct;
-    private readonly Type[] _behaviorTypes;
-    private readonly Type _handlerType;
 
     public PipelineInvocation(
         TRequest request,
         IServiceProvider serviceProvider,
-        Type[] behaviorTypes,
-        Type handlerType,
+        RequestDispatcher<TRequest, TResponse> dispatcher,
         CancellationToken ct)
     {
         _request = request;
         _serviceProvider = serviceProvider;
+        _dispatcher = dispatcher;
         _ct = ct;
-        _behaviorTypes = behaviorTypes;
-        _handlerType = handlerType;
     }
 
     /// <summary>Runs tier <paramref name="tier"/> (0-based behavior index; <c>tier == N</c> is the handler).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Task<TResponse> Invoke(int tier)
     {
-        var behaviorTypes = _behaviorTypes;
+        var behaviorTypes = _dispatcher.BehaviorTypes;
         if (tier >= behaviorTypes.Length)
         {
-            var handler = (IRequestHandler<TRequest, TResponse>)_serviceProvider.GetRequiredService(_handlerType);
+            var handler = (IRequestHandler<TRequest, TResponse>)_serviceProvider.GetRequiredService(_dispatcher.HandlerType);
             return handler.Handle(_request, _ct);
         }
 
@@ -47,6 +46,7 @@ internal sealed class PipelineInvocation<TRequest, TResponse>
         return behavior.Handle(_request, CreateNext(tier + 1), _ct);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private RequestHandlerDelegate<TResponse> CreateNext(int tier) => tier switch
     {
         1 => Next1,
