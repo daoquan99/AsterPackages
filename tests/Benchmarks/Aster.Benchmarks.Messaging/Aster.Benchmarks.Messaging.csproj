@@ -5,6 +5,7 @@
     <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.Transport.InMemory\Aster.Messaging.Transport.InMemory.csproj" />
     <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging\Aster.Messaging.csproj" />
     <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.Persistence.Abstractions\Aster.Messaging.Persistence.Abstractions.csproj" />
+    <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.Serialization.NewtonsoftJson\Aster.Messaging.Serialization.NewtonsoftJson.csproj" />
     <ProjectReference Include="..\..\..\src\Mediator\Aster.Mediator\Aster.Mediator.csproj" />
     <ProjectReference Include="..\..\..\src\Mediator\Aster.Mediator.SourceGenerator\Aster.Mediator.SourceGenerator.csproj"
                       OutputItemType="Analyzer" ReferenceOutputAssembly="false" />

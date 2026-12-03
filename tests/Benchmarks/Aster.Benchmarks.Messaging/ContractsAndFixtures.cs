@@ -156,6 +156,12 @@ public sealed record A4SerializerMessage(
 
 public sealed record A4UnregisteredNegativeControl(string ProbeId, int Count);
 
+public sealed class A4NewtonsoftPolymorphicNegativeControl
+{
+    [Newtonsoft.Json.JsonProperty(TypeNameHandling = Newtonsoft.Json.TypeNameHandling.All)]
+    public object? Payload { get; init; }
+}
+
 [JsonSourceGenerationOptions(JsonSerializerDefaults.Web)]
 [JsonSerializable(typeof(A4SerializerMessage))]
 [JsonSerializable(typeof(A4LineItem))]

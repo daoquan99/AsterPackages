@@ -13,12 +13,18 @@
     <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.Persistence.SqlServer\Aster.Messaging.Persistence.SqlServer.csproj" />
     <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.Persistence.PostgreSql\Aster.Messaging.Persistence.PostgreSql.csproj" />
     <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.Persistence.MongoDb\Aster.Messaging.Persistence.MongoDb.csproj" />
+    <ProjectReference Include="..\..\..\src\Mediator\Aster.Mediator\Aster.Mediator.csproj" />
+    <ProjectReference Include="..\..\..\src\Mediator\Aster.Mediator.SourceGenerator\Aster.Mediator.SourceGenerator.csproj"
+                      OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
     <PackageReference Include="Testcontainers.RabbitMq" />
     <PackageReference Include="Testcontainers.Kafka" />
     <PackageReference Include="Testcontainers.MsSql" />
     <PackageReference Include="Testcontainers.PostgreSql" />
     <PackageReference Include="Testcontainers.MongoDb" />
     <PackageReference Include="Testcontainers.Redis" />
+    <PackageReference Include="MassTransit.RabbitMQ" />
+    <PackageReference Include="WolverineFx.RabbitMQ" />
+    <PackageReference Include="WolverineFx.RuntimeCompilation" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" />
     <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" />
     <PackageReference Include="MongoDB.Driver" />

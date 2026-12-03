@@ -347,31 +347,39 @@ internal static class MessagingParity
 
         var smallReflBytes = bench.Serialize_Small_Reflection();
         var smallSgBytes = bench.Serialize_Small_SourceGen();
+        var smallNewtonBytes = bench.Serialize_Small_Newtonsoft();
         var smallDirectBytes = bench.Baseline_StjDirect();
         MessagingParityAssertions.Require(
             smallReflBytes.Length == bench.SmallPayloadBytesLength
             && smallReflBytes.Span.SequenceEqual(smallSgBytes.Span)
             && smallReflBytes.Span.SequenceEqual(smallDirectBytes),
             "A4: small serialized bytes differ between reflection, source-gen, and Baseline_StjDirect.");
+        MessagingParityAssertions.Require(
+            smallNewtonBytes.Length == bench.SmallNewtonsoftPayloadBytesLength && smallNewtonBytes.Length > 0,
+            "A4: small Newtonsoft serialized bytes length mismatch.");
 
         var medReflBytes = bench.Serialize_Medium_Reflection();
         var medSgBytes = bench.Serialize_Medium_SourceGen();
+        var medNewtonBytes = bench.Serialize_Medium_Newtonsoft();
         MessagingParityAssertions.Require(
             medReflBytes.Length == bench.MediumPayloadBytesLength
             && medReflBytes.Span.SequenceEqual(medSgBytes.Span),
             "A4: medium serialized bytes differ between reflection and source-gen.");
+        MessagingParityAssertions.Require(
+            medNewtonBytes.Length == bench.MediumNewtonsoftPayloadBytesLength && medNewtonBytes.Length > 0,
+            "A4: medium Newtonsoft serialized bytes length mismatch.");
 
-        MessagingParityAssertions.AssertEqualJson(
-            (A4SerializerMessage)bench.Deserialize_Small_Reflection(),
-            (A4SerializerMessage)bench.Deserialize_Small_SourceGen(),
-            "A4-Small",
-            "STJ-Reflection vs STJ-SourceGen");
+        var smallReflObj = (A4SerializerMessage)bench.Deserialize_Small_Reflection();
+        var smallSgObj = (A4SerializerMessage)bench.Deserialize_Small_SourceGen();
+        var smallNewtonObj = (A4SerializerMessage)bench.Deserialize_Small_Newtonsoft();
+        MessagingParityAssertions.AssertEqualJson(smallReflObj, smallSgObj, "A4-Small", "STJ-Reflection vs STJ-SourceGen");
+        MessagingParityAssertions.AssertEqualJson(smallReflObj, smallNewtonObj, "A4-Small", "STJ-Reflection vs Newtonsoft");
 
-        MessagingParityAssertions.AssertEqualJson(
-            (A4SerializerMessage)bench.Deserialize_Medium_Reflection(),
-            (A4SerializerMessage)bench.Deserialize_Medium_SourceGen(),
-            "A4-Medium",
-            "STJ-Reflection vs STJ-SourceGen");
+        var medReflObj = (A4SerializerMessage)bench.Deserialize_Medium_Reflection();
+        var medSgObj = (A4SerializerMessage)bench.Deserialize_Medium_SourceGen();
+        var medNewtonObj = (A4SerializerMessage)bench.Deserialize_Medium_Newtonsoft();
+        MessagingParityAssertions.AssertEqualJson(medReflObj, medSgObj, "A4-Medium", "STJ-Reflection vs STJ-SourceGen");
+        MessagingParityAssertions.AssertEqualJson(medReflObj, medNewtonObj, "A4-Medium", "STJ-Reflection vs Newtonsoft");
     }
 
     private static async Task VerifyB1AsterAsync()
