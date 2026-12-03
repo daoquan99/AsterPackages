@@ -9,6 +9,7 @@ namespace Aster.Messaging.Persistence.MongoDb;
 internal sealed class MongoOutboxStore : IOutboxStore, IOutboxBatchStore, IOutboxAdmin
 {
     private const int MaxClaimRounds = 3;
+    private static readonly TimeSpan NonUuidSkipWarnCooldown = TimeSpan.FromSeconds(30);
     private static readonly BsonDocument Step3Projection = new()
     {
         ["_id"] = 1,
@@ -21,14 +22,17 @@ internal sealed class MongoOutboxStore : IOutboxStore, IOutboxBatchStore, IOutbo
     };
     private readonly IMongoClient _client;
     private readonly AsterMongoMessagingOptions _options;
+    private readonly TimeProvider _timeProvider;
     private readonly ILogger<MongoOutboxStore> _logger;
     private readonly MongoTestHooks? _hooks;
     private readonly string _collectionName;
+    private long _lastNonUuidSkipWarnTimestamp = long.MinValue;
+    private long _skippedNonUuidCount;
 
     public MongoOutboxStore(
         IMongoClient client,
         IOptions<AsterMongoMessagingOptions> options,
-        TimeProvider? _ = null,
+        TimeProvider? timeProvider = null,
         ILogger<MongoOutboxStore>? logger = null,
         MongoTestHooks? hooks = null)
     {
@@ -37,6 +41,7 @@ internal sealed class MongoOutboxStore : IOutboxStore, IOutboxBatchStore, IOutbo
 
         _client = client;
         _options = options.Value;
+        _timeProvider = timeProvider ?? TimeProvider.System;
         _logger = logger ?? NullLogger<MongoOutboxStore>.Instance;
         _hooks = hooks;
         _collectionName = MongoCollectionNames.Outbox(_options.CollectionPrefix);
@@ -84,6 +89,7 @@ internal sealed class MongoOutboxStore : IOutboxStore, IOutboxBatchStore, IOutbo
         var excludedIds = new List<BsonValue>();
         var transportArray = new BsonArray(distinctTransports);
         IClientSessionHandle? causalSession = null;
+        long claimSkippedNonUuid = 0;
 
         try
         {
@@ -130,6 +136,7 @@ internal sealed class MongoOutboxStore : IOutboxStore, IOutboxBatchStore, IOutbo
                     excludedIds.Add(idVal);
                     if (!MongoDocumentMapper.TryBsonToGuid(idVal, out var gid))
                     {
+                        claimSkippedNonUuid++;
                         continue;
                     }
 
@@ -221,6 +228,11 @@ internal sealed class MongoOutboxStore : IOutboxStore, IOutboxBatchStore, IOutbo
         }
         finally
         {
+            if (claimSkippedNonUuid > 0)
+            {
+                RecordAndMaybeWarnNonUuidSkipped(claimSkippedNonUuid, collection.CollectionNamespace.CollectionName);
+            }
+
             causalSession?.Dispose();
         }
 
@@ -246,6 +258,33 @@ internal sealed class MongoOutboxStore : IOutboxStore, IOutboxBatchStore, IOutbo
         }
 
         return result;
+    }
+
+    private void RecordAndMaybeWarnNonUuidSkipped(long skippedCount, string collectionName)
+    {
+        Interlocked.Add(ref _skippedNonUuidCount, skippedCount);
+        var nowTimestamp = _timeProvider.GetTimestamp();
+
+        while (true)
+        {
+            var lastTimestamp = Volatile.Read(ref _lastNonUuidSkipWarnTimestamp);
+            if (lastTimestamp != long.MinValue &&
+                _timeProvider.GetElapsedTime(lastTimestamp, nowTimestamp) < NonUuidSkipWarnCooldown)
+            {
+                return;
+            }
+
+            if (Interlocked.CompareExchange(ref _lastNonUuidSkipWarnTimestamp, nowTimestamp, lastTimestamp) == lastTimestamp)
+            {
+                var countToReport = Interlocked.Exchange(ref _skippedNonUuidCount, 0);
+                if (countToReport > 0)
+                {
+                    MongoLog.SkippedNonUuidOutboxDocumentsWarning(_logger, collectionName, countToReport);
+                }
+
+                return;
+            }
+        }
     }
 
     public async Task<bool> MarkPublished(Guid deliveryId, Guid leaseToken, CancellationToken cancellationToken = default)

@@ -88,7 +88,7 @@ await session.WithTransactionAsync(async (s, txCt) =>
 | `{p}sagas` | `_id` `{s, c}`, `state`, `data` (UTF-8 JSON ≤ 1 MiB), `tenantId`, `version` (`long`), `createdAtUtc`, `updatedAtUtc`, `completedAtUtc` | TTL `ix_ttl_completed` `{completedAtUtc:1}` (when retention configured) |
 
 - Cleanup uses MongoDB TTL indexes (no background cleanup hosted service). TTL only deletes published outbox deliveries (`status: 2`), processed inbox records, and completed sagas (`completedAtUtc` omitted on active sagas).
-- Changing a retention duration with `CreateIndexes = true` updates the TTL index via `collMod` (EventId `3602`), and resetting retention to `null` drops the TTL index safely (ignoring `IndexNotFound` code `27` under concurrent startup). If `CreateIndexes = true` and `ix_claim_v2` has a mismatched key or partial filter, startup fails fast (`3606`); mismatched secondary or TTL definitions log Warning (`3607`). When legacy `ix_claim` is still present, startup retains it and logs Warning (`3608`). Setting `CreateIndexes = false` fails fast on any missing or mismatched index/TTL definition (`3603`).
+- Changing a retention duration with `CreateIndexes = true` updates the TTL index via `collMod` (EventId `3602`), and resetting retention to `null` drops the TTL index safely (ignoring `IndexNotFound` code `27` under concurrent startup). If `CreateIndexes = true` and `ix_claim_v2` has a mismatched key or partial filter, startup fails fast (`3606`). Under `R11-02`, if any TTL index (`ix_ttl_published`, `ix_ttl_processed`, `ix_ttl_completed`) has a mismatched key or partial filter while `CreateIndexes = true`, startup also fails fast before running `collMod` (`3609`) so MongoDB's TTL monitor cannot delete `Pending`, `Leased`, or `DeadLettered` documents (remediate safely by dropping the misdefined index, e.g. `db.<prefix>outbox.dropIndex("ix_ttl_published")`, and letting startup recreate it or recreating it manually with `{ publishedAtUtc: 1 }` and `partialFilterExpression: { status: 2 }`). Mismatched non-TTL secondary indexes (`ix_msg`, `ix_env_id`, `ix_dlq`) log Warning (`3607`). When legacy `ix_claim` is still present, startup retains it and logs Warning (`3608`). Setting `CreateIndexes = false` fails fast on any missing or mismatched index/TTL definition (`3603`).
 - **Upgrade note (`ix_claim` → `ix_claim_v2` in `1.0.0-rc.2`):** For large collections, pre-create `ix_claim_v2` off-peak before deploying (`db.<prefix>outbox.createIndex({nextAttemptAtUtc:1,createdAtUtc:1,transportName:1,_id:1},{name:"ix_claim_v2",partialFilterExpression:{status:{$lt:2}}})`) because `CreateIndexes = true` awaits the index build synchronously inside `StartAsync` (liveness/startup probes may restart pods); pre-creation is mandatory when `CreateIndexes = false`. Keep `ix_claim` until confident no rollback to `1.0.0-rc.1` with `CreateIndexes = false` is required before running `db.<prefix>outbox.dropIndex("ix_claim")`.
 
 ## Claiming, Inbox Deduplication, and Saga Concurrency
@@ -99,10 +99,14 @@ await session.WithTransactionAsync(async (s, txCt) =>
 
 ## Known Limitations
 
+- **Non-UUID `_id` poison documents:** If external writes insert outbox documents whose `_id` is not a BSON binary UUID (`UuidStandard`/`UuidLegacy`), `Claim` skips those documents without blocking valid deliveries and emits a rate-limited Warning (`3613`, 30-second cooldown, logging only the collection name and skipped count—never `_id` values or payloads). Inspect and remediate out-of-band without reading `env.body` using:
+  ```js
+  db.<prefix>outbox.find({ _id: { $not: { $type: "binData" } } }, { _id: 1, status: 1, transportName: 1, createdAtUtc: 1 })
+  ```
 - **Global `AsterMongoInboxOptions.DuplicateCheck`:** `DuplicateCheck` is configured globally across all consumers registered via `AddAsterMongoInbox` rather than per consumer; multiple `AddAsterMongoInbox` calls overwrite `DuplicateCheck` with the last configured value.
 - **Replica set required:** Standalone MongoDB instances are rejected at startup (`3601`) because multi-document transactions are required.
 
-## Diagnostics (EventIds `3201`, `3601`–`3612`)
+## Diagnostics (EventIds `3201`, `3601`–`3613`)
 
 Connection strings, credentials, payloads, and `MongoException.Message` are never logged:
 
@@ -113,8 +117,10 @@ Connection strings, credentials, payloads, and `MongoException.Message` are neve
 - **`3604` (Warning):** Inbox consumer `AttemptTimeout` exceeds 50 seconds.
 - **`3605` (Error):** `AddAsterMongoInbox` or `AddAsterMongoSagaStore` registered without `AddAsterMongoMessaging`.
 - **`3606` (Error):** Existing `ix_claim_v2` index has a mismatched key or partial filter while `CreateIndexes = true`.
-- **`3607` (Warning):** Existing secondary or TTL index has a mismatched key or partial filter while `CreateIndexes = true`.
+- **`3607` (Warning):** Existing non-TTL secondary index (`ix_msg`, `ix_env_id`, `ix_dlq`) has a mismatched key or partial filter while `CreateIndexes = true`.
 - **`3608` (Warning):** Legacy `ix_claim` index exists alongside `ix_claim_v2`; retained automatically and safe to drop manually (`db.<prefix>outbox.dropIndex("ix_claim")`) once upgrade is verified and rollback to `1.0.0-rc.1` is no longer needed.
+- **`3609` (Error):** (`R11-02`) Existing TTL index (`ix_ttl_published`, `ix_ttl_processed`, `ix_ttl_completed`) has a mismatched key or partial filter while `CreateIndexes = true`; startup fails fast before `collMod` to protect un-published deliveries. Drop the misdefined index (for example `db.<prefix>outbox.dropIndex("ix_ttl_published")`) and restart or recreate it with the expected key and `partialFilterExpression`.
 - **`3610` (Debug):** Duplicate delivery suppressed by MongoDB inbox.
 - **`3611` (Warning):** Retrying inbox `CommitTransaction` after `UnknownTransactionCommitResult`.
 - **`3612` (Warning):** Retrying `CancelScheduled` `CommitTransaction` after `UnknownTransactionCommitResult`.
+- **`3613` (Warning):** Skipped outbox document(s) with non-UUID `_id` during `Claim` (rate-limited per 30 s cooldown; reports collection name and skipped count only).

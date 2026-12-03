@@ -108,6 +108,87 @@ public sealed class CpuTopologyAndAffinityTests
     }
 
     [Fact]
+    public void ParseCpuSetRecords_MultiGroupOver64LogicalProcessors_SeparatesGroupsAndTracksSmt()
+    {
+        var records = new List<(ushort Group, byte LogicalProcessorIndex, byte CoreIndex, byte EfficiencyClass)>();
+        // Group 0: 32 SMT cores = 64 LPs (overlapping CoreIndex 0..31)
+        for (byte core = 0; core < 32; core++)
+        {
+            records.Add((0, (byte)(core * 2), core, 0));
+            records.Add((0, (byte)(core * 2 + 1), core, 0));
+        }
+
+        // Group 1: 16 SMT cores = 32 LPs (overlapping CoreIndex 0..15 with Group 0)
+        for (byte core = 0; core < 16; core++)
+        {
+            records.Add((1, (byte)(core * 2), core, 0));
+            records.Add((1, (byte)(core * 2 + 1), core, 0));
+        }
+
+        // Duplicate LP entry on single-threaded Group 1 core 16 + invalid LP >= 64 should be ignored/deduplicated
+        records.Add((1, 32, 16, 0));
+        records.Add((1, 32, 16, 0));
+        records.Add((1, 64, 17, 0));
+
+        var cores = CpuTopologyDetector.ParseCpuSetRecords(records);
+
+        Assert.Equal(49, cores.Count);
+        var singleLpCore = Assert.Single(cores, c => c.Group == 1 && c.Mask == (1UL << 32));
+        Assert.False(singleLpCore.IsSmt);
+
+        var topo = CpuTopologyDetector.ComputeTopology(cores);
+        Assert.Equal(2, topo.GroupCount);
+        Assert.Equal(64, topo.TotalLogicalCount);
+        Assert.Equal(97, topo.SystemLogicalCount);
+        Assert.True(topo.IsGroup0Only);
+        Assert.Equal(ulong.MaxValue, topo.AllMask);
+    }
+
+    [Fact]
+    public void ComputeTopology_SecondaryGroupOnly_ReportsGroup0OnlyAndSystemLogicalCount()
+    {
+        var cores = new[]
+        {
+            new CpuCoreInfo(Group: 1, Mask: 0xFFUL, EfficiencyClass: 0, IsSmt: false),
+        };
+
+        var topo = CpuTopologyDetector.ComputeTopology(cores);
+
+        Assert.Equal(0UL, topo.AllMask);
+        Assert.Equal(0, topo.TotalLogicalCount);
+        Assert.Equal(8, topo.SystemLogicalCount);
+        Assert.True(topo.GroupCount >= 2);
+        Assert.True(topo.IsGroup0Only);
+    }
+
+    [Fact]
+    public void ComputeTopology_MultiGroupHybridSplitAcrossGroups_DetectsHybrid()
+    {
+        var cores = new List<CpuCoreInfo>();
+        for (var i = 0; i < 32; i++)
+        {
+            cores.Add(new CpuCoreInfo(Group: 0, Mask: 0b11UL << (i * 2), EfficiencyClass: 1, IsSmt: true));
+        }
+
+        for (var i = 0; i < 32; i++)
+        {
+            cores.Add(new CpuCoreInfo(Group: 1, Mask: 1UL << i, EfficiencyClass: 0, IsSmt: false));
+        }
+
+        var topo = CpuTopologyDetector.ComputeTopology(cores);
+
+        Assert.True(topo.IsHybrid);
+        Assert.Equal(ulong.MaxValue, topo.PCoreMask);
+        Assert.Equal(0UL, topo.ECoreMask);
+        Assert.Equal(64, topo.PCoreLogicalCount);
+        Assert.Equal(0, topo.ECoreLogicalCount);
+        Assert.Equal(64, topo.TotalLogicalCount);
+        Assert.Equal(96, topo.SystemLogicalCount);
+        Assert.Equal(2, topo.GroupCount);
+        Assert.True(topo.IsGroup0Only);
+    }
+
+    [Fact]
     public void ParseCpuSetRecords_GroupsByCoreIndexAndEfficiencyClass()
     {
         var records = new List<(ushort Group, byte LogicalProcessorIndex, byte CoreIndex, byte EfficiencyClass)>
@@ -218,6 +299,147 @@ public sealed class CpuTopologyAndAffinityTests
         Assert.True(res.Applied);
         Assert.Equal(0x1_0000_0000UL, res.Mask);
         Assert.Null(res.BdnAffinityArg);
+    }
+
+    [Fact]
+    public void ResolveAffinity_IsGroup0Only_IncludesGroup0OnlyContextInReason()
+    {
+        var nonHybrid96 = new CpuTopologyInfo
+        {
+            IsHybrid = false,
+            PCoreMask = ulong.MaxValue,
+            ECoreMask = 0UL,
+            AllMask = ulong.MaxValue,
+            PCorePhysicalCount = 32,
+            ECorePhysicalCount = 0,
+            PCoreLogicalCount = 64,
+            ECoreLogicalCount = 0,
+            TotalLogicalCount = 64,
+            GroupCount = 2,
+            SystemLogicalCount = 96,
+        };
+
+        var autoNonHybrid = CpuTopologyDetector.ResolveAffinity("auto", nonHybrid96);
+        Assert.False(autoNonHybrid.Applied);
+        Assert.Null(autoNonHybrid.Mask);
+        Assert.Contains("group 0 only", autoNonHybrid.Reason, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("64/96", autoNonHybrid.Reason, StringComparison.Ordinal);
+        Assert.Contains("2 groups", autoNonHybrid.Reason, StringComparison.Ordinal);
+
+        var hybrid96 = new CpuTopologyInfo
+        {
+            IsHybrid = true,
+            PCoreMask = 0xFFFF_FFFFUL,
+            ECoreMask = 0xFFFF_FFFF_0000_0000UL,
+            AllMask = ulong.MaxValue,
+            PCorePhysicalCount = 16,
+            ECorePhysicalCount = 32,
+            PCoreLogicalCount = 32,
+            ECoreLogicalCount = 32,
+            TotalLogicalCount = 64,
+            GroupCount = 2,
+            SystemLogicalCount = 96,
+            MaxEfficiencyClass = 1,
+            MinEfficiencyClass = 0,
+        };
+
+        var autoHybrid = CpuTopologyDetector.ResolveAffinity("auto", hybrid96);
+        Assert.True(autoHybrid.Applied);
+        Assert.Equal(0xFFFF_FFFFUL, autoHybrid.Mask);
+        Assert.Contains("group 0 only", autoHybrid.Reason, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("64/96", autoHybrid.Reason, StringComparison.Ordinal);
+        Assert.Contains("2 groups", autoHybrid.Reason, StringComparison.Ordinal);
+
+        var hybridEmptyGroup0PCores = hybrid96 with
+        {
+            PCoreMask = 0UL,
+            ECoreMask = ulong.MaxValue,
+            PCorePhysicalCount = 0,
+            ECorePhysicalCount = 64,
+            PCoreLogicalCount = 0,
+            ECoreLogicalCount = 64,
+        };
+
+        var autoEmptyPCores = CpuTopologyDetector.ResolveAffinity("auto", hybridEmptyGroup0PCores);
+        Assert.False(autoEmptyPCores.Applied);
+        Assert.Null(autoEmptyPCores.Mask);
+        Assert.Contains("group 0 only", autoEmptyPCores.Reason, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("64/96", autoEmptyPCores.Reason, StringComparison.Ordinal);
+
+        var explicitFullGroup0 = CpuTopologyDetector.ResolveAffinity("0xFFFFFFFFFFFFFFFF", nonHybrid96);
+        Assert.True(explicitFullGroup0.Applied);
+        Assert.Equal("explicit", explicitFullGroup0.Mode);
+        Assert.Equal(ulong.MaxValue, explicitFullGroup0.Mask);
+        Assert.Null(explicitFullGroup0.BdnAffinityArg);
+        Assert.Contains("group 0 only", explicitFullGroup0.Reason, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("64/96", explicitFullGroup0.Reason, StringComparison.Ordinal);
+
+        var multiGroup48Plus48 = new CpuTopologyInfo
+        {
+            IsHybrid = false,
+            PCoreMask = 0xFFFF_FFFF_FFFFUL,
+            ECoreMask = 0UL,
+            AllMask = 0xFFFF_FFFF_FFFFUL,
+            PCorePhysicalCount = 24,
+            PCoreLogicalCount = 48,
+            TotalLogicalCount = 48,
+            GroupCount = 2,
+            SystemLogicalCount = 96,
+        };
+        var ex = Assert.Throws<ArgumentException>(() => CpuTopologyDetector.ResolveAffinity("0x1000000000000", multiGroup48Plus48));
+        Assert.Contains("group 0", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void TryApplyCurrentProcessAffinity_Full64BitMask_DoesNotRejectBit63AsExceedingPointerSize()
+    {
+        if (!Environment.Is64BitProcess || (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()))
+        {
+            return;
+        }
+
+        _ = CpuTopologyDetector.TryApplyCurrentProcessAffinity(ulong.MaxValue, out var error);
+        if (error is not null)
+        {
+            Assert.DoesNotContain("exceeds platform pointer size", error, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    [Fact]
+    public void BuildCpuInfoFallback_MoreThan64LogicalProcessors_CapsMaskAtGroup0AndMarksGroup0Only()
+    {
+        var single = CpuTopologyDetector.BuildCpuInfoFallback(0);
+        Assert.Equal(1, single.TotalLogicalCount);
+        Assert.Equal(1, single.SystemLogicalCount);
+        Assert.Equal(1, single.GroupCount);
+        Assert.Equal(1UL, single.AllMask);
+        Assert.False(single.IsGroup0Only);
+
+        var exact64 = CpuTopologyDetector.BuildCpuInfoFallback(64);
+        Assert.Equal(64, exact64.TotalLogicalCount);
+        Assert.Equal(64, exact64.SystemLogicalCount);
+        Assert.Equal(1, exact64.GroupCount);
+        Assert.Equal(ulong.MaxValue, exact64.AllMask);
+        Assert.False(exact64.IsGroup0Only);
+
+        var lps96 = CpuTopologyDetector.BuildCpuInfoFallback(96);
+        Assert.Equal(64, lps96.TotalLogicalCount);
+        Assert.Equal(96, lps96.SystemLogicalCount);
+        Assert.Equal(2, lps96.GroupCount);
+        Assert.Equal(ulong.MaxValue, lps96.AllMask);
+        Assert.Equal(ulong.MaxValue, lps96.PCoreMask);
+        Assert.False(lps96.IsHybrid);
+        Assert.True(lps96.IsGroup0Only);
+
+        var lps129 = CpuTopologyDetector.BuildCpuInfoFallback(129);
+        Assert.Equal(64, lps129.TotalLogicalCount);
+        Assert.Equal(129, lps129.SystemLogicalCount);
+        Assert.Equal(3, lps129.GroupCount);
+        Assert.True(lps129.IsGroup0Only);
+
+        var maxVal = CpuTopologyDetector.BuildCpuInfoFallback(int.MaxValue);
+        Assert.True(maxVal.GroupCount > 1);
+        Assert.True(maxVal.IsGroup0Only);
     }
 
     [Fact]

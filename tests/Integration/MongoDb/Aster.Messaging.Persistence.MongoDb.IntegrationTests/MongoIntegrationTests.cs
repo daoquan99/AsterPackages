@@ -1733,7 +1733,39 @@ public sealed class MongoIntegrationTests(MongoTestFixture fixture)
     }
 
     [Fact]
-    public async Task Startup_MismatchedTtlOrSecondaryIndex_CreateIndexesTrue_LogsWarning3607()
+    public async Task Startup_MismatchedSecondaryIndex_CreateIndexesTrue_LogsWarning3607()
+    {
+        var dbName = fixture.CreateDatabaseName();
+        var logs = new CapturingLoggerProvider();
+        using var client = fixture.CreateClient();
+
+        using (var spInit = fixture.BuildServiceProvider(dbName, client: client))
+        {
+            await MongoTestFixture.StartHostedServicesAsync(spInit, CancellationToken.None);
+        }
+
+        var coll = client.GetDatabase(dbName).GetCollection<BsonDocument>("aster_outbox");
+        await coll.Indexes.DropOneAsync("ix_dlq", CancellationToken.None);
+        await coll.Indexes.CreateOneAsync(
+            new CreateIndexModel<BsonDocument>(
+                new BsonDocumentIndexKeysDefinition<BsonDocument>(new BsonDocument("deadLetteredAtUtc", 1)),
+                new CreateIndexOptions { Name = "ix_dlq" }),
+            cancellationToken: CancellationToken.None);
+
+        using var sp = fixture.BuildServiceProvider(
+            dbName,
+            configureMongo: o => o.CreateIndexes = true,
+            client: client,
+            loggerProvider: logs);
+
+        await MongoTestFixture.StartHostedServicesAsync(sp, CancellationToken.None);
+
+        Assert.Contains(logs.Entries, e => e.Level == LogLevel.Warning && e.EventId.Id == 3607 && e.Message.Contains("ix_dlq", StringComparison.Ordinal));
+        Assert.DoesNotContain(logs.Entries, e => e.Level == LogLevel.Error);
+    }
+
+    [Fact]
+    public async Task Startup_MismatchedTtlIndex_CreateIndexesTrue_FailsFast3609()
     {
         var dbName = fixture.CreateDatabaseName();
         var logs = new CapturingLoggerProvider();
@@ -1748,15 +1780,7 @@ public sealed class MongoIntegrationTests(MongoTestFixture fixture)
         await coll.Indexes.CreateOneAsync(
             new CreateIndexModel<BsonDocument>(
                 new BsonDocumentIndexKeysDefinition<BsonDocument>(new BsonDocument("publishedAtUtc", 1)),
-                new CreateIndexOptions { Name = "ix_ttl_published", ExpireAfter = TimeSpan.FromHours(2) }),
-            cancellationToken: CancellationToken.None);
-
-        // Now verify both mismatched TTL index (ix_ttl_published) and mismatched secondary index (ix_dlq) warn 3607.
-        await coll.Indexes.DropOneAsync("ix_dlq", CancellationToken.None);
-        await coll.Indexes.CreateOneAsync(
-            new CreateIndexModel<BsonDocument>(
-                new BsonDocumentIndexKeysDefinition<BsonDocument>(new BsonDocument("deadLetteredAtUtc", 1)),
-                new CreateIndexOptions { Name = "ix_dlq" }),
+                new CreateIndexOptions { Name = "ix_ttl_published", ExpireAfter = TimeSpan.FromHours(1) }),
             cancellationToken: CancellationToken.None);
 
         using var sp = fixture.BuildServiceProvider(
@@ -1769,10 +1793,71 @@ public sealed class MongoIntegrationTests(MongoTestFixture fixture)
             client: client,
             loggerProvider: logs);
 
+        var validator = sp.GetServices<IHostedService>().OfType<MongoMessagingStartupValidator>().Single();
+        var ex = await Assert.ThrowsAsync<MessagingConfigurationException>(() => validator.StartAsync(CancellationToken.None));
+
+        Assert.Contains("ix_ttl_published", ex.Message, StringComparison.Ordinal);
+        Assert.Contains(logs.Entries, e => e.Level == LogLevel.Error && e.EventId.Id == 3609 && e.Message.Contains("ix_ttl_published", StringComparison.Ordinal));
+        Assert.DoesNotContain(logs.Entries, e => e.EventId.Id == 3602);
+
+        var indexes = await (await coll.Indexes.ListAsync(CancellationToken.None)).ToListAsync(CancellationToken.None);
+        var ttlIdx = indexes.Single(i => i["name"] == "ix_ttl_published");
+        Assert.Equal(3600L, ttlIdx["expireAfterSeconds"].ToInt64());
+    }
+
+    [Fact]
+    public async Task Claim_NonUuidPoisonId_SkipsAndLogsWarning3613_WithoutLeakingId()
+    {
+        var dbName = fixture.CreateDatabaseName();
+        var logs = new CapturingLoggerProvider();
+        using var client = fixture.CreateClient();
+
+        using var sp = fixture.BuildServiceProvider(
+            dbName,
+            client: client,
+            loggerProvider: logs,
+            configureMessaging: m => m.AddMessageContract<ItOrderCreated>());
         await MongoTestFixture.StartHostedServicesAsync(sp, CancellationToken.None);
 
-        Assert.Contains(logs.Entries, e => e.Level == LogLevel.Warning && e.EventId.Id == 3607 && e.Message.Contains("ix_ttl_published", StringComparison.Ordinal));
-        Assert.Contains(logs.Entries, e => e.Level == LogLevel.Warning && e.EventId.Id == 3607 && e.Message.Contains("ix_dlq", StringComparison.Ordinal));
+        const string poisonRawId = "poison-non-uuid-secret-id";
+        var outboxColl = client.GetDatabase(dbName)
+            .GetCollection<RawBsonDocument>("aster_outbox")
+            .WithWriteConcern(WriteConcern.WMajority);
+        var now = DateTime.UtcNow.AddSeconds(-30);
+        var poisonDoc = new BsonDocument
+        {
+            ["_id"] = poisonRawId,
+            ["outboxMessageId"] = new BsonBinaryData(Guid.NewGuid(), GuidRepresentation.Standard),
+            ["status"] = 0,
+            ["transportName"] = "inmemory",
+            ["destination"] = "publish:it.order.created.v1/v1",
+            ["attemptCount"] = 0,
+            ["nextAttemptAtUtc"] = new BsonDateTime(now),
+            ["createdAtUtc"] = new BsonDateTime(now)
+        };
+        using (var raw = new RawBsonDocument(poisonDoc.ToBson()))
+        {
+            await outboxColl.InsertOneAsync(raw, cancellationToken: CancellationToken.None);
+        }
+
+        using (var scope = sp.CreateScope())
+        {
+            var publisher = scope.ServiceProvider.GetRequiredService<IMongoOutboxPublisher>();
+            using var session = await client.StartSessionAsync(cancellationToken: CancellationToken.None);
+            session.StartTransaction();
+            await publisher.EnqueueAsync(session, new ItOrderCreated("valid-after-non-uuid"), cancellationToken: CancellationToken.None);
+            await session.CommitTransactionAsync(CancellationToken.None);
+        }
+
+        var store = sp.GetRequiredService<IOutboxStore>();
+        var claimed = await store.Claim(10, TimeSpan.FromSeconds(30), ["inmemory"], CancellationToken.None);
+        Assert.Single(claimed);
+        Assert.Equal("it.order.created.v1", claimed[0].Envelope.MessageType);
+
+        var warn = Assert.Single(logs.Entries, e => e.Level == LogLevel.Warning && e.EventId.Id == 3613);
+        Assert.Contains("aster_outbox", warn.Message, StringComparison.Ordinal);
+        Assert.Contains("1", warn.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(poisonRawId, warn.Message, StringComparison.Ordinal);
     }
 
     [Fact]

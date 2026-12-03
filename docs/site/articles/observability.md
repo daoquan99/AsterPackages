@@ -59,6 +59,7 @@ All metric tag keys belong to a fixed allow-list (`messaging.system`, `aster.tra
 | `messaging.client.consumed.messages` | `Counter<long>` | `{message}` | `Aster.Messaging` |
 | `messaging.client.operation.duration` | `Histogram<double>` | `s` | `Aster.Messaging` |
 | `messaging.process.duration` | `Histogram<double>` | `s` | `Aster.Messaging` |
+| `aster.messaging.publish.batch_size` | `Histogram<int>` | `{message}` | `Aster.Messaging` (`messaging.operation.name = "publish"`), `Aster.Messaging.Persistence` (`messaging.operation.name = "dispatch"`) |
 | `aster.messaging.consume.retries` | `Counter<long>` | `{retry}` | `Aster.Messaging` |
 | `aster.messaging.redeliveries` | `Counter<long>` | `{message}` | `Aster.Messaging` |
 | `aster.messaging.dead_letters` | `Counter<long>` | `{message}` | `Aster.Messaging` |

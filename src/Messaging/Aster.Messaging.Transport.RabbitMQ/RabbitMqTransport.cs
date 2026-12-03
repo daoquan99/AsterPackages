@@ -2413,7 +2413,6 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
 
                             if (deferredIsRefusal is not null && deferredIsRefusal[i])
                             {
-                                var deferredEx = deferredRefusalExceptions![i]!;
                                 if (!isSend[i] && !string.IsNullOrEmpty(exchanges[i]))
                                 {
                                     _declaredExchanges.TryRemove(exchanges[i], out _);
@@ -2422,10 +2421,6 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                                 {
                                     _declaredExchanges.Clear();
                                 }
-
-                                results[i] = new TransportBatchResult(new MessagingException(
-                                    $"RabbitMQ refused the operation (replyCode={deferredEx.ShutdownReason?.ReplyCode ?? 0})."));
-                                continue;
                             }
 
                             if (timeoutCts.IsCancellationRequested)
@@ -2490,7 +2485,6 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         {
             if (results[i] is null)
             {
-                System.Diagnostics.Debug.Fail($"RabbitMQ PublishBatch left a null result at index {i}.");
                 results[i] = new TransportBatchResult(new TransportUnavailableException(
                     "RabbitMQ batch publish did not produce a result for one or more items."));
             }

@@ -59,6 +59,12 @@ internal static partial class MongoLog
     public static partial void LegacyClaimIndexPresent(ILogger logger, string legacyIndexName, string collectionName, string replacementIndexName);
 
     [LoggerMessage(
+        EventId = 3609,
+        Level = LogLevel.Error,
+        Message = "MongoDB TTL index '{IndexName}' does not match the expected key or partial filter definition.")]
+    public static partial void TtlIndexDefinitionMismatch(ILogger logger, string indexName);
+
+    [LoggerMessage(
         EventId = 3610,
         Level = LogLevel.Debug,
         Message = "Duplicate delivery suppressed by MongoDB inbox for consumer '{ConsumerType}'.")]
@@ -75,4 +81,10 @@ internal static partial class MongoLog
         Level = LogLevel.Warning,
         Message = "Retrying MongoDB outbox CancelScheduled CommitTransaction after UnknownTransactionCommitResult (attempt {Attempt}/{MaxAttempts}).")]
     public static partial void OutboxCancelCommitRetry(ILogger logger, int attempt, int maxAttempts);
+
+    [LoggerMessage(
+        EventId = 3613,
+        Level = LogLevel.Warning,
+        Message = "Skipped {SkippedCount} MongoDB outbox document(s) in collection '{CollectionName}' with non-UUID _id; inspect and remediate out-of-band.")]
+    public static partial void SkippedNonUuidOutboxDocumentsWarning(ILogger logger, string collectionName, long skippedCount);
 }

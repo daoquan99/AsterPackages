@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Reflection;
 using System.Text;
 using Aster.Messaging;
 using Aster.Messaging.Transport;
@@ -1275,6 +1276,31 @@ public sealed class RedisHardeningAndFixTests
         var reasonObserved = await dlqReason.Task.WaitAsync(SafetyTimeout);
         Assert.Equal("rejected", reasonObserved);
         Assert.Equal(0, Volatile.Read(ref handlerRuns));
+
+        await transport.Stop().WaitAsync(SafetyTimeout);
+    }
+
+    [Fact]
+    public async Task GetHealth_AuthFatal_TakesPrecedenceOverPingFailedAndStale()
+    {
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 12, 3, 12, 0, 0, TimeSpan.Zero));
+        var db = new ProgrammableDatabasePort();
+        var factory = new ProgrammablePortFactory(db);
+
+        await using var transport = new RedisTransport(null, time, factory)
+            .EndPoints("127.0.0.1:6379");
+        transport.HealthInterval = TimeSpan.FromSeconds(10);
+        await transport.Start("redis").WaitAsync(SafetyTimeout);
+
+        const BindingFlags PrivateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
+        typeof(RedisTransport).GetField("_authFatalError", PrivateInstance)!.SetValue(transport, 1);
+        typeof(RedisTransport).GetField("_pingHealthy", PrivateInstance)!.SetValue(transport, 0);
+        var staleTicks = time.GetUtcNow().UtcTicks - (transport.HealthInterval.Ticks * 3);
+        typeof(RedisTransport).GetField("_lastSuccessfulPingTicks", PrivateInstance)!.SetValue(transport, staleTicks);
+
+        var health = transport.GetHealth();
+        Assert.Equal(TransportHealthStatus.Unhealthy, health.Status);
+        Assert.Equal("auth-failed", health.Description);
 
         await transport.Stop().WaitAsync(SafetyTimeout);
     }
