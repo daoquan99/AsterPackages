@@ -615,15 +615,20 @@ public sealed class Phase10BoundaryTests
         {
             var name = Path.GetFileNameWithoutExtension(path);
             if (name is "Aster.Messaging.Serialization.NewtonsoftJson"
-                or "Aster.Messaging.Serialization.NewtonsoftJson.Tests")
+                or "Aster.Messaging.Serialization.NewtonsoftJson.Tests"
+                or "Aster.Benchmarks.Messaging")
             {
                 continue;
             }
 
             // Aster.Architecture.Tests references every src/ assembly via ProjectReference for reflection checks,
-            // and Aster.Messaging.Migrations.Design pulls Microsoft.EntityFrameworkCore.Design (PrivateAssets="all")
-            // which transitively depends on Newtonsoft.Json.
-            var packages = name is "Aster.Architecture.Tests" or "Aster.Messaging.Migrations.Design"
+            // Aster.Messaging.Migrations.Design pulls Microsoft.EntityFrameworkCore.Design (PrivateAssets="all")
+            // which transitively depends on Newtonsoft.Json, and Aster.LoadHarness (plus its test project)
+            // pulls WolverineFx.RabbitMQ which transitively depends on WolverineFx.Newtonsoft -> Newtonsoft.Json.
+            var packages = name is "Aster.Architecture.Tests"
+                or "Aster.Messaging.Migrations.Design"
+                or "Aster.LoadHarness"
+                or "Aster.LoadHarness.Tests"
                 ? DirectPackages(path)
                 : DirectAndRestoredPackages(path);
 

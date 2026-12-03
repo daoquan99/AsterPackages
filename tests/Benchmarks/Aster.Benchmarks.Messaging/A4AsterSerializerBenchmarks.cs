@@ -1,15 +1,19 @@
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 using Aster.Messaging;
+using Aster.Messaging.Serialization.NewtonsoftJson;
 using BenchmarkDotNet.Attributes;
 using BenchmarkDotNet.Configs;
+using Newtonsoft.Json;
+using JsonSerializer = System.Text.Json.JsonSerializer;
 
 namespace Aster.Benchmarks.Messaging;
 
 /// <summary>
 /// A4 (ADR-030 §2.3, R30-6, R30-12): <see cref="SystemTextJsonMessageSerializer"/> reflection default vs
-/// STJ source-generation (<see cref="A4JsonSerializerContext"/> passed via options without changing core).
-/// Wave 1 implements STJ reflection vs STJ source-gen; NewtonsoftJsonMessageSerializer case is added in Wave 2.
+/// STJ source-generation (<see cref="A4JsonSerializerContext"/> passed via options without changing core) vs
+/// <see cref="NewtonsoftJsonMessageSerializer"/> (<c>TypeNameHandling.None</c>).
 /// </summary>
 [MemoryDiagnoser]
 [GcServer(false)]
@@ -19,11 +23,15 @@ public class A4AsterSerializerBenchmarks
 {
     private SystemTextJsonMessageSerializer _reflectionSerializer = null!;
     private SystemTextJsonMessageSerializer _sourceGenSerializer = null!;
+    private NewtonsoftJsonMessageSerializer _newtonsoftSerializer = null!;
+    private JsonSerializerSettings _newtonsoftSettings = null!;
 
     private A4SerializerMessage _smallMessage = null!;
     private A4SerializerMessage _mediumMessage = null!;
     private ReadOnlyMemory<byte> _smallBytes;
     private ReadOnlyMemory<byte> _mediumBytes;
+    private ReadOnlyMemory<byte> _smallNewtonsoftBytes;
+    private ReadOnlyMemory<byte> _mediumNewtonsoftBytes;
 
     [GlobalSetup]
     public void Setup()
@@ -36,11 +44,19 @@ public class A4AsterSerializerBenchmarks
         };
         _sourceGenSerializer = new SystemTextJsonMessageSerializer(sourceGenOptions);
 
+        _newtonsoftSettings = new JsonSerializerSettings
+        {
+            TypeNameHandling = TypeNameHandling.None,
+        };
+        _newtonsoftSerializer = new NewtonsoftJsonMessageSerializer(_newtonsoftSettings);
+
         _smallMessage = CreateSmallPayload();
         _mediumMessage = CreateMediumPayload();
 
         _smallBytes = _reflectionSerializer.Serialize(_smallMessage, typeof(A4SerializerMessage));
         _mediumBytes = _reflectionSerializer.Serialize(_mediumMessage, typeof(A4SerializerMessage));
+        _smallNewtonsoftBytes = _newtonsoftSerializer.Serialize(_smallMessage, typeof(A4SerializerMessage));
+        _mediumNewtonsoftBytes = _newtonsoftSerializer.Serialize(_mediumMessage, typeof(A4SerializerMessage));
 
         VerifyParityAndNegativeControls();
     }
@@ -81,6 +97,15 @@ public class A4AsterSerializerBenchmarks
         MessagingParityAssertions.Require(
             _mediumBytes.Length is >= 1800 and <= 2400,
             $"A4 medium payload expected ~2 KB, got {_mediumBytes.Length} B.");
+        MessagingParityAssertions.Require(
+            _smallNewtonsoftBytes.Length is >= 160 and <= 260,
+            $"A4 small Newtonsoft payload expected ~200 B, got {_smallNewtonsoftBytes.Length} B.");
+        MessagingParityAssertions.Require(
+            _mediumNewtonsoftBytes.Length is >= 1800 and <= 2400,
+            $"A4 medium Newtonsoft payload expected ~2 KB, got {_mediumNewtonsoftBytes.Length} B.");
+        MessagingParityAssertions.Require(
+            _newtonsoftSettings.TypeNameHandling == TypeNameHandling.None,
+            $"A4 Newtonsoft serializer must use TypeNameHandling.None (R30-12), got {_newtonsoftSettings.TypeNameHandling}.");
 
         // 2. Verify byte-for-byte parity between STJ reflection, STJ source-gen, and direct STJ call (ADR-030 §2.3).
         var sgSmall = _sourceGenSerializer.Serialize(_smallMessage, typeof(A4SerializerMessage));
@@ -97,11 +122,23 @@ public class A4AsterSerializerBenchmarks
             _mediumBytes.Span.SequenceEqual(sgMedium.Span),
             $"A4 medium serialized bytes differ between STJ reflection ({_mediumBytes.Length} B) and STJ source-gen ({sgMedium.Length} B).");
 
-        // 3. Verify round-trip value parity for both serializers and both payload sizes.
-        AssertPayloadValuesEqual(_smallMessage, (A4SerializerMessage)_reflectionSerializer.Deserialize(_smallBytes, typeof(A4SerializerMessage)), "Small/Reflection");
-        AssertPayloadValuesEqual(_smallMessage, (A4SerializerMessage)_sourceGenSerializer.Deserialize(sgSmall, typeof(A4SerializerMessage)), "Small/SourceGen");
-        AssertPayloadValuesEqual(_mediumMessage, (A4SerializerMessage)_reflectionSerializer.Deserialize(_mediumBytes, typeof(A4SerializerMessage)), "Medium/Reflection");
-        AssertPayloadValuesEqual(_mediumMessage, (A4SerializerMessage)_sourceGenSerializer.Deserialize(sgMedium, typeof(A4SerializerMessage)), "Medium/SourceGen");
+        // 3. Verify round-trip value parity for all 3 serializers and both payload sizes.
+        var smallReflBack = (A4SerializerMessage)_reflectionSerializer.Deserialize(_smallBytes, typeof(A4SerializerMessage));
+        var smallSgBack = (A4SerializerMessage)_sourceGenSerializer.Deserialize(sgSmall, typeof(A4SerializerMessage));
+        var smallNewtonBack = (A4SerializerMessage)_newtonsoftSerializer.Deserialize(_smallNewtonsoftBytes, typeof(A4SerializerMessage));
+        var medReflBack = (A4SerializerMessage)_reflectionSerializer.Deserialize(_mediumBytes, typeof(A4SerializerMessage));
+        var medSgBack = (A4SerializerMessage)_sourceGenSerializer.Deserialize(sgMedium, typeof(A4SerializerMessage));
+        var medNewtonBack = (A4SerializerMessage)_newtonsoftSerializer.Deserialize(_mediumNewtonsoftBytes, typeof(A4SerializerMessage));
+
+        AssertPayloadValuesEqual(_smallMessage, smallReflBack, "Small/Reflection");
+        AssertPayloadValuesEqual(_smallMessage, smallSgBack, "Small/SourceGen");
+        AssertPayloadValuesEqual(_smallMessage, smallNewtonBack, "Small/Newtonsoft");
+        AssertPayloadValuesEqual(_mediumMessage, medReflBack, "Medium/Reflection");
+        AssertPayloadValuesEqual(_mediumMessage, medSgBack, "Medium/SourceGen");
+        AssertPayloadValuesEqual(_mediumMessage, medNewtonBack, "Medium/Newtonsoft");
+
+        MessagingParityAssertions.AssertEqualJson(smallReflBack, smallNewtonBack, "A4-Small", "Reflection vs Newtonsoft");
+        MessagingParityAssertions.AssertEqualJson(medReflBack, medNewtonBack, "A4-Medium", "Reflection vs Newtonsoft");
 
         // 4. Counting resolver + negative control (R30-12):
         //    - Source-gen counting resolver must record CallCount > 0 on registered contract.
@@ -144,6 +181,33 @@ public class A4AsterSerializerBenchmarks
         MessagingParityAssertions.Require(
             reflectionCountingResolver.CallCount > 0 && negBytes.Length > 0,
             $"A4 reflection counting resolver CallCount must be > 0 (actual: {reflectionCountingResolver.CallCount}).");
+
+        // 5. Newtonsoft negative control (R30-12): deny-all binder rejects $type polymorphic payload even with TypeNameHandling.None.
+        var forbiddenTypeName = $"{typeof(A4UnregisteredNegativeControl).FullName}, {typeof(A4UnregisteredNegativeControl).Assembly.GetName().Name}";
+        var polymorphicPayloadJson = $$"""
+            {
+              "Payload": {
+                "$type": "{{forbiddenTypeName}}",
+                "ProbeId": "neg",
+                "Count": 1
+              }
+            }
+            """;
+        var newtonsoftRejected = false;
+        try
+        {
+            _ = _newtonsoftSerializer.Deserialize(
+                Encoding.UTF8.GetBytes(polymorphicPayloadJson),
+                typeof(A4NewtonsoftPolymorphicNegativeControl));
+        }
+        catch (MessageRejectedException)
+        {
+            newtonsoftRejected = true;
+        }
+
+        MessagingParityAssertions.Require(
+            newtonsoftRejected,
+            "A4 Newtonsoft negative control failed: $type polymorphic payload was deserialized instead of throwing MessageRejectedException.");
     }
 
     private static void AssertPayloadValuesEqual(A4SerializerMessage expected, A4SerializerMessage actual, string label)
@@ -170,6 +234,10 @@ public class A4AsterSerializerBenchmarks
 
     internal int MediumPayloadBytesLength => _mediumBytes.Length;
 
+    internal int SmallNewtonsoftPayloadBytesLength => _smallNewtonsoftBytes.Length;
+
+    internal int MediumNewtonsoftPayloadBytesLength => _mediumNewtonsoftBytes.Length;
+
     [Benchmark]
     [BenchmarkCategory("NoiseFloor")]
     public int NoiseFloor() => 0;
@@ -186,6 +254,11 @@ public class A4AsterSerializerBenchmarks
 
     [Benchmark]
     [BenchmarkCategory("Serialize_Small")]
+    public ReadOnlyMemory<byte> Serialize_Small_Newtonsoft() =>
+        _newtonsoftSerializer.Serialize(_smallMessage, typeof(A4SerializerMessage));
+
+    [Benchmark]
+    [BenchmarkCategory("Serialize_Small")]
     public byte[] Baseline_StjDirect() =>
         JsonSerializer.SerializeToUtf8Bytes(_smallMessage, A4JsonSerializerContext.Default.A4SerializerMessage);
 
@@ -199,6 +272,11 @@ public class A4AsterSerializerBenchmarks
     public object Deserialize_Small_SourceGen() =>
         _sourceGenSerializer.Deserialize(_smallBytes, typeof(A4SerializerMessage));
 
+    [Benchmark]
+    [BenchmarkCategory("Deserialize_Small")]
+    public object Deserialize_Small_Newtonsoft() =>
+        _newtonsoftSerializer.Deserialize(_smallNewtonsoftBytes, typeof(A4SerializerMessage));
+
     [Benchmark(Baseline = true)]
     [BenchmarkCategory("Serialize_Medium")]
     public ReadOnlyMemory<byte> Serialize_Medium_Reflection() =>
@@ -209,6 +287,11 @@ public class A4AsterSerializerBenchmarks
     public ReadOnlyMemory<byte> Serialize_Medium_SourceGen() =>
         _sourceGenSerializer.Serialize(_mediumMessage, typeof(A4SerializerMessage));
 
+    [Benchmark]
+    [BenchmarkCategory("Serialize_Medium")]
+    public ReadOnlyMemory<byte> Serialize_Medium_Newtonsoft() =>
+        _newtonsoftSerializer.Serialize(_mediumMessage, typeof(A4SerializerMessage));
+
     [Benchmark(Baseline = true)]
     [BenchmarkCategory("Deserialize_Medium")]
     public object Deserialize_Medium_Reflection() =>
@@ -218,4 +301,9 @@ public class A4AsterSerializerBenchmarks
     [BenchmarkCategory("Deserialize_Medium")]
     public object Deserialize_Medium_SourceGen() =>
         _sourceGenSerializer.Deserialize(_mediumBytes, typeof(A4SerializerMessage));
+
+    [Benchmark]
+    [BenchmarkCategory("Deserialize_Medium")]
+    public object Deserialize_Medium_Newtonsoft() =>
+        _newtonsoftSerializer.Deserialize(_mediumNewtonsoftBytes, typeof(A4SerializerMessage));
 }

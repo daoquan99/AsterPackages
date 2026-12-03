@@ -77,6 +77,12 @@ public sealed record ParseResult(ParseOutcome Outcome, LoadOptions? Options, str
         "outbox.mongodb.enqueue",
         "outbox.mongodb.enqueue-batch",
         "outbox.mongodb.rabbitmq",
+        "compare.rabbitmq.e2e.aster",
+        "compare.rabbitmq.e2e.masstransit",
+        "compare.rabbitmq.e2e.wolverine",
+        "compare.rabbitmq.mediator.aster",
+        "compare.rabbitmq.mediator.masstransit",
+        "compare.rabbitmq.mediator.wolverine",
     };
 
     public static ParseResult Parse(string[] args)
