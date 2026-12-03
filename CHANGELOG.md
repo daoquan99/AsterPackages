@@ -43,7 +43,7 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
   - Added `RabbitMqTransport.ConsumerAckBatchSize` (default `32`, range `1..4096`; effective per-consumer threshold capped at `Math.Max(1, prefetch / 2)`) and `RabbitMqTransport.ConsumerAckFlushInterval` (default `5 ms`, range `(0, 30 s]`).
   - Raised default per-consumer prefetch (when `EndpointDefinition.PrefetchCount` is `null`) from `Math.Max(16, concurrency)` to `Math.Clamp(Math.Max(64, concurrency * 4), 1, 65535)` while preserving explicit `PrefetchCount` and `ConsumerDispatchConcurrency = ConcurrentMessageLimit ?? 1`, and eliminated per-delivery empty `Dictionary`/header-parsing allocations in `RabbitMqEnvelopeMapper`.
 
-## [Unreleased] — Phases 6–9 (`1.0.0-rc.1` API baseline)
+## [1.0.0-rc.1] — Phases 6–9 (API baseline)
 
 ### Added
 - **Reliability & DLQ administration (`Aster.Messaging.Abstractions`, `Aster.Messaging.Transport.Abstractions`, `Aster.Messaging`):**
