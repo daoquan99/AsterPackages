@@ -206,21 +206,21 @@ pwsh eng/scripts/load.ps1 -Scenario all -Label after -Repeat 3
 
 File Markdown kết quả được xuất tại `docs/benchmarks/load-<label>-<sha>.md` (kèm dữ liệu thô JSONL trong `artifacts/load/<sha>/`).
 
-### Bảng số đo chính thức (`1.0.0-rc.2`, median & `min–max` qua 3 lần lặp)
+### Bảng số đo chính thức (`1.0.0-rc.2`, median & `min–max` qua 3 lần lặp; cập nhật cuối `@49211db`, outbox tính theo *drain*)
 
 | Scenario ID | Mô tả ngắn | Before (`rc.1` defaults) | After (`rc.2` tuned) | Báo cáo chi tiết |
 |---|---|---:|---:|---|
-| `rabbitmq.publish` | Publish RabbitMQ (16 producer) | **2,871.8 msg/s** (2,834.3–3,235.6) | **35,998.2 msg/s** (28,788.4–40,548.2) | [report-p10.md](../benchmarks/report-p10.md) |
-| `rabbitmq.e2e` | Publish → Consume RabbitMQ | **2,691.4 msg/s** (2,537.0–2,745.8) | **10,020.3 msg/s** (9,489.5–10,067.3) | [report-p10.md](../benchmarks/report-p10.md) |
+| `rabbitmq.publish` | Publish RabbitMQ (16 producer) | **2,871.8 msg/s** (2,834.3–3,235.6) | **38,001.5 msg/s** (32,315.7–39,008.6) | [report-p10.md](../benchmarks/report-p10.md) |
+| `rabbitmq.e2e` | Publish → Consume RabbitMQ | **2,691.4 msg/s** (2,537.0–2,745.8) | **11,607.1 msg/s** (10,952.3–11,774.3) | [report-p10.md](../benchmarks/report-p10.md) |
 | `kafka.publish` | Publish Kafka (6 partition) | **1,031.1 msg/s** (1,028.5–1,047.9; *20k*) | **48,256.6 msg/s** (46,448.5–48,972.9; *100k*) | [report-p10.md](../benchmarks/report-p10.md) |
-| `kafka.e2e` | Publish → Consume Kafka | **57.0 msg/s** (52.8–211.4; *20k*) | **39,765.1 msg/s** (38,566.8–41,873.5; *100k*) | [report-p10.md](../benchmarks/report-p10.md) |
+| `kafka.e2e` | Publish → Consume Kafka | **57.0 msg/s** (52.8–211.4; *20k*) | **38,451.9 msg/s** (12,719.8–38,492.5; *100k*) | [report-p10.md](../benchmarks/report-p10.md) |
 | `redis.publish` | Publish Redis Streams | — *(19,240.3 msg/s single)* | **130,130.8 msg/s** (85,760.7–140,871.2) | [report-p10.md](../benchmarks/report-p10.md) |
 | `redis.e2e` | Publish → Consume Redis Streams | — *(13,145.1 msg/s single)* | **19,405.0 msg/s** (14,378.2–20,848.0) | [report-p10.md](../benchmarks/report-p10.md) |
 | `outbox.sqlserver.enqueue` | Enqueue Outbox SQL Server | **1,454.2 msg/s** (1,338.6–1,504.1) | **1,401.8 msg/s** (949.4–1,468.6) | [report-p10.md](../benchmarks/report-p10.md) |
-| `outbox.sqlserver.rabbitmq` | Drain Outbox SQL Server → RabbitMQ | `{{SỐ_ĐO:outbox.sqlserver.rabbitmq.before}}` | **1,093.7 msg/s** (1,086.7–1,165.5) | [report-p10.md](../benchmarks/report-p10.md) |
-| `outbox.sqlserver.kafka` | Drain Outbox SQL Server → Kafka | `{{SỐ_ĐO:outbox.sqlserver.kafka.before}}` | `{{SỐ_ĐO:outbox.sqlserver.kafka}}` | [report-p10.md](../benchmarks/report-p10.md) |
+| `outbox.sqlserver.rabbitmq` | Drain Outbox SQL Server → RabbitMQ | **TIMEOUT** *(>600s, C=1)* | **1,970.9 msg/s** (1,950.3–2,041.8; *drain*) | [report-p10.md](../benchmarks/report-p10.md) |
+| `outbox.sqlserver.kafka` | Drain Outbox SQL Server → Kafka | **TIMEOUT** *(≈54 phút, 20k, C=1)* | **2,237.5 msg/s** (2,169.8–2,332.8; *drain*) | [report-p10.md](../benchmarks/report-p10.md) |
 | `outbox.postgresql.enqueue` | Enqueue Outbox PostgreSQL | — *(2,322.7 msg/s C=1)* | **2,598.8 msg/s** (2,579.7–2,716.4) | [report-p10.md](../benchmarks/report-p10.md) |
-| `outbox.postgresql.rabbitmq` | Drain Outbox PostgreSQL → RabbitMQ | — | **1,083.1 msg/s** (1,059.6–1,095.7) | [report-p10.md](../benchmarks/report-p10.md) |
+| `outbox.postgresql.rabbitmq` | Drain Outbox PostgreSQL → RabbitMQ | — | **2,475.9 msg/s** (2,462.4–2,817.7; *drain*) | [report-p10.md](../benchmarks/report-p10.md) |
 | `outbox.mongodb.enqueue` | Enqueue Outbox MongoDB | — *(1,798.6 msg/s C=1)* | **1,831.4 msg/s** (1,760.6–1,842.5) | [report-p10.md](../benchmarks/report-p10.md) |
-| `outbox.mongodb.rabbitmq` | Drain Outbox MongoDB → RabbitMQ (`ix_claim_v2`) | — | **1,035.4 msg/s** (902.1–1,233.7) | [report-p10.md](../benchmarks/report-p10.md) |
+| `outbox.mongodb.rabbitmq` | Drain Outbox MongoDB → RabbitMQ (`ix_claim_v2`) | — | **2,249.1 msg/s** (2,244.1–2,262.3; *drain*) | [report-p10.md](../benchmarks/report-p10.md) |
 | `inbox.sqlserver` | Inbox SQL Server (`InsertFirst` vs `CheckFirst`) | **1,218.0 msg/s** (1,198.7–1,270.3; *InsertFirst*) | **1,172.9 msg/s** (1,166.4–1,201.5; *CheckFirst*) | [report-p10.md](../benchmarks/report-p10.md) |
