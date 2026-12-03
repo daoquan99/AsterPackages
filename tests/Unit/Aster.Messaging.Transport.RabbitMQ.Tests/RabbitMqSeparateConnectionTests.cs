@@ -757,4 +757,47 @@ public sealed class RabbitMqSeparateConnectionTests
             ackBlocker.TrySetResult();
         }
     }
+
+    [Theory]
+    [InlineData(1, null, 256)]
+    [InlineData(16, null, 1024)]
+    [InlineData(16, 64, 64)]
+    public async Task AttachConsumer_BasicQosAsync_UsesR11DefaultOrExplicitPrefetch(
+        int concurrency,
+        int? configuredPrefetch,
+        ushort expectedPrefetch)
+    {
+        var (broker, created) = CreateDualConnectionHarness();
+
+        await using var transport = new RabbitMqTransport
+        {
+            ClientProvidedName = "svc",
+            SeparateConsumerConnection = true,
+        }.ConnectionString("amqp://guest:guest@localhost:5672/");
+        transport.TestHooks = CreateHooksForHarness(broker, created);
+
+        await transport.Start("rmq");
+        var conConn = created.Single(c => c.Factory.ClientProvidedName == "svc-consume").Connection;
+
+        var ep = new EndpointDefinition(
+            "orders",
+            "rmq",
+            [new MessageContractId("orders.created", 1)],
+            PrefetchCount: configuredPrefetch,
+            ConcurrentMessageLimit: concurrency,
+            Durable: true);
+        await transport.Provisioner.Provision(ep);
+
+        await using var consumer = transport.CreateConsumer(ep, (_, _) => Task.CompletedTask);
+        await consumer.Start();
+
+        var conCh = conConn.LatestConsumerChannel;
+        Assert.NotNull(conCh);
+        Assert.Equal(expectedPrefetch, conCh!.PrefetchCount);
+        Assert.False(conCh.PrefetchGlobal);
+        Assert.Equal((ushort)concurrency, conCh.DispatchConcurrency);
+
+        await consumer.Stop();
+        await transport.Stop();
+    }
 }

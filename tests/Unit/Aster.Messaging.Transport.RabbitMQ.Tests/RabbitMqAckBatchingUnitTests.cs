@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Reflection;
 using System.Text;
 using Microsoft.Extensions.Logging;
 using RabbitMQ.Client;
@@ -1277,6 +1278,72 @@ public sealed class RabbitMqAckBatchingUnitTests
         Assert.Equal(2, connection.Broker.QueueDepth("orders"));
 
         await transport.Stop();
+    }
+
+    [Fact]
+    public async Task ChannelAckBatcher_CounterDrift_ReconcilesAndDoesNotSpinOrHangOnStop()
+    {
+        var broker = new FakeRabbitMqBroker();
+        var ch = new FakeRabbitMqChannel(1, new CreateChannelOptions(false, false, consumerDispatchConcurrency: 4), broker);
+        ch.SeedUnackedTagForTest(1, "m-1");
+
+        using var gate = new SemaphoreSlim(1, 1);
+        var logger = new TestCapturingLogger<RabbitMqTransport>();
+
+        var batcher = new ChannelAckBatcher(
+            ch,
+            gate,
+            batchSize: 4,
+            flushInterval: TimeSpan.FromSeconds(10),
+            prefetchCount: 16,
+            logger,
+            "rmq",
+            "orders");
+
+        try
+        {
+            var lockField = typeof(ChannelAckBatcher).GetField("_lock", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var countField = typeof(ChannelAckBatcher).GetField("_aboveWatermarkReadyCount", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var channelDeadField = typeof(ChannelAckBatcher).GetField("_channelDead", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var syncRoot = lockField.GetValue(batcher)!;
+
+            // Simulate counter drift: _aboveWatermarkReadyCount >= _effectiveBatchSize (4) while ring has 0 ReadyToAck slots.
+            lock (syncRoot)
+            {
+                countField.SetValue(batcher, 4);
+            }
+
+            // Trigger flusher via a normal contiguous delivery; FlushLoopAsync must reconcile the drifted count to 0.
+            var g1 = batcher.BeginDelivery(1);
+            batcher.RecordAck(1, g1, "m-1");
+
+            await WaitUntilAsync(() => ch.UnackedCount == 0, "tag 1 acked");
+            await WaitUntilAsync(() =>
+            {
+                lock (syncRoot)
+                {
+                    return (int)countField.GetValue(batcher)! == 0;
+                }
+            }, "drifted _aboveWatermarkReadyCount reconciled to 0");
+
+            // Simulate counter drift again right before FlushAndDisposeAsync so FlushLoopAsync hits the drain-only branch with _stopping = true.
+            lock (syncRoot)
+            {
+                countField.SetValue(batcher, 4);
+            }
+
+            await batcher.FlushAndDisposeAsync(TimeSpan.FromMilliseconds(300));
+
+            Assert.False((bool)channelDeadField.GetValue(batcher)!);
+            lock (syncRoot)
+            {
+                Assert.Equal(0, (int)countField.GetValue(batcher)!);
+            }
+        }
+        finally
+        {
+            await batcher.DisposeAsync();
+        }
     }
 
     private sealed class TestCapturingLogger<T> : ILogger<T>

@@ -55,4 +55,22 @@ public sealed class LoadOutboxBatchTests
         Assert.Equal(totalMessages, seenMessages);
         Assert.Equal(expectedLastBatchSize, lastCount);
     }
+
+    [Fact]
+    public void FormatFailureReason_IncludesInnerException_AndRedactsSecrets()
+    {
+        var inner = new InvalidOperationException("Deadlock victim on Server=localhost;Password=SuperSecret_123!;User Id=sa;");
+        var outer = new AggregateException("One or more errors occurred amqp://user:pass123@broker:5672/.", inner);
+
+        var reason = Program.FormatFailureReason(outer);
+        var detail = Program.FormatFailureDetail(outer);
+
+        Assert.Contains("AggregateException:", reason, StringComparison.Ordinal);
+        Assert.Contains("InvalidOperationException: Deadlock victim", reason, StringComparison.Ordinal);
+        Assert.Contains("InvalidOperationException: Deadlock victim", detail, StringComparison.Ordinal);
+        Assert.DoesNotContain("SuperSecret_123!", reason, StringComparison.Ordinal);
+        Assert.DoesNotContain("pass123", reason, StringComparison.Ordinal);
+        Assert.Contains("Password=***", reason, StringComparison.Ordinal);
+        Assert.Contains("amqp://***:***@", reason, StringComparison.Ordinal);
+    }
 }
