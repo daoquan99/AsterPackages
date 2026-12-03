@@ -240,7 +240,7 @@ public sealed class RabbitMqAckBatchingIntegrationTests(RabbitMqContainerFixture
             Durable: true);
         await transport.Provisioner.Provision(ep);
 
-        var connection = transport.TryGetOpenConnection();
+        var connection = transport.TryGetOpenConsumerConnection();
         Assert.NotNull(connection);
         var connectionDropped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var connectionRecovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -299,8 +299,8 @@ public sealed class RabbitMqAckBatchingIntegrationTests(RabbitMqContainerFixture
 
         await firstPassCompleted.Task.WaitAsync(SafetyTimeout);
 
-        // Locate our isolated vhost connection via RabbitMQ Management API and close it while the partial batch sits unflushed.
-        var connNames = await WaitForVhostConnectionNamesAsync(vhost, clientName, SafetyTimeout);
+        // Locate our isolated vhost consumer connection via RabbitMQ Management API and close it while the partial batch sits unflushed.
+        var connNames = await WaitForVhostConnectionNamesAsync(vhost, $"{clientName}-consume", SafetyTimeout);
         foreach (var connName in connNames)
         {
             using var req = new HttpRequestMessage(HttpMethod.Delete, $"connections/{Uri.EscapeDataString(connName)}");

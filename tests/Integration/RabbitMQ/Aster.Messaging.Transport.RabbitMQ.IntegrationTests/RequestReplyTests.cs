@@ -534,7 +534,7 @@ public sealed class RequestReplyDisruptiveTests
             Volatile.Write(ref recovering, 1);
             try
             {
-                var conn = transport!.TryGetOpenConnection()!;
+                var conn = transport!.TryGetOpenConsumerConnection()!;
                 await using var ch = await conn.CreateChannelAsync();
                 await ch.QueueDeleteAsync(replyQueue, ifUnused: false, ifEmpty: false);
 

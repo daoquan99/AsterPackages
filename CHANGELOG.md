@@ -4,6 +4,13 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
 
 ## [Unreleased]
 
+### Added
+- **`Aster.Messaging.Transport.RabbitMQ`:** Added `RabbitMqTransport.SeparateConsumerConnection` (`bool`, default `true`; ADR-038) to isolate consumer channels and exclusive temporary reply endpoints onto a dedicated `<baseName>-consume` connection separate from `<baseName>-publish` (set `false` to preserve `1.0.0-rc.2` single-connection sharing). Both connections recover independently, report combined readiness through `ITransportHealthProbe.GetHealth()`, and drain/flush consumer `ChannelAckBatcher` before closing on `Stop()`/`DisposeAsync()`. Consumer dead-letter republishes (`DeadLetterAndAckAsync`) continue to confirm on the publish/DLQ connection prior to consumer acknowledgement, preserving at-least-once semantics.
+- **`Aster.LoadHarness`:** Added `--rabbit-separate-connections true|false` option (defaulting to library behavior) for `rabbitmq.e2e`.
+
+### Changed
+- **`Aster.Messaging.Transport.RabbitMQ` (ADR-035 N1):** After connection recovery, consumers proactively close the prior `IChannel` (including auto-recovered channels) and attach a fresh `IChannel` + `ChannelAckBatcher` so cumulative `basic.ack(multiple: true)` batching resumes rather than staying permanently on individual acks, while generation barriers prevent stale delivery tags from being acked/nacked/rejected on recovered channels.
+
 ## [1.0.0-rc.2] — 2026-12-03
 
 > **Upgrade guide:** See [docs/guide/16-nang-cap-rc1-rc2.md](docs/guide/16-nang-cap-rc1-rc2.md) (Vietnamese) and [docs/site/articles/migration-guide.md](docs/site/articles/migration-guide.md) (English) for step-by-step migration instructions, breaking changes, and behavioral notes when upgrading from `1.0.0-rc.1`.

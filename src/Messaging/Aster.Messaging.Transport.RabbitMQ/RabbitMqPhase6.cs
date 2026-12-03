@@ -40,7 +40,8 @@ public sealed partial class RabbitMqTransport
                 return new(TransportHealthStatus.Unhealthy, "transport-stopped");
             }
 
-            if (_connection is not { IsOpen: true })
+            if (_connection is not { IsOpen: true }
+                || (_separateConsumerConnection && _consumerConnection is not { IsOpen: true }))
             {
                 return new(TransportHealthStatus.Degraded, "transport-recovering");
             }
@@ -452,8 +453,10 @@ public sealed partial class RabbitMqTransport
         { Initiator: ShutdownInitiator.Peer, ReplyCode: 403 or 404 or 406 };
 
     /// <summary>
-    /// Mandatory + confirmed publish on the bounded dead-letter channel pool (<see cref="DeadLetterChannelCount"/> slots),
-    /// shared by consumer dead-lettering, delayed redelivery and DLQ admin. One channel-reset retry (§2.9 #1).
+    /// Mandatory + confirmed publish on the bounded dead-letter channel pool (<see cref="DeadLetterChannelCount"/> slots)
+    /// backed by the publisher/admin connection (kept separate from the consumer connection so publish flow control
+    /// never blocks consumer acknowledgements). Shared by consumer dead-lettering, delayed redelivery and DLQ admin,
+    /// preserving at-least-once delivery with one channel-reset retry (§2.9 #1).
     /// </summary>
     private async Task PublishConfirmedCopyAsync(string exchange, string destination, BasicProperties properties, ReadOnlyMemory<byte> body, CancellationToken ct)
     {

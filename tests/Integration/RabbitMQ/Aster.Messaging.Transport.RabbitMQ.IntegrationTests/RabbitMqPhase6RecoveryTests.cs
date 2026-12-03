@@ -128,9 +128,12 @@ public sealed class RabbitMqPhase6RecoveryTests
         Assert.Equal(TransportHealthStatus.Healthy, probe.GetHealth().Status);
 
         var connection = transport.TryGetOpenConnection();
+        var consumerConnection = transport.TryGetOpenConsumerConnection();
         Assert.NotNull(connection);
+        Assert.NotNull(consumerConnection);
         var degradedObserved = new TaskCompletionSource<TransportHealth>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var recovered = Completion();
+        var pubRecovered = Completion();
+        var conRecovered = Completion();
         connection.ConnectionShutdownAsync += (_, _) =>
         {
             degradedObserved.TrySetResult(probe.GetHealth());
@@ -138,9 +141,21 @@ public sealed class RabbitMqPhase6RecoveryTests
         };
         connection.RecoverySucceededAsync += (_, _) =>
         {
-            recovered.TrySetResult();
+            pubRecovered.TrySetResult();
             return Task.CompletedTask;
         };
+        if (ReferenceEquals(connection, consumerConnection))
+        {
+            conRecovered.TrySetResult();
+        }
+        else
+        {
+            consumerConnection.RecoverySucceededAsync += (_, _) =>
+            {
+                conRecovered.TrySetResult();
+                return Task.CompletedTask;
+            };
+        }
 
         var closed = await container.ExecAsync(["rabbitmqctl", "close_all_connections", "phase6-health-recovery"]);
         Assert.Equal(0, closed.ExitCode);
@@ -149,7 +164,7 @@ public sealed class RabbitMqPhase6RecoveryTests
         Assert.Equal(TransportHealthStatus.Degraded, healthWhileDown.Status);
         Assert.Equal("transport-recovering", healthWhileDown.Description);
 
-        await recovered.Task.WaitAsync(SafetyTimeout);
+        await Task.WhenAll(pubRecovered.Task, conRecovered.Task).WaitAsync(SafetyTimeout);
         Assert.Equal(TransportHealthStatus.Healthy, probe.GetHealth().Status);
     }
 }
