@@ -33,7 +33,7 @@ public sealed class SqlServerOutboxEnqueueBatchScenario : ILoadScenario
                 cancellationToken).ConfigureAwait(false);
 
             var services = new ServiceCollection();
-            services.AddDbContext<LoadOrdersDbContext>(o => o.UseSqlServer(db.ConnectionString));
+            services.AddDbContext<LoadOrdersDbContext>(o => o.UseSqlServer(db.ConnectionString, sql => sql.EnableRetryOnFailure()));
             services.AddAsterMessaging(m =>
             {
                 m.AddTransport<HarnessLocalTransport>("local");

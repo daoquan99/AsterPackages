@@ -487,8 +487,11 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
 
     private void DrainAboveWatermarkReadyToAckLocked()
     {
-        if (_aboveWatermarkReadyCount == 0)
+        if (_aboveWatermarkReadyCount <= 0)
         {
+            _aboveWatermarkReadyCount = 0;
+            _readyMinTag = 0;
+            _readyMaxTag = 0;
             return;
         }
 
@@ -499,24 +502,26 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
             end = Math.Min(end, _poisonedMinTag - 1);
         }
 
-        for (var t = start; t <= end; t++)
+        if (start <= end)
         {
-            var idx = (int)(t & _mask);
-            if (_ring[idx] == StateReadyToAck)
+            for (var t = start; t <= end; t++)
             {
-                var msgId = _ringMsgIds[idx] ?? string.Empty;
-                _ring[idx] = StateAckedIndividually;
-                _ringMsgIds[idx] = null;
-                _aboveWatermarkReadyCount--;
-                (_individualAckQueue ??= new Queue<(ulong, string)>()).Enqueue((t, msgId));
+                var idx = (int)(t & _mask);
+                if (_ring[idx] == StateReadyToAck)
+                {
+                    var msgId = _ringMsgIds[idx] ?? string.Empty;
+                    _ring[idx] = StateAckedIndividually;
+                    _ringMsgIds[idx] = null;
+                    (_individualAckQueue ??= new Queue<(ulong, string)>()).Enqueue((t, msgId));
+                }
             }
         }
 
-        if (_aboveWatermarkReadyCount == 0)
-        {
-            _readyMinTag = 0;
-            _readyMaxTag = 0;
-        }
+        // Every StateReadyToAck slot in [start..end] has now been transitioned to StateAckedIndividually;
+        // reconcile _aboveWatermarkReadyCount and ready tag bounds to 0 even if counter drift occurred.
+        _aboveWatermarkReadyCount = 0;
+        _readyMinTag = 0;
+        _readyMaxTag = 0;
     }
 
     private void SwitchToPermanentIndividualAckLocked()
@@ -686,6 +691,14 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
                         ackGen = _generation;
                         hasSingleAck = true;
                     }
+                    else
+                    {
+                        _flusherTimedWaiting = false;
+                        if (_stopping)
+                        {
+                            shouldExit = true;
+                        }
+                    }
                 }
                 else if (_stopping)
                 {
@@ -699,6 +712,7 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
                 else
                 {
                     _flusherTimedWaiting = false;
+                    _immediateFlushRequested = false;
                     flushPartial = false;
                 }
             }

@@ -68,10 +68,10 @@ public sealed class RabbitMqOptionsAndValidationTests
     }
 
     [Theory]
-    [InlineData(null, null, 64, 1)]
-    [InlineData(null, 4, 64, 4)]
-    [InlineData(null, 16, 64, 16)]
-    [InlineData(null, 32, 128, 32)]
+    [InlineData(null, null, 256, 1)]
+    [InlineData(null, 4, 256, 4)]
+    [InlineData(null, 16, 1024, 16)]
+    [InlineData(null, 32, 1024, 32)]
     [InlineData(2, 4, 2, 4)]
     [InlineData(64, 16, 64, 16)]
     public async Task AttachConsumer_ConfiguresPerConsumerPrefetchAndDispatchConcurrency(

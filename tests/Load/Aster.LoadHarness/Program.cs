@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Reflection;
+using System.Text.RegularExpressions;
 using Aster.BenchTools;
 
 namespace Aster.LoadHarness;
@@ -155,13 +156,14 @@ internal static class Program
         {
             var elapsed = Math.Max(Stopwatch.GetElapsedTime(currentRunStart).TotalSeconds, 0.0);
             var progress = context.GetCancellationProgress(options.Messages);
+            var failureReason = FormatFailureReason(ex);
             var failedRun = new LoadRunResult
             {
                 Scenario = options.Scenario,
                 RunIndex = currentRunIndex,
                 Passed = false,
                 Status = "FAILED",
-                FailureReason = $"{ex.GetType().Name}: {ex.Message}",
+                FailureReason = failureReason,
                 ExpectedMessages = progress.ExpectedMessages,
                 UniqueReceivedMessages = progress.UniqueReceivedMessages,
                 DuplicateMessages = progress.DuplicateMessages,
@@ -172,7 +174,7 @@ internal static class Program
             results.Add(failedRun);
             await LoadReporter.AppendJsonLineAsync(outDir, sha, options, failedRun).ConfigureAwait(false);
             await error.WriteLineAsync(
-                $"Load run {currentRunIndex} failed ({ex.GetType().Name}) after {elapsed:F2}s: {ex.Message}")
+                $"Load run {currentRunIndex} failed ({ex.GetType().Name}) after {elapsed:F2}s: {FormatFailureDetail(ex)}")
                 .ConfigureAwait(false);
         }
         finally
@@ -288,5 +290,40 @@ internal static class Program
         }
 
         return dir?.FullName ?? Directory.GetCurrentDirectory();
+    }
+
+    internal static string FormatFailureReason(Exception ex)
+        => $"{ex.GetType().Name}: {FormatFailureDetail(ex)}";
+
+    internal static string FormatFailureDetail(Exception ex)
+    {
+        var outerMsg = SanitizeErrorMessage(ex.Message);
+        if (ex.InnerException is not { } inner)
+        {
+            return outerMsg;
+        }
+
+        var innerMsg = SanitizeErrorMessage(inner.Message);
+        return $"{outerMsg} ---> {inner.GetType().Name}: {innerMsg}";
+    }
+
+    private static string SanitizeErrorMessage(string? message)
+    {
+        if (string.IsNullOrEmpty(message))
+        {
+            return string.Empty;
+        }
+
+        var sanitized = Regex.Replace(
+            message,
+            @"(?i)(Password|Pwd|Secret|Token|SharedAccessKey|AccountKey)\s*=\s*[^;""'\r\n]+",
+            "$1=***",
+            RegexOptions.CultureInvariant);
+        sanitized = Regex.Replace(
+            sanitized,
+            @"([a-zA-Z][a-zA-Z0-9+\-.]*://)([^/@\s]+):([^/@\s]+)@",
+            "$1***:***@",
+            RegexOptions.CultureInvariant);
+        return sanitized;
     }
 }

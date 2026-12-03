@@ -13,6 +13,11 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
 
 ### Changed
 - **`Aster.Messaging.Transport.RabbitMQ` (ADR-035 N1):** After connection recovery, consumers proactively close the prior `IChannel` (including auto-recovered channels) and attach a fresh `IChannel` + `ChannelAckBatcher` so cumulative `basic.ack(multiple: true)` batching resumes rather than staying permanently on individual acks, while generation barriers prevent stale delivery tags from being acked/nacked/rejected on recovered channels.
+- **`Aster.Messaging.Transport.RabbitMQ` (`R11-01`, ADR-035 / ADR-038):** Raised default per-consumer prefetch (when `EndpointDefinition.PrefetchCount` is `null`) to `Math.Clamp(Math.Max(256, concurrency * 64), 1, 1024)` to saturate quorum-queue pipelines without unbounded memory growth, while preserving explicit `PrefetchCount` values (`1..65535`).
+- **`Aster.LoadHarness`:** Enabled SQL Server transient retries (`EnableRetryOnFailure()`) in `SqlServerOutboxEnqueueBatchScenario` and updated `Program.cs` failure reporting (`FormatFailureReason` / `FormatFailureDetail`) to surface inner exceptions while redacting connection-string/URI secrets.
+
+### Fixed
+- **`Aster.Messaging.Transport.RabbitMQ`:** Reconciled `_aboveWatermarkReadyCount` and ready-tag bounds in `ChannelAckBatcher.DrainAboveWatermarkReadyToAckLocked` and cleared flush wait/request flags when no work remains in `FlushLoopAsync`, preventing spin loops or shutdown hangs under counter drift.
 
 ## [1.0.0-rc.2] — 2026-12-03
 
