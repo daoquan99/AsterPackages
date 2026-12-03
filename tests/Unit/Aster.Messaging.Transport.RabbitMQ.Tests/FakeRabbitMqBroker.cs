@@ -348,7 +348,14 @@ internal sealed class FakeRabbitMqChannel : IChannel
     public ShutdownEventArgs? CloseReason { get; private set; }
     public IAsyncBasicConsumer? DefaultConsumer { get; set; }
     public bool IsClosed => !IsOpen;
-    public bool IsOpen => Volatile.Read(ref _isOpen) != 0;
+    public bool IsOpen
+    {
+        get
+        {
+            OnIsOpenChecked?.Invoke();
+            return Volatile.Read(ref _isOpen) != 0;
+        }
+    }
     public string? CurrentQueue => ConsumedQueue;
     public TimeSpan ContinuationTimeout { get; set; } = TimeSpan.FromSeconds(20);
 
@@ -361,6 +368,8 @@ internal sealed class FakeRabbitMqChannel : IChannel
     public Exception? NackExceptionToThrow { get; set; }
     public bool ThrowOnFirstNackOnly { get; set; }
     public Task? AckWaitTask { get; set; }
+    public Action? OnBasicAckEntered { get; set; }
+    public Action? OnIsOpenChecked { get; set; }
     private int _ackThrowCount;
     private int _nackThrowCount;
 
@@ -451,6 +460,7 @@ internal sealed class FakeRabbitMqChannel : IChannel
 
     public ValueTask BasicAckAsync(ulong deliveryTag, bool multiple, CancellationToken cancellationToken = default)
     {
+        OnBasicAckEntered?.Invoke();
         var ackWaitTask = AckWaitTask;
         if (ackWaitTask is not null)
         {

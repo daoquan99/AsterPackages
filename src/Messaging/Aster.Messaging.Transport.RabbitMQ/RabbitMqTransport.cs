@@ -905,8 +905,6 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
             await consumer.DisposeAsync().ConfigureAwait(false);
         }
 
-        await DisposeConnectionAndPoolsAsync(CancellationToken.None).ConfigureAwait(false);
-
         if (backgroundTasks.Length > 0)
         {
             try
@@ -917,6 +915,8 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
             {
             }
         }
+
+        await DisposeConnectionAndPoolsAsync(CancellationToken.None).ConfigureAwait(false);
 
         _shutdownCts.Dispose();
         _topologyGate.Dispose();

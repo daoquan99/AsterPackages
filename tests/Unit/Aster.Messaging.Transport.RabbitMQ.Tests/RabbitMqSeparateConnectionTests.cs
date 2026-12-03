@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
 using System.Text;
 using RabbitMQ.Client;
+using RabbitMQ.Client.Events;
+using RabbitMQ.Client.Exceptions;
 
 namespace Aster.Messaging.Transport.RabbitMQ.Tests;
 
@@ -608,5 +610,151 @@ public sealed class RabbitMqSeparateConnectionTests
 
         await consumer.Stop();
         await transport.Stop();
+    }
+
+    [Theory]
+    [InlineData("ack")]
+    [InlineData("nack")]
+    [InlineData("reject")]
+    public async Task StaleDelivery_WaitingOnChannelOpGate_NeverSettlesOnAutoRecoveredOldChannel(string settlementKind)
+    {
+        var (broker, created) = CreateDualConnectionHarness();
+        var hooks = CreateHooksForHarness(broker, created);
+
+        var ackBlocker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ackGateHeld = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var m2ReadyToSettle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Default options (no RunContinuationsAsynchronously) so SetResult/SetException drives the continuation
+        // synchronously inline past the outer IsGenerationActive check and straight into _channelOpGate.WaitAsync.
+        var releaseM2 = new TaskCompletionSource();
+        var m2Attempts = 0;
+        var dlqHookCalls = 0;
+
+        if (settlementKind is "ack" or "reject")
+        {
+            hooks.BeforeDeadLetterPublish = async () =>
+            {
+                if (Interlocked.Increment(ref dlqHookCalls) == 1)
+                {
+                    m2ReadyToSettle.TrySetResult();
+                    await releaseM2.Task.ConfigureAwait(false);
+                }
+            };
+        }
+
+        await using var transport = new RabbitMqTransport
+        {
+            ClientProvidedName = "svc",
+            SeparateConsumerConnection = true,
+            ConsumerAckBatchSize = 1,
+            ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(5),
+        }.ConnectionString("amqp://guest:guest@localhost:5672/");
+        transport.TestHooks = hooks;
+
+        await transport.Start("rmq");
+        var conConn = created.Single(c => c.Factory.ClientProvidedName == "svc-consume").Connection;
+
+        var ep = new EndpointDefinition(
+            "orders",
+            "rmq",
+            [new MessageContractId("orders.created", 1)],
+            PrefetchCount: 16,
+            ConcurrentMessageLimit: 4,
+            Durable: true);
+        await transport.Provisioner.Provision(ep);
+
+        await using var consumer = transport.CreateConsumer(ep, async (msg, _) =>
+        {
+            if (msg.Envelope.MessageId == "m-2" && Interlocked.Increment(ref m2Attempts) == 1)
+            {
+                if (settlementKind == "nack")
+                {
+                    m2ReadyToSettle.TrySetResult();
+                    await releaseM2.Task.ConfigureAwait(false);
+                    return;
+                }
+
+                throw new InvalidOperationException("trigger-dlq");
+            }
+        });
+
+        try
+        {
+            await consumer.Start();
+            var ch1 = conConn.LatestConsumerChannel!;
+
+            // Tag 1 settles first so auto-recovery redeliveries (tags 1..2) leave tag 3 absent on ch1.
+            broker.Enqueue("orders", CreateBrokerMessage("m-0"));
+            await WaitUntilAsync(() => ch1.Acks.Count == 1 && ch1.UnackedCount == 0, "m-0 acked as tag 1");
+
+            // Tag 2 holds _channelOpGate inside ChannelAckBatcher.SendAckSafeAsync.
+            ch1.AckWaitTask = ackBlocker.Task;
+            ch1.OnBasicAckEntered = () => ackGateHeld.TrySetResult();
+            broker.Enqueue("orders", CreateBrokerMessage("m-1"));
+            await ackGateHeld.Task.WaitAsync(SafetyTimeout);
+            ch1.OnBasicAckEntered = null;
+
+            // Tag 3 enters settlement and pauses right before the outer IsGenerationActive / _channelOpGate boundary.
+            broker.Enqueue("orders", CreateBrokerMessage("m-2"));
+            await m2ReadyToSettle.Task.WaitAsync(SafetyTimeout);
+
+            var enteredSafeSettlement = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            ch1.OnIsOpenChecked = () => enteredSafeSettlement.TrySetResult();
+
+            switch (settlementKind)
+            {
+                case "ack":
+                    releaseM2.SetResult();
+                    break;
+                case "nack":
+                    releaseM2.SetException(new SimulatedCrashException());
+                    break;
+                case "reject":
+                    releaseM2.SetException(new InvalidOperationException("dlq-publish-failed"));
+                    break;
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(settlementKind));
+            }
+
+            // Guarantee m-2 has passed the outer IsGenerationActive(0) check and entered Basic*SafeAsync
+            // (blocking on _channelOpGate.WaitAsync) BEFORE shutting down ch1.
+            await enteredSafeSettlement.Task.WaitAsync(SafetyTimeout);
+            ch1.OnIsOpenChecked = null;
+
+            // Ensure the paused SendAckSafeAsync exits cleanly via AlreadyClosedException when released.
+            ch1.AckExceptionToThrow = new AlreadyClosedException(new ShutdownEventArgs(ShutdownInitiator.Peer, 200, "old channel closed"));
+            ch1.ThrowOnFirstAckOnly = true;
+            ch1.AckWaitTask = null;
+
+            // Shut down consumer connection (ch1 closes -> batcher.OnChannelShutdown increments generation -> 1),
+            // then simulate RabbitMQ.Client auto-recovering ch1 (ch1.IsOpen == true) before OnConnectionRecovered replaces it.
+            await conConn.SimulatePeerShutdownAsync();
+            ch1.SimulateAutoRecoverForTest();
+
+            // Release _channelOpGate so the stale tag-3 handler runs its inner check.
+            ackBlocker.SetResult();
+
+            await WaitUntilAsync(
+                () => ch1.CloseReason?.ReplyCode == Constants.PreconditionFailed || ch1.Acks.Count >= 3,
+                "stale settlement failed with 406 or redelivered messages acked cleanly");
+
+            await conConn.SimulateRecoverySucceededAsync(autoRecoverOldChannels: false);
+            await WaitUntilAsync(
+                () => conConn.LatestConsumerChannel is { } latest && !ReferenceEquals(latest, ch1),
+                "consumer created a fresh IChannel after connection recovery");
+
+            Assert.NotEqual<ushort?>(Constants.PreconditionFailed, ch1.CloseReason?.ReplyCode);
+            Assert.DoesNotContain(ch1.Acks, a => a.DeliveryTag == 3);
+            Assert.Empty(ch1.Nacks);
+            Assert.Empty(ch1.Rejects);
+
+            await consumer.Stop();
+            await transport.Stop();
+        }
+        finally
+        {
+            releaseM2.TrySetCanceled();
+            ackBlocker.TrySetResult();
+        }
     }
 }
