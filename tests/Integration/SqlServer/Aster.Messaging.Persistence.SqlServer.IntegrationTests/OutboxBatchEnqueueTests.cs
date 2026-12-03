@@ -32,7 +32,7 @@ public sealed class OutboxBatchEnqueueTests(SqlServerContainerFixture fixture)
         await using var sp = services.BuildServiceProvider();
         await using var scope = sp.CreateAsyncScope();
         var ordersDb = scope.ServiceProvider.GetRequiredService<OrdersDbContext>();
-        var outbox = scope.ServiceProvider.GetRequiredService<IOutboxPublisher<OrdersDbContext>>();
+        var outbox = scope.ServiceProvider.GetRequiredService<IOutboxBatchPublisher<OrdersDbContext>>();
 
         const int count = 25;
         var orderId = Guid.NewGuid();
@@ -76,7 +76,7 @@ public sealed class OutboxBatchEnqueueTests(SqlServerContainerFixture fixture)
         await using var sp = services.BuildServiceProvider();
         await using var scope = sp.CreateAsyncScope();
         var ordersDb = scope.ServiceProvider.GetRequiredService<OrdersDbContext>();
-        var outbox = scope.ServiceProvider.GetRequiredService<IOutboxPublisher<OrdersDbContext>>();
+        var outbox = scope.ServiceProvider.GetRequiredService<IOutboxBatchPublisher<OrdersDbContext>>();
 
         await using var tx = await ordersDb.Database.BeginTransactionAsync();
         var orderId = Guid.NewGuid();
@@ -112,7 +112,7 @@ public sealed class OutboxBatchEnqueueTests(SqlServerContainerFixture fixture)
         await using var sp = services.BuildServiceProvider();
         await using var scope = sp.CreateAsyncScope();
         var ordersDb = scope.ServiceProvider.GetRequiredService<OrdersDbContext>();
-        var outbox = scope.ServiceProvider.GetRequiredService<IOutboxPublisher<OrdersDbContext>>();
+        var outbox = scope.ServiceProvider.GetRequiredService<IOutboxBatchPublisher<OrdersDbContext>>();
 
         var events = Enumerable.Range(0, 5)
             .Select(i => new OrderCreatedEvent(Guid.NewGuid(), $"ORD-ERR-{i}", 1m))
@@ -130,8 +130,9 @@ public sealed class OutboxBatchEnqueueTests(SqlServerContainerFixture fixture)
         Assert.Equal(0, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[OutboxDeliveries];"));
     }
 
+    // Note: SQL Server OutboxDeliveries intra-batch claim tie-breaking (Sequence IDENTITY column) is implemented in p11-stability.
     [Fact]
-    public async Task OutboxBatch_PreservesCreatedAtOrder_AndDispatcherDrainsAll()
+    public async Task OutboxBatch_StagesNonDecreasingCreatedAt_AndDispatcherDrainsAll()
     {
         await using var db = await fixture.CreateDatabaseAsync(migrateMessagingSchema: true);
         await db.EnsureBusinessTablesAsync();
@@ -166,7 +167,7 @@ public sealed class OutboxBatchEnqueueTests(SqlServerContainerFixture fixture)
         await using (var scope = host.Services.CreateAsyncScope())
         {
             var ordersDb = scope.ServiceProvider.GetRequiredService<OrdersDbContext>();
-            var outbox = scope.ServiceProvider.GetRequiredService<IOutboxPublisher<OrdersDbContext>>();
+            var outbox = scope.ServiceProvider.GetRequiredService<IOutboxBatchPublisher<OrdersDbContext>>();
 
             var events = Enumerable.Range(0, count)
                 .Select(i => new OrderCreatedEvent(Guid.NewGuid(), i.ToString("D4", CultureInfo.InvariantCulture), 10m + i))

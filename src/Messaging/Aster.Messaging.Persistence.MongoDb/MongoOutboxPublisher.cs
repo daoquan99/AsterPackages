@@ -4,7 +4,7 @@ using MongoDB.Driver;
 
 namespace Aster.Messaging.Persistence.MongoDb;
 
-internal sealed class MongoOutboxPublisher : IMongoOutboxPublisher
+internal sealed class MongoOutboxPublisher : IMongoOutboxPublisher, IMongoOutboxBatchPublisher
 {
     private readonly IMongoClient _client;
     private readonly AsterMongoMessagingOptions _options;
@@ -93,6 +93,7 @@ internal sealed class MongoOutboxPublisher : IMongoOutboxPublisher
 
         for (var i = 0; i < count; i++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var message = messages[i];
             if (message is null)
             {
@@ -101,6 +102,13 @@ internal sealed class MongoOutboxPublisher : IMongoOutboxPublisher
 
             var itemOptions = options?.Invoke(message);
             var envelopeMessageId = AppendDeliveryModels(message, itemOptions, nowUtc, batchTimestampMs, ref deliveryOrdinal, models);
+            if (models.Count > MongoValidation.MaxBatchDeliveries)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(messages),
+                    models.Count,
+                    $"EnqueueBatchAsync produces at most {MongoValidation.MaxBatchDeliveries} delivery records per call.");
+            }
 
             if (seenMessageIds is null)
             {

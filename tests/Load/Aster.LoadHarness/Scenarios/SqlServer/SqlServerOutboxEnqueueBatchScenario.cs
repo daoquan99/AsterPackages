@@ -163,7 +163,7 @@ public sealed class SqlServerOutboxEnqueueBatchScenario : ILoadScenario
 
                     await using var scope = provider.CreateAsyncScope();
                     var db = scope.ServiceProvider.GetRequiredService<LoadOrdersDbContext>();
-                    var outbox = scope.ServiceProvider.GetRequiredService<IOutboxPublisher<LoadOrdersDbContext>>();
+                    var outbox = scope.ServiceProvider.GetRequiredService<IOutboxBatchPublisher<LoadOrdersDbContext>>();
 
                     db.Orders.Add(new LoadOrderEntity
                     {

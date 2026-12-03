@@ -108,7 +108,7 @@ internal sealed class MongoOutboxStore : IOutboxStore, IOutboxBatchStore, IOutbo
 
                 var candidates = await collection
                     .Find(step1Filter)
-                    .Sort(new BsonDocument { ["nextAttemptAtUtc"] = 1, ["createdAtUtc"] = 1 })
+                    .Sort(new BsonDocument { ["nextAttemptAtUtc"] = 1, ["createdAtUtc"] = 1, ["_id"] = 1 })
                     .Project(new BsonDocument { ["_id"] = 1, ["nextAttemptAtUtc"] = 1, ["createdAtUtc"] = 1 })
                     .Limit(remaining)
                     .ToListAsync(cancellationToken)

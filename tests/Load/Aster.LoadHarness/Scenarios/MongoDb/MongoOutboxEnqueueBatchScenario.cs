@@ -166,7 +166,7 @@ public sealed class MongoOutboxEnqueueBatchScenario : ILoadScenario
                     var orderKey = string.Create(CultureInfo.InvariantCulture, $"{runId}:b:{batchIndex}");
 
                     await using var scope = provider.CreateAsyncScope();
-                    var publisher = scope.ServiceProvider.GetRequiredService<IMongoOutboxPublisher>();
+                    var publisher = scope.ServiceProvider.GetRequiredService<IMongoOutboxBatchPublisher>();
                     using var session = await db.Client.StartSessionAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
                     session.StartTransaction();
 

@@ -19,7 +19,7 @@ public sealed class OutboxBatchEnqueueUnitTests
         await using var provider = sp;
         await using var scope = provider.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<BatchTestDbContext>();
-        var publisher = scope.ServiceProvider.GetRequiredService<IOutboxPublisher<BatchTestDbContext>>();
+        var publisher = scope.ServiceProvider.GetRequiredService<IOutboxBatchPublisher<BatchTestDbContext>>();
 
         await Assert.ThrowsAsync<ArgumentNullException>(() =>
             publisher.EnqueueBatchAsync<BatchOrderEvent>(null!));
@@ -51,7 +51,7 @@ public sealed class OutboxBatchEnqueueUnitTests
         await using var provider = BuildProvider();
         await using var scope = provider.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<BatchTestDbContext>();
-        var publisher = scope.ServiceProvider.GetRequiredService<IOutboxPublisher<BatchTestDbContext>>();
+        var publisher = scope.ServiceProvider.GetRequiredService<IOutboxBatchPublisher<BatchTestDbContext>>();
 
         using var cts = new CancellationTokenSource();
         cts.Cancel();
@@ -78,7 +78,7 @@ public sealed class OutboxBatchEnqueueUnitTests
 
         await using var provider = services.BuildServiceProvider();
         await using var scope = provider.CreateAsyncScope();
-        var publisher = scope.ServiceProvider.GetRequiredService<IOutboxPublisher<UnmappedBatchDbContext>>();
+        var publisher = scope.ServiceProvider.GetRequiredService<IOutboxBatchPublisher<UnmappedBatchDbContext>>();
 
         var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             publisher.EnqueueBatchAsync([new BatchOrderEvent("ord-unmapped")]));
@@ -91,7 +91,7 @@ public sealed class OutboxBatchEnqueueUnitTests
         await using var provider = BuildProvider();
         await using var scope = provider.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<BatchTestDbContext>();
-        var publisher = scope.ServiceProvider.GetRequiredService<IOutboxPublisher<BatchTestDbContext>>();
+        var publisher = scope.ServiceProvider.GetRequiredService<IOutboxBatchPublisher<BatchTestDbContext>>();
 
         // 1. Null element in middle of batch
         BatchOrderEvent[] withNull = [new("ord-0"), null!, new("ord-2")];
@@ -165,7 +165,7 @@ public sealed class OutboxBatchEnqueueUnitTests
         await using var provider = services.BuildServiceProvider();
         await using var scope = provider.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<BatchTestDbContext>();
-        var publisher = scope.ServiceProvider.GetRequiredService<IOutboxPublisher<BatchTestDbContext>>();
+        var publisher = scope.ServiceProvider.GetRequiredService<IOutboxBatchPublisher<BatchTestDbContext>>();
 
         await Assert.ThrowsAsync<NotSupportedException>(() =>
             publisher.EnqueueBatchAsync(db, [new BatchOrderEvent("ord-1"), new BatchOrderEvent("ord-2")]));
@@ -190,7 +190,7 @@ public sealed class OutboxBatchEnqueueUnitTests
 
         await using var scope = provider.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<BatchTestDbContext>();
-        var publisher = scope.ServiceProvider.GetRequiredService<IOutboxPublisher<BatchTestDbContext>>();
+        var publisher = scope.ServiceProvider.GetRequiredService<IOutboxBatchPublisher<BatchTestDbContext>>();
 
         var items = Enumerable.Range(0, 1000)
             .Select(i => new BatchOrderEvent($"ord-{i:D4}"))
@@ -240,6 +240,82 @@ public sealed class OutboxBatchEnqueueUnitTests
         Assert.Equal(1, interceptor.SaveCalls);
         Assert.Equal(1000, interceptor.LastOutboxMessageCount);
         Assert.Equal(2000, interceptor.LastOutboxDeliveryCount);
+    }
+
+    [Fact]
+    public async Task EnqueueBatchAsync_CancelledMidLoop_ThrowsOperationCanceled_AndStagesNothing()
+    {
+        await using var provider = BuildProvider();
+        await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<BatchTestDbContext>();
+        var publisher = scope.ServiceProvider.GetRequiredService<IOutboxBatchPublisher<BatchTestDbContext>>();
+
+        using var cts = new CancellationTokenSource();
+        var items = Enumerable.Range(0, 5)
+            .Select(i => new BatchOrderEvent($"ord-{i}"))
+            .ToArray();
+
+        var seen = 0;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            publisher.EnqueueBatchAsync(
+                db,
+                items,
+                _ =>
+                {
+                    if (++seen == 2)
+                    {
+                        cts.Cancel();
+                    }
+
+                    return null;
+                },
+                cts.Token));
+
+        Assert.Equal(2, seen);
+        Assert.Empty(db.ChangeTracker.Entries<OutboxMessage>());
+        Assert.Empty(db.ChangeTracker.Entries<OutboxDelivery>());
+    }
+
+    [Fact]
+    public async Task DiRegistration_OutboxAndBatchPublisher_ShareScopedInstance_AndLegacyInterfaceRemainsImplementable()
+    {
+        await using var provider = BuildProvider();
+
+        IOutboxPublisher<BatchTestDbContext> singleScope1;
+        IOutboxBatchPublisher<BatchTestDbContext> batchScope1;
+        await using (var scope1 = provider.CreateAsyncScope())
+        {
+            singleScope1 = scope1.ServiceProvider.GetRequiredService<IOutboxPublisher<BatchTestDbContext>>();
+            batchScope1 = scope1.ServiceProvider.GetRequiredService<IOutboxBatchPublisher<BatchTestDbContext>>();
+            Assert.Same(singleScope1, batchScope1);
+        }
+
+        await using (var scope2 = provider.CreateAsyncScope())
+        {
+            var singleScope2 = scope2.ServiceProvider.GetRequiredService<IOutboxPublisher<BatchTestDbContext>>();
+            var batchScope2 = scope2.ServiceProvider.GetRequiredService<IOutboxBatchPublisher<BatchTestDbContext>>();
+            Assert.Same(singleScope2, batchScope2);
+            Assert.NotSame(singleScope1, singleScope2);
+        }
+
+        IOutboxPublisher<BatchTestDbContext> legacyOnly = new LegacyOnlyOutboxPublisher();
+        Assert.NotNull(legacyOnly);
+    }
+
+    private sealed class LegacyOnlyOutboxPublisher : IOutboxPublisher<BatchTestDbContext>
+    {
+        public Task EnqueueAsync<TMessage>(
+            TMessage message,
+            OutboxPublishOptions? options = null,
+            CancellationToken cancellationToken = default)
+            where TMessage : notnull => Task.CompletedTask;
+
+        public Task EnqueueAsync<TMessage>(
+            BatchTestDbContext dbContext,
+            TMessage message,
+            OutboxPublishOptions? options = null,
+            CancellationToken cancellationToken = default)
+            where TMessage : notnull => Task.CompletedTask;
     }
 
     private static ServiceProvider BuildProvider(

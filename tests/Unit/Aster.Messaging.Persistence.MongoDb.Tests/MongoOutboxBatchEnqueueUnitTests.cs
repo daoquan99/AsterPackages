@@ -93,6 +93,67 @@ public sealed class MongoOutboxBatchEnqueueUnitTests
     }
 
     [Fact]
+    public async Task EnqueueBatchAsync_TotalDeliveriesExceedMaxBatchDeliveries_ThrowsBeforeDatabaseWrite()
+    {
+        using var client = new MongoClient("mongodb://localhost:27017");
+        var publisher = CreateBatchPublisher(client, extraTransports: ["t1", "t2", "t3", "t4", "t5", "t6"]);
+        var session = new StubClientSessionHandle(client, isInTransaction: true);
+
+        // 834 messages * 6 transports = 5004 deliveries > MaxBatchDeliveries (5000).
+        var batch = Enumerable.Range(0, 834)
+            .Select(i => new SampleBatchMessage($"ord-{i}"))
+            .ToArray();
+
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
+            publisher.EnqueueBatchAsync(
+                session,
+                batch,
+                _ => new MongoOutboxPublishOptions
+                {
+                    Transports = { "t1", "t2", "t3", "t4", "t5", "t6" }
+                }));
+    }
+
+    [Fact]
+    public void DiRegistration_MongoOutboxPublishers_ShareScopedInstance_AndLegacyRemainsImplementable()
+    {
+        using var client = new MongoClient("mongodb://localhost:27017");
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddAsterMessaging(m =>
+        {
+            m.AddTransport<UnitDummyTransport>("inmemory");
+            m.AddMessageContract<SampleBatchMessage>();
+        });
+        services.AddSingleton<IMongoClient>(client);
+        services.AddAsterMongoMessaging(o =>
+        {
+            o.DatabaseName = "aster_batch_pub_di_unit";
+            o.DefaultTransport = "inmemory";
+        });
+
+        using var sp = services.BuildServiceProvider();
+        IMongoOutboxPublisher pub1;
+        using (var scope1 = sp.CreateScope())
+        {
+            pub1 = scope1.ServiceProvider.GetRequiredService<IMongoOutboxPublisher>();
+            var batch1 = scope1.ServiceProvider.GetRequiredService<IMongoOutboxBatchPublisher>();
+            Assert.Same(pub1, batch1);
+        }
+
+        using (var scope2 = sp.CreateScope())
+        {
+            var pub2 = scope2.ServiceProvider.GetRequiredService<IMongoOutboxPublisher>();
+            var batch2 = scope2.ServiceProvider.GetRequiredService<IMongoOutboxBatchPublisher>();
+            Assert.Same(pub2, batch2);
+            Assert.NotSame(pub1, pub2);
+        }
+
+        IMongoOutboxPublisher legacyOnly = new LegacyOnlyMongoOutboxPublisher();
+        Assert.NotNull(legacyOnly);
+    }
+
+    [Fact]
     public void NewBatchSequentialGuid_ProducesMonotonicUuidStandardOrder()
     {
         const long unixMs = 1_796_256_000_000L;
@@ -116,13 +177,26 @@ public sealed class MongoOutboxBatchEnqueueUnitTests
         }
     }
 
-    private static MongoOutboxPublisher CreatePublisher(IMongoClient client)
+    private static IMongoOutboxBatchPublisher CreatePublisher(IMongoClient client)
+        => CreateBatchPublisher(client);
+
+    private static IMongoOutboxBatchPublisher CreateBatchPublisher(IMongoClient client, string[]? extraTransports = null)
     {
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddAsterMessaging(m =>
         {
             m.AddTransport<UnitDummyTransport>("inmemory");
+            if (extraTransports is not null)
+            {
+                foreach (var t in extraTransports)
+                {
+                    m.AddTransport<UnitDummyTransport>(t);
+                }
+
+                m.UseDefaultTransport("inmemory");
+            }
+
             m.AddMessageContract<SampleBatchMessage>();
         });
         services.AddSingleton(client);
@@ -132,7 +206,17 @@ public sealed class MongoOutboxBatchEnqueueUnitTests
             o.DefaultTransport = "inmemory";
         });
         using var sp = services.BuildServiceProvider();
-        return (MongoOutboxPublisher)sp.GetRequiredService<IMongoOutboxPublisher>();
+        return sp.GetRequiredService<IMongoOutboxBatchPublisher>();
+    }
+
+    private sealed class LegacyOnlyMongoOutboxPublisher : IMongoOutboxPublisher
+    {
+        public Task EnqueueAsync<TMessage>(
+            IClientSessionHandle session,
+            TMessage message,
+            MongoOutboxPublishOptions? options = null,
+            CancellationToken cancellationToken = default)
+            where TMessage : notnull => Task.CompletedTask;
     }
 
     [AsterMessage("unit.batch.order.v1")]

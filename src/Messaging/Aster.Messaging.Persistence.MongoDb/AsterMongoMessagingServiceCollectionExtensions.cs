@@ -16,8 +16,8 @@ namespace Microsoft.Extensions.DependencyInjection;
 public static class AsterMongoMessagingServiceCollectionExtensions
 {
     /// <summary>
-    /// Registers MongoDB outbox persistence (<see cref="IMongoOutboxPublisher"/>, <see cref="IOutboxStore"/>,
-    /// <see cref="IOutboxBatchStore"/>, <see cref="IOutboxAdmin"/>) and startup topology/index validation.
+    /// Registers MongoDB outbox persistence (<see cref="IMongoOutboxPublisher"/>, <see cref="IMongoOutboxBatchPublisher"/>,
+    /// <see cref="IOutboxStore"/>, <see cref="IOutboxBatchStore"/>, <see cref="IOutboxAdmin"/>) and startup topology/index validation.
     /// </summary>
     /// <param name="services">The DI service collection.</param>
     /// <param name="configure">Delegate configuring <see cref="AsterMongoMessagingOptions"/>.</param>
@@ -38,12 +38,14 @@ public static class AsterMongoMessagingServiceCollectionExtensions
         services.TryAddSingleton<MongoMessagingRegistrationMarker>();
         services.TryAddScoped<MongoConsumeSessionAccessor>();
         services.TryAddScoped<IMongoConsumeSession>(sp => sp.GetRequiredService<MongoConsumeSessionAccessor>());
-        services.TryAddScoped<IMongoOutboxPublisher>(sp => new MongoOutboxPublisher(
+        services.TryAddScoped(sp => new MongoOutboxPublisher(
             sp.GetRequiredService<IMongoClient>(),
             sp.GetRequiredService<IOptions<AsterMongoMessagingOptions>>(),
             sp.GetRequiredService<IMessageEnvelopeFactory>(),
             sp.GetRequiredService<TimeProvider>(),
             sp.GetService<IMessagingTopology>()));
+        services.TryAddScoped<IMongoOutboxPublisher>(sp => sp.GetRequiredService<MongoOutboxPublisher>());
+        services.TryAddScoped<IMongoOutboxBatchPublisher>(sp => sp.GetRequiredService<MongoOutboxPublisher>());
 
         services.TryAddSingleton(sp => new MongoOutboxStore(
             sp.GetRequiredService<IMongoClient>(),

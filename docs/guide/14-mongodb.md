@@ -148,6 +148,7 @@ public sealed class PlaceOrderHandler(
 - `!session.IsInTransaction` ⇒ ném `InvalidOperationException`.
 - `session.Client` không cùng tham chiếu với `IMongoClient` trong DI ⇒ ném `ArgumentException`.
 - `NotBefore > now + 365 ngày` ⇒ ném `ArgumentOutOfRangeException`. Khi `NotBefore` là `null`, `nextAttemptAtUtc` dùng `$$NOW`; khi có `NotBefore`, server quyết định bằng `{ $max: ["$$NOW", notBefore] }` ngay trong pipeline `$set` (không phụ thuộc đồng hồ client; mọi phép so sánh thời gian hiện tại trong `Claim`, `MarkPublished`, `Reschedule`, `Replay`, `GetStatistics` đều dùng `$$NOW` và `$expr`).
+- Để ghi theo lô trong cùng transaction mà chỉ tốn 1 lần `BulkWriteAsync`, inject `IMongoOutboxBatchPublisher` (cùng `Scoped` instance với `IMongoOutboxPublisher`) và gọi `EnqueueBatchAsync` (`1..1000` message và tổng `messages × transports <= 5000`; validate toàn phần trước khi ghi nên lỗi 1 item sẽ không ghi document nào; thứ tự giữ đúng trong phạm vi một lần `Claim`).
 
 ---
 

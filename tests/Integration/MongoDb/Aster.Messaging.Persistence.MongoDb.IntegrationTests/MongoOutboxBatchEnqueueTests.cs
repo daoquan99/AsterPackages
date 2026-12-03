@@ -31,7 +31,7 @@ public sealed class MongoOutboxBatchEnqueueTests(MongoTestFixture fixture)
 
         using (var scope = sp.CreateScope())
         {
-            var publisher = scope.ServiceProvider.GetRequiredService<IMongoOutboxPublisher>();
+            var publisher = scope.ServiceProvider.GetRequiredService<IMongoOutboxBatchPublisher>();
             using var session = await client.StartSessionAsync(cancellationToken: CancellationToken.None);
             session.StartTransaction();
 
@@ -69,7 +69,7 @@ public sealed class MongoOutboxBatchEnqueueTests(MongoTestFixture fixture)
         const int count = 25;
         using (var scope = sp.CreateScope())
         {
-            var publisher = scope.ServiceProvider.GetRequiredService<IMongoOutboxPublisher>();
+            var publisher = scope.ServiceProvider.GetRequiredService<IMongoOutboxBatchPublisher>();
             using var session = await observedClient.StartSessionAsync(cancellationToken: CancellationToken.None);
             session.StartTransaction();
 
@@ -123,7 +123,7 @@ public sealed class MongoOutboxBatchEnqueueTests(MongoTestFixture fixture)
 
         using (var scope = sp.CreateScope())
         {
-            var publisher = scope.ServiceProvider.GetRequiredService<IMongoOutboxPublisher>();
+            var publisher = scope.ServiceProvider.GetRequiredService<IMongoOutboxBatchPublisher>();
             using var session = await client.StartSessionAsync(cancellationToken: CancellationToken.None);
             session.StartTransaction();
 
@@ -177,7 +177,7 @@ public sealed class MongoOutboxBatchEnqueueTests(MongoTestFixture fixture)
         // First validate ordering via IOutboxStore.Claim before starting dispatcher.
         using (var scope = sp.CreateScope())
         {
-            var publisher = scope.ServiceProvider.GetRequiredService<IMongoOutboxPublisher>();
+            var publisher = scope.ServiceProvider.GetRequiredService<IMongoOutboxBatchPublisher>();
             using var session = await client.StartSessionAsync(cancellationToken: CancellationToken.None);
             session.StartTransaction();
 
@@ -232,6 +232,55 @@ public sealed class MongoOutboxBatchEnqueueTests(MongoTestFixture fixture)
         finally
         {
             await MongoTestFixture.StopHostedServicesAsync(sp, CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    public async Task EnqueueBatch_PartialClaim_PreservesOrderAcrossSequentialClaims()
+    {
+        const int totalCount = 50;
+        const int claimSize = 10;
+        var dbName = fixture.CreateDatabaseName();
+        using var client = fixture.CreateClient();
+        using var sp = fixture.BuildServiceProvider(
+            dbName,
+            client: client,
+            configureMessaging: m => m.AddMessageContract<BatchOrderCreated>());
+        await MongoTestFixture.StartHostedServicesAsync(sp, CancellationToken.None);
+
+        using (var scope = sp.CreateScope())
+        {
+            var publisher = scope.ServiceProvider.GetRequiredService<IMongoOutboxBatchPublisher>();
+            using var session = await client.StartSessionAsync(cancellationToken: CancellationToken.None);
+            session.StartTransaction();
+
+            var events = Enumerable.Range(0, totalCount)
+                .Select(i => new BatchOrderCreated(i.ToString("D4", CultureInfo.InvariantCulture)))
+                .ToArray();
+
+            await publisher.EnqueueBatchAsync(
+                session,
+                events,
+                e => new MongoOutboxPublishOptions { MessageId = $"mongo-partial:{e.OrderId}" },
+                CancellationToken.None);
+
+            await session.CommitTransactionAsync(CancellationToken.None);
+        }
+
+        var store = sp.GetRequiredService<IOutboxStore>();
+        var claimedIds = new List<string>(totalCount);
+        for (var round = 0; round < totalCount / claimSize; round++)
+        {
+            var batch = await store.Claim(claimSize, TimeSpan.FromMinutes(5), ["inmemory"], CancellationToken.None);
+            Assert.Equal(claimSize, batch.Count);
+            claimedIds.AddRange(batch.Select(x => x.Envelope.MessageId));
+        }
+
+        Assert.Empty(await store.Claim(claimSize, TimeSpan.FromMinutes(5), ["inmemory"], CancellationToken.None));
+        Assert.Equal(totalCount, claimedIds.Count);
+        for (var i = 0; i < totalCount; i++)
+        {
+            Assert.Equal($"mongo-partial:{i:D4}", claimedIds[i]);
         }
     }
 

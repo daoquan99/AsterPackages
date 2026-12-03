@@ -23,7 +23,7 @@ public interface IOutboxPublisher<TDbContext>
     /// <typeparam name="TMessage">The message CLR type decorated with <see cref="AsterMessageAttribute"/>.</typeparam>
     /// <param name="message">The message instance to enqueue.</param>
     /// <param name="options">Optional outbox publish options, headers, metadata, target transports, and point-to-point destination.</param>
-    /// <param name="cancellationToken">A token to observe before staging entities.</param>
+    /// <param name="cancellationToken">A token to observe before and during batch validation.</param>
     /// <returns>A completed task once the outbox entities have been added to the context change tracker.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="message"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException">A target transport is unknown, <see cref="OutboxPublishOptions.SendTo"/> is invalid, or envelope validation fails.</exception>
@@ -43,7 +43,7 @@ public interface IOutboxPublisher<TDbContext>
     /// <param name="dbContext">The target <typeparamref name="TDbContext"/> instance to stage outbox entities onto.</param>
     /// <param name="message">The message instance to enqueue.</param>
     /// <param name="options">Optional outbox publish options, headers, metadata, target transports, and point-to-point destination.</param>
-    /// <param name="cancellationToken">A token to observe before staging entities.</param>
+    /// <param name="cancellationToken">A token to observe before and during batch validation.</param>
     /// <returns>A completed task once the outbox entities have been added to <paramref name="dbContext"/>.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="dbContext"/> or <paramref name="message"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException">A target transport is unknown, <see cref="OutboxPublishOptions.SendTo"/> is invalid, or envelope validation fails.</exception>
@@ -55,7 +55,20 @@ public interface IOutboxPublisher<TDbContext>
         OutboxPublishOptions? options = null,
         CancellationToken cancellationToken = default)
         where TMessage : notnull;
+}
 
+/// <summary>
+/// Capability interface for batch-enqueuing outgoing messages into the transactional outbox associated with
+/// <typeparamref name="TDbContext"/> without calling <see cref="DbContext.SaveChangesAsync(CancellationToken)"/>.
+/// Business entities and outbox rows commit atomically when the caller saves <typeparamref name="TDbContext"/>.
+/// Intra-batch delivery ordering is preserved only within a single outbox claim on stores whose claim ordering
+/// breaks timestamp ties deterministically.
+/// </summary>
+/// <typeparam name="TDbContext">The module <see cref="DbContext"/> type owning the transaction.</typeparam>
+[SuppressMessage("Microsoft.Design", "RS0026:Do not add multiple overloads with optional parameters", Justification = "Both overloads mirror IOutboxPublisher<TDbContext> with optional options/cancellationToken per ADR-036.")]
+public interface IOutboxBatchPublisher<TDbContext>
+    where TDbContext : DbContext
+{
     /// <summary>
     /// Validates all <paramref name="messages"/> and stages an <see cref="OutboxMessage"/> and one
     /// <see cref="OutboxDelivery"/> per target transport for each message onto the scoped
@@ -65,7 +78,7 @@ public interface IOutboxPublisher<TDbContext>
     /// <typeparam name="TMessage">The message CLR type decorated with <see cref="AsterMessageAttribute"/>.</typeparam>
     /// <param name="messages">The messages to enqueue (1 to 1000).</param>
     /// <param name="options">Optional callback evaluated once per message in order to supply outbox routing, scheduling, and envelope metadata.</param>
-    /// <param name="cancellationToken">A token to observe before staging entities.</param>
+    /// <param name="cancellationToken">A token to observe before and during batch validation.</param>
     /// <returns>A completed task once all outbox entities have been added to the context change tracker.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="messages"/> or any element in <paramref name="messages"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="messages"/> count is 0 or greater than 1000, or <see cref="OutboxPublishOptions.NotBefore"/> exceeds 365 days in the future.</exception>
@@ -88,7 +101,7 @@ public interface IOutboxPublisher<TDbContext>
     /// <param name="dbContext">The target <typeparamref name="TDbContext"/> instance to stage outbox entities onto.</param>
     /// <param name="messages">The messages to enqueue (1 to 1000).</param>
     /// <param name="options">Optional callback evaluated once per message in order to supply outbox routing, scheduling, and envelope metadata.</param>
-    /// <param name="cancellationToken">A token to observe before staging entities.</param>
+    /// <param name="cancellationToken">A token to observe before and during batch validation.</param>
     /// <returns>A completed task once all outbox entities have been added to <paramref name="dbContext"/>.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="dbContext"/>, <paramref name="messages"/>, or any element in <paramref name="messages"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="messages"/> count is 0 or greater than 1000, or <see cref="OutboxPublishOptions.NotBefore"/> exceeds 365 days in the future.</exception>
@@ -114,7 +127,7 @@ internal sealed class OutboxOptionsHolder<TDbContext>
     public AsterOutboxOptions Options { get; }
 }
 
-internal sealed class OutboxPublisher<TDbContext> : IOutboxPublisher<TDbContext>
+internal sealed class OutboxPublisher<TDbContext> : IOutboxPublisher<TDbContext>, IOutboxBatchPublisher<TDbContext>
     where TDbContext : DbContext
 {
     internal const int MaxBatchMessages = 1000;
@@ -228,6 +241,7 @@ internal sealed class OutboxPublisher<TDbContext> : IOutboxPublisher<TDbContext>
 
         for (var i = 0; i < count; i++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var message = messages[i];
             if (message is null)
             {

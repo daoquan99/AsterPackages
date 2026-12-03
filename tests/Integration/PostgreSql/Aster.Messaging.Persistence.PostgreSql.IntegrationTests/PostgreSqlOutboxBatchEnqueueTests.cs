@@ -32,7 +32,7 @@ public sealed class PostgreSqlOutboxBatchEnqueueTests(PostgreSqlContainerFixture
         await using var sp = services.BuildServiceProvider();
         await using var scope = sp.CreateAsyncScope();
         var ordersDb = scope.ServiceProvider.GetRequiredService<PgOrdersDbContext>();
-        var outbox = scope.ServiceProvider.GetRequiredService<IOutboxPublisher<PgOrdersDbContext>>();
+        var outbox = scope.ServiceProvider.GetRequiredService<IOutboxBatchPublisher<PgOrdersDbContext>>();
 
         const int count = 25;
         var orderId = Guid.NewGuid();
@@ -76,7 +76,7 @@ public sealed class PostgreSqlOutboxBatchEnqueueTests(PostgreSqlContainerFixture
         await using var sp = services.BuildServiceProvider();
         await using var scope = sp.CreateAsyncScope();
         var ordersDb = scope.ServiceProvider.GetRequiredService<PgOrdersDbContext>();
-        var outbox = scope.ServiceProvider.GetRequiredService<IOutboxPublisher<PgOrdersDbContext>>();
+        var outbox = scope.ServiceProvider.GetRequiredService<IOutboxBatchPublisher<PgOrdersDbContext>>();
 
         await using var tx = await ordersDb.Database.BeginTransactionAsync();
         var orderId = Guid.NewGuid();
@@ -112,7 +112,7 @@ public sealed class PostgreSqlOutboxBatchEnqueueTests(PostgreSqlContainerFixture
         await using var sp = services.BuildServiceProvider();
         await using var scope = sp.CreateAsyncScope();
         var ordersDb = scope.ServiceProvider.GetRequiredService<PgOrdersDbContext>();
-        var outbox = scope.ServiceProvider.GetRequiredService<IOutboxPublisher<PgOrdersDbContext>>();
+        var outbox = scope.ServiceProvider.GetRequiredService<IOutboxBatchPublisher<PgOrdersDbContext>>();
 
         var events = Enumerable.Range(0, 5)
             .Select(i => new PostgreSqlIntegrationTests.PgOrderCreatedEvent(Guid.NewGuid(), $"PG-ERR-{i}", 1m))
@@ -163,7 +163,7 @@ public sealed class PostgreSqlOutboxBatchEnqueueTests(PostgreSqlContainerFixture
         await using (var scope = sp.CreateAsyncScope())
         {
             var ordersDb = scope.ServiceProvider.GetRequiredService<PgOrdersDbContext>();
-            var outbox = scope.ServiceProvider.GetRequiredService<IOutboxPublisher<PgOrdersDbContext>>();
+            var outbox = scope.ServiceProvider.GetRequiredService<IOutboxBatchPublisher<PgOrdersDbContext>>();
 
             var events = Enumerable.Range(0, count)
                 .Select(i => new PostgreSqlIntegrationTests.PgOrderCreatedEvent(Guid.NewGuid(), i.ToString("D4", CultureInfo.InvariantCulture), 10m + i))
@@ -226,6 +226,62 @@ public sealed class PostgreSqlOutboxBatchEnqueueTests(PostgreSqlContainerFixture
             {
                 await hosted.StopAsync(CancellationToken.None);
             }
+        }
+    }
+
+    [Fact]
+    public async Task OutboxBatch_PartialClaim_PreservesOrderAcrossSequentialClaims()
+    {
+        await using var db = await fixture.CreateDatabaseAsync(migrateMessagingSchema: true);
+
+        var services = new ServiceCollection();
+        services.AddDbContext<PgOrdersDbContext>(o => o.UseNpgsql(db.ConnectionString));
+        services.AddAsterMessaging(m =>
+        {
+            m.AddTransport<InMemoryTransport>("mem");
+            m.AddMessageContract<PostgreSqlIntegrationTests.PgOrderCreatedEvent>();
+        });
+        services.AddAsterOutbox<PgOrdersDbContext>(o => o.DefaultTransport = "mem");
+        services.AddAsterPostgreSqlOutboxStore(db.ConnectionString);
+
+        await using var sp = services.BuildServiceProvider();
+        const int totalCount = 50;
+        const int claimSize = 10;
+
+        await using (var scope = sp.CreateAsyncScope())
+        {
+            var ordersDb = scope.ServiceProvider.GetRequiredService<PgOrdersDbContext>();
+            var outbox = scope.ServiceProvider.GetRequiredService<IOutboxBatchPublisher<PgOrdersDbContext>>();
+
+            var events = Enumerable.Range(0, totalCount)
+                .Select(i => new PostgreSqlIntegrationTests.PgOrderCreatedEvent(
+                    Guid.NewGuid(),
+                    i.ToString("D4", CultureInfo.InvariantCulture),
+                    10m + i))
+                .ToArray();
+
+            await outbox.EnqueueBatchAsync(
+                ordersDb,
+                events,
+                e => new OutboxPublishOptions { MessageId = $"pg-partial:{e.OrderNumber}" });
+
+            await ordersDb.SaveChangesAsync();
+        }
+
+        var store = sp.GetRequiredService<IOutboxStore>();
+        var claimedIds = new List<string>(totalCount);
+        for (var round = 0; round < totalCount / claimSize; round++)
+        {
+            var batch = await store.Claim(claimSize, TimeSpan.FromMinutes(5), ["mem"]);
+            Assert.Equal(claimSize, batch.Count);
+            claimedIds.AddRange(batch.Select(x => x.Envelope.MessageId));
+        }
+
+        Assert.Empty(await store.Claim(claimSize, TimeSpan.FromMinutes(5), ["mem"]));
+        Assert.Equal(totalCount, claimedIds.Count);
+        for (var i = 0; i < totalCount; i++)
+        {
+            Assert.Equal($"pg-partial:{i:D4}", claimedIds[i]);
         }
     }
 

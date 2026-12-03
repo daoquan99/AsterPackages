@@ -112,7 +112,8 @@ public static class AsterSqlServerMessagingServiceCollectionExtensions
                 result.Add(serviceType);
             }
             else if (serviceType.IsGenericType
-                && serviceType.GetGenericTypeDefinition() == typeof(IOutboxPublisher<>))
+                && (serviceType.GetGenericTypeDefinition() == typeof(IOutboxPublisher<>)
+                    || serviceType.GetGenericTypeDefinition() == typeof(IOutboxBatchPublisher<>)))
             {
                 var dbType = serviceType.GetGenericArguments()[0];
                 if (dbType != typeof(AsterMessagingSchemaDbContext))

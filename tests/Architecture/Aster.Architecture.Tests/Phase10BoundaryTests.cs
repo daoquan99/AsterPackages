@@ -76,6 +76,45 @@ public sealed class Phase10BoundaryTests
     }
 
     [Fact]
+    public void PublicSurface_ShippedOutboxPublisherInterfaces_Unchanged()
+    {
+        var efCoreAssembly = Assembly.Load("Aster.Messaging.Persistence.EFCore");
+        var legacyEfInterface = efCoreAssembly.GetType("Aster.Messaging.Persistence.EntityFrameworkCore.IOutboxPublisher`1", throwOnError: true)!;
+        Assert.True(legacyEfInterface.IsInterface);
+        Assert.Empty(legacyEfInterface.GetInterfaces());
+        var legacyEfMethods = legacyEfInterface.GetMethods().Select(m => m.Name).OrderBy(n => n, StringComparer.Ordinal).ToArray();
+        Assert.Equal(["EnqueueAsync", "EnqueueAsync"], legacyEfMethods);
+
+        var batchEfInterface = efCoreAssembly.GetType("Aster.Messaging.Persistence.EntityFrameworkCore.IOutboxBatchPublisher`1");
+        Assert.NotNull(batchEfInterface);
+        Assert.True(batchEfInterface!.IsInterface);
+        Assert.DoesNotContain(batchEfInterface.GetInterfaces(), i => i.IsGenericType && i.GetGenericTypeDefinition() == legacyEfInterface);
+        var batchEfMethods = batchEfInterface.GetMethods();
+        Assert.Equal(2, batchEfMethods.Length);
+        Assert.All(batchEfMethods, m =>
+        {
+            Assert.Equal("EnqueueBatchAsync", m.Name);
+            Assert.True(m.IsAbstract, $"Interface method {m.Name} must be abstract (no default interface member).");
+        });
+
+        var mongoAssembly = Assembly.Load("Aster.Messaging.Persistence.MongoDb");
+        var legacyMongoInterface = mongoAssembly.GetType("Aster.Messaging.Persistence.MongoDb.IMongoOutboxPublisher", throwOnError: true)!;
+        Assert.True(legacyMongoInterface.IsInterface);
+        Assert.Empty(legacyMongoInterface.GetInterfaces());
+        var legacyMongoMethods = legacyMongoInterface.GetMethods().Select(m => m.Name).ToArray();
+        Assert.Equal(["EnqueueAsync"], legacyMongoMethods);
+
+        var batchMongoInterface = mongoAssembly.GetType("Aster.Messaging.Persistence.MongoDb.IMongoOutboxBatchPublisher");
+        Assert.NotNull(batchMongoInterface);
+        Assert.True(batchMongoInterface!.IsInterface);
+        Assert.DoesNotContain(legacyMongoInterface, batchMongoInterface.GetInterfaces());
+        var batchMongoMethods = batchMongoInterface.GetMethods();
+        Assert.Single(batchMongoMethods);
+        Assert.Equal("EnqueueBatchAsync", batchMongoMethods[0].Name);
+        Assert.True(batchMongoMethods[0].IsAbstract, "Interface method EnqueueBatchAsync must be abstract (no default interface member).");
+    }
+
+    [Fact]
     public void BenchmarkPackages_AppearOnlyUnderBenchmarks()
     {
         var root = ProjectDependencyTests.RepoRoot();

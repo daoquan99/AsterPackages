@@ -163,7 +163,7 @@ public sealed class PostgreSqlOutboxEnqueueBatchScenario : ILoadScenario
 
                     await using var scope = provider.CreateAsyncScope();
                     var db = scope.ServiceProvider.GetRequiredService<PgLoadOrdersDbContext>();
-                    var outbox = scope.ServiceProvider.GetRequiredService<IOutboxPublisher<PgLoadOrdersDbContext>>();
+                    var outbox = scope.ServiceProvider.GetRequiredService<IOutboxBatchPublisher<PgLoadOrdersDbContext>>();
 
                     db.Orders.Add(new PgLoadOrderEntity
                     {

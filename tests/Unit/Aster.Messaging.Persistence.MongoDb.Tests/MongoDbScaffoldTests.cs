@@ -30,6 +30,7 @@ public sealed class MongoDbScaffoldTests
         Assert.Empty(sagaOptions.Sagas);
 
         Assert.NotNull(typeof(IMongoOutboxPublisher));
+        Assert.NotNull(typeof(IMongoOutboxBatchPublisher));
         Assert.NotNull(typeof(IMongoConsumeSession));
 
         var hooks = new MongoTestHooks
@@ -55,6 +56,9 @@ public sealed class MongoDbScaffoldTests
 
         Assert.Contains(services, d =>
             d.ServiceType == typeof(IMongoOutboxPublisher) &&
+            d.Lifetime == ServiceLifetime.Scoped);
+        Assert.Contains(services, d =>
+            d.ServiceType == typeof(IMongoOutboxBatchPublisher) &&
             d.Lifetime == ServiceLifetime.Scoped);
         Assert.Contains(services, d =>
             d.ServiceType == typeof(IOutboxStore) &&
