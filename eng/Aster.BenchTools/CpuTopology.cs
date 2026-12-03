@@ -71,9 +71,15 @@ public static partial class CpuTopologyDetector
             }
         }
 
-        var systemCount = Math.Max(Environment.ProcessorCount, 1);
+        return BuildCpuInfoFallback(Environment.ProcessorCount);
+    }
+
+    public static CpuTopologyInfo BuildCpuInfoFallback(int systemProcessorCount)
+    {
+        var systemCount = Math.Max(systemProcessorCount, 1);
         var count = Math.Clamp(systemCount, 1, 64);
         var fallbackMask = count == 64 ? ulong.MaxValue : (1UL << count) - 1UL;
+        var groupCount = ((systemCount - 1) / 64) + 1;
         return new CpuTopologyInfo
         {
             IsHybrid = false,
@@ -85,7 +91,7 @@ public static partial class CpuTopologyDetector
             PCoreLogicalCount = count,
             ECoreLogicalCount = 0,
             TotalLogicalCount = count,
-            GroupCount = (systemCount + 63) / 64,
+            GroupCount = groupCount,
             SystemLogicalCount = systemCount,
             MaxEfficiencyClass = 0,
             MinEfficiencyClass = 0,
@@ -103,7 +109,7 @@ public static partial class CpuTopologyDetector
         return topology with
         {
             SystemLogicalCount = systemCount,
-            GroupCount = Math.Max(topology.GroupCount, (systemCount + 63) / 64),
+            GroupCount = Math.Max(topology.GroupCount, ((systemCount - 1) / 64) + 1),
         };
     }
 
@@ -112,8 +118,7 @@ public static partial class CpuTopologyDetector
         ArgumentNullException.ThrowIfNull(cores);
 
         var activeCores = cores.Where(static c => c.Mask != 0UL).ToArray();
-        var group0 = activeCores.Where(static c => c.Group == 0).ToArray();
-        if (group0.Length == 0)
+        if (activeCores.Length == 0)
         {
             return new CpuTopologyInfo();
         }
@@ -124,12 +129,26 @@ public static partial class CpuTopologyDetector
             groupMasks[core.Group] = groupMasks.GetValueOrDefault(core.Group) | core.Mask;
         }
 
-        var groupCount = groupMasks.Count;
+        var maxGroupIndex = groupMasks.Keys.Where(static g => g >= 0).DefaultIfEmpty(0).Max();
+        var groupCount = Math.Max(groupMasks.Count, maxGroupIndex + 1);
         var systemLogicalCount = groupMasks.Values.Sum(static m => BitOperations.PopCount(m));
 
-        var maxEff = group0.Max(static c => c.EfficiencyClass);
-        var minEff = group0.Min(static c => c.EfficiencyClass);
+        var maxEff = activeCores.Max(static c => c.EfficiencyClass);
+        var minEff = activeCores.Min(static c => c.EfficiencyClass);
         var isHybrid = maxEff > minEff;
+
+        var group0 = activeCores.Where(static c => c.Group == 0).ToArray();
+        if (group0.Length == 0)
+        {
+            return new CpuTopologyInfo
+            {
+                IsHybrid = isHybrid,
+                GroupCount = groupCount,
+                SystemLogicalCount = systemLogicalCount,
+                MaxEfficiencyClass = maxEff,
+                MinEfficiencyClass = minEff,
+            };
+        }
 
         ulong allMask = 0;
         ulong pCoreMask = 0;
@@ -175,7 +194,7 @@ public static partial class CpuTopologyDetector
     {
         ArgumentNullException.ThrowIfNull(cpuSets);
 
-        var grouped = new Dictionary<(ushort Group, byte CoreIndex), (ulong Mask, byte Eff, int Count)>();
+        var grouped = new Dictionary<(ushort Group, byte CoreIndex), (ulong Mask, byte Eff)>();
         foreach (var item in cpuSets)
         {
             if (item.LogicalProcessorIndex >= 64)
@@ -189,12 +208,11 @@ public static partial class CpuTopologyDetector
             {
                 grouped[key] = (
                     existing.Mask | bit,
-                    Math.Max(existing.Eff, item.EfficiencyClass),
-                    existing.Count + 1);
+                    Math.Max(existing.Eff, item.EfficiencyClass));
             }
             else
             {
-                grouped[key] = (bit, item.EfficiencyClass, 1);
+                grouped[key] = (bit, item.EfficiencyClass);
             }
         }
 
@@ -205,8 +223,15 @@ public static partial class CpuTopologyDetector
                 Group: kv.Key.Group,
                 Mask: kv.Value.Mask,
                 EfficiencyClass: kv.Value.Eff,
-                IsSmt: kv.Value.Count > 1))
+                IsSmt: BitOperations.PopCount(kv.Value.Mask) > 1))
             .ToArray();
+    }
+
+    private static string FormatGroup0Context(CpuTopologyInfo topology)
+    {
+        var systemCount = Math.Max(topology.SystemLogicalCount, topology.TotalLogicalCount);
+        var groupCount = Math.Max(topology.GroupCount, ((Math.Max(systemCount, 1) - 1) / 64) + 1);
+        return $"group 0 only: {topology.TotalLogicalCount}/{systemCount} logical CPUs across {groupCount} groups";
     }
 
     public static AffinityResolution ResolveAffinity(string? spec, CpuTopologyInfo topology)
@@ -218,15 +243,24 @@ public static partial class CpuTopologyDetector
         {
             if (topology.IsHybrid && topology.PCoreMask != 0UL)
             {
+                var reason = topology.IsGroup0Only
+                    ? $"hybrid CPU detected ({topology.PCoreLogicalCount} P-core / {topology.ECoreLogicalCount} E-core logical CPUs in group 0); pinned to group 0 P-cores ({FormatGroup0Context(topology)})"
+                    : $"hybrid CPU detected ({topology.PCoreLogicalCount} P-core / {topology.ECoreLogicalCount} E-core logical CPUs); pinned to P-cores";
                 return new AffinityResolution
                 {
                     RequestedSpec = "auto",
                     Mode = "auto",
                     Applied = true,
                     Mask = topology.PCoreMask,
-                    Reason = $"hybrid CPU detected ({topology.PCoreLogicalCount} P-core / {topology.ECoreLogicalCount} E-core logical CPUs); pinned to P-cores",
+                    Reason = reason,
                 };
             }
+
+            var baseReason = topology.IsHybrid
+                ? (topology.IsGroup0Only
+                    ? "hybrid CPU detected but group 0 P-core mask is empty; affinity not applied"
+                    : "hybrid CPU detected but P-core mask is empty; affinity not applied")
+                : "non-hybrid CPU; affinity not applied";
 
             return new AffinityResolution
             {
@@ -234,9 +268,9 @@ public static partial class CpuTopologyDetector
                 Mode = "auto",
                 Applied = false,
                 Mask = null,
-                Reason = topology.IsHybrid
-                    ? "hybrid CPU detected but P-core mask is empty; affinity not applied"
-                    : "non-hybrid CPU; affinity not applied",
+                Reason = topology.IsGroup0Only
+                    ? $"{baseReason} ({FormatGroup0Context(topology)})"
+                    : baseReason,
             };
         }
 
@@ -265,10 +299,15 @@ public static partial class CpuTopologyDetector
 
         if (topology.AllMask != 0UL && (mask & topology.AllMask) != mask)
         {
+            var scopeLabel = topology.IsGroup0Only ? "active group 0 mask" : "active system mask";
             throw new ArgumentException(
-                $"Affinity mask 0x{mask:X} includes logical processors outside active system mask {topology.AllHexMask}.",
+                $"Affinity mask 0x{mask:X} includes logical processors outside {scopeLabel} {topology.AllHexMask}.",
                 nameof(spec));
         }
+
+        var explicitReason = topology.IsGroup0Only
+            ? $"explicit mask 0x{mask:X} ({BitOperations.PopCount(mask)} logical CPUs; {FormatGroup0Context(topology)})"
+            : $"explicit mask 0x{mask:X} ({BitOperations.PopCount(mask)} logical CPUs)";
 
         return new AffinityResolution
         {
@@ -276,7 +315,7 @@ public static partial class CpuTopologyDetector
             Mode = "explicit",
             Applied = true,
             Mask = mask,
-            Reason = $"explicit mask 0x{mask:X} ({BitOperations.PopCount(mask)} logical CPUs)",
+            Reason = explicitReason,
         };
     }
 
@@ -317,14 +356,14 @@ public static partial class CpuTopologyDetector
 
         try
         {
-            if (mask > (ulong)nint.MaxValue)
+            if (mask > nuint.MaxValue)
             {
                 error = $"Affinity mask 0x{mask:X} exceeds platform pointer size.";
                 return false;
             }
 
             using var currentProcess = Process.GetCurrentProcess();
-            currentProcess.ProcessorAffinity = (nint)mask;
+            currentProcess.ProcessorAffinity = unchecked((nint)(nuint)mask);
             error = null;
             return true;
         }
@@ -382,16 +421,23 @@ public static partial class CpuTopologyDetector
                         break;
                     }
 
-                    if (relationship == RelationProcessorCore)
+                    if (relationship == RelationProcessorCore && offset + 32 <= (int)len)
                     {
                         var flags = Marshal.ReadByte(buffer, offset + 8);
                         var efficiencyClass = Marshal.ReadByte(buffer, offset + 9);
                         var groupCount = (ushort)Marshal.ReadInt16(buffer, offset + 30);
                         var isSmt = (flags & FlagSmt) != 0;
+                        var recordEnd = Math.Min(offset + size, (int)len);
 
                         for (var g = 0; g < groupCount; g++)
                         {
-                            var gaPtr = IntPtr.Add(buffer, offset + 32 + (g * groupAffinitySize));
+                            var gaOffset = offset + 32 + (g * groupAffinitySize);
+                            if (gaOffset + groupAffinitySize > recordEnd)
+                            {
+                                break;
+                            }
+
+                            var gaPtr = IntPtr.Add(buffer, gaOffset);
                             var ga = Marshal.PtrToStructure<GROUP_AFFINITY>(gaPtr);
                             result.Add(new CpuCoreInfo(
                                 Group: ga.Group,

@@ -528,9 +528,9 @@ public sealed class RabbitMqBatchTests(RabbitMqContainerFixture fixture)
         Assert.Null(results[0].Error);
         Assert.True(results[0].Result is { Confirmed: true, Routed: true });
 
-        // Item 1 refused with MessagingException (404 replyCode) and exchange evicted.
-        var refusalEx = Assert.IsType<MessagingException>(results[1].Error);
-        Assert.Contains("404", refusalEx.Message, StringComparison.Ordinal);
+        // Item 1's attempt-0 refusal could not retry due to timeout; falls through to timeout TransportUnavailableException and evicts exchange.
+        var refusalTimeoutEx = Assert.IsType<TransportUnavailableException>(results[1].Error);
+        Assert.IsType<TimeoutException>(refusalTimeoutEx.InnerException);
 
         // Unfinished items 2 and 3 map to timeout TransportUnavailableException.
         Assert.IsType<TransportUnavailableException>(results[2].Error);
@@ -636,8 +636,8 @@ public sealed class RabbitMqBatchTests(RabbitMqContainerFixture fixture)
         Assert.Null(results[0].Error);
         Assert.True(results[0].Result is { Confirmed: true, Routed: true });
 
-        // Remaining items were aborted without null entries (either refusal MessagingException or stopping TransportUnavailableException).
-        Assert.True(results[1].Error is MessagingException or TransportUnavailableException);
+        // Remaining items were aborted without null entries with stopping TransportUnavailableException.
+        Assert.IsAssignableFrom<TransportUnavailableException>(results[1].Error);
         Assert.IsAssignableFrom<TransportUnavailableException>(results[2].Error);
     }
 }

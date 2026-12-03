@@ -671,6 +671,11 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
             return new TransportHealth(TransportHealthStatus.Unhealthy, "stopped");
         }
 
+        if (Volatile.Read(ref _authFatalError) != 0)
+        {
+            return new TransportHealth(TransportHealthStatus.Unhealthy, "auth-failed");
+        }
+
         if (Volatile.Read(ref _dlqBlockedCount) > 0)
         {
             return new TransportHealth(TransportHealthStatus.Degraded, "dead-letter-blocked");
@@ -706,11 +711,6 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
         if (_timeProvider.GetUtcNow().UtcTicks - lastPingTicks > _healthInterval.Ticks * 2)
         {
             return new TransportHealth(TransportHealthStatus.Degraded, "ping-stale");
-        }
-
-        if (Volatile.Read(ref _authFatalError) != 0)
-        {
-            return new TransportHealth(TransportHealthStatus.Unhealthy, "auth-failed");
         }
 
         if (!_missingGroups.IsEmpty)

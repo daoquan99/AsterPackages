@@ -349,7 +349,9 @@ internal sealed class MongoMessagingStartupValidator : IHostedService
                         [$"MongoDB TTL index '{ttl.Name}' on collection '{collectionName}' has mismatched definition while CreateIndexes is false."]);
                 }
 
-                MongoLog.IndexDefinitionMismatchWarning(_logger, ttl.Name);
+                MongoLog.TtlIndexDefinitionMismatch(_logger, ttl.Name);
+                throw new MessagingConfigurationException(
+                    [$"MongoDB TTL index '{ttl.Name}' on collection '{collectionName}' does not match the expected key or partial filter definition."]);
             }
 
             var currentSeconds = existingDoc!.TryGetValue("expireAfterSeconds", out var expVal)
