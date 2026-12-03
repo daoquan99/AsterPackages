@@ -71,7 +71,7 @@ internal sealed class PostgreSqlOutboxStore : IOutboxStore, IOutboxBatchStore, I
                 WHERE d."Status" < 2
                   AND d."NextAttemptAtUtc" <= now()
                   AND d."TransportName" = ANY(@transports)
-                ORDER BY d."NextAttemptAtUtc" ASC, d."CreatedAtUtc" ASC, d."Sequence" ASC
+                ORDER BY d."NextAttemptAtUtc" ASC, d."CreatedAtUtc" ASC, d."Sequence" ASC, d."Id" ASC
                 LIMIT @batchSize
                 FOR UPDATE OF d SKIP LOCKED
             ),

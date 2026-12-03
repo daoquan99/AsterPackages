@@ -11,7 +11,8 @@ namespace Microsoft.Extensions.DependencyInjection;
 public static class AsterOutboxServiceCollectionExtensions
 {
     /// <summary>
-    /// Registers the typed transactional <see cref="IOutboxPublisher{TDbContext}"/> for <typeparamref name="TDbContext"/>.
+    /// Registers the typed transactional <see cref="IOutboxPublisher{TDbContext}"/> and
+    /// <see cref="IOutboxBatchPublisher{TDbContext}"/> for <typeparamref name="TDbContext"/>.
     /// </summary>
     /// <typeparam name="TDbContext">The module <see cref="DbContext"/> type.</typeparam>
     /// <param name="services">The target service collection.</param>
@@ -40,7 +41,9 @@ public static class AsterOutboxServiceCollectionExtensions
         services.AddSingleton<OutboxRegistrationMarker<TDbContext>>();
         services.AddSingleton(new OutboxOptionsHolder<TDbContext>(options));
         services.AddSingleton(new OutboxRegistrationDescriptor(typeof(TDbContext), options.Schema));
-        services.AddScoped<IOutboxPublisher<TDbContext>, OutboxPublisher<TDbContext>>();
+        services.AddScoped<OutboxPublisher<TDbContext>>();
+        services.AddScoped<IOutboxPublisher<TDbContext>>(sp => sp.GetRequiredService<OutboxPublisher<TDbContext>>());
+        services.AddScoped<IOutboxBatchPublisher<TDbContext>>(sp => sp.GetRequiredService<OutboxPublisher<TDbContext>>());
 
         RegisterValidationHostedService(services);
         return services;

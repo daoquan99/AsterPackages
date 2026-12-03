@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 
 namespace Aster.Messaging.Persistence.EntityFrameworkCore;
@@ -32,5 +33,32 @@ internal static partial class PersistenceSchemaValidation
 #else
         return Guid.NewGuid();
 #endif
+    }
+
+    /// <summary>
+    /// Generates a valid RFC 9562 UUIDv7 whose big-endian and <see cref="Guid.CompareTo(Guid)"/>
+    /// ordering strictly increases with <paramref name="ordinal"/> for a given <paramref name="unixMs"/>.
+    /// </summary>
+    public static Guid NewBatchSequentialGuid(long unixMs, int ordinal)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(ordinal);
+
+        Span<byte> bytes = stackalloc byte[16];
+        RandomNumberGenerator.Fill(bytes[9..]);
+
+        var effectiveMs = unixMs + ((long)ordinal >> 18);
+        var subOrdinal = ordinal & 0x3FFFF;
+
+        bytes[0] = (byte)(effectiveMs >> 40);
+        bytes[1] = (byte)(effectiveMs >> 32);
+        bytes[2] = (byte)(effectiveMs >> 24);
+        bytes[3] = (byte)(effectiveMs >> 16);
+        bytes[4] = (byte)(effectiveMs >> 8);
+        bytes[5] = (byte)effectiveMs;
+        bytes[6] = (byte)(0x70 | ((subOrdinal >> 14) & 0x0F));
+        bytes[7] = (byte)((subOrdinal >> 6) & 0xFF);
+        bytes[8] = (byte)(0x80 | (subOrdinal & 0x3F));
+
+        return new Guid(bytes, bigEndian: true);
     }
 }

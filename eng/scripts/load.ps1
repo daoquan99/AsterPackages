@@ -8,7 +8,7 @@
     per-scenario median and min-max metrics across runs, and writes the consolidated Markdown report to
     docs/benchmarks/load-<label>-<sha>.md (or -OutputPath).
 .PARAMETER Scenario
-    Scenario ID(s), 'all' (every implemented scenario reported by --help), or 'w2-load' (8 W2 scenarios).
+    Scenario ID(s), 'all' (every implemented scenario reported by --help), 'w2-load' (8 W2 scenarios), or 'outbox-batch' (outbox.<db>.enqueue-batch scenarios).
 .PARAMETER Label
     Report label used in docs/benchmarks/load-<label>-<sha>.md (e.g. 'before', 'after', 'smoke'). Defaults to 'before'.
 .PARAMETER Smoke
@@ -44,6 +44,7 @@ param(
     [ValidateSet('single', 'batch')]
     [string] $PublishMode = 'single',
 
+    [ValidateRange(1, 1000)]
     [int] $BatchSize = 100,
     [int] $OutboxConcurrency = 1,
     [int] $OutboxBatch = 50,
@@ -167,6 +168,12 @@ try {
         'inbox.sqlserver'
     )
 
+    $outboxBatchScenarios = @(
+        'outbox.sqlserver.enqueue-batch',
+        'outbox.postgresql.enqueue-batch',
+        'outbox.mongodb.enqueue-batch'
+    )
+
     $selectedScenarios = [System.Collections.Generic.List[string]]::new()
     $expandedItems = @($Scenario | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     if ($expandedItems.Count -eq 0) {
@@ -202,6 +209,13 @@ try {
         }
         elseif ($item -eq 'w2-load') {
             foreach ($s in $w2Scenarios) {
+                if (-not $selectedScenarios.Contains($s)) {
+                    $selectedScenarios.Add($s)
+                }
+            }
+        }
+        elseif ($item -eq 'outbox-batch') {
+            foreach ($s in $outboxBatchScenarios) {
                 if (-not $selectedScenarios.Contains($s)) {
                     $selectedScenarios.Add($s)
                 }

@@ -76,6 +76,7 @@ await session.WithTransactionAsync(async (s, txCt) =>
 ```
 
 - Missing/inactive transaction throws `InvalidOperationException`; a session from a different `IMongoClient` instance throws `ArgumentException`.
+- For batch enqueue inside the same transaction (`1..1000` messages and at most `5000` total delivery records across target transports), inject `IMongoOutboxBatchPublisher` (registered by `AddAsterMongoMessaging` as the same `Scoped` instance as `IMongoOutboxPublisher`) and call `EnqueueBatchAsync` (all-or-nothing validation before a single ordered `BulkWriteAsync`; intra-batch ordering is preserved within a single `Claim`).
 - When `NotBefore` is `null`, `nextAttemptAtUtc` is set to server `$$NOW`; when `NotBefore` is specified, the server sets `nextAttemptAtUtc` via `{ $max: ["$$NOW", notBefore] }` inside the `$set` pipeline so immediate vs. delayed eligibility never depends on client clock skew. All time comparisons in `Claim`, `MarkPublished`, `Reschedule`, `Replay`, and `GetStatistics` use server `$expr` + `$$NOW` rather than client clocks.
 
 ## Collections, Indexes, and TTL Retention

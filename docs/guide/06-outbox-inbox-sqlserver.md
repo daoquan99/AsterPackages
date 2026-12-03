@@ -117,6 +117,7 @@ public sealed class PlaceOrderService(
 ```
 
 - `EnqueueAsync` **không** tự gọi `SaveChangesAsync()`. Mọi thay đổi chỉ thực sự ghi xuống DB khi bạn gọi `db.SaveChangesAsync(ct)`.
+- Để ghi theo lô nhiều message trong cùng transaction, inject `IOutboxBatchPublisher<TDbContext>` (được đăng ký cùng lifetime `Scoped` và cùng instance với `IOutboxPublisher<TDbContext>`) và gọi `EnqueueBatchAsync` (`1..1000` message; kiểm tra toàn phần trước khi stage nên lỗi validate ở 1 item sẽ không stage item nào; thứ tự chỉ được bảo đảm trong một lần claim trên các store có tie-breaker theo thứ tự chèn).
 - Outbox chỉ hỗ trợ serializer có content type JSON (`application/json` hoặc `application/*+json`).
 
 ---
