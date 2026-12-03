@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using Aster.BenchTools;
 
 namespace Aster.LoadHarness.Reporting;
 
@@ -20,15 +21,20 @@ public sealed record LoadEnvironmentSnapshot
     public required string TotalRam { get; init; }
     public required string DockerVersion { get; init; }
     public required string Wsl2Kernel { get; init; }
+    public bool IsHybridCpu { get; init; }
+    public string Affinity { get; init; } = "none";
+    public string PowerSource { get; init; } = "unknown";
+    public string PowerPlan { get; init; } = "n/a";
     public string ContainerLimits { get; init; } =
         "2 CPU (NanoCPUs=2000000000), 2 GiB RAM (Memory=2147483648; MSSQL_MEMORY_LIMIT_MB=2048 for SQL Server); Ryuk enabled";
 
-    public static LoadEnvironmentSnapshot Collect(string commitSha)
+    public static LoadEnvironmentSnapshot Collect(string commitSha, string affinitySpec = "auto")
     {
         var dockerVersion = RunQuickCommand("docker", "version --format \"{{.Server.Version}}\"") ?? "unknown";
         var wslKernel = RunQuickCommand("docker", "info --format \"{{.KernelVersion}}\"") ?? "unknown";
         var cpu = "unknown";
         var ram = "unknown";
+        var powerPlan = "n/a";
 
         if (OperatingSystem.IsWindows())
         {
@@ -42,7 +48,16 @@ public sealed record LoadEnvironmentSnapshot
             {
                 ram = string.Create(CultureInfo.InvariantCulture, $"{ramBytes / (1024.0 * 1024.0 * 1024.0):F1} GiB");
             }
+
+            powerPlan = RunQuickCommand("powercfg", "/getactivescheme") ?? "n/a";
         }
+
+        var topology = CpuTopologyDetector.Detect();
+        var affinityRes = CpuTopologyDetector.ResolveAffinity(affinitySpec, topology);
+        var powerSource = CpuTopologyDetector.GetPowerSource();
+        var affinityDisplay = affinityRes.Applied
+            ? $"{affinityRes.Mode} -> {affinityRes.HexMask} ({affinityRes.Reason})"
+            : $"{affinityRes.Mode} -> none ({affinityRes.Reason})";
 
         return new LoadEnvironmentSnapshot
         {
@@ -55,6 +70,10 @@ public sealed record LoadEnvironmentSnapshot
             TotalRam = ram,
             DockerVersion = dockerVersion,
             Wsl2Kernel = wslKernel,
+            IsHybridCpu = topology.IsHybrid,
+            Affinity = affinityDisplay,
+            PowerSource = powerSource.DisplayText,
+            PowerPlan = powerPlan,
         };
     }
 
@@ -206,13 +225,16 @@ public static class LoadReportSummary
         sb.AppendLine();
         sb.AppendLine(CultureInfo.InvariantCulture, $"- **Commit:** `{env.CommitSha}`");
         sb.AppendLine(CultureInfo.InvariantCulture, $"- **CPU:** {env.CpuModel} ({env.LogicalCpuCount} logical CPUs)");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"- **Hybrid CPU:** {(env.IsHybridCpu ? "yes" : "no")}");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"- **Process affinity:** {env.Affinity}");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"- **Power source / plan:** {env.PowerSource} / {env.PowerPlan}");
         sb.AppendLine(CultureInfo.InvariantCulture, $"- **RAM:** {env.TotalRam}");
         sb.AppendLine(CultureInfo.InvariantCulture, $"- **OS:** {env.OsDescription} ({env.Architecture})");
         sb.AppendLine(CultureInfo.InvariantCulture, $"- **.NET Runtime:** {env.RuntimeDescription}");
         sb.AppendLine(CultureInfo.InvariantCulture, $"- **Docker Engine / Desktop:** {env.DockerVersion}");
         sb.AppendLine(CultureInfo.InvariantCulture, $"- **WSL2 Kernel:** {env.Wsl2Kernel}");
         sb.AppendLine(CultureInfo.InvariantCulture, $"- **Container limits:** {env.ContainerLimits}");
-        sb.AppendLine(CultureInfo.InvariantCulture, $"- **Knobs:** `messages={options.Messages}`, `warmup={options.Warmup}`, `payload-bytes={options.PayloadBytes}`, `producers={options.Producers}`, `consumer-concurrency={options.ConsumerConcurrency}`, `prefetch={options.Prefetch}`, `repeat={options.Repeat}`, `publish-mode={(options.PublishMode == PublishMode.Batch ? "batch" : "single")}`, `batch-size={options.BatchSize}`, `outbox-concurrency={options.OutboxConcurrency}`, `outbox-batch={options.OutboxBatch}`, `kafka-linger-ms={options.KafkaLingerMs?.ToString(CultureInfo.InvariantCulture) ?? "default"}`, `kafka-batch-bytes={options.KafkaBatchBytes?.ToString(CultureInfo.InvariantCulture) ?? "default"}`, `kafka-compression={options.KafkaCompression.ToString().ToLowerInvariant()}`, `inbox-duplicates={options.InboxDuplicates.ToString("F2", CultureInfo.InvariantCulture)}`, `inbox-check={(options.InboxCheck == InboxCheckMode.CheckFirst ? "check-first" : "insert-first")}`");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"- **Knobs:** `messages={options.Messages}`, `warmup={options.Warmup}`, `payload-bytes={options.PayloadBytes}`, `producers={options.Producers}`, `consumer-concurrency={options.ConsumerConcurrency}`, `prefetch={options.Prefetch}`, `repeat={options.Repeat}`, `publish-mode={(options.PublishMode == PublishMode.Batch ? "batch" : "single")}`, `batch-size={options.BatchSize}`, `outbox-concurrency={options.OutboxConcurrency}`, `outbox-batch={options.OutboxBatch}`, `kafka-linger-ms={options.KafkaLingerMs?.ToString(CultureInfo.InvariantCulture) ?? "default"}`, `kafka-batch-bytes={options.KafkaBatchBytes?.ToString(CultureInfo.InvariantCulture) ?? "default"}`, `kafka-compression={options.KafkaCompression.ToString().ToLowerInvariant()}`, `inbox-duplicates={options.InboxDuplicates.ToString("F2", CultureInfo.InvariantCulture)}`, `inbox-check={(options.InboxCheck == InboxCheckMode.CheckFirst ? "check-first" : "insert-first")}`, `affinity={options.Affinity}`");
 
         var images = summaries.SelectMany(static s => s.ContainerImages).Distinct(StringComparer.Ordinal).ToArray();
         if (images.Length > 0)

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Reflection;
+using Aster.BenchTools;
 
 namespace Aster.LoadHarness;
 
@@ -39,6 +40,40 @@ internal static class Program
 
             await error.WriteLineAsync($"Unknown scenario '{options.Scenario}'.").ConfigureAwait(false);
             return 2;
+        }
+
+        var topology = CpuTopologyDetector.Detect();
+        AffinityResolution affinityResolution;
+        try
+        {
+            affinityResolution = CpuTopologyDetector.ResolveAffinity(options.Affinity, topology);
+        }
+        catch (ArgumentException ex)
+        {
+            await error.WriteLineAsync($"Invalid --affinity: {ex.Message}").ConfigureAwait(false);
+            return 2;
+        }
+
+        nint? previousAffinity = null;
+        if (affinityResolution.Applied && affinityResolution.Mask is { } affinityMask)
+        {
+            if (OperatingSystem.IsWindows() || OperatingSystem.IsLinux())
+            {
+                try
+                {
+                    previousAffinity = Process.GetCurrentProcess().ProcessorAffinity;
+                }
+                catch
+                {
+                    previousAffinity = null;
+                }
+            }
+
+            if (!CpuTopologyDetector.TryApplyCurrentProcessAffinity(affinityMask, out var affinityErr))
+            {
+                await error.WriteLineAsync($"Warning: failed to set process affinity {affinityResolution.HexMask}: {affinityErr}").ConfigureAwait(false);
+                previousAffinity = null;
+            }
         }
 
         var sha = ResolveCommitShortSha();
@@ -142,6 +177,17 @@ internal static class Program
         finally
         {
             Console.CancelKeyPress -= cancelHandler;
+            if (previousAffinity is { } restoreAffinity && (OperatingSystem.IsWindows() || OperatingSystem.IsLinux()))
+            {
+                try
+                {
+                    Process.GetCurrentProcess().ProcessorAffinity = restoreAffinity;
+                }
+                catch
+                {
+                    // Best-effort restore.
+                }
+            }
             await context.DisposeAsync().ConfigureAwait(false);
         }
 
@@ -193,7 +239,7 @@ internal static class Program
         output.WriteLine("    [--consumer-concurrency 16] [--prefetch 64] [--repeat 3] [--max-duration 600s]");
         output.WriteLine("    [--publish-mode single|batch] [--batch-size 100] [--outbox-concurrency 1] [--outbox-batch 50]");
         output.WriteLine("    [--kafka-linger-ms <n>] [--kafka-batch-bytes <n>] [--kafka-compression none|lz4|zstd|gzip|snappy]");
-        output.WriteLine("    [--inbox-duplicates 0.0] [--inbox-check insert-first|check-first] [--out artifacts/load/<sha>]");
+        output.WriteLine("    [--inbox-duplicates 0.0] [--inbox-check insert-first|check-first] [--affinity auto|none|<hexmask>] [--out artifacts/load/<sha>]");
         output.WriteLine();
         var discovered = DiscoverScenarios().Keys.OrderBy(k => k, StringComparer.Ordinal).ToArray();
         output.WriteLine($"Implemented scenarios ({discovered.Length}): {(discovered.Length == 0 ? "(none)" : string.Join(", ", discovered))}");

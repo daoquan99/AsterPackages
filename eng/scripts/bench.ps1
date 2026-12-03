@@ -1,11 +1,15 @@
 ﻿<#
 .SYNOPSIS
-    Runs an ASTER BenchmarkDotNet project and records a reproducible Environment section (tech-design-p6-p9 §R1.12, §6.7).
+    Runs an ASTER BenchmarkDotNet project and records a reproducible Environment section (tech-design-p6-p9 §R1.12, §6.7, ADR-030 R30-9).
 
 .DESCRIPTION
     Builds and runs tests/Benchmarks/<Project> in Release for net10.0 with an explicit BenchmarkDotNet job, writes the raw
     BenchmarkDotNet artifacts (*-report-full.json, *-report-github.md, ...) to artifacts/bench/<Label>-<sha>/ and an
-    environment.md next to them (commit SHA, dirty flag, dotnet --info, OS, CPU, RAM, power plan, job, exact command).
+    environment.md next to them (commit SHA, dirty flag, dotnet --info, OS, CPU, RAM, hybrid CPU, affinity mask, power plan,
+    AC/battery power source, job, exact command).
+    When -Repeat N > 1, runs N separate processes per matched benchmark class in deterministic shuffled order (-Seed),
+    aggregates median and min-max values into summary.md / summary.json, and emits a warning (without failing) if
+    Baseline_StjDirect drifts > 20% across repeats.
     The SDK is pinned by global.json because the script always runs dotnet from the repository root.
 
     Reporting rule (§R1.12): only call a result "faster" when the Mean +/- Error intervals do not overlap.
@@ -22,14 +26,23 @@
 .PARAMETER Label
     Output folder prefix, e.g. 'baseline' (W0) or 'run'.
 
+.PARAMETER Affinity
+    CPU affinity mode: 'auto' (default: pin to P-core mask on hybrid CPUs, else none), 'none', or a non-zero hex mask (e.g. '0xFFF').
+
+.PARAMETER Repeat
+    Number of separate process runs per matched benchmark class (default: 1). When > 1, runs in deterministic shuffled order (ADR-030 R30-9).
+
+.PARAMETER Seed
+    Fixed PRNG seed used when shuffling class/run order for -Repeat > 1 (default: 20261203).
+
 .PARAMETER CopyTo
     Optional repository-relative folder to copy the Markdown and JSON reports plus environment.md into
-    (for example docs/benchmarks/baseline-<sha>). Logs are never copied.
+    (for example docs/benchmarks/baseline-{sha}). Logs are never copied.
 
 .EXAMPLE
     pwsh eng/scripts/bench.ps1 -Project Aster.Benchmarks -Job default -Label baseline -CopyTo docs/benchmarks/baseline-{sha}
 #>
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess)]
 param(
     [ValidateSet('Aster.Benchmarks', 'Aster.Benchmarks.Comparison', 'Aster.Benchmarks.Frameworks', 'Aster.Benchmarks.Messaging')]
     [string] $Project = 'Aster.Benchmarks',
@@ -43,18 +56,68 @@ param(
     [ValidatePattern('^[a-z0-9][a-z0-9-]*$')]
     [string] $Label = 'run',
 
+    [ValidatePattern('^(auto|none|(0[xX])?[0-9a-fA-F]+)$')]
+    [string] $Affinity = 'auto',
+
+    [ValidateRange(1, 100)]
+    [int] $Repeat = 1,
+
+    [int] $Seed = 20261203,
+
     [string] $CopyTo
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+function Test-BdnOutputValid {
+    param(
+        [string] $Dir,
+        [string] $LogPath
+    )
+
+    if (-not (Test-Path $LogPath) -or [string]::IsNullOrWhiteSpace((Get-Content -Path $LogPath -Raw))) {
+        return 3
+    }
+
+    if (Select-String -Path $LogPath -Pattern 'Benchmarks with issues:|// Build Error|has failed to build|Benchmark parity/fairness check failed|Unhandled exception|No benchmarks were found|There are no benchmarks found|No matching benchmarks' -Quiet) {
+        return 2
+    }
+
+    $fullJsonReports = @(Get-ChildItem -Path $Dir -Recurse -Filter '*-report-full.json')
+    if ($fullJsonReports.Count -eq 0) {
+        return 3
+    }
+
+    foreach ($reportFile in $fullJsonReports) {
+        $rawReport = Get-Content -Path $reportFile.FullName -Raw
+        if ([string]::IsNullOrWhiteSpace($rawReport)) {
+            return 4
+        }
+
+        $parsedReport = $rawReport | ConvertFrom-Json
+        $benchCount = if ($null -ne $parsedReport -and $null -ne $parsedReport.Benchmarks) { @($parsedReport.Benchmarks).Count } else { 0 }
+        if ($benchCount -eq 0) {
+            return 4
+        }
+    }
+
+    $markdownReports = @(Get-ChildItem -Path $Dir -Recurse -Filter '*-report-github.md')
+    foreach ($mdFile in $markdownReports) {
+        if ([string]::IsNullOrWhiteSpace((Get-Content -Path $mdFile.FullName -Raw))) {
+            return 4
+        }
+    }
+
+    return 0
+}
+
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..' '..')).Path
 Push-Location $repoRoot
 try {
     $sha = (git rev-parse --short=7 HEAD).Trim()
     $fullSha = (git rev-parse HEAD).Trim()
-    $dirty = [bool](git status --porcelain -- src tests/Benchmarks eng/scripts/bench.ps1)
+    $dirty = [bool](git status --porcelain -- src tests/Benchmarks eng/scripts/bench.ps1 eng/Aster.BenchTools)
 
     $globalJsonPath = Join-Path $repoRoot 'global.json'
     if (-not (Test-Path $globalJsonPath)) {
@@ -62,18 +125,57 @@ try {
     }
     $pinnedSdk = (Get-Content $globalJsonPath -Raw | ConvertFrom-Json).sdk.version
 
-    $outDir = Join-Path $repoRoot (Join-Path 'artifacts' (Join-Path 'bench' "$Label-$sha"))
-    if (Test-Path $outDir) {
-        Remove-Item -Recurse -Force $outDir
+    $benchToolsProj = Join-Path $repoRoot (Join-Path 'eng' (Join-Path 'Aster.BenchTools' 'Aster.BenchTools.csproj'))
+    $benchToolsDll = Join-Path $repoRoot (Join-Path 'eng' (Join-Path 'Aster.BenchTools' (Join-Path 'bin' (Join-Path 'Release' (Join-Path 'net10.0' 'Aster.BenchTools.dll')))))
+    if (-not (Test-Path $benchToolsDll)) {
+        & dotnet build $benchToolsProj -c Release --nologo -v q
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to build $benchToolsProj (exit code $LASTEXITCODE)."
+        }
     }
-    New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
+    $topoJson = (& dotnet $benchToolsDll affinity --resolve $Affinity --json) -join "`n"
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to resolve CPU topology/affinity via Aster.BenchTools."
+    }
+    $topo = $topoJson | ConvertFrom-Json
+
+    $hybridSummary = if ($topo.isHybrid) {
+        "yes ($($topo.pCorePhysicalCount)P/$($topo.pCoreLogicalCount)T P-mask $($topo.pCoreHexMask), $($topo.eCorePhysicalCount)E/$($topo.eCoreLogicalCount)T E-mask $($topo.eCoreHexMask))"
+    }
+    else {
+        "no ($($topo.totalLogicalCount) logical CPUs, mask $($topo.allHexMask))"
+    }
+
+    $affinitySummary = if ($topo.applied) {
+        if ($null -ne $topo.bdnAffinityArg) {
+            "$($topo.mode) -> $($topo.hexMask) (BDN --affinity $($topo.bdnAffinityArg); $($topo.reason))"
+        }
+        else {
+            Write-Warning "Resolved affinity mask $($topo.hexMask) exceeds BenchmarkDotNet's 31-bit Int32 --affinity limit; running without --affinity."
+            "$($topo.mode) -> $($topo.hexMask) (skipped for BDN: > Int32.MaxValue)"
+        }
+    }
+    else {
+        "$($topo.mode) -> none ($($topo.reason))"
+    }
+
+    $affinityCliArgs = @()
+    if ($topo.applied -and $null -ne $topo.bdnAffinityArg) {
+        $affinityCliArgs = @('--affinity', "$($topo.bdnAffinityArg)")
+    }
+
+    $powerSource = [string]$topo.powerSource
+    $outDir = Join-Path $repoRoot (Join-Path 'artifacts' (Join-Path 'bench' "$Label-$sha"))
     $projectPath = Join-Path $repoRoot (Join-Path 'tests' (Join-Path 'Benchmarks' $Project))
-    $benchArgs = @(
-        'run', '-c', 'Release', '-f', 'net10.0', '--project', $projectPath, '--',
-        '--job', $Job, '--filter', $Filter, '--artifacts', $outDir, '--exporters', 'fulljson'
-    )
-    $commandLine = ('dotnet ' + ($benchArgs -join ' ')).Replace($repoRoot, '.')
+    $projectCsproj = Join-Path $projectPath "$Project.csproj"
+    $projectDll = Join-Path $projectPath (Join-Path 'bin' (Join-Path 'Release' (Join-Path 'net10.0' "$Project.dll")))
+
+    $baseBdnArgs = @(
+        '--job', $Job, '--filter', $Filter, '--exporters', 'fulljson'
+    ) + $affinityCliArgs
+
+    $commandLine = ('dotnet run -c Release -f net10.0 --project ' + $projectPath + ' -- ' + (($baseBdnArgs + @('--artifacts', $outDir)) -join ' ')).Replace($repoRoot, '.')
 
     # --- Environment (captured before the run so a failed run still documents the machine) ---
     $sdkVersion = (dotnet --version).Trim()
@@ -103,52 +205,107 @@ try {
         $ram = ((Get-Content '/proc/meminfo' | Select-Object -First 1) -replace '^MemTotal:\s*', '')
     }
 
+    if ($WhatIfPreference) {
+        $drySchedule = if ($Repeat -gt 1) { "Repeat=$Repeat, Seed=$Seed (separate process per class in deterministic shuffled order)" } else { 'Repeat=1 (single process)' }
+        [void]$PSCmdlet.ShouldProcess($Project, "Run BenchmarkDotNet ($commandLine; Affinity=$affinitySummary; $drySchedule)")
+        return
+    }
+
+    if (Test-Path $outDir) {
+        Remove-Item -Recurse -Force $outDir
+    }
+    New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+    Write-Host "=== Building $Project (Release, net10.0) ==="
+    & dotnet build $projectCsproj -c Release -f net10.0 --nologo
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to build $projectCsproj (exit code $LASTEXITCODE)."
+    }
+
     $started = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $exitCode = 0
     $log = Join-Path $outDir 'run.log'
-    & dotnet @benchArgs *>&1 | Tee-Object -FilePath $log | Out-Host
-    $exitCode = $LASTEXITCODE
+    $scheduleRows = [System.Collections.Generic.List[string]]::new()
+
+    if ($Repeat -eq 1) {
+        $singleArgs = @('run', '-c', 'Release', '-f', 'net10.0', '--no-build', '--project', $projectPath, '--',
+            '--job', $Job, '--filter', $Filter, '--artifacts', $outDir, '--exporters', 'fulljson') + $affinityCliArgs
+        & dotnet @singleArgs *>&1 | Tee-Object -FilePath $log | Out-Host
+        $exitCode = $LASTEXITCODE
+        if ($exitCode -eq 0) {
+            $exitCode = Test-BdnOutputValid -Dir $outDir -LogPath $log
+        }
+    }
+    else {
+        $listOutput = & dotnet run -c Release -f net10.0 --no-build --project $projectPath -- --filter $Filter --list flat
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to list benchmarks for filter '$Filter' (exit code $LASTEXITCODE)."
+        }
+
+        $matchedMethods = @($listOutput | Where-Object { $_ -match '^[^\s:]+\.[^\s:]+$' })
+        if ($matchedMethods.Count -eq 0) {
+            throw "No benchmarks matched filter '$Filter' in $Project."
+        }
+
+        $methodsByClass = [ordered]@{}
+        foreach ($m in $matchedMethods) {
+            $dot = $m.LastIndexOf('.')
+            $cls = $m.Substring(0, $dot)
+            if (-not $methodsByClass.Contains($cls)) {
+                $methodsByClass[$cls] = [System.Collections.Generic.List[string]]::new()
+            }
+            $methodsByClass[$cls].Add($m)
+        }
+
+        $classList = @($methodsByClass.Keys)
+        $orderJson = (& dotnet $benchToolsDll order --classes ($classList -join ',') --repeat $Repeat --seed $Seed) -join "`n"
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to generate deterministic run schedule via Aster.BenchTools."
+        }
+        $schedule = @($orderJson | ConvertFrom-Json)
+
+        $allLogLines = [System.Collections.Generic.List[string]]::new()
+        $stepIdx = 0
+        foreach ($item in $schedule) {
+            $stepIdx++
+            $cls = [string]$item.className
+            $runIdx = [int]$item.runIndex
+            $shortClass = if ($cls.Contains('.')) { $cls.Substring($cls.LastIndexOf('.') + 1) } else { $cls }
+            $runDir = Join-Path $outDir (Join-Path 'runs' ("run-{0:D2}-{1}" -f $runIdx, $shortClass))
+            New-Item -ItemType Directory -Force -Path $runDir | Out-Null
+            $runLog = Join-Path $runDir 'run.log'
+
+            $classMethods = @($methodsByClass[$cls])
+            $classFilterArgs = if ($Filter -eq '*') { @("$cls.*") } else { $classMethods }
+            $scheduleRows.Add("| $stepIdx | $runIdx | ``$shortClass`` | ``$($classFilterArgs -join ' ')`` |")
+
+            $affinityBadge = if ($topo.hexMask) { $topo.hexMask } else { 'none' }
+            Write-Host "=== [$stepIdx/$($schedule.Count)] Run $runIdx/$Repeat : $shortClass (Affinity: $affinityBadge) ==="
+            $runArgs = @('run', '-c', 'Release', '-f', 'net10.0', '--no-build', '--project', $projectPath, '--',
+                '--job', $Job, '--filter') + $classFilterArgs + @('--artifacts', $runDir, '--exporters', 'fulljson') + $affinityCliArgs
+
+            & dotnet @runArgs *>&1 | Tee-Object -FilePath $runLog | Out-Host
+            $runExit = $LASTEXITCODE
+            if (Test-Path $runLog) {
+                $allLogLines.Add("=== [$stepIdx/$($schedule.Count)] Run $runIdx ($cls) ===")
+                foreach ($line in (Get-Content $runLog)) {
+                    $allLogLines.Add($line)
+                }
+            }
+
+            if ($runExit -eq 0) {
+                $runExit = Test-BdnOutputValid -Dir $runDir -LogPath $runLog
+            }
+
+            if ($runExit -ne 0 -and $exitCode -eq 0) {
+                $exitCode = $runExit
+            }
+        }
+
+        Set-Content -Path $log -Value ($allLogLines -join "`n") -Encoding utf8NoBOM
+    }
+
     $finished = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-
-    # BenchmarkDotNet exits 0 even when a benchmark failed to build, matched zero benchmarks, or emitted empty output; treat that as a failed run.
-    if ($exitCode -eq 0 -and (-not (Test-Path $log) -or [string]::IsNullOrWhiteSpace((Get-Content -Path $log -Raw)))) {
-        $exitCode = 3
-    }
-
-    if ($exitCode -eq 0 -and (Select-String -Path $log -Pattern 'Benchmarks with issues:|// Build Error|has failed to build|Benchmark parity/fairness check failed|Unhandled exception|No benchmarks were found|There are no benchmarks found|No matching benchmarks' -Quiet)) {
-        $exitCode = 2
-    }
-
-    $fullJsonReports = @(Get-ChildItem -Path $outDir -Recurse -Filter '*-report-full.json')
-    if ($exitCode -eq 0 -and $fullJsonReports.Count -eq 0) {
-        $exitCode = 3
-    }
-
-    if ($exitCode -eq 0) {
-        foreach ($reportFile in $fullJsonReports) {
-            $rawReport = Get-Content -Path $reportFile.FullName -Raw
-            if ([string]::IsNullOrWhiteSpace($rawReport)) {
-                $exitCode = 4
-                break
-            }
-
-            $parsedReport = $rawReport | ConvertFrom-Json
-            $benchCount = if ($null -ne $parsedReport -and $null -ne $parsedReport.Benchmarks) { @($parsedReport.Benchmarks).Count } else { 0 }
-            if ($benchCount -eq 0) {
-                $exitCode = 4
-                break
-            }
-        }
-    }
-
-    if ($exitCode -eq 0) {
-        $markdownReports = @(Get-ChildItem -Path $outDir -Recurse -Filter '*-report-github.md')
-        foreach ($mdFile in $markdownReports) {
-            if ([string]::IsNullOrWhiteSpace((Get-Content -Path $mdFile.FullName -Raw))) {
-                $exitCode = 4
-                break
-            }
-        }
-    }
 
     $bdnMatch = Select-String -Path $log -Pattern 'BenchmarkDotNet v[0-9.]+' | Select-Object -First 1
     $bdnVersion = if ($bdnMatch) { $bdnMatch.Matches[0].Value } else { 'unknown' }
@@ -168,6 +325,39 @@ try {
             $fence -join "`n"
         } | Select-Object -First 1)
 
+    $driftWarnings = @()
+    if ($exitCode -eq 0) {
+        $sumJson = (& dotnet $benchToolsDll summarize --dir $outDir --title "Benchmark Summary ($Project, $Job)" --repeat $Repeat --seed $Seed --affinity-summary $affinitySummary --power-summary "$powerSource | $power") -join "`n"
+        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($sumJson)) {
+            $sumObj = $sumJson | ConvertFrom-Json
+            if ($null -ne $sumObj.warnings) {
+                $driftWarnings = @($sumObj.warnings)
+                foreach ($w in $driftWarnings) {
+                    Write-Warning $w
+                }
+            }
+        }
+    }
+
+    $scheduleSection = ''
+    if ($scheduleRows.Count -gt 0) {
+        $scheduleSection = @"
+
+## Repeat schedule (seed $Seed)
+
+| Step | Run | Class | Filter |
+|---:|---:|---|---|
+$($scheduleRows -join "`n")
+"@
+    }
+
+    $warningSection = ''
+    if ($driftWarnings.Count -gt 0) {
+        $warningLines = $driftWarnings | ForEach-Object { "> **WARNING:** $_" }
+        $warningSection = "`n$($warningLines -join "`n")`n"
+    }
+
+    $reproRepeatPart = if ($Repeat -gt 1) { " -Repeat $Repeat -Seed $Seed" } else { '' }
     $envMd = @"
 # Benchmark environment
 
@@ -176,18 +366,22 @@ try {
 | Project | ``tests/Benchmarks/$Project`` (net10.0, Release) |
 | Job | ``$Job`` ($bdnVersion) |
 | Filter | ``$Filter`` |
-| Commit | ``$fullSha``$(if ($dirty) { ' (working tree has uncommitted changes under src/, tests/Benchmarks/, or eng/scripts/bench.ps1)' } else { '' }) |
+| Repeat / Seed | $Repeat / $Seed |
+| Commit | ``$fullSha``$(if ($dirty) { ' (working tree has uncommitted changes under src/, tests/Benchmarks/, or eng/)' } else { '' }) |
 | .NET SDK | $sdkVersion (pinned by global.json: $pinnedSdk) |
 | OS | $os ($arch) |
 | CPU | $cpu |
+| Hybrid CPU | $hybridSummary |
+| Affinity | $affinitySummary |
 | RAM | $ram |
 | Power plan | $power |
+| Power source (AC/Battery) | $powerSource |
 | Started / finished (UTC) | $started / $finished |
 | Exit code | $exitCode |
 
 Machine idle note: run on a developer workstation; no other benchmark was running, background load not controlled.
 Reporting rule (§R1.12): only state a result is faster when the ``Mean +/- Error`` intervals do not overlap; otherwise report no meaningful difference.
-
+$warningSection$scheduleSection
 ## BenchmarkDotNet host environment
 
 ``````
@@ -197,7 +391,7 @@ $($bdnEnv -join "`n")
 ## Reproduce
 
 ``````
-pwsh eng/scripts/bench.ps1 -Project $Project -Job $Job -Filter '$Filter' -Label $Label
+pwsh eng/scripts/bench.ps1 -Project $Project -Job $Job -Filter '$Filter' -Label $Label -Affinity $Affinity$reproRepeatPart
 ``````
 
 Underlying command:
@@ -231,8 +425,21 @@ $dotnetInfo
         }
         New-Item -ItemType Directory -Force -Path $target | Out-Null
         Copy-Item (Join-Path $outDir 'environment.md') $target -Force
-        Get-ChildItem -Path $outDir -Recurse -Include '*-report-full.json', '*-report-github.md' |
-            Copy-Item -Destination $target -Force
+        foreach ($extra in @('summary.md', 'summary.json')) {
+            $extraPath = Join-Path $outDir $extra
+            if (Test-Path $extraPath) {
+                Copy-Item $extraPath $target -Force
+            }
+        }
+        Get-ChildItem -Path $outDir -Recurse -Include '*-report-full.json', '*-report-github.md' | ForEach-Object {
+            $rel = [IO.Path]::GetRelativePath($outDir, $_.FullName)
+            $dest = Join-Path $target $rel
+            $destDir = Split-Path -Parent $dest
+            if ($destDir) {
+                New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+            }
+            Copy-Item $_.FullName $dest -Force
+        }
         Write-Host "Copied reports to $target"
     }
 
