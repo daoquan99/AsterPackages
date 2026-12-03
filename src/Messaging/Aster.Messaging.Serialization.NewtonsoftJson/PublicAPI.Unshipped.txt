@@ -1,12 +1,1 @@
 #nullable enable
-Aster.Messaging.Serialization.NewtonsoftJson.AllowListSerializationBinder
-Aster.Messaging.Serialization.NewtonsoftJson.AllowListSerializationBinder.AllowListSerializationBinder(System.Collections.Generic.IEnumerable<System.Type!>! allowedTypes) -> void
-Aster.Messaging.Serialization.NewtonsoftJson.AllowListSerializationBinder.BindToName(System.Type! serializedType, out string? assemblyName, out string? typeName) -> void
-Aster.Messaging.Serialization.NewtonsoftJson.AllowListSerializationBinder.BindToType(string? assemblyName, string! typeName) -> System.Type!
-Aster.Messaging.Serialization.NewtonsoftJson.AsterMessagingBuilderNewtonsoftJsonExtensions
-Aster.Messaging.Serialization.NewtonsoftJson.NewtonsoftJsonMessageSerializer
-Aster.Messaging.Serialization.NewtonsoftJson.NewtonsoftJsonMessageSerializer.ContentType.get -> string!
-Aster.Messaging.Serialization.NewtonsoftJson.NewtonsoftJsonMessageSerializer.Deserialize(System.ReadOnlyMemory<byte> body, System.Type! messageType) -> object!
-Aster.Messaging.Serialization.NewtonsoftJson.NewtonsoftJsonMessageSerializer.NewtonsoftJsonMessageSerializer(Newtonsoft.Json.JsonSerializerSettings? settings = null) -> void
-Aster.Messaging.Serialization.NewtonsoftJson.NewtonsoftJsonMessageSerializer.Serialize(object! message, System.Type! messageType) -> System.ReadOnlyMemory<byte>
-static Aster.Messaging.Serialization.NewtonsoftJson.AsterMessagingBuilderNewtonsoftJsonExtensions.UseNewtonsoftJson(this Aster.Messaging.AsterMessagingBuilder! builder, System.Action<Newtonsoft.Json.JsonSerializerSettings!>? configure = null) -> Aster.Messaging.AsterMessagingBuilder!

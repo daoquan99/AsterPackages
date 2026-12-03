@@ -26,6 +26,8 @@ Aster.Messaging.Persistence.IOutboxAdmin.CancelScheduled(string! messageId, Syst
 Aster.Messaging.Persistence.IOutboxAdmin.GetDeadLettered(int maxCount, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyList<Aster.Messaging.Persistence.OutboxDeadLetteredDelivery!>!>!
 Aster.Messaging.Persistence.IOutboxAdmin.GetStatistics(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Aster.Messaging.Persistence.OutboxStatistics!>!
 Aster.Messaging.Persistence.IOutboxAdmin.Replay(System.Collections.Generic.IReadOnlyCollection<System.Guid>! deliveryIds, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<int>!
+Aster.Messaging.Persistence.IOutboxBatchStore
+Aster.Messaging.Persistence.IOutboxBatchStore.MarkPublishedBatch(System.Collections.Generic.IReadOnlyList<Aster.Messaging.Persistence.OutboxLeaseRef>! deliveries, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyList<System.Guid>!>!
 Aster.Messaging.Persistence.IOutboxStore
 Aster.Messaging.Persistence.IOutboxStore.Claim(int batchSize, System.TimeSpan leaseDuration, System.Collections.Generic.IReadOnlyCollection<string!>! transportNames, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyList<Aster.Messaging.Persistence.ClaimedOutboxDelivery!>!>!
 Aster.Messaging.Persistence.IOutboxStore.MarkDeadLettered(System.Guid deliveryId, System.Guid leaseToken, string! error, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<bool>!
@@ -34,6 +36,9 @@ Aster.Messaging.Persistence.IOutboxStore.ReleaseLease(System.Guid deliveryId, Sy
 Aster.Messaging.Persistence.IOutboxStore.Reschedule(System.Guid deliveryId, System.Guid leaseToken, System.TimeSpan delay, string! error, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<bool>!
 Aster.Messaging.Persistence.ISagaCleanupStore
 Aster.Messaging.Persistence.ISagaCleanupStore.DeleteCompletedSagasOlderThan(System.TimeSpan age, int batchSize, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<int>!
+Aster.Messaging.Persistence.InboxDuplicateCheck
+Aster.Messaging.Persistence.InboxDuplicateCheck.CheckFirst = 1 -> Aster.Messaging.Persistence.InboxDuplicateCheck
+Aster.Messaging.Persistence.InboxDuplicateCheck.InsertFirst = 0 -> Aster.Messaging.Persistence.InboxDuplicateCheck
 Aster.Messaging.Persistence.OutboxDeadLetteredDelivery
 Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.<Clone>$() -> Aster.Messaging.Persistence.OutboxDeadLetteredDelivery!
 Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.AttemptCount.get -> int
@@ -63,6 +68,15 @@ Aster.Messaging.Persistence.OutboxDeliveryStatus.Leased = 1 -> Aster.Messaging.P
 Aster.Messaging.Persistence.OutboxDeliveryStatus.Pending = 0 -> Aster.Messaging.Persistence.OutboxDeliveryStatus
 Aster.Messaging.Persistence.OutboxDeliveryStatus.Published = 2 -> Aster.Messaging.Persistence.OutboxDeliveryStatus
 Aster.Messaging.Persistence.OutboxDestinations
+Aster.Messaging.Persistence.OutboxLeaseRef
+Aster.Messaging.Persistence.OutboxLeaseRef.Deconstruct(out System.Guid DeliveryId, out System.Guid LeaseToken) -> void
+Aster.Messaging.Persistence.OutboxLeaseRef.DeliveryId.get -> System.Guid
+Aster.Messaging.Persistence.OutboxLeaseRef.DeliveryId.init -> void
+Aster.Messaging.Persistence.OutboxLeaseRef.Equals(Aster.Messaging.Persistence.OutboxLeaseRef other) -> bool
+Aster.Messaging.Persistence.OutboxLeaseRef.LeaseToken.get -> System.Guid
+Aster.Messaging.Persistence.OutboxLeaseRef.LeaseToken.init -> void
+Aster.Messaging.Persistence.OutboxLeaseRef.OutboxLeaseRef() -> void
+Aster.Messaging.Persistence.OutboxLeaseRef.OutboxLeaseRef(System.Guid DeliveryId, System.Guid LeaseToken) -> void
 Aster.Messaging.Persistence.OutboxStatistics
 Aster.Messaging.Persistence.OutboxStatistics.<Clone>$() -> Aster.Messaging.Persistence.OutboxStatistics!
 Aster.Messaging.Persistence.OutboxStatistics.DeadLettered.get -> long
@@ -84,6 +98,7 @@ override Aster.Messaging.Persistence.ClaimedOutboxDelivery.ToString() -> string!
 override Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.Equals(object? obj) -> bool
 override Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.GetHashCode() -> int
 override Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.ToString() -> string!
+override Aster.Messaging.Persistence.OutboxLeaseRef.GetHashCode() -> int
 override Aster.Messaging.Persistence.OutboxStatistics.Equals(object? obj) -> bool
 override Aster.Messaging.Persistence.OutboxStatistics.GetHashCode() -> int
 override Aster.Messaging.Persistence.OutboxStatistics.ToString() -> string!
@@ -91,5 +106,9 @@ static Aster.Messaging.Persistence.ClaimedOutboxDelivery.operator !=(Aster.Messa
 static Aster.Messaging.Persistence.ClaimedOutboxDelivery.operator ==(Aster.Messaging.Persistence.ClaimedOutboxDelivery? left, Aster.Messaging.Persistence.ClaimedOutboxDelivery? right) -> bool
 static Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.operator !=(Aster.Messaging.Persistence.OutboxDeadLetteredDelivery? left, Aster.Messaging.Persistence.OutboxDeadLetteredDelivery? right) -> bool
 static Aster.Messaging.Persistence.OutboxDeadLetteredDelivery.operator ==(Aster.Messaging.Persistence.OutboxDeadLetteredDelivery? left, Aster.Messaging.Persistence.OutboxDeadLetteredDelivery? right) -> bool
+static Aster.Messaging.Persistence.OutboxLeaseRef.operator !=(Aster.Messaging.Persistence.OutboxLeaseRef left, Aster.Messaging.Persistence.OutboxLeaseRef right) -> bool
+static Aster.Messaging.Persistence.OutboxLeaseRef.operator ==(Aster.Messaging.Persistence.OutboxLeaseRef left, Aster.Messaging.Persistence.OutboxLeaseRef right) -> bool
 static Aster.Messaging.Persistence.OutboxStatistics.operator !=(Aster.Messaging.Persistence.OutboxStatistics? left, Aster.Messaging.Persistence.OutboxStatistics? right) -> bool
 static Aster.Messaging.Persistence.OutboxStatistics.operator ==(Aster.Messaging.Persistence.OutboxStatistics? left, Aster.Messaging.Persistence.OutboxStatistics? right) -> bool
+~override Aster.Messaging.Persistence.OutboxLeaseRef.Equals(object obj) -> bool
+~override Aster.Messaging.Persistence.OutboxLeaseRef.ToString() -> string

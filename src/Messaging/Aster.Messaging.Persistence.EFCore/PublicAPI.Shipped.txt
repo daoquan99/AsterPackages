@@ -2,6 +2,8 @@
 Aster.Messaging.Persistence.EntityFrameworkCore.AsterInboxOptions
 Aster.Messaging.Persistence.EntityFrameworkCore.AsterInboxOptions.AsterInboxOptions() -> void
 Aster.Messaging.Persistence.EntityFrameworkCore.AsterInboxOptions.Consumers.get -> System.Collections.Generic.ISet<System.Type!>!
+Aster.Messaging.Persistence.EntityFrameworkCore.AsterInboxOptions.DuplicateCheck.get -> Aster.Messaging.Persistence.InboxDuplicateCheck
+Aster.Messaging.Persistence.EntityFrameworkCore.AsterInboxOptions.DuplicateCheck.set -> void
 Aster.Messaging.Persistence.EntityFrameworkCore.AsterInboxOptions.Schema.get -> string!
 Aster.Messaging.Persistence.EntityFrameworkCore.AsterInboxOptions.Schema.set -> void
 Aster.Messaging.Persistence.EntityFrameworkCore.AsterMessagingModelBuilderExtensions
@@ -16,6 +18,9 @@ Aster.Messaging.Persistence.EntityFrameworkCore.AsterSagaStoreOptions.AsterSagaS
 Aster.Messaging.Persistence.EntityFrameworkCore.AsterSagaStoreOptions.Sagas.get -> System.Collections.Generic.ISet<System.Type!>!
 Aster.Messaging.Persistence.EntityFrameworkCore.AsterSagaStoreOptions.Schema.get -> string!
 Aster.Messaging.Persistence.EntityFrameworkCore.AsterSagaStoreOptions.Schema.set -> void
+Aster.Messaging.Persistence.EntityFrameworkCore.AsterStoreDialect
+Aster.Messaging.Persistence.EntityFrameworkCore.AsterStoreDialect.PostgreSql = 1 -> Aster.Messaging.Persistence.EntityFrameworkCore.AsterStoreDialect
+Aster.Messaging.Persistence.EntityFrameworkCore.AsterStoreDialect.SqlServer = 0 -> Aster.Messaging.Persistence.EntityFrameworkCore.AsterStoreDialect
 Aster.Messaging.Persistence.EntityFrameworkCore.IDbUniqueViolationClassifier
 Aster.Messaging.Persistence.EntityFrameworkCore.IDbUniqueViolationClassifier.IsUniqueViolation(Microsoft.EntityFrameworkCore.DbUpdateException! exception, string! constraintName) -> bool
 Aster.Messaging.Persistence.EntityFrameworkCore.IOutboxPublisher<TDbContext>
@@ -81,28 +86,30 @@ Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDelivery.Status.get -> Ast
 Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDelivery.Status.set -> void
 Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDelivery.TransportName.get -> string!
 Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDelivery.TransportName.set -> void
-Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions
-Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.BatchSize.get -> int
-Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.BatchSize.set -> void
-Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.Enabled.get -> bool
-Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.Enabled.set -> void
-Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.InitialRetryDelay.get -> System.TimeSpan
-Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.InitialRetryDelay.set -> void
-Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.JitterFactor.get -> double
-Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.JitterFactor.set -> void
-Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.LeaseDuration.get -> System.TimeSpan
-Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.LeaseDuration.set -> void
-Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.MaxAttempts.get -> int
-Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.MaxAttempts.set -> void
-Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.MaxRetryDelay.get -> System.TimeSpan
-Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.MaxRetryDelay.set -> void
-Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.OutboxDispatcherOptions() -> void
-Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.PollInterval.get -> System.TimeSpan
-Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.PollInterval.set -> void
-Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.PublishTimeout.get -> System.TimeSpan
-Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.PublishTimeout.set -> void
-Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.StatisticsInterval.get -> System.TimeSpan
-Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.StatisticsInterval.set -> void
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.BatchSize.get -> int (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.BatchSize.set -> void (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.Enabled.get -> bool (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.Enabled.set -> void (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.InitialRetryDelay.get -> System.TimeSpan (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.InitialRetryDelay.set -> void (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.JitterFactor.get -> double (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.JitterFactor.set -> void (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.LeaseDuration.get -> System.TimeSpan (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.LeaseDuration.set -> void (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.MaxAttempts.get -> int (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.MaxAttempts.set -> void (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.MaxPublishConcurrency.get -> int (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.MaxPublishConcurrency.set -> void (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.MaxRetryDelay.get -> System.TimeSpan (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.MaxRetryDelay.set -> void (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.OutboxDispatcherOptions() -> void (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.PollInterval.get -> System.TimeSpan (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.PollInterval.set -> void (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.PublishTimeout.get -> System.TimeSpan (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.PublishTimeout.set -> void (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.StatisticsInterval.get -> System.TimeSpan (forwarded, contained in Aster.Messaging.Persistence)
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions.StatisticsInterval.set -> void (forwarded, contained in Aster.Messaging.Persistence)
 Aster.Messaging.Persistence.EntityFrameworkCore.OutboxMessage
 Aster.Messaging.Persistence.EntityFrameworkCore.OutboxMessage.CausationId.get -> string?
 Aster.Messaging.Persistence.EntityFrameworkCore.OutboxMessage.CausationId.set -> void
@@ -163,11 +170,13 @@ Aster.Messaging.Persistence.EntityFrameworkCore.SagaStateEntity.Version.set -> v
 Microsoft.Extensions.DependencyInjection.AsterMessagingCleanupServiceCollectionExtensions
 Microsoft.Extensions.DependencyInjection.AsterOutboxServiceCollectionExtensions
 Microsoft.Extensions.DependencyInjection.AsterSagaStoreServiceCollectionExtensions
+static Aster.Messaging.Persistence.EntityFrameworkCore.AsterMessagingModelBuilderExtensions.ConfigureAsterInboxEntities(this Microsoft.EntityFrameworkCore.ModelBuilder! modelBuilder, Aster.Messaging.Persistence.EntityFrameworkCore.AsterStoreDialect dialect, string! schema = "messaging", bool excludeFromMigrations = true) -> Microsoft.EntityFrameworkCore.ModelBuilder!
 static Aster.Messaging.Persistence.EntityFrameworkCore.AsterMessagingModelBuilderExtensions.ConfigureAsterInboxEntities(this Microsoft.EntityFrameworkCore.ModelBuilder! modelBuilder, string! schema = "messaging", bool excludeFromMigrations = true) -> Microsoft.EntityFrameworkCore.ModelBuilder!
+static Aster.Messaging.Persistence.EntityFrameworkCore.AsterMessagingModelBuilderExtensions.ConfigureAsterOutboxEntities(this Microsoft.EntityFrameworkCore.ModelBuilder! modelBuilder, Aster.Messaging.Persistence.EntityFrameworkCore.AsterStoreDialect dialect, string! schema = "messaging", bool excludeFromMigrations = true) -> Microsoft.EntityFrameworkCore.ModelBuilder!
 static Aster.Messaging.Persistence.EntityFrameworkCore.AsterMessagingModelBuilderExtensions.ConfigureAsterOutboxEntities(this Microsoft.EntityFrameworkCore.ModelBuilder! modelBuilder, string! schema = "messaging", bool excludeFromMigrations = true) -> Microsoft.EntityFrameworkCore.ModelBuilder!
+static Aster.Messaging.Persistence.EntityFrameworkCore.AsterMessagingModelBuilderExtensions.ConfigureAsterSagaEntities(this Microsoft.EntityFrameworkCore.ModelBuilder! modelBuilder, Aster.Messaging.Persistence.EntityFrameworkCore.AsterStoreDialect dialect, string! schema = "messaging", bool excludeFromMigrations = true) -> Microsoft.EntityFrameworkCore.ModelBuilder!
 static Aster.Messaging.Persistence.EntityFrameworkCore.AsterMessagingModelBuilderExtensions.ConfigureAsterSagaEntities(this Microsoft.EntityFrameworkCore.ModelBuilder! modelBuilder, string! schema = "messaging", bool excludeFromMigrations = true) -> Microsoft.EntityFrameworkCore.ModelBuilder!
 static Microsoft.Extensions.DependencyInjection.AsterMessagingCleanupServiceCollectionExtensions.AddAsterMessagingCleanup(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services, System.Action<Aster.Messaging.Persistence.EntityFrameworkCore.MessagingCleanupOptions!>! configure) -> Microsoft.Extensions.DependencyInjection.IServiceCollection!
 static Microsoft.Extensions.DependencyInjection.AsterOutboxServiceCollectionExtensions.AddAsterInbox<TDbContext>(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services, System.Action<Aster.Messaging.Persistence.EntityFrameworkCore.AsterInboxOptions!>! configure) -> Microsoft.Extensions.DependencyInjection.IServiceCollection!
 static Microsoft.Extensions.DependencyInjection.AsterOutboxServiceCollectionExtensions.AddAsterOutbox<TDbContext>(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services, System.Action<Aster.Messaging.Persistence.EntityFrameworkCore.AsterOutboxOptions!>? configure = null) -> Microsoft.Extensions.DependencyInjection.IServiceCollection!
-static Microsoft.Extensions.DependencyInjection.AsterOutboxServiceCollectionExtensions.AddAsterOutboxDispatcher(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services, System.Action<Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcherOptions!>? configure = null) -> Microsoft.Extensions.DependencyInjection.IServiceCollection!
 static Microsoft.Extensions.DependencyInjection.AsterSagaStoreServiceCollectionExtensions.AddAsterSagaStore<TDbContext>(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services, System.Action<Aster.Messaging.Persistence.EntityFrameworkCore.AsterSagaStoreOptions!>! configure) -> Microsoft.Extensions.DependencyInjection.IServiceCollection!

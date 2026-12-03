@@ -12,7 +12,7 @@
     <AsterLibraryTargetFrameworks>net8.0;net10.0;net11.0</AsterLibraryTargetFrameworks>
     <Authors>ASTER contributors</Authors>
     <Copyright>Copyright (c) ASTER contributors</Copyright>
-    <Version>1.0.0-rc.1</Version>
+    <Version>1.0.0-rc.2</Version>
     <!-- NETSDK1138 (EOL TFM) is suppressed because net8.0 is deliberately kept as compatibility-only (ADR-002). Review on every SDK/TFM change; next review: when net11.0 reaches EOL. -->
     <CheckEolTargetFramework>false</CheckEolTargetFramework>
   </PropertyGroup>

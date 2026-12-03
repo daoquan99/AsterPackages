@@ -4,6 +4,23 @@ Aster.Messaging.AsterMessageAttribute
 Aster.Messaging.AsterMessageAttribute.AsterMessageAttribute(string! name, int version = 1) -> void
 Aster.Messaging.AsterMessageAttribute.Name.get -> string!
 Aster.Messaging.AsterMessageAttribute.Version.get -> int
+Aster.Messaging.BatchPublishException
+Aster.Messaging.BatchPublishException.BatchPublishException(string! message, System.Collections.Generic.IReadOnlyList<Aster.Messaging.BatchPublishFailure!>! failures, int succeededCount) -> void
+Aster.Messaging.BatchPublishException.Failures.get -> System.Collections.Generic.IReadOnlyList<Aster.Messaging.BatchPublishFailure!>!
+Aster.Messaging.BatchPublishException.SucceededCount.get -> int
+Aster.Messaging.BatchPublishFailure
+Aster.Messaging.BatchPublishFailure.<Clone>$() -> Aster.Messaging.BatchPublishFailure!
+Aster.Messaging.BatchPublishFailure.BatchPublishFailure(int Index, string! MessageId, string! Reason, string? ExceptionType) -> void
+Aster.Messaging.BatchPublishFailure.Deconstruct(out int Index, out string! MessageId, out string! Reason, out string? ExceptionType) -> void
+Aster.Messaging.BatchPublishFailure.Equals(Aster.Messaging.BatchPublishFailure? other) -> bool
+Aster.Messaging.BatchPublishFailure.ExceptionType.get -> string?
+Aster.Messaging.BatchPublishFailure.ExceptionType.init -> void
+Aster.Messaging.BatchPublishFailure.Index.get -> int
+Aster.Messaging.BatchPublishFailure.Index.init -> void
+Aster.Messaging.BatchPublishFailure.MessageId.get -> string!
+Aster.Messaging.BatchPublishFailure.MessageId.init -> void
+Aster.Messaging.BatchPublishFailure.Reason.get -> string!
+Aster.Messaging.BatchPublishFailure.Reason.init -> void
 Aster.Messaging.ConsumeContext
 Aster.Messaging.ConsumeContext.ConsumeContext() -> void
 Aster.Messaging.ConsumeContext<TMessage>
@@ -57,6 +74,8 @@ Aster.Messaging.EndpointAddress.Name.get -> string!
 Aster.Messaging.ErrorDisposition
 Aster.Messaging.ErrorDisposition.Permanent = 1 -> Aster.Messaging.ErrorDisposition
 Aster.Messaging.ErrorDisposition.Transient = 0 -> Aster.Messaging.ErrorDisposition
+Aster.Messaging.IBatchPublishEndpoint
+Aster.Messaging.IBatchPublishEndpoint.PublishBatch<TMessage>(System.Collections.Generic.IReadOnlyList<TMessage>! messages, System.Func<TMessage, Aster.Messaging.PublishOptions?>? options = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
 Aster.Messaging.IConsumer<TMessage>
 Aster.Messaging.IConsumer<TMessage>.Consume(Aster.Messaging.ConsumeContext<TMessage>! context) -> System.Threading.Tasks.Task!
 Aster.Messaging.IDeadLetterObserver
@@ -207,6 +226,9 @@ const Aster.Messaging.AsterHeaders.InReplyTo = "aster-in-reply-to" -> string!
 const Aster.Messaging.AsterHeaders.OriginalEndpoint = "aster-original-endpoint" -> string!
 const Aster.Messaging.AsterHeaders.RedeliveryCount = "aster-redelivery-count" -> string!
 const Aster.Messaging.AsterHeaders.ReplyTo = "aster-reply-to" -> string!
+override Aster.Messaging.BatchPublishFailure.Equals(object? obj) -> bool
+override Aster.Messaging.BatchPublishFailure.GetHashCode() -> int
+override Aster.Messaging.BatchPublishFailure.ToString() -> string!
 override Aster.Messaging.DeadLetterContext.Equals(object? obj) -> bool
 override Aster.Messaging.DeadLetterContext.GetHashCode() -> int
 override Aster.Messaging.DeadLetterContext.ToString() -> string!
@@ -222,6 +244,8 @@ override Aster.Messaging.MessageContractId.ToString() -> string!
 override Aster.Messaging.MessageEnvelope.Equals(object? obj) -> bool
 override Aster.Messaging.MessageEnvelope.GetHashCode() -> int
 override Aster.Messaging.MessageEnvelope.ToString() -> string!
+static Aster.Messaging.BatchPublishFailure.operator !=(Aster.Messaging.BatchPublishFailure? left, Aster.Messaging.BatchPublishFailure? right) -> bool
+static Aster.Messaging.BatchPublishFailure.operator ==(Aster.Messaging.BatchPublishFailure? left, Aster.Messaging.BatchPublishFailure? right) -> bool
 static Aster.Messaging.DeadLetterContext.operator !=(Aster.Messaging.DeadLetterContext? left, Aster.Messaging.DeadLetterContext? right) -> bool
 static Aster.Messaging.DeadLetterContext.operator ==(Aster.Messaging.DeadLetterContext? left, Aster.Messaging.DeadLetterContext? right) -> bool
 static Aster.Messaging.DeliveryInfo.operator !=(Aster.Messaging.DeliveryInfo left, Aster.Messaging.DeliveryInfo right) -> bool

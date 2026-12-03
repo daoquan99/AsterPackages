@@ -2,7 +2,11 @@
 
 All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and Semantic Versioning (`0.x` = pre-release API).
 
-## [Unreleased] — Phase 10 (`1.0.0-rc.2`)
+## [Unreleased]
+
+## [1.0.0-rc.2] — 2026-12-03
+
+> **Upgrade guide:** See [docs/guide/16-nang-cap-rc1-rc2.md](docs/guide/16-nang-cap-rc1-rc2.md) (Vietnamese) and [docs/site/articles/migration-guide.md](docs/site/articles/migration-guide.md) (English) for step-by-step migration instructions, breaking changes, and behavioral notes when upgrading from `1.0.0-rc.1`.
 
 ### Added
 - **`Aster.Messaging.Transport.Redis`:** New Redis Streams transport implementing `IMessageTransport`, pipelined `ITransportBatchPublisher`, `ITransportHealthProbe`, and `IDeadLetterQueueAdmin` on `StackExchange.Redis` (`3.4.35`), including short-lived startup `noeviction` probe, PEL lease heartbeat (`XCLAIM 0 JUSTID`), `XAUTOCLAIM` recovery with `MaxDeliveryCount`, `XADD`-before-`XACK` dead-lettering, safe `XTRIM MINID ~`, and atomic Lua idle consumer cleanup.
@@ -21,7 +25,7 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
   - Moved `OutboxDispatcherOptions` to `Aster.Messaging.Persistence` (retaining namespace `Aster.Messaging.Persistence.EntityFrameworkCore`) with `[TypeForwardedTo]` in `Aster.Messaging.Persistence.EFCore`.
   - Source callers referencing `Aster.Messaging.Persistence.EFCore` continue to compile because `Aster.Messaging.Persistence.EFCore` already brings in `Aster.Messaging.Persistence` transitively; an explicit `<PackageReference Include="Aster.Messaging.Persistence" />` is only required when not using `Aster.Messaging.Persistence.EFCore` (for example with `Aster.Messaging.Persistence.MongoDb` or a custom `IOutboxStore`). Precompiled `1.0.0-rc.1` binaries calling the removed `AsterOutboxServiceCollectionExtensions.AddAsterOutboxDispatcher` method must recompile against `1.0.0-rc.2`.
 - **`Aster.Messaging.Persistence` (`OutboxDispatcher` native-batch chunking & pass diagnostics):**
-  - Decoupled native-batch chunk size in `OutboxDispatcher.RunNativeBatchTransportAsync` from `MaxPublishConcurrency` (`chunkLimit = TransportBatch.MaxItems` instead of `Math.Min(MaxPublishConcurrency, TransportBatch.MaxItems)`), clamping `InFlightPermits` reservation to `Math.Min(chunk.Count, MaxPublishConcurrency)` so large chunks never deadlock while keeping chunks sequential per transport and preserving `PartitionKey` ordering and `R10-1` `failedKeys` cross-chunk release semantics (eliminating the `13`-chunk per-pass serialization overhead on `outbox.sqlserver.kafka` and `outbox.sqlserver.rabbitmq`; ADR-034).
+  - Decoupled native-batch chunk size in `OutboxDispatcher.RunNativeBatchTransportAsync` from `MaxPublishConcurrency` (`chunkLimit = TransportBatch.MaxItems` instead of `Math.Min(MaxPublishConcurrency, TransportBatch.MaxItems)`), clamping `InFlightPermits` reservation to `Math.Min(chunk.Count, MaxPublishConcurrency)` so large chunks never deadlock while keeping chunks sequential per transport and preserving `PartitionKey` ordering and `R10-1` `failedKeys` cross-chunk release semantics (eliminating the `13`-chunk per-pass serialization overhead on `outbox.sqlserver.kafka` and `outbox.sqlserver.rabbitmq`; ADR-034). Note that `PublishTimeout` now governs the full native-batch chunk (up to `min(BatchSize, 1000)` items) and intra-chunk `R10-1` retryable-failure blast radius for a `PartitionKey` spans the remainder of that chunk.
   - Added zero-payload `LogLevel.Debug` EventId `3065` for `OutboxDispatcher` per-pass timing breakdown (`claim`/`publish`/`mark`/`release`/`total` ms and chunk count).
 - **`Aster.Messaging.Transport.Kafka` (producer tuning deny-list, consumer prefetch & debug diagnostics):**
   - `KafkaTransport.ClientProperties` now rejects `linger.ms`, `queue.buffering.max.ms`, `batch.size`, `compression.type`, and `compression.codec` (`MessagingConfigurationException` at startup). Configure the strongly typed properties `KafkaTransport.ProducerLinger`, `KafkaTransport.ProducerBatchSizeBytes`, and `KafkaTransport.ProducerCompression` instead.
