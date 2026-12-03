@@ -23,6 +23,9 @@ Aster.Messaging.Persistence.EntityFrameworkCore.AsterStoreDialect.PostgreSql = 1
 Aster.Messaging.Persistence.EntityFrameworkCore.AsterStoreDialect.SqlServer = 0 -> Aster.Messaging.Persistence.EntityFrameworkCore.AsterStoreDialect
 Aster.Messaging.Persistence.EntityFrameworkCore.IDbUniqueViolationClassifier
 Aster.Messaging.Persistence.EntityFrameworkCore.IDbUniqueViolationClassifier.IsUniqueViolation(Microsoft.EntityFrameworkCore.DbUpdateException! exception, string! constraintName) -> bool
+Aster.Messaging.Persistence.EntityFrameworkCore.IOutboxBatchPublisher<TDbContext>
+Aster.Messaging.Persistence.EntityFrameworkCore.IOutboxBatchPublisher<TDbContext>.EnqueueBatchAsync<TMessage>(System.Collections.Generic.IReadOnlyList<TMessage>! messages, System.Func<TMessage, Aster.Messaging.Persistence.EntityFrameworkCore.OutboxPublishOptions?>? options = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+Aster.Messaging.Persistence.EntityFrameworkCore.IOutboxBatchPublisher<TDbContext>.EnqueueBatchAsync<TMessage>(TDbContext! dbContext, System.Collections.Generic.IReadOnlyList<TMessage>! messages, System.Func<TMessage, Aster.Messaging.Persistence.EntityFrameworkCore.OutboxPublishOptions?>? options = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
 Aster.Messaging.Persistence.EntityFrameworkCore.IOutboxPublisher<TDbContext>
 Aster.Messaging.Persistence.EntityFrameworkCore.IOutboxPublisher<TDbContext>.EnqueueAsync<TMessage>(TDbContext! dbContext, TMessage message, Aster.Messaging.Persistence.EntityFrameworkCore.OutboxPublishOptions? options = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
 Aster.Messaging.Persistence.EntityFrameworkCore.IOutboxPublisher<TDbContext>.EnqueueAsync<TMessage>(TMessage message, Aster.Messaging.Persistence.EntityFrameworkCore.OutboxPublishOptions? options = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
@@ -82,6 +85,8 @@ Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDelivery.PublishedAtUtc.ge
 Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDelivery.PublishedAtUtc.set -> void
 Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDelivery.RoutingKey.get -> string?
 Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDelivery.RoutingKey.set -> void
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDelivery.Sequence.get -> long
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDelivery.Sequence.set -> void
 Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDelivery.Status.get -> Aster.Messaging.Persistence.OutboxDeliveryStatus
 Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDelivery.Status.set -> void
 Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDelivery.TransportName.get -> string!

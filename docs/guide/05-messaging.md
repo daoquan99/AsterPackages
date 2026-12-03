@@ -368,7 +368,7 @@ public sealed class ConsoleDeadLetterObserver(ILogger<ConsoleDeadLetterObserver>
     - Sau khi kết nối phục hồi, consumer đóng kênh cũ (nếu có) và tạo `IChannel` mới cùng `ChannelAckBatcher` mới (ADR-035 N1) để khôi phục cumulative ack batching (`multiple: true`) mà không ack nhầm delivery tag kênh cũ.
   - `ConsumerAckBatchSize`: `1..4096` *(mặc định `32`; ngưỡng hiệu dụng chặn theo `Math.Max(1, prefetch / 2)`)* và `ConsumerAckFlushInterval`: `> 0..30 s` *(mặc định `5 ms`)*.
   - `StartupConnectMode`: `Block` *(mặc định)* hoặc `Background` (khởi động host ngay và retry kết nối nền; publish lúc chưa kết nối ném `TransportUnavailableException`).
-  - `PublisherChannelCount`: `1..16` *(mặc định `Math.Clamp(Environment.ProcessorCount, 1, 16)`)*.
+  - `PublisherChannelCount`: `1..128` *(mặc định `Math.Clamp(Environment.ProcessorCount, 1, 16)`, `R11-03` — tăng lên `32`/`64` cho workload multi-hop hoặc publish đơn đồng thời cao, đánh đổi tăng số kênh AMQP trên broker)*.
   - `MaxMessageSizeBytes`: mặc định `16 * 1024 * 1024` (16 MiB). Delivery vượt ngưỡng bị `basic.reject(requeue: false)` đưa nguyên vẹn sang DLQ.
   - **TLS 1.2+:** dùng `t.ConfigureTls(tls => ...)` với URI `amqps://`:
     ```csharp

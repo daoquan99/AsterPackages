@@ -1,6 +1,6 @@
 # 10 — Hiệu năng, Benchmark & Giới hạn đã biết
 
-> **Cập nhật Phase 10 (`1.0.0-rc.2`):** Số đo **Mediator mới** (`ResolveOnce` & `ScopePerRequest`, gồm `Foundatio` và bảng tham chiếu `Wolverine`), **Mapping 7 kịch bản** (kèm `Mapster` / `Mapster.Tool`), **Cold Start**, **Messaging (`A1`–`A4`, `B1`–`B2`)**, và **Load Harness** (`RabbitMQ`, `Kafka`, `Redis`, `SQL Server`, `PostgreSQL`, `MongoDB` Outbox/Inbox) nằm tại [`docs/benchmarks/report-p10.md`](../benchmarks/report-p10.md) (xem thêm mục lục [`docs/benchmarks/README.md`](../benchmarks/README.md) và hướng dẫn tải cao [`11-tai-cao.md`](11-tai-cao.md)). Phần `MediatorComparisonBenchmarks` bên dưới từ `report-p6.md` đã bị thay thế theo ADR-024 (do artefact `InvocationCount=1`).
+> **Cập nhật Phase 11 (`1.0.0-rc.3`) & Phase 10 (`1.0.0-rc.2`):** Số đo **Phase 11 (`1.0.0-rc.3`)** (quét `prefetch 64..1024` trên `rabbitmq.e2e` đạt `22.2k msg/s` / `p50 197.9 ms`, `outbox.*.enqueue-batch`, `inbox.sqlserver` `ADR-037`, `A4` `Newtonsoft`, so sánh RabbitMQ thật C1/C2 vs `MassTransit`/`Wolverine`, và tối ưu `ColdStart`/`Mediator`) nằm tại [`docs/benchmarks/report-p11.md`](../benchmarks/report-p11.md). Số đo **Phase 10 (`1.0.0-rc.2`)** (Mediator `ResolveOnce`/`ScopePerRequest`/`Foundatio`/`Wolverine`, Mapping 7 kịch bản, Cold Start, Messaging `A1`–`A4`/`B1`–`B2`, và Load Harness nền) nằm tại [`docs/benchmarks/report-p10.md`](../benchmarks/report-p10.md) (xem thêm mục lục [`docs/benchmarks/README.md`](../benchmarks/README.md) và hướng dẫn tải cao [`11-tai-cao.md`](11-tai-cao.md)). Phần `MediatorComparisonBenchmarks` bên dưới từ `report-p6.md` đã bị thay thế theo ADR-024 (do artefact `InvocationCount=1`).
 
 Tài liệu này tóm tắt số đo benchmark của bản `1.0.0-rc.1`, các giới hạn kỹ thuật của bản `1.0.0-rc.1`, và các tham số có sẵn trong code giúp tinh chỉnh khi tải cao.
 
@@ -119,7 +119,7 @@ Tóm tắt từ [`docs/site/articles/known-limitations.md`](../site/articles/kno
    - Giữ mặc định inline nested map (bật mặc định ở `MappingConfiguration`) và giữ `MaxDepth` vừa đủ độ sâu thực tế (mặc định `64`, giới hạn `1..1024`).
 3. **RabbitMQ (`Aster.Messaging.Transport.RabbitMQ`):**
    - Tăng `ep.PrefetchCount` (trong `1..65535`) và `ep.ConcurrentMessageLimit` (trong `1..65535`) trên `ConfigureEndpoint<TConsumer>` phù hợp với số luồng I/O/DB của worker thay vì xử lý từng 1 message.
-   - Tinh chỉnh `t.PublisherChannelCount` (`1..16`, mặc định `Math.Clamp(Environment.ProcessorCount, 1, 16)`) khi nhiều luồng publisher hoặc `OutboxDispatcher` đẩy đồng thời.
+   - Tinh chỉnh `t.PublisherChannelCount` (`1..128`, mặc định `Math.Clamp(Environment.ProcessorCount, 1, 16)` theo `R11-03`) khi nhiều luồng publisher (>16 caller đồng thời / multi-hop) hoặc `OutboxDispatcher` đẩy đồng thời.
 4. **Kafka (`Aster.Messaging.Transport.Kafka`):**
    - Luôn gán `PartitionKey` có độ phân tán tốt trên `PublishOptions` / `SendOptions` / `OutboxPublishOptions` để thông điệp trải đều nhiều partition mà vẫn giữ thứ tự theo từng thực thể/khóa.
    - Đặt `t.DefaultPartitionCount` (1..1000, mặc định `3`) phù hợp với số consumer replica và tăng `ep.ConcurrentMessageLimit` (1..1024) để xử lý song song nhiều partition trong một worker (mỗi partition vẫn xử lý tuần tự).

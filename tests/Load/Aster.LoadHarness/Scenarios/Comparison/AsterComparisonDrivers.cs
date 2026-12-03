@@ -151,6 +151,10 @@ public sealed class AsterC1Driver : IComparisonDriver
                 t.ConnectionString(rabbitMqUri);
                 t.PublisherConfirms = true;
                 t.SeparateConsumerConnection = options.RabbitSeparateConnections ?? true;
+                if (options.RabbitPublisherChannels is { } pubChannels)
+                {
+                    t.PublisherChannelCount = pubChannels;
+                }
             });
             m.AddConsumer<ComparisonAsterC1Consumer>();
             m.ConfigureEndpoint<ComparisonAsterC1Consumer>(e =>
@@ -268,6 +272,10 @@ public sealed class AsterC2Driver : IComparisonDriver
                 t.ConnectionString(rabbitMqUri);
                 t.PublisherConfirms = true;
                 t.SeparateConsumerConnection = options.RabbitSeparateConnections ?? true;
+                if (options.RabbitPublisherChannels is { } pubChannels)
+                {
+                    t.PublisherChannelCount = pubChannels;
+                }
             });
             m.AddConsumer<ComparisonAsterOrderPlacedConsumer>();
             m.AddConsumer<ComparisonAsterStockReservedConsumer>();

@@ -46,6 +46,7 @@ public sealed record LoadOptions
     public InboxCheckMode InboxCheck { get; init; } = InboxCheckMode.InsertFirst;
     public string Affinity { get; init; } = "auto";
     public bool? RabbitSeparateConnections { get; init; }
+    public int? RabbitPublisherChannels { get; init; }
     public string? OutDirectory { get; init; }
 }
 
@@ -112,6 +113,7 @@ public sealed record ParseResult(ParseOutcome Outcome, LoadOptions? Options, str
         var inboxCheck = InboxCheckMode.InsertFirst;
         var affinity = "auto";
         bool? rabbitSeparateConnections = null;
+        int? rabbitPublisherChannels = null;
         string? outDir = null;
 
         for (var i = 0; i < args.Length; i++)
@@ -226,6 +228,10 @@ public sealed record ParseResult(ParseOutcome Outcome, LoadOptions? Options, str
                     }
                     rabbitSeparateConnections = separate;
                     break;
+                case "--rabbit-publisher-channels":
+                    if (!TryParsePositiveInt(val, flag, 1, 128, out var pubChannels, out err)) return Invalid(err!);
+                    rabbitPublisherChannels = pubChannels;
+                    break;
                 case "--out":
                     if (string.IsNullOrWhiteSpace(val)) return Invalid("--out cannot be empty.");
                     outDir = val;
@@ -264,6 +270,7 @@ public sealed record ParseResult(ParseOutcome Outcome, LoadOptions? Options, str
                 InboxCheck = inboxCheck,
                 Affinity = affinity,
                 RabbitSeparateConnections = rabbitSeparateConnections,
+                RabbitPublisherChannels = rabbitPublisherChannels,
                 OutDirectory = outDir,
             },
             null);

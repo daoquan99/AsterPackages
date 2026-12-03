@@ -27,6 +27,8 @@ Aster.Messaging.Persistence.MongoDb.AsterMongoSagaStoreOptions.AsterMongoSagaSto
 Aster.Messaging.Persistence.MongoDb.AsterMongoSagaStoreOptions.Sagas.get -> System.Collections.Generic.ISet<System.Type!>!
 Aster.Messaging.Persistence.MongoDb.IMongoConsumeSession
 Aster.Messaging.Persistence.MongoDb.IMongoConsumeSession.Session.get -> MongoDB.Driver.IClientSessionHandle!
+Aster.Messaging.Persistence.MongoDb.IMongoOutboxBatchPublisher
+Aster.Messaging.Persistence.MongoDb.IMongoOutboxBatchPublisher.EnqueueBatchAsync<TMessage>(MongoDB.Driver.IClientSessionHandle! session, System.Collections.Generic.IReadOnlyList<TMessage>! messages, System.Func<TMessage, Aster.Messaging.Persistence.MongoDb.MongoOutboxPublishOptions?>? options = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
 Aster.Messaging.Persistence.MongoDb.IMongoOutboxPublisher
 Aster.Messaging.Persistence.MongoDb.IMongoOutboxPublisher.EnqueueAsync<TMessage>(MongoDB.Driver.IClientSessionHandle! session, TMessage message, Aster.Messaging.Persistence.MongoDb.MongoOutboxPublishOptions? options = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
 Aster.Messaging.Persistence.MongoDb.MongoOutboxPublishOptions

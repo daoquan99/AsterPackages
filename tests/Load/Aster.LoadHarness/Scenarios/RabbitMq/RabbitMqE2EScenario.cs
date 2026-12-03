@@ -44,6 +44,10 @@ public sealed class RabbitMqE2EScenario : ILoadScenario
                     {
                         t.SeparateConsumerConnection = separate;
                     }
+                    if (options.RabbitPublisherChannels is { } pubChannels)
+                    {
+                        t.PublisherChannelCount = pubChannels;
+                    }
                 });
                 m.AddConsumer<LoadTestConsumer>();
                 m.ConfigureEndpoint<LoadTestConsumer>(e =>

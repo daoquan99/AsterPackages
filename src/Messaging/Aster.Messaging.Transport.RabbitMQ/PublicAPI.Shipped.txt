@@ -36,6 +36,8 @@ Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.PublisherChannelCount.set -
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.PublisherConfirms.get -> bool
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.PublisherConfirms.set -> void
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.RabbitMqTransport(Microsoft.Extensions.Logging.ILogger<Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport!>? logger = null) -> void
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.SeparateConsumerConnection.get -> bool
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.SeparateConsumerConnection.set -> void
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.Start(string! transportName, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.StartupConnectMode.get -> Aster.Messaging.Transport.RabbitMQ.StartupConnectMode
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.StartupConnectMode.set -> void

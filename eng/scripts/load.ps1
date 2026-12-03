@@ -62,6 +62,9 @@ param(
     [ValidatePattern('^(auto|none|(0[xX])?[0-9a-fA-F]+)$')]
     [string] $Affinity = 'auto',
 
+    [ValidateRange(1, 128)]
+    [Nullable[int]] $RabbitPublisherChannels,
+
     [string] $ArtifactsDir,
     [string] $OutputPath,
     [switch] $Smoke,
@@ -328,6 +331,10 @@ try {
             $cliArgs.Add('--kafka-batch-bytes')
             $cliArgs.Add(([int]$KafkaBatchBytes).ToString($inv))
         }
+        if ($null -ne $RabbitPublisherChannels) {
+            $cliArgs.Add('--rabbit-publisher-channels')
+            $cliArgs.Add(([int]$RabbitPublisherChannels).ToString($inv))
+        }
 
         $displayCmd = Scrub-LocalPaths ("dotnet run -c Release --project $harnessProject -- " + ($cliArgs -join ' ')) $repoRoot
         $runCommands.Add($displayCmd)
@@ -377,10 +384,12 @@ try {
     $reproArgs = @("pwsh eng/scripts/load.ps1 -Scenario $($selectedScenarios -join ',') -Label $Label -Messages $Messages -Warmup $Warmup -PayloadBytes $PayloadBytes -Producers $Producers -ConsumerConcurrency $ConsumerConcurrency -Prefetch $Prefetch -Repeat $Repeat -MaxDuration $MaxDuration -PublishMode $PublishMode -BatchSize $BatchSize -OutboxConcurrency $OutboxConcurrency -OutboxBatch $OutboxBatch -KafkaCompression $KafkaCompression -InboxDuplicates $($InboxDuplicates.ToString('0.###', $inv)) -InboxCheck $InboxCheck -Affinity $Affinity")
     if ($null -ne $KafkaLingerMs) { $reproArgs += "-KafkaLingerMs $([int]$KafkaLingerMs)" }
     if ($null -ne $KafkaBatchBytes) { $reproArgs += "-KafkaBatchBytes $([int]$KafkaBatchBytes)" }
+    if ($null -ne $RabbitPublisherChannels) { $reproArgs += "-RabbitPublisherChannels $([int]$RabbitPublisherChannels)" }
     $reproCmd = $reproArgs -join ' '
 
     $lingerDisplay = if ($null -ne $KafkaLingerMs) { ([int]$KafkaLingerMs).ToString($inv) } else { 'default' }
     $batchBytesDisplay = if ($null -ne $KafkaBatchBytes) { ([int]$KafkaBatchBytes).ToString($inv) } else { 'default' }
+    $pubChannelsDisplay = if ($null -ne $RabbitPublisherChannels) { ([int]$RabbitPublisherChannels).ToString($inv) } else { 'default' }
     $dirtyNote = if ($dirty) { ' (working tree has uncommitted changes)' } else { '' }
 
     $sb = [System.Text.StringBuilder]::new()
@@ -399,7 +408,7 @@ try {
     [void]$sb.AppendLine("- **Docker Engine / Desktop:** $dockerVersion")
     [void]$sb.AppendLine("- **WSL2 Kernel:** $wslKernel")
     [void]$sb.AppendLine("- **Container limits:** 2 CPU (``NanoCPUs=2000000000``), 2 GiB RAM (``Memory=2147483648``; ``MSSQL_MEMORY_LIMIT_MB=2048`` for SQL Server); Ryuk enabled")
-    [void]$sb.AppendLine("- **Knobs:** ``messages=$Messages``, ``warmup=$Warmup``, ``payload-bytes=$PayloadBytes``, ``producers=$Producers``, ``consumer-concurrency=$ConsumerConcurrency``, ``prefetch=$Prefetch``, ``repeat=$Repeat``, ``publish-mode=$PublishMode``, ``batch-size=$BatchSize``, ``outbox-concurrency=$OutboxConcurrency``, ``outbox-batch=$OutboxBatch``, ``kafka-linger-ms=$lingerDisplay``, ``kafka-batch-bytes=$batchBytesDisplay``, ``kafka-compression=$KafkaCompression``, ``inbox-duplicates=$($InboxDuplicates.ToString('0.###', $inv))``, ``inbox-check=$InboxCheck``, ``affinity=$Affinity``")
+    [void]$sb.AppendLine("- **Knobs:** ``messages=$Messages``, ``warmup=$Warmup``, ``payload-bytes=$PayloadBytes``, ``producers=$Producers``, ``consumer-concurrency=$ConsumerConcurrency``, ``prefetch=$Prefetch``, ``repeat=$Repeat``, ``publish-mode=$PublishMode``, ``batch-size=$BatchSize``, ``outbox-concurrency=$OutboxConcurrency``, ``outbox-batch=$OutboxBatch``, ``kafka-linger-ms=$lingerDisplay``, ``kafka-batch-bytes=$batchBytesDisplay``, ``kafka-compression=$KafkaCompression``, ``inbox-duplicates=$($InboxDuplicates.ToString('0.###', $inv))``, ``inbox-check=$InboxCheck``, ``affinity=$Affinity``, ``rabbit-publisher-channels=$pubChannelsDisplay``")
     if ($images.Count -gt 0) {
         [void]$sb.AppendLine("- **Container images (with digests):**")
         foreach ($img in $images) {

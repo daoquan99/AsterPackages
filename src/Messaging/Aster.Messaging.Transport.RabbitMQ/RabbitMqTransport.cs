@@ -50,7 +50,8 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
     }
 
     private const int MinPublisherChannelCount = 1;
-    private const int MaxPublisherChannelCount = 16;
+    private const int DefaultMaxPublisherChannelCount = 16;
+    private const int MaxPublisherChannelCount = 128;
     private const int DeadLetterChannelCount = 2;
     private const int MinConsumerAckBatchSize = 1;
     private const int MaxConsumerAckBatchSize = 4096;
@@ -81,7 +82,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
     private string? _clientProvidedName;
     private TimeSpan _initialConnectRetryDelay = TimeSpan.FromSeconds(1);
     private TimeSpan _publishTimeout = TimeSpan.FromSeconds(30);
-    private int _publisherChannelCount = Math.Clamp(Environment.ProcessorCount, MinPublisherChannelCount, MaxPublisherChannelCount);
+    private int _publisherChannelCount = Math.Clamp(Environment.ProcessorCount, MinPublisherChannelCount, DefaultMaxPublisherChannelCount);
     private StartupConnectMode _startupConnectMode = StartupConnectMode.Block;
     private int _maxMessageSizeBytes = 16 * 1024 * 1024;
     private int _consumerAckBatchSize = 32;
@@ -247,10 +248,10 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
     }
 
     /// <summary>
-    /// Gets or sets the number of pooled publisher channels (1 to 16). Defaults to <c>Math.Clamp(Environment.ProcessorCount, 1, 16)</c>.
+    /// Gets or sets the number of pooled publisher channels (1 to 128). Defaults to <c>Math.Clamp(Environment.ProcessorCount, 1, 16)</c>.
     /// Each publisher channel is guarded so only one publish executes on a given channel at a time.
     /// </summary>
-    /// <exception cref="ArgumentOutOfRangeException">Assigned value is outside the range 1 to 16.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">Assigned value is outside the range 1 to 128.</exception>
     /// <exception cref="InvalidOperationException">Assigned after the transport has started.</exception>
     public int PublisherChannelCount
     {

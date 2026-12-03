@@ -54,6 +54,10 @@ public sealed class RabbitMqPublishScenario : ILoadScenario
                 {
                     t.ConnectionString(uri);
                     t.PublisherConfirms = true;
+                    if (options.RabbitPublisherChannels is { } pubChannels)
+                    {
+                        t.PublisherChannelCount = pubChannels;
+                    }
                 });
                 m.AddMessageContract<LoadTestMessage>();
             });

@@ -1,6 +1,6 @@
-# 11 — Hướng dẫn cấu hình tải cao (`1.0.0-rc.2`)
+# 11 — Hướng dẫn cấu hình tải cao (`1.0.0-rc.3`)
 
-Tài liệu này hướng dẫn các cơ chế tăng thông lượng (mục tiêu dải **chục nghìn – trăm nghìn msg/s** trên hạ tầng phù hợp), quy tắc đánh đổi bộ nhớ/độ trễ/thứ tự, và cách chạy bộ đo tải `Aster.LoadHarness` trong ASTER `1.0.0-rc.2`.
+Tài liệu này hướng dẫn các cơ chế tăng thông lượng (mục tiêu dải **chục nghìn – trăm nghìn msg/s** trên hạ tầng phù hợp), quy tắc đánh đổi bộ nhớ/độ trễ/thứ tự, và cách chạy bộ đo tải `Aster.LoadHarness` trong ASTER `1.0.0-rc.3`.
 
 > **Lưu ý về ngữ nghĩa giao nhận:** Mọi đường dẫn batch và song song trong ASTER đều giữ nguyên ngữ nghĩa **at-least-once**. Khi có lỗi hoặc timeout giữa lúc xác nhận và cập nhật trạng thái, hệ thống có thể phát sinh bản ghi trùng lặp (chống trùng ở consumer bằng Transactional Inbox hoặc handler idempotent), không làm mất message đã confirm.
 
@@ -37,7 +37,7 @@ public sealed class TelemetryIngestService(IBatchPublishEndpoint batchPublisher)
 
 | Transport | Cơ chế `ITransportBatchPublisher` | Ghi chú hiệu năng & an toàn |
 |---|---|---|
-| **RabbitMQ** | Chọn 1 slot qua `SelectIdleFirstSlot`, giữ `slot.Gate` suốt batch, khai báo exchange thiếu (nếu có), phát tuần tự lệnh `BasicPublishAsync` không await từng cái rồi chờ confirm theo thứ tự index với deadline `PublishTimeout` chung. | Khi batch bị timeout, transport đóng/reset channel **trước khi** nhả `slot.Gate`. Tăng `PublisherChannelCount` (`1..16`, mặc định `Math.Clamp(ProcessorCount, 1, 16)`) để nhiều worker/request chạy batch song song trên các channel khác nhau. |
+| **RabbitMQ** | Chọn 1 slot qua `SelectIdleFirstSlot`, giữ `slot.Gate` suốt batch, khai báo exchange thiếu (nếu có), phát tuần tự lệnh `BasicPublishAsync` không await từng cái rồi chờ confirm theo thứ tự index với deadline `PublishTimeout` chung. | Khi batch bị timeout, transport đóng/reset channel **trước khi** nhả `slot.Gate`. Tăng `PublisherChannelCount` (`1..128`, mặc định `Math.Clamp(ProcessorCount, 1, 16)`) để nhiều worker/request chạy batch song song trên các channel khác nhau. |
 | **Kafka** | Kiểm tra trước tất cả item (mỗi đích `Send` kiểm tra topic 1 lần qua cache), gọi `ProduceAsync` liên tiếp không `await` từng item (producer `enable.idempotence=true`, `MaxInFlight=5` giữ thứ tự theo partition), rồi `Task.WhenAll` với `PublishTimeout` chung. | Kết hợp với `ProducerLinger` + `ProducerBatchSizeBytes` + `ProducerCompression` để `librdkafka` gom thành các RecordBatch lớn gửi broker. |
 | **Redis Streams** | Kiểm tra và định tuyến toàn bộ item trước, rồi pipeline mọi lệnh `XADD` trong một `IBatch` duy nhất của `StackExchange.Redis`. | Giảm mạnh chi phí RTT mạng so với `XADD` đơn lẻ. |
 | **Transport không hỗ trợ native** (vd. `InMemory`) | Fallback gọi đường đơn tuần tự cho từng item và gom kết quả/exception từng phần tử tương đương. | Giữ đúng hành vi ngoại lệ từng item (`ArgumentException` / `BatchPublishException`). |
@@ -185,7 +185,7 @@ messaging.AddTransport<RabbitMqTransport>("rabbitmq", t =>
 {
     t.ConnectionString(rabbitUri);
     t.SeparateConsumerConnection = true;                  // Mặc định true (<name>-publish / <name>-consume)
-    t.PublisherChannelCount = 16;                         // 1..16, mặc định Clamp(ProcessorCount, 1, 16)
+    t.PublisherChannelCount = 16;                         // 1..128, mặc định Clamp(ProcessorCount, 1, 16) (R11-03)
     t.ConsumerAckBatchSize = 32;                          // 1..4096, mặc định 32
     t.ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(5); // >0..30s, mặc định 5 ms
 });

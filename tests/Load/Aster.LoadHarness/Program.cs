@@ -244,7 +244,7 @@ internal static class Program
         output.WriteLine("    [--publish-mode single|batch] [--batch-size 100] [--outbox-concurrency 1] [--outbox-batch 50]");
         output.WriteLine("    [--kafka-linger-ms <n>] [--kafka-batch-bytes <n>] [--kafka-compression none|lz4|zstd|gzip|snappy]");
         output.WriteLine("    [--inbox-duplicates 0.0] [--inbox-check insert-first|check-first] [--affinity auto|none|<hexmask>]");
-        output.WriteLine("    [--rabbit-separate-connections true|false] [--out artifacts/load/<sha>]");
+        output.WriteLine("    [--rabbit-separate-connections true|false] [--rabbit-publisher-channels <1..128>] [--out artifacts/load/<sha>]");
         output.WriteLine();
         var discovered = DiscoverScenarios().Keys.OrderBy(k => k, StringComparer.Ordinal).ToArray();
         output.WriteLine($"Implemented scenarios ({discovered.Length}): {(discovered.Length == 0 ? "(none)" : string.Join(", ", discovered))}");

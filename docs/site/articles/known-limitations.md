@@ -20,6 +20,10 @@ This page summarizes verified architectural boundaries, transport constraints, a
 
 ### `Aster.Messaging.Transport.RabbitMQ`
 
+- **Separate publish/consume connections (`SeparateConsumerConnection = true`):** By default, each `RabbitMqTransport` instance opens two broker connections (`-publish` and `-consume`), doubling broker connection count per host instance compared to `1.0.0-rc.2`; set `SeparateConsumerConnection = false` to share a single connection.
+- **Post-recovery channel & batcher recreation (ADR-035 N1):** After connection recovery, consumers replace the prior `IChannel` and `ChannelAckBatcher` to regain cumulative `basic.ack(multiple: true)` batching; any unacknowledged deliveries from the prior channel are redelivered once by the broker (`+1` `x-delivery-count`).
+- **Default quorum-queue prefetch (`R11-01`):** When `PrefetchCount` is `null`, consumers default to `Math.Clamp(Math.Max(256, concurrency * 64), 1, 1024)`; configure `PrefetchCount` explicitly (`1..65535`) for large-payload endpoints or tight container memory budgets.
+- **`PublisherChannelCount` 1-in-flight/slot gate (`R11-03`):** Each publisher slot serializes `BasicPublishAsync` confirms (`1` in-flight publish per channel). `PublisherChannelCount` supports **`1..128`** (default preserved at `Math.Clamp(Environment.ProcessorCount, 1, 16)` to limit broker AMQP channel growth); multi-hop or high-concurrency single-publish workloads (`> 16` concurrent callers) should tune `PublisherChannelCount` (e.g., `32` or `64`). Single-channel `BasicPublishAsync` pipelining is deferred to **`1.0.0-rc.4`** and requires passing all 5 mandatory safety/verification gates: (1) RED test first, (2) channel reset handling when multiple publishes are pending (all pending publishes fail cleanly, never recording false confirms), (3) preserving `_declaredExchanges` cache correctness (Phase 10 P1 bug), (4) an integration test killing the channel mid-publish, and (5) independent concurrency review.
 - **Consumer cancel timeout:** Shutdown sends `basic.cancel` with a `2` second timeout before closing broker channels; channel closes may continue in the background.
 - **Quorum `delivery-limit` & DLQ rules:** Quorum queues enforce a default `delivery-limit` of `20`. Queue/exchange naming rejects collisions with `.dead-letter` (`x.dead-letter`), and `Requeue` rotates to tail rather than calling `BasicNack(requeue: true)` on quorum DLQs (if tail rotation fails, delivery count increases by `1`).
 - **Oversized reject-to-DLX behavior:** Oversized messages rejected to DLX trigger RabbitMQ `x-death` metadata semantics.
@@ -35,13 +39,15 @@ This page summarizes verified architectural boundaries, transport constraints, a
 - **Fixed `auto.offset.reset=earliest`:** New consumer groups start from `earliest`; configuring custom offset reset policies via ASTER options is not exposed in v1.
 - **Contract test exclusions (R3-K1):** Kafka shares the transport contract suite with an explicit whitelist of features inapplicable to Kafka's log/offset model (delayed redelivery, temporary request/reply endpoints, arbitrary `Requeue`, full-body DLQ inspect).
 
-## Persistence (`EFCore` & `SqlServer`)
+## Persistence (`EFCore`, `SqlServer`, `PostgreSQL`, and `MongoDB`)
 
 - **Single `messaging` schema & EF Core 8 migration lock:** Persistence entities target a single `messaging` schema and require coordinated schema migration; EF Core 8 migration locking assumes single-process or externally serialized DDL execution.
+- **`AddOutboxDeliverySequence` schema migration locks:** Upgrading from `1.0.0-rc.2` adds an IDENTITY `Sequence` column and rebuilds `IX_OutboxDeliveries_Claim`, acquiring `Sch-M` on SQL Server and `ACCESS EXCLUSIVE` + `SHARE` locks on PostgreSQL (`OutboxDeliveries`); purge old `Published` rows and apply during a maintenance window on large tables.
+- **ADR-037 Inbox `SaveChangesAsync` skip for read-only consumers:** `InboxConsumeMiddleware<TDbContext>` skips post-`next()` `SaveChangesAsync()` when `ChangeTracker.HasChanges()` is `false`, so `ISaveChangesInterceptor` hooks do not fire for no-change messages unless the consumer calls `SaveChangesAsync()` explicitly.
 - **`PublisherConfirms` fail-closed:** Requiring confirms without broker confirmation fails dispatch rather than assuming success.
 - **Trimming caveat (`TrimMode=full`):** `RuntimeConfigurationInspector` in `Aster.Messaging.Persistence.EFCore` uses reflection to inspect retry execution strategies; publishing with `TrimMode=full` can fail open and suppress **Warning `3005`**.
-- **Saga store persistence stubbed on base branch:** Until `w3-saga-store` merges, `AddAsterSagaStore<TDbContext>` and `ConfigureAsterSagaEntities` throw `NotImplementedException`; only `InMemorySagaStore` is functional on the current branch.
-- **`NotBefore` clock skew:** Delayed outbox visibility relies on synchronized host/database clocks via `TimeProvider`.
+- **MongoDB Replica Set, TTL validation (`3609`), and non-UUID `_id` poison docs (`3613`):** MongoDB persistence requires a Replica Set or `mongos` (`3601`), fails fast if an existing TTL index definition mismatches (`3609`), skips non-UUID `_id` outbox documents with a rate-limited Warning (`3613`), and applies `DuplicateCheck` globally across `AddAsterMongoInbox` consumers.
+- **`NotBefore` clock skew (EF Core):** Delayed outbox visibility on SQL Server/PostgreSQL relies on synchronized host/database clocks via `TimeProvider` (MongoDB evaluates `$$NOW` server-side).
 
 ## Source Generators & Mapping
 
@@ -52,4 +58,4 @@ This page summarizes verified architectural boundaries, transport constraints, a
 ## Observability & Benchmarks
 
 - **No payload-logging opt-in:** Payload body logging is intentionally disabled in v1 to protect PII and secrets; telemetry records identifiers and diagnostic tags only.
-- **Throughput benchmark scope:** `docs/benchmarks/report-p6.md` covers in-process `Aster.Mediator` and `Aster.Mapping` benchmarks (`DefaultJob` run pending Coordinator execution); full multi-node broker (`RabbitMQ`/`Kafka`) and SQL Server throughput benchmarks are deferred from the v1 benchmark report.
+- **Throughput benchmark scope:** `docs/benchmarks/report-p6.md`, `report-p10.md`, and `report-p11.md` cover single-machine microbenchmarks and single-workstation Docker load measurements; distributed multi-node cluster capacity testing remains out of scope for v1.

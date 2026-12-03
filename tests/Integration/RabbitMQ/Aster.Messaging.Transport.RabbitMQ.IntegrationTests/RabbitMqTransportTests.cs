@@ -1934,9 +1934,11 @@ public sealed class RabbitMqTransportTests
     {
         var transport = new RabbitMqTransport();
         Assert.Throws<ArgumentOutOfRangeException>(() => transport.PublisherChannelCount = 0);
-        Assert.Throws<ArgumentOutOfRangeException>(() => transport.PublisherChannelCount = 17);
+        Assert.Throws<ArgumentOutOfRangeException>(() => transport.PublisherChannelCount = 129);
         transport.PublisherChannelCount = 16;
         Assert.Equal(16, transport.PublisherChannelCount);
+        transport.PublisherChannelCount = 128;
+        Assert.Equal(128, transport.PublisherChannelCount);
     }
 
     [Fact]
