@@ -24,7 +24,7 @@ param(
     [ValidateSet('net8.0', 'net10.0', 'net11.0')]
     [string[]] $TargetFrameworks = @('net8.0', 'net10.0', 'net11.0'),
 
-    [ValidateSet('All', 'RabbitMQ', 'Kafka', 'SqlServer')]
+    [ValidateSet('All', 'RabbitMQ', 'Kafka', 'SqlServer', 'PostgreSql', 'MongoDb', 'Redis')]
     [string[]] $Projects = @('All'),
 
     [ValidateSet('Release', 'Debug')]
@@ -41,9 +41,12 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..' '..')).Path
 
 $catalog = [ordered]@{
-    RabbitMQ  = 'tests/Integration/RabbitMQ/Aster.Messaging.Transport.RabbitMQ.IntegrationTests/Aster.Messaging.Transport.RabbitMQ.IntegrationTests.csproj'
-    Kafka     = 'tests/Integration/Kafka/Aster.Messaging.Transport.Kafka.IntegrationTests/Aster.Messaging.Transport.Kafka.IntegrationTests.csproj'
-    SqlServer = 'tests/Integration/SqlServer/Aster.Messaging.Persistence.SqlServer.IntegrationTests/Aster.Messaging.Persistence.SqlServer.IntegrationTests.csproj'
+    RabbitMQ   = 'tests/Integration/RabbitMQ/Aster.Messaging.Transport.RabbitMQ.IntegrationTests/Aster.Messaging.Transport.RabbitMQ.IntegrationTests.csproj'
+    Kafka      = 'tests/Integration/Kafka/Aster.Messaging.Transport.Kafka.IntegrationTests/Aster.Messaging.Transport.Kafka.IntegrationTests.csproj'
+    SqlServer  = 'tests/Integration/SqlServer/Aster.Messaging.Persistence.SqlServer.IntegrationTests/Aster.Messaging.Persistence.SqlServer.IntegrationTests.csproj'
+    PostgreSql = 'tests/Integration/PostgreSql/Aster.Messaging.Persistence.PostgreSql.IntegrationTests/Aster.Messaging.Persistence.PostgreSql.IntegrationTests.csproj'
+    MongoDb    = 'tests/Integration/MongoDb/Aster.Messaging.Persistence.MongoDb.IntegrationTests/Aster.Messaging.Persistence.MongoDb.IntegrationTests.csproj'
+    Redis      = 'tests/Integration/Redis/Aster.Messaging.Transport.Redis.IntegrationTests/Aster.Messaging.Transport.Redis.IntegrationTests.csproj'
 }
 
 $selectedKeys = if ($Projects -contains 'All') {

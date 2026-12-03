@@ -27,9 +27,9 @@ public sealed class AsterMessagingSchemaDbContext : DbContext
         modelBuilder.ConfigureAsterInboxEntities(SqlServerSchemaValidation.DefaultSchema, excludeFromMigrations: false);
         modelBuilder.ConfigureAsterSagaEntities(SqlServerSchemaValidation.DefaultSchema, excludeFromMigrations: false);
 
-        // Attach SQL Server INCLUDE (TransportName) to the filtered claim index (tech-design-p4-p5 §6.1).
+        // Attach SQL Server INCLUDE (TransportName) to the filtered claim index (tech-design-p4-p5 §6.1, R10-26 Sequence tie-breaker).
         modelBuilder.Entity<OutboxDelivery>()
-            .HasIndex(e => new { e.NextAttemptAtUtc, e.CreatedAtUtc })
+            .HasIndex(e => new { e.NextAttemptAtUtc, e.CreatedAtUtc, e.Sequence })
             .HasDatabaseName("IX_OutboxDeliveries_Claim")
             .HasFilter("[Status] < 2")
             .IncludeProperties(e => e.TransportName);

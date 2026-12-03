@@ -19,7 +19,65 @@ public abstract class OutboxStoreConformanceTests
         IReadOnlyCollection<Guid>? deliveryIds = null,
         CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// Controls whether each claimed delivery is expected to have a distinct lease token.
+    /// Leave <see langword="true"/> for stores using per-delivery tokens; override to <see langword="false"/> ONLY
+    /// for stores that issue batch-scoped lease tokens shared across deliveries claimed in the same batch (e.g. MongoDB).
+    /// </summary>
     protected virtual bool LeaseTokenIsPerDelivery => true;
+
+    [Fact]
+    public async Task MarkPublishedBatch_AfterLeaseReclaim_StaleTokenReturnsLost()
+    {
+        var baseStore = await CreateStoreAsync();
+        if (baseStore is not IOutboxBatchStore batchStore)
+        {
+            return;
+        }
+
+        var t0 = DateTime.UtcNow.AddSeconds(-30);
+        var seedA = new OutboxSeed
+        {
+            MessageId = $"reclaim-batch-a-{Guid.NewGuid():N}",
+            TransportName = "mem",
+            NextAttemptAtUtc = t0,
+        };
+        var seedB = new OutboxSeed
+        {
+            MessageId = $"reclaim-batch-b-{Guid.NewGuid():N}",
+            TransportName = "mem",
+            NextAttemptAtUtc = t0.AddSeconds(1),
+        };
+        await SeedAsync([seedA, seedB]);
+
+        var initial = await baseStore.Claim(10, TimeSpan.FromMinutes(2), ["mem"]);
+        var firstClaimA = initial.Single(c => c.DeliveryId == seedA.DeliveryId);
+        var firstClaimB = initial.Single(c => c.DeliveryId == seedB.DeliveryId);
+
+        // Expire seedA's lease and reclaim it while leaving seedB under its original valid lease.
+        await AdvanceDbClockAsync(TimeSpan.FromMinutes(10), [seedA.DeliveryId]);
+        var reclaimed = await baseStore.Claim(10, TimeSpan.FromMinutes(5), ["mem"]);
+        var secondClaimA = Assert.Single(reclaimed, c => c.DeliveryId == seedA.DeliveryId);
+        Assert.NotEqual(firstClaimA.LeaseToken, secondClaimA.LeaseToken);
+
+        // Submitting seedA's stale pre-reclaim token alongside seedB's live token must reject only seedA.
+        var lost = await batchStore.MarkPublishedBatch(
+        [
+            new OutboxLeaseRef(seedA.DeliveryId, firstClaimA.LeaseToken),
+            new OutboxLeaseRef(seedB.DeliveryId, firstClaimB.LeaseToken),
+        ]);
+
+        var lostId = Assert.Single(lost);
+        Assert.Equal(seedA.DeliveryId, lostId);
+
+        var snapA = await ReadDeliveryAsync(seedA.DeliveryId);
+        var snapB = await ReadDeliveryAsync(seedB.DeliveryId);
+        Assert.NotNull(snapA);
+        Assert.NotNull(snapB);
+        Assert.Equal(OutboxDeliveryStatus.Leased, snapA.Status);
+        Assert.Equal(secondClaimA.LeaseToken, snapA.LeaseToken);
+        Assert.Equal(OutboxDeliveryStatus.Published, snapB.Status);
+    }
 
     [Fact]
     public async Task Claim_SkipsLocked_NoDoubleClaim_Concurrent8()

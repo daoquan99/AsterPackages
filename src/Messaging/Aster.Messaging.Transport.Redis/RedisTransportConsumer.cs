@@ -290,7 +290,11 @@ internal sealed class RedisTransportConsumer : ITransportConsumer
                 catch (RedisServerException ex) when (StackExchangeRedisDatabasePort.IsNoGroupOrNoKey(ex))
                 {
                     _prefetchSlots.Release(acquired);
-                    RedisTransportLog.ConsumerGroupMissing(_logger, _transport.TransportName, Endpoint.Name);
+                    if (_transport.ShouldLogConsumerGroupMissing(streamKey, Endpoint.Name))
+                    {
+                        RedisTransportLog.ConsumerGroupMissing(_logger, _transport.TransportName, Endpoint.Name);
+                    }
+
                     _transport.ReportConsumerGroupMissing(streamKey, Endpoint.Name);
                     await _transport.TryRecreateConsumerGroupAsync(Endpoint, streamKey, pollCt).ConfigureAwait(false);
                     await DelaySafeAsync(TimeSpan.FromMilliseconds(100), pollCt).ConfigureAwait(false);

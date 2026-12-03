@@ -14,10 +14,16 @@ internal enum PartitionWorkerState
 
 /// <summary>
 /// Per-partition sequential execution state machine (tech-design-p6-p9 §3.5, §R1.5 B6/NIT11/Q2.3, §R2 N2, ADR-032).
-/// Guarantees strict FIFO processing within one partition, bounded per-partition prefetch queue with high/low-water
-/// pause/resume hysteresis + 1 in-flight slot, epoch-guarded <c>StoreOffset</c>, and pause/backoff isolation on
-/// dead-letter produce failures.
 /// </summary>
+/// <remarks>
+/// Core state invariants:
+/// <list type="bullet">
+/// <item><description><b>FIFO and single in-flight slot:</b> At most one <c>_inFlightItem</c> executes at a time, drained strictly FIFO from <c>_queue</c>.</description></item>
+/// <item><description><b>Bounded prefetch hysteresis:</b> <c>Pause</c> engages at <c>_queue.Count &gt;= _highWater</c> and <c>Resume</c> fires only at <c>&lt;= _lowWater</c> once unblocked.</description></item>
+/// <item><description><b>Epoch-monotone fence:</b> Rebalance revoke/loss/close bumps <c>_epoch</c>; stale worker tasks can never call <c>StoreOffset</c> or mutate active rewind state.</description></item>
+/// <item><description><b>Rewind barrier &amp; truncated-log recovery:</b> Unaccepted records pause and set <c>_rewindTarget</c> (smallest unaccepted offset) plus <c>_pendingSeekSequence</c>; while seek is unconfirmed, offsets <c>!= _rewindTarget</c> are rejected and re-sought; once a poll-thread seek succeeds (<c>_pendingSeekSequence is null &amp;&amp; _rewindSeekSucceeded</c>), any post-seek offset (including <c>offset &lt; _rewindTarget</c> from unclean leader election/log truncation) clears the stale target before <c>Blocked</c>/<c>Overflow</c> checks.</description></item>
+/// </list>
+/// </remarks>
 internal sealed class PartitionWorker : IDisposable
 {
     private static readonly TimeSpan InitialDlqBackoff = TimeSpan.FromSeconds(1);
@@ -238,10 +244,13 @@ internal sealed class PartitionWorker : IDisposable
 
             epoch = _epoch;
             var offset = result.Offset.Value;
+            var seekConfirmed = _pendingSeekSequence is null && _rewindSeekSucceeded;
             var rejectForRewindGuard = _activeAbandonedSeeks > 0
                 || (_seekWithCompletion is not null && _pendingSeekSequence is not null)
                 || (_rewindTarget is { } target
-                    && (offset < target || (offset > target && (_pendingSeekSequence is not null || !_rewindSeekSucceeded))));
+                    && !seekConfirmed
+                    && offset != target);
+            var allowTruncatedRetarget = false;
 
             if (rejectForRewindGuard)
             {
@@ -261,10 +270,11 @@ internal sealed class PartitionWorker : IDisposable
                 _pausedForDlq = true;
                 needSyncPause = true;
                 accepted = false;
+                allowTruncatedRetarget = seekConfirmed;
             }
             else if (_inFlightItem is null)
             {
-                if (_rewindTarget is { } acceptedTarget && offset >= acceptedTarget)
+                if (_rewindTarget is { } acceptedTarget && (seekConfirmed || offset >= acceptedTarget))
                 {
                     _rewindTarget = null;
                     _rewindSeekSucceeded = false;
@@ -279,7 +289,7 @@ internal sealed class PartitionWorker : IDisposable
             }
             else if (_queue.Count < _queueCapacity)
             {
-                if (_rewindTarget is { } acceptedTarget && offset >= acceptedTarget)
+                if (_rewindTarget is { } acceptedTarget && (seekConfirmed || offset >= acceptedTarget))
                 {
                     _rewindTarget = null;
                     _rewindSeekSucceeded = false;
@@ -301,6 +311,7 @@ internal sealed class PartitionWorker : IDisposable
                 _state = PartitionWorkerState.Paused;
                 needSyncPause = true;
                 accepted = false;
+                allowTruncatedRetarget = seekConfirmed;
             }
 
             if (accepted)
@@ -310,7 +321,13 @@ internal sealed class PartitionWorker : IDisposable
 
             if (!accepted)
             {
-                _rewindTarget ??= offset;
+                // Preserve the earliest unaccepted rewind target; only lower it when a confirmed poll-thread seek
+                // delivered an even smaller offset (truncated log after unclean leader election).
+                if (_rewindTarget is not { } existingTarget || (allowTruncatedRetarget && offset < existingTarget))
+                {
+                    _rewindTarget = offset;
+                }
+
                 seekTargetOffset = _rewindTarget.Value;
                 needSyncSeek = true;
                 if (_pendingSeekSequence is null)

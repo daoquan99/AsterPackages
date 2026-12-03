@@ -534,6 +534,42 @@ public sealed class NewtonsoftJsonMessageSerializerTests
         }
     }
 
+    [Fact]
+    public void Deserialize_ConverterThrowsArgumentOrInvalidOperation_ThrowsFixedMessageRejectedWithoutSecret()
+    {
+        foreach (var factory in new Func<Exception>[]
+        {
+            () => new ArgumentException("SECRET-CONVERTER-DETAIL-5"),
+            () => new InvalidOperationException("SECRET-CONVERTER-DETAIL-6"),
+        })
+        {
+            var settings = new JsonSerializerSettings();
+            settings.Converters.Add(new ThrowingConverter(factory));
+            var serializer = new NewtonsoftJsonMessageSerializer(settings);
+            var payload = Encoding.UTF8.GetBytes("{\"legacy_name\":\"ok\"}");
+
+            var ex = Assert.Throws<MessageRejectedException>(() =>
+                serializer.Deserialize(payload, typeof(TaggedMessage)));
+
+            Assert.Equal(FixedRejectedMessage, ex.Message);
+            Assert.Null(ex.InnerException);
+            Assert.DoesNotContain("SECRET-CONVERTER-DETAIL", ex.Message, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void ReflectionPin_SerializationBinderAdapterField_ExistsWithExpectedName()
+    {
+        // Pin Newtonsoft.Json's internal SerializationBinderAdapter field inspected by IsCustomBinder so upgrades fail loudly if renamed.
+        var adapterType = typeof(JsonSerializerSettings).Assembly.GetType(
+            "Newtonsoft.Json.Serialization.SerializationBinderAdapter",
+            throwOnError: true)!;
+        var field = adapterType.GetField(
+            "SerializationBinder",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
+        Assert.NotNull(field);
+    }
+
     [Theory]
     [InlineData(TypeNameHandling.Auto)]
     [InlineData(TypeNameHandling.All)]

@@ -14,7 +14,11 @@ internal sealed record ResolvedRedisSecurity(
     string? CaCertificatePath,
     string? ClientCertificatePath,
     string? ClientCertificatePassword,
-    bool AllowPlaintextCredentials);
+    bool AllowPlaintextCredentials)
+{
+    public override string ToString() =>
+        $"ResolvedRedisSecurity {{ User = {(string.IsNullOrEmpty(User) ? "<none>" : User)}, Password = {(string.IsNullOrEmpty(Password) ? "<none>" : "[REDACTED]")}, UseTls = {UseTls}, TlsHost = {TlsHost}, CaCertificatePath = {CaCertificatePath}, ClientCertificatePath = {ClientCertificatePath}, ClientCertificatePassword = {(string.IsNullOrEmpty(ClientCertificatePassword) ? "<none>" : "[REDACTED]")}, AllowPlaintextCredentials = {AllowPlaintextCredentials} }}";
+}
 
 internal static partial class RedisValidation
 {

@@ -286,6 +286,29 @@ public sealed partial class RedisValidationAndKeysTests
     [GeneratedRegex(@"\b(config|configOptions|redisOptions|adminOptions|options)\.ToString\s*\(", RegexOptions.Compiled)]
     private static partial Regex OptionsVariableToStringRegex();
 
+    [Fact]
+    public void ResolvedRedisSecurity_ToString_RedactsPasswords()
+    {
+        const string passwordSecret = "ASTER-SECRET-PASSWORD-99";
+        const string clientCertSecret = "ASTER-SECRET-PFX-99";
+
+        var security = new ResolvedRedisSecurity(
+            User: "aster-user",
+            Password: passwordSecret,
+            UseTls: true,
+            TlsHost: "redis.internal",
+            CaCertificatePath: "/etc/ssl/ca.pem",
+            ClientCertificatePath: "/etc/ssl/client.pfx",
+            ClientCertificatePassword: clientCertSecret,
+            AllowPlaintextCredentials: false);
+
+        var rendered = security.ToString();
+        Assert.DoesNotContain(passwordSecret, rendered, StringComparison.Ordinal);
+        Assert.DoesNotContain(clientCertSecret, rendered, StringComparison.Ordinal);
+        Assert.Contains("[REDACTED]", rendered, StringComparison.Ordinal);
+        Assert.Contains("redis.internal", rendered, StringComparison.Ordinal);
+    }
+
     private static string FindRepoRoot()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);

@@ -37,5 +37,9 @@ public sealed class AsterPostgreSqlMessagingSchemaDbContext : DbContext
             AsterStoreDialect.PostgreSql,
             PostgreSqlSchemaValidation.DefaultSchema,
             excludeFromMigrations: false);
+
+        modelBuilder.Entity<Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDelivery>()
+            .Property(e => e.Sequence)
+            .UseIdentityAlwaysColumn();
     }
 }

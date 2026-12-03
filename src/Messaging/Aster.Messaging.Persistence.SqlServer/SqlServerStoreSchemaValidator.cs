@@ -73,8 +73,21 @@ internal sealed class SqlServerStoreSchemaValidator : IHostedService
 
     private void CheckEntitySchema(DbContext db, Type contextType, Type entityType, List<string> errors)
     {
+        const string storeDialectAnnotationName = "Aster:StoreDialect";
         var efEntity = db.Model.FindEntityType(entityType);
-        if (efEntity is not null && !string.Equals(efEntity.GetSchema(), _storeSchema, StringComparison.Ordinal))
+        if (efEntity is null)
+        {
+            return;
+        }
+
+        if (efEntity.FindAnnotation(storeDialectAnnotationName)?.Value is int rawDialect
+            && rawDialect != (int)AsterStoreDialect.SqlServer)
+        {
+            errors.Add(
+                $"Dialect mismatch for '{entityType.Name}' on '{contextType.Name}': configured with '{(AsterStoreDialect)rawDialect}' instead of '{nameof(AsterStoreDialect)}.{nameof(AsterStoreDialect.SqlServer)}'.");
+        }
+
+        if (!string.Equals(efEntity.GetSchema(), _storeSchema, StringComparison.Ordinal))
         {
             errors.Add(
                 $"Schema mismatch for '{entityType.Name}' on '{contextType.Name}': mapped schema '{efEntity.GetSchema()}' does not match SQL Server outbox store schema '{_storeSchema}'.");

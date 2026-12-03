@@ -124,3 +124,14 @@ services.AddAsterOutboxDispatcher(o =>
 **Lỗi cấu hình thường gặp khác:**
 - Thiếu `AsterStoreDialect.PostgreSql` trên bất kỳ `DbContext` nào map entity `Outbox`/`Inbox`/`Saga`: host sẽ từ chối khởi động với `MessagingConfigurationException` yêu cầu gọi `ConfigureAster*Entities(AsterStoreDialect.PostgreSql)`.
 - Truyền tên schema vượt quá 63 byte UTF-8 hoặc sai định dạng định danh: ném `ArgumentException` ngay lúc cấu hình.
+
+## 6. Nâng cấp bảng lớn có sẵn dữ liệu (`AddOutboxDeliverySequence`)
+
+Migration `AddOutboxDeliverySequence` thêm cột `"Sequence" bigint GENERATED ALWAYS AS IDENTITY NOT NULL` vào `"messaging"."OutboxDeliveries"` và tạo lại index lọc `IX_OutboxDeliveries_Claim` trên `("NextAttemptAtUtc", "CreatedAtUtc", "Sequence") WHERE "Status" < 2`:
+
+- **Tác động khóa trên bảng lớn:** Ở PostgreSQL, `ALTER TABLE ... ADD COLUMN "Sequence" bigint GENERATED ALWAYS AS IDENTITY NOT NULL` giữ khóa `ACCESS EXCLUSIVE` trong lúc gắn identity và ghi lại/điền giá trị cho các dòng hiện có; `CREATE INDEX` mặc định giữ khóa `SHARE` (chặn ghi đồng thời).
+- **Khuyến nghị vận hành khi bảng `OutboxDeliveries` lớn:**
+  1. Dọn hoặc lưu trữ trước các dòng `Published` cũ trước khi chạy nâng cấp.
+  2. Kiểm tra trước script DDL bằng `dotnet ef migrations script` trên môi trường staging có dung lượng tương đương.
+  3. Nếu chỉ muốn tách thời gian khóa dựng index sau khi thêm cột `"Sequence"`, có thể áp dụng DDL ngoài cửa sổ giao dịch (tạo index mới bằng `CREATE INDEX CONCURRENTLY`) rồi đồng bộ lịch sử migration, hoặc chạy trực tiếp trong cửa sổ bảo trì ngắn.
+  4. Không truyền `"Sequence"` vào `INSERT`/`COPY` thông thường vì cột dùng `GENERATED ALWAYS AS IDENTITY`.

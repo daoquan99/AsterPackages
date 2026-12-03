@@ -184,6 +184,14 @@ public sealed class NewtonsoftJsonMessageSerializer : IMessageSerializer
         {
             throw new MessageRejectedException(DeserializationFailedMessage);
         }
+        catch (ArgumentException)
+        {
+            throw new MessageRejectedException(DeserializationFailedMessage);
+        }
+        catch (InvalidOperationException)
+        {
+            throw new MessageRejectedException(DeserializationFailedMessage);
+        }
 
         if (result is null || !messageType.IsInstanceOfType(result))
         {
