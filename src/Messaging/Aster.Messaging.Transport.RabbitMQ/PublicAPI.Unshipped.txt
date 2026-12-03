@@ -1,1 +1,3 @@
 #nullable enable
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.SeparateConsumerConnection.get -> bool
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.SeparateConsumerConnection.set -> void

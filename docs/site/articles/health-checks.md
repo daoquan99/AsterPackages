@@ -39,8 +39,8 @@ builder.Services.AddHealthChecks()
 
 - **InMemory (`InMemoryTransport`):** `Healthy` (`"healthy"`), `Unhealthy` (`"transport-not-started"` or `"transport-stopped"`).
 - **RabbitMQ (`RabbitMqTransport`):**
-  - `Healthy` (`"healthy"`) when connected and all temporary reply consumers are attached.
-  - `Degraded` (`"transport-recovering"`) when connection is open/recovering, or `Degraded` (`"reply-endpoint-detached"`) when a temporary reply consumer is detached.
+  - `Healthy` (`"healthy"`) when both publish and consumer connections (or the single shared connection when `SeparateConsumerConnection = false`) are open and all temporary reply consumers are attached.
+  - `Degraded` (`"transport-recovering"`) when either connection is closed/recovering, or `Degraded` (`"reply-endpoint-detached"`) when a temporary reply consumer is detached.
   - `Unhealthy` (`"transport-not-started"`, `"transport-faulted"`, or `"transport-stopped"`).
 - **Kafka (`KafkaTransport`):**
   - `Healthy` (`"healthy"`) when initial metadata succeeded and the latest metadata check succeeded within `2 × HealthInterval`.

@@ -86,16 +86,21 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
     private int _maxMessageSizeBytes = 16 * 1024 * 1024;
     private int _consumerAckBatchSize = 32;
     private TimeSpan _consumerAckFlushInterval = TimeSpan.FromMilliseconds(5);
+    private bool _separateConsumerConnection = true;
     private TransportCapabilities? _frozenCapabilities;
 
     private IConnection? _connection;
+    private IConnection? _consumerConnection;
     private PublisherChannelSlot[] _publisherSlots = [];
     private PublisherChannelSlot[] _deadLetterSlots = [];
     private int _nextPublisherSlot = -1;
     private int _nextDeadLetterSlot = -1;
     private int _inFlightPublishes;
     private long _connectionEpoch;
+    private long _consumerConnectionEpoch;
     private long _publisherChannelResetCount;
+    private long _consumerBatchAckCount;
+    private long _consumerIndividualAckCount;
     private int _consumerUnexpectedShutdownCount;
     private int _consumerRecoveryCount;
     private TaskCompletionSource? _inFlightPublishesDrainedTcs;
@@ -397,11 +402,58 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         }
     }
 
+    /// <summary>
+    /// Gets or sets a value indicating whether consumer channels use a dedicated broker connection separate from
+    /// publisher, topology-provisioning, redelivery, and dead-letter channels. Defaults to <see langword="true"/>
+    /// per RabbitMQ best practice so publish backpressure and large publish frames do not stall consumer acknowledgements.
+    /// Set to <see langword="false"/> to share a single broker connection as in <c>1.0.0-rc.2</c>.
+    /// <para>
+    /// Dead-letter republishes and delayed redeliveries triggered by consumers continue to execute on the
+    /// publisher/dead-letter connection and are confirmed before the consumer acknowledges the source delivery
+    /// (preserving at-least-once semantics; failures fall back to <c>basic.reject(requeue: false)</c>).
+    /// </para>
+    /// </summary>
+    /// <exception cref="InvalidOperationException">Assigned after the transport has started.</exception>
+    public bool SeparateConsumerConnection
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _separateConsumerConnection;
+            }
+        }
+        set
+        {
+            lock (_gate)
+            {
+                EnsureMutableLocked(nameof(SeparateConsumerConnection));
+                _separateConsumerConnection = value;
+            }
+        }
+    }
+
     internal RabbitMqTestHooks? TestHooks { get; set; }
 
     internal long PublisherChannelResetCount => Interlocked.Read(ref _publisherChannelResetCount);
 
     internal void IncrementPublisherChannelResetCount() => Interlocked.Increment(ref _publisherChannelResetCount);
+
+    internal long ConsumerBatchAckCount => Interlocked.Read(ref _consumerBatchAckCount);
+
+    internal long ConsumerIndividualAckCount => Interlocked.Read(ref _consumerIndividualAckCount);
+
+    internal void RecordConsumerAckFrame(bool multiple)
+    {
+        if (multiple)
+        {
+            Interlocked.Increment(ref _consumerBatchAckCount);
+        }
+        else
+        {
+            Interlocked.Increment(ref _consumerIndividualAckCount);
+        }
+    }
 
     internal int ConsumerUnexpectedShutdownCount => Volatile.Read(ref _consumerUnexpectedShutdownCount);
 
@@ -635,7 +687,9 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
 
         string? uriString;
         StartupConnectMode connectMode;
-        ConnectionFactory factory;
+        bool separateConsumerConnection;
+        ConnectionFactory publishFactory;
+        ConnectionFactory? consumerFactory;
 
         lock (_gate)
         {
@@ -646,6 +700,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
 
             uriString = _connectionUriString;
             connectMode = _startupConnectMode;
+            separateConsumerConnection = _separateConsumerConnection;
             _transportName = transportName;
             _frozenCapabilities = BuildCapabilitiesLocked();
             _state = TransportState.Starting;
@@ -655,7 +710,13 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         {
             var validatedUri = RabbitMqValidation.ValidateAndParseUri(uriString);
             RabbitMqValidation.ValidateTlsConfiguration(validatedUri, _tlsOptions);
-            factory = BuildConnectionFactory(validatedUri, transportName);
+            publishFactory = BuildConnectionFactory(
+                validatedUri,
+                transportName,
+                separateConsumerConnection ? "-publish" : null);
+            consumerFactory = separateConsumerConnection
+                ? BuildConnectionFactory(validatedUri, transportName, "-consume")
+                : null;
 
             InitializePublisherPool();
 
@@ -666,7 +727,9 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                     if (_state == TransportState.Starting)
                     {
                         _state = TransportState.Started;
-                        _backgroundTasks.Add(Task.Run(() => BackgroundConnectLoopAsync(factory), CancellationToken.None));
+                        _backgroundTasks.Add(Task.Run(
+                            () => BackgroundConnectLoopAsync(publishFactory, consumerFactory),
+                            CancellationToken.None));
                     }
                 }
 
@@ -674,8 +737,14 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
             }
 
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdownCts.Token);
-            var connection = await ConnectWithRetryAsync(factory, linkedCts.Token).ConfigureAwait(false);
-            await AttachConnectionAsync(connection, linkedCts.Token).ConfigureAwait(false);
+            var publishConnection = await ConnectWithRetryAsync(publishFactory, isConsumer: false, linkedCts.Token).ConfigureAwait(false);
+            await AttachConnectionAsync(publishConnection, linkedCts.Token).ConfigureAwait(false);
+
+            if (consumerFactory is not null)
+            {
+                var consumerConnection = await ConnectWithRetryAsync(consumerFactory, isConsumer: true, linkedCts.Token).ConfigureAwait(false);
+                await AttachConsumerConnectionAsync(consumerConnection, linkedCts.Token).ConfigureAwait(false);
+            }
 
             lock (_gate)
             {
@@ -884,7 +953,36 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         }
     }
 
+    internal IConnection? TryGetOpenConsumerConnection()
+    {
+        lock (_gate)
+        {
+            if (!_separateConsumerConnection)
+            {
+                return _connection is { IsOpen: true } ? _connection : null;
+            }
+
+            return _consumerConnection is { IsOpen: true } ? _consumerConnection : null;
+        }
+    }
+
     internal long ConnectionEpoch => Volatile.Read(ref _connectionEpoch);
+
+    internal long ConsumerConnectionEpoch
+    {
+        get
+        {
+            bool separate;
+            lock (_gate)
+            {
+                separate = _separateConsumerConnection;
+            }
+
+            return separate
+                ? Volatile.Read(ref _consumerConnectionEpoch)
+                : Volatile.Read(ref _connectionEpoch);
+        }
+    }
 
     internal void InvalidateEndpointTopologyCache(string endpointName)
     {
@@ -907,8 +1005,14 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                 return;
             }
 
-            var connection = TryGetOpenConnection()
-                ?? throw new TransportUnavailableException("RabbitMQ transport is not currently connected to the broker.");
+            // Exclusive temporary queues must be declared on the consumer connection; shared durable topology can use either.
+            var connection = endpoint.Temporary
+                ? TryGetOpenConsumerConnection()
+                : (TryGetOpenConnection() ?? TryGetOpenConsumerConnection());
+            if (connection is null)
+            {
+                throw new TransportUnavailableException("RabbitMQ transport is not currently connected to the broker.");
+            }
 
             var channel = await connection.CreateChannelAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
             await using (channel.ConfigureAwait(false))
@@ -1055,8 +1159,12 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         }
     }
 
-    private ConnectionFactory BuildConnectionFactory(Uri validatedUri, string transportName)
+    private ConnectionFactory BuildConnectionFactory(Uri validatedUri, string transportName, string? clientNameSuffix = null)
     {
+        var baseName = string.IsNullOrWhiteSpace(_clientProvidedName)
+            ? $"aster-{transportName}"
+            : _clientProvidedName;
+
         var factory = new ConnectionFactory
         {
             Uri = validatedUri,
@@ -1064,9 +1172,9 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
             TopologyRecoveryEnabled = _automaticRecovery,
             NetworkRecoveryInterval = TimeSpan.FromSeconds(1),
             RequestedHeartbeat = TimeSpan.FromSeconds(30),
-            ClientProvidedName = string.IsNullOrWhiteSpace(_clientProvidedName)
-                ? $"aster-{transportName}"
-                : _clientProvidedName,
+            ClientProvidedName = string.IsNullOrEmpty(clientNameSuffix)
+                ? baseName
+                : string.Concat(baseName, clientNameSuffix),
         };
 
         if (RequestedChannelMaxForTesting is { } channelMax)
@@ -1121,7 +1229,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         }
     }
 
-    private async Task<IConnection> ConnectWithRetryAsync(ConnectionFactory factory, CancellationToken cancellationToken)
+    private async Task<IConnection> ConnectWithRetryAsync(ConnectionFactory factory, bool isConsumer, CancellationToken cancellationToken)
     {
         var attempt = 0;
         var delay = _initialConnectRetryDelay;
@@ -1137,7 +1245,15 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                 var connection = TestHooks?.CreateConnectionOverride is { } createOverride
                     ? await createOverride(factory, cancellationToken).ConfigureAwait(false)
                     : await factory.CreateConnectionAsync(cancellationToken).ConfigureAwait(false);
-                RabbitMqTransportLog.Connected(_logger, _transportName);
+                if (isConsumer)
+                {
+                    RabbitMqTransportLog.ConsumerConnectionConnected(_logger, _transportName);
+                }
+                else
+                {
+                    RabbitMqTransportLog.Connected(_logger, _transportName);
+                }
+
                 return connection;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -1161,14 +1277,24 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         }
     }
 
-    private async Task BackgroundConnectLoopAsync(ConnectionFactory factory)
+    private async Task BackgroundConnectLoopAsync(ConnectionFactory publishFactory, ConnectionFactory? consumerFactory)
     {
         try
         {
-            var connection = await ConnectWithRetryAsync(factory, _shutdownCts.Token).ConfigureAwait(false);
+            var connection = await ConnectWithRetryAsync(publishFactory, isConsumer: false, _shutdownCts.Token).ConfigureAwait(false);
             await AttachConnectionAsync(connection, _shutdownCts.Token).ConfigureAwait(false);
 
-            ProvisionedEndpointRecord[] endpoints;
+            // Provision non-temporary endpoints independently with per-endpoint retry (1s -> 30s backoff; 406 logs Error and stops).
+            await ProvisionBackgroundEndpointsAsync(temporaryOnly: false).ConfigureAwait(false);
+
+            if (consumerFactory is not null)
+            {
+                var consumerConnection = await ConnectWithRetryAsync(consumerFactory, isConsumer: true, _shutdownCts.Token).ConfigureAwait(false);
+                await AttachConsumerConnectionAsync(consumerConnection, _shutdownCts.Token).ConfigureAwait(false);
+            }
+
+            await ProvisionBackgroundEndpointsAsync(temporaryOnly: true).ConfigureAwait(false);
+
             RabbitMqTransportConsumer[] consumers;
             lock (_gate)
             {
@@ -1177,29 +1303,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                     return;
                 }
 
-                endpoints = _endpoints.Values.ToArray();
                 consumers = _consumers.ToArray();
-            }
-
-            // Provision each endpoint independently with per-endpoint retry (1s -> 30s backoff; 406 logs Error and stops).
-            foreach (var ep in endpoints)
-            {
-                try
-                {
-                    await EnsureEndpointProvisionedOnBrokerAsync(ep.Definition, _shutdownCts.Token).ConfigureAwait(false);
-                }
-                catch (MessagingConfigurationException)
-                {
-                    RabbitMqTransportLog.EndpointConfigurationError(_logger, _transportName, ep.Definition.Name);
-                }
-                catch (OperationCanceledException) when (_shutdownCts.IsCancellationRequested)
-                {
-                    return;
-                }
-                catch
-                {
-                    ScheduleBackgroundEndpointProvisionRetry(ep.Definition);
-                }
             }
 
             // Attach each consumer independently; failures reuse consumer recovery loop (1s -> 30s backoff).
@@ -1211,6 +1315,42 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         catch (OperationCanceledException) when (_shutdownCts.IsCancellationRequested)
         {
             // Normal shutdown while connecting in background.
+        }
+    }
+
+    private async Task ProvisionBackgroundEndpointsAsync(bool temporaryOnly)
+    {
+        ProvisionedEndpointRecord[] endpoints;
+        lock (_gate)
+        {
+            if (_state != TransportState.Started)
+            {
+                return;
+            }
+
+            endpoints = _endpoints.Values
+                .Where(r => r.Definition.Temporary == temporaryOnly)
+                .ToArray();
+        }
+
+        foreach (var ep in endpoints)
+        {
+            try
+            {
+                await EnsureEndpointProvisionedOnBrokerAsync(ep.Definition, _shutdownCts.Token).ConfigureAwait(false);
+            }
+            catch (MessagingConfigurationException)
+            {
+                RabbitMqTransportLog.EndpointConfigurationError(_logger, _transportName, ep.Definition.Name);
+            }
+            catch (OperationCanceledException) when (_shutdownCts.IsCancellationRequested)
+            {
+                return;
+            }
+            catch
+            {
+                ScheduleBackgroundEndpointProvisionRetry(ep.Definition);
+            }
         }
     }
 
@@ -1257,7 +1397,10 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                 attempt++;
                 try
                 {
-                    if (TryGetOpenConnection() is null)
+                    var openConn = endpoint.Temporary
+                        ? TryGetOpenConsumerConnection()
+                        : (TryGetOpenConnection() ?? TryGetOpenConsumerConnection());
+                    if (openConn is null)
                     {
                         throw new TransportUnavailableException("Broker connection is not currently open.");
                     }
@@ -1303,10 +1446,31 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         }
     }
 
-    private async Task AttachConnectionAsync(IConnection connection, CancellationToken cancellationToken)
+    private Task AttachConnectionAsync(IConnection connection, CancellationToken cancellationToken) =>
+        AttachConnectionRoleAsync(
+            connection,
+            isConsumer: false,
+            OnConnectionShutdownAsync,
+            OnConnectionRecoverySucceededAsync,
+            cancellationToken);
+
+    private Task AttachConsumerConnectionAsync(IConnection connection, CancellationToken cancellationToken) =>
+        AttachConnectionRoleAsync(
+            connection,
+            isConsumer: true,
+            OnConsumerConnectionShutdownAsync,
+            OnConsumerConnectionRecoverySucceededAsync,
+            cancellationToken);
+
+    private async Task AttachConnectionRoleAsync(
+        IConnection connection,
+        bool isConsumer,
+        AsyncEventHandler<ShutdownEventArgs> shutdownHandler,
+        AsyncEventHandler<AsyncEventArgs> recoveryHandler,
+        CancellationToken cancellationToken)
     {
-        connection.ConnectionShutdownAsync += OnConnectionShutdownAsync;
-        connection.RecoverySucceededAsync += OnConnectionRecoverySucceededAsync;
+        connection.ConnectionShutdownAsync += shutdownHandler;
+        connection.RecoverySucceededAsync += recoveryHandler;
 
         bool keep;
         lock (_gate)
@@ -1314,28 +1478,50 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
             keep = _state is TransportState.Starting or TransportState.Started;
             if (keep)
             {
-                Interlocked.Increment(ref _connectionEpoch);
-                _connection = connection;
+                if (isConsumer)
+                {
+                    Interlocked.Increment(ref _consumerConnectionEpoch);
+                    _consumerConnection = connection;
+                }
+                else
+                {
+                    Interlocked.Increment(ref _connectionEpoch);
+                    _connection = connection;
+                }
             }
         }
 
         if (!keep)
         {
-            connection.ConnectionShutdownAsync -= OnConnectionShutdownAsync;
-            connection.RecoverySucceededAsync -= OnConnectionRecoverySucceededAsync;
+            connection.ConnectionShutdownAsync -= shutdownHandler;
+            connection.RecoverySucceededAsync -= recoveryHandler;
             await CloseConnectionSafeAsync(connection).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
         }
     }
 
-    private Task OnConnectionShutdownAsync(object sender, ShutdownEventArgs e)
+    private Task OnConnectionShutdownAsync(object sender, ShutdownEventArgs e) =>
+        HandleConnectionShutdownAsync(sender, e, isConsumer: false);
+
+    private Task OnConsumerConnectionShutdownAsync(object sender, ShutdownEventArgs e) =>
+        HandleConnectionShutdownAsync(sender, e, isConsumer: true);
+
+    private Task HandleConnectionShutdownAsync(object sender, ShutdownEventArgs e, bool isConsumer)
     {
         if (e.Initiator == ShutdownInitiator.Application)
         {
             return Task.CompletedTask;
         }
 
-        Interlocked.Increment(ref _connectionEpoch);
+        if (isConsumer)
+        {
+            Interlocked.Increment(ref _consumerConnectionEpoch);
+        }
+        else
+        {
+            Interlocked.Increment(ref _connectionEpoch);
+        }
+
         RabbitMqTransportConsumer[]? consumersToStopRecovery = null;
         RabbitMqTransportConsumer[]? allConsumers = null;
 
@@ -1346,13 +1532,19 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                 return Task.CompletedTask;
             }
 
+            var expectedConnection = isConsumer ? _consumerConnection : _connection;
+            if (!ReferenceEquals(sender, expectedConnection))
+            {
+                return Task.CompletedTask;
+            }
+
             if (!_automaticRecovery)
             {
                 _state = TransportState.Faulted;
                 consumersToStopRecovery = _consumers.ToArray();
                 RabbitMqTransportLog.ConnectionFaulted(_logger, _transportName, e.ReplyCode);
             }
-            else
+            else if (isConsumer || !_separateConsumerConnection)
             {
                 allConsumers = _consumers.ToArray();
             }
@@ -1381,12 +1573,64 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
     {
         RabbitMqTransportLog.ConnectionRecovered(_logger, _transportName);
         _declaredExchanges.Clear();
-        _declaredEndpoints.Clear();
-        var epoch = Volatile.Read(ref _connectionEpoch);
+
+        bool separate;
+        List<string>? nonTempKeys = null;
+        RabbitMqTransportConsumer[]? consumers = null;
+        lock (_gate)
+        {
+            if (!ReferenceEquals(sender, _connection))
+            {
+                return Task.CompletedTask;
+            }
+
+            separate = _separateConsumerConnection;
+            if (!separate)
+            {
+                consumers = _consumers.ToArray();
+            }
+            else
+            {
+                nonTempKeys = _endpoints.Values
+                    .Where(static r => !r.Definition.Temporary)
+                    .Select(static r => r.Definition.Name)
+                    .ToList();
+            }
+        }
+
+        if (!separate)
+        {
+            _declaredEndpoints.Clear();
+            var epoch = Volatile.Read(ref _connectionEpoch);
+            foreach (var consumer in consumers!)
+            {
+                consumer.OnConnectionRecovered(epoch);
+            }
+        }
+        else if (nonTempKeys is not null)
+        {
+            foreach (var key in nonTempKeys)
+            {
+                _declaredEndpoints.TryRemove(key, out _);
+            }
+        }
+
+        return Task.CompletedTask;
+    }
+
+    private Task OnConsumerConnectionRecoverySucceededAsync(object sender, AsyncEventArgs e)
+    {
+        RabbitMqTransportLog.ConsumerConnectionRecovered(_logger, _transportName);
+        var epoch = Volatile.Read(ref _consumerConnectionEpoch);
 
         RabbitMqTransportConsumer[] consumers;
         lock (_gate)
         {
+            if (!ReferenceEquals(sender, _consumerConnection))
+            {
+                return Task.CompletedTask;
+            }
+
             consumers = _consumers.ToArray();
         }
 
@@ -1397,6 +1641,11 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
 
         return Task.CompletedTask;
     }
+
+    private bool CanProvisionEndpointLocked(bool isTemporary) =>
+        isTemporary
+            ? (_separateConsumerConnection ? _consumerConnection : _connection) is { IsOpen: true }
+            : _connection is { IsOpen: true } || (_separateConsumerConnection && _consumerConnection is { IsOpen: true });
 
     private async Task ProvisionCore(EndpointDefinition endpoint, CancellationToken cancellationToken)
     {
@@ -1418,7 +1667,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
             {
                 if (existing.MessageTypes.SetEquals(newContractSet))
                 {
-                    shouldDeclareNow = !_declaredEndpoints.ContainsKey(endpoint.Name) && _connection is { IsOpen: true };
+                    shouldDeclareNow = !_declaredEndpoints.ContainsKey(endpoint.Name) && CanProvisionEndpointLocked(endpoint.Temporary);
                 }
                 else
                 {
@@ -1431,7 +1680,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                 _endpoints.Add(endpoint.Name, new ProvisionedEndpointRecord(endpoint, newContractSet));
                 if (endpoint.Temporary) _temporaryEndpointCount++;
                 reservedNew = true;
-                shouldDeclareNow = _connection is { IsOpen: true };
+                shouldDeclareNow = CanProvisionEndpointLocked(endpoint.Temporary);
             }
         }
 
@@ -2484,13 +2733,16 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         PublisherChannelSlot[] slots;
         PublisherChannelSlot[] dlqSlots;
         IConnection? connection;
+        IConnection? consumerConnection;
 
         lock (_gate)
         {
             slots = _publisherSlots;
             dlqSlots = _deadLetterSlots;
             connection = _connection;
+            consumerConnection = _consumerConnection;
             _connection = null;
+            _consumerConnection = null;
         }
 
         var totalSlots = slots.Length + dlqSlots.Length;
@@ -2508,6 +2760,16 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
             }
 
             await Task.WhenAll(disposeTasks).ConfigureAwait(false);
+        }
+
+        if (consumerConnection is not null)
+        {
+            consumerConnection.ConnectionShutdownAsync -= OnConsumerConnectionShutdownAsync;
+            consumerConnection.RecoverySucceededAsync -= OnConsumerConnectionRecoverySucceededAsync;
+            if (!ReferenceEquals(consumerConnection, connection))
+            {
+                await CloseConnectionSafeAsync(consumerConnection).ConfigureAwait(false);
+            }
         }
 
         if (connection is not null)

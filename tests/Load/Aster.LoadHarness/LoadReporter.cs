@@ -102,7 +102,8 @@ public static class LoadReporter
                 KafkaCompression: options.KafkaCompression.ToString().ToLowerInvariant(),
                 InboxDuplicates: options.InboxDuplicates,
                 InboxCheck: options.InboxCheck == InboxCheckMode.CheckFirst ? "check-first" : "insert-first",
-                Affinity: options.Affinity));
+                Affinity: options.Affinity,
+                RabbitSeparateConnections: options.RabbitSeparateConnections));
 
         return JsonSerializer.Serialize(dto, JsonOptions);
     }
@@ -143,7 +144,8 @@ public static class LoadReporter
         string KafkaCompression,
         double InboxDuplicates,
         string InboxCheck,
-        string Affinity);
+        string Affinity,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? RabbitSeparateConnections);
 
     public static string BuildSummaryMarkdown(
         string commitSha,
@@ -187,7 +189,7 @@ public static class LoadReporter
         sb.AppendLine(CultureInfo.InvariantCulture, $"- **Process affinity:** {affinityText}");
         sb.AppendLine(CultureInfo.InvariantCulture, $"- **Power source:** {power.DisplayText}");
         sb.AppendLine("- **Container limits:** 2 CPU (`NanoCPUs=2000000000`), 2 GiB RAM (`MSSQL_MEMORY_LIMIT_MB=2048` for SQL Server)");
-        sb.AppendLine(CultureInfo.InvariantCulture, $"- **Knobs:** `publish-mode={(options.PublishMode == PublishMode.Batch ? "batch" : "single")}`, `batch-size={options.BatchSize}`, `outbox-concurrency={options.OutboxConcurrency}`, `outbox-batch={options.OutboxBatch}`, `kafka-linger-ms={options.KafkaLingerMs?.ToString(CultureInfo.InvariantCulture) ?? "default"}`, `kafka-batch-bytes={options.KafkaBatchBytes?.ToString(CultureInfo.InvariantCulture) ?? "default"}`, `kafka-compression={options.KafkaCompression.ToString().ToLowerInvariant()}`, `inbox-check={(options.InboxCheck == InboxCheckMode.CheckFirst ? "check-first" : "insert-first")}`, `affinity={options.Affinity}`");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"- **Knobs:** `publish-mode={(options.PublishMode == PublishMode.Batch ? "batch" : "single")}`, `batch-size={options.BatchSize}`, `outbox-concurrency={options.OutboxConcurrency}`, `outbox-batch={options.OutboxBatch}`, `kafka-linger-ms={options.KafkaLingerMs?.ToString(CultureInfo.InvariantCulture) ?? "default"}`, `kafka-batch-bytes={options.KafkaBatchBytes?.ToString(CultureInfo.InvariantCulture) ?? "default"}`, `kafka-compression={options.KafkaCompression.ToString().ToLowerInvariant()}`, `inbox-check={(options.InboxCheck == InboxCheckMode.CheckFirst ? "check-first" : "insert-first")}`, `affinity={options.Affinity}`, `rabbit-separate-connections={(options.RabbitSeparateConnections is { } sep ? (sep ? "true" : "false") : "default")}`");
         sb.AppendLine();
         sb.AppendLine("## Results");
         sb.AppendLine();

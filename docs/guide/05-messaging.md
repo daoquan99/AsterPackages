@@ -362,6 +362,11 @@ public sealed class ConsoleDeadLetterObserver(ILogger<ConsoleDeadLetterObserver>
   - `ConnectionString(uri)`: bắt buộc `amqp://` hoặc `amqps://`.
   - `PublisherConfirms = true` *(mặc định `true` — bắt buộc khi dùng OutboxDispatcher)*.
   - `AutomaticRecovery = true` *(mặc định `true`; đặt `false` nếu muốn `IRequestClient` fail-fast `TransportUnavailableException` khi mất kết nối)*.
+  - `SeparateConsumerConnection = true` *(mặc định `true` — khuyến nghị chính thức của RabbitMQ, xem ADR-038)*: tách riêng kết nối consumer (`<ClientProvidedName>-consume`) khỏi kết nối publish/admin (`<ClientProvidedName>-publish`) để lưu lượng hoặc điều tiết luồng publish không làm nghẽn `basic.deliver`/`basic.ack`. Đặt `false` để dùng chung một kết nối như `1.0.0-rc.2` (`<ClientProvidedName>`).
+    - Cả hai kết nối đều bật `AutomaticRecovery`/`TopologyRecovery` độc lập và cùng được kiểm tra bởi `ITransportHealthProbe.GetHealth()`.
+    - Endpoint tạm cho Request/Reply (`Temporary = true`, queue `exclusive`) chạy trên kết nối consumer; dead-letter republish (`DeadLetterAndAckAsync`) và delayed redelivery từ consumer vẫn publish-confirm trên kết nối publish/admin **trước khi** ack trên kết nối consumer (giữ nguyên **at-least-once**, không phải exactly-once; nếu publish DLQ lỗi sẽ rơi về `basic.reject(requeue: false)` qua broker DLX).
+    - Sau khi kết nối phục hồi, consumer đóng kênh cũ (nếu có) và tạo `IChannel` mới cùng `ChannelAckBatcher` mới (ADR-035 N1) để khôi phục cumulative ack batching (`multiple: true`) mà không ack nhầm delivery tag kênh cũ.
+  - `ConsumerAckBatchSize`: `1..4096` *(mặc định `32`; ngưỡng hiệu dụng chặn theo `Math.Max(1, prefetch / 2)`)* và `ConsumerAckFlushInterval`: `> 0..30 s` *(mặc định `5 ms`)*.
   - `StartupConnectMode`: `Block` *(mặc định)* hoặc `Background` (khởi động host ngay và retry kết nối nền; publish lúc chưa kết nối ném `TransportUnavailableException`).
   - `PublisherChannelCount`: `1..16` *(mặc định `Math.Clamp(Environment.ProcessorCount, 1, 16)`)*.
   - `MaxMessageSizeBytes`: mặc định `16 * 1024 * 1024` (16 MiB). Delivery vượt ngưỡng bị `basic.reject(requeue: false)` đưa nguyên vẹn sang DLQ.

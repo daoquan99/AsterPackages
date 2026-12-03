@@ -40,6 +40,10 @@ public sealed class RabbitMqE2EScenario : ILoadScenario
                 {
                     t.ConnectionString(uri);
                     t.PublisherConfirms = true;
+                    if (options.RabbitSeparateConnections is { } separate)
+                    {
+                        t.SeparateConsumerConnection = separate;
+                    }
                 });
                 m.AddConsumer<LoadTestConsumer>();
                 m.ConfigureEndpoint<LoadTestConsumer>(e =>

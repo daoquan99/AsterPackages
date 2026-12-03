@@ -10,10 +10,13 @@ messaging.AddTransport<RabbitMqTransport>("rabbit", t =>
     t.ConnectionString(rabbitUri);                           // amqp:// or amqps://
     t.PublisherConfirms = true;                              // default true
     t.AutomaticRecovery = true;                              // default true
+    t.SeparateConsumerConnection = true;                     // default true (ADR-038: <name>-publish / <name>-consume)
     t.StartupConnectMode = StartupConnectMode.Block;         // Block or Background
     t.InitialConnectRetryDelay = TimeSpan.FromSeconds(1);    // doubles up to 30 s
     t.PublishTimeout = TimeSpan.FromSeconds(30);
     t.PublisherChannelCount = Math.Clamp(Environment.ProcessorCount, 1, 16);
+    t.ConsumerAckBatchSize = 32;                             // 1..4096, default 32 (ADR-035)
+    t.ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(5); // >0..30 s, default 5 ms
     t.MaxMessageSizeBytes = 16 * 1024 * 1024;                // default 16 MiB
     t.ClientProvidedName = "orders-service";
 
@@ -59,6 +62,16 @@ During endpoint provisioning, RabbitMQ declares:
 - All queue, exchange, and routing names must fit within the AMQP 255-byte UTF-8 limit (including `<endpoint>.dead-letter` and `<endpoint>.retry.<ms>`), and cannot start with `amq.`.
 - **Queue collision rule:** Registering an endpoint named `<x>.dead-letter` when endpoint `<x>` already exists (or `<x>.retry.<ms>`) is rejected with `MessagingConfigurationException` because `<x>` reserves those queue names.
 - Pre-existing queues/exchanges with incompatible arguments trigger `406 PRECONDITION_FAILED` surfaced as `MessagingConfigurationException`.
+
+## Connection Isolation & Consumer Ack Batching (ADR-035, ADR-038)
+
+- **Separate publish and consume connections (`SeparateConsumerConnection = true` by default):** Following RabbitMQ's official connection-isolation recommendation, `RabbitMqTransport` opens two independent connections (both with `AutomaticRecoveryEnabled` and `TopologyRecoveryEnabled` governed by `AutomaticRecovery`):
+  - `<baseName>-publish`: serves publisher channels, `IDeadLetterQueueAdmin`, delayed redelivery, and consumer dead-letter republishes (where `<baseName>` is `ClientProvidedName` or `aster-<transportName>`; URIs/secrets are never included).
+  - `<baseName>-consume`: serves all consumer channels and exclusive temporary reply endpoints (`Temporary = true`).
+  - Set `SeparateConsumerConnection = false` to share a single connection named `<baseName>` as in `1.0.0-rc.2`.
+  - **At-least-once DLQ ordering:** Consumer dead-lettering (`DeadLetterAndAckAsync`) publishes with publisher confirms on the `-publish` connection **before** acknowledging the source delivery on `-consume`. If DLQ publish fails, the consumer falls back to `basic.reject(requeue: false)` so broker DLX routes the original message without losing it.
+  - **Health probe & shutdown:** `ITransportHealthProbe.GetHealth()` checks both connections (reporting `Degraded` `"transport-recovering"` if either is down, or `Unhealthy` `"transport-faulted"` when `AutomaticRecovery = false` and either drops). `Stop()` and `DisposeAsync()` drain consumers and flush pending ack batches before closing channels and both connections.
+- **Post-recovery ack batching (ADR-035 N1):** On connection recovery, consumers tear down any prior `IChannel` (even if `RabbitMQ.Client` auto-recovered it) and create a fresh `IChannel` + `ChannelAckBatcher` so cumulative `basic.ack(multiple: true)` batching resumes safely while generation barriers prevent stale tags from ever being acked on the recovered channel.
 
 ## Delivery, Channel Refusals, and Quorum `delivery-limit`
 

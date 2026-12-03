@@ -27,6 +27,7 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
     private readonly ILogger<RabbitMqTransport> _logger;
     private readonly string _transportName;
     private readonly string _endpointName;
+    private readonly Action<bool>? _onAckSent;
     private readonly object _lock = new();
     private readonly SemaphoreSlim _wakeSignal = new(0, 1);
     private readonly CancellationTokenSource _disposeCts = new();
@@ -69,7 +70,8 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
         int prefetchCount,
         ILogger<RabbitMqTransport> logger,
         string transportName,
-        string endpointName)
+        string endpointName,
+        Action<bool>? onAckSent = null)
     {
         _channel = channel;
         _channelOpGate = channelOpGate;
@@ -78,6 +80,7 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
         _logger = logger;
         _transportName = transportName;
         _endpointName = endpointName;
+        _onAckSent = onAckSent;
         _disposeToken = _disposeCts.Token;
 
         var initialCapacity = (int)Math.Min(
@@ -102,6 +105,14 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
     }
 
     internal bool IsWakeSignalDisposed => Volatile.Read(ref _wakeSignalDisposed) != 0;
+
+    public bool IsGenerationActive(int generation)
+    {
+        lock (_lock)
+        {
+            return generation == _generation && !_stopping && !_channelDead;
+        }
+    }
 
     public int BeginDelivery(ulong deliveryTag)
     {
@@ -139,7 +150,7 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
         var shouldSignal = false;
         lock (_lock)
         {
-            if (generation != _generation || _channelDead)
+            if (generation != _generation || _channelDead || _stopping)
             {
                 return;
             }
@@ -203,7 +214,7 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
         var shouldSignal = false;
         lock (_lock)
         {
-            if (generation != _generation || _channelDead)
+            if (generation != _generation || _channelDead || _stopping)
             {
                 return;
             }
@@ -800,6 +811,7 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
             }
 
             await _channel.BasicAckAsync(deliveryTag, multiple, CancellationToken.None).ConfigureAwait(false);
+            _onAckSent?.Invoke(multiple);
 
             if (isBatch)
             {

@@ -128,6 +128,7 @@ public sealed class RabbitMqPhase6AdminFixTests(RabbitMqContainerFixture fixture
         await using var transport = new RabbitMqTransport
         {
             RequestedChannelMaxForTesting = 2,
+            SeparateConsumerConnection = false,
             PublishTimeout = TimeSpan.FromSeconds(5),
         }.ConnectionString(uri);
         await transport.Start("rmq");

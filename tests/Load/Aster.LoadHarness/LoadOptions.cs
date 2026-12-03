@@ -45,6 +45,7 @@ public sealed record LoadOptions
     public double InboxDuplicates { get; init; }
     public InboxCheckMode InboxCheck { get; init; } = InboxCheckMode.InsertFirst;
     public string Affinity { get; init; } = "auto";
+    public bool? RabbitSeparateConnections { get; init; }
     public string? OutDirectory { get; init; }
 }
 
@@ -101,6 +102,7 @@ public sealed record ParseResult(ParseOutcome Outcome, LoadOptions? Options, str
         var inboxDuplicates = 0.0;
         var inboxCheck = InboxCheckMode.InsertFirst;
         var affinity = "auto";
+        bool? rabbitSeparateConnections = null;
         string? outDir = null;
 
         for (var i = 0; i < args.Length; i++)
@@ -208,6 +210,13 @@ public sealed record ParseResult(ParseOutcome Outcome, LoadOptions? Options, str
                         return Invalid(ex.Message);
                     }
                     break;
+                case "--rabbit-separate-connections":
+                    if (!bool.TryParse(val, out var separate))
+                    {
+                        return Invalid($"Invalid --rabbit-separate-connections '{val}' (expected true|false).");
+                    }
+                    rabbitSeparateConnections = separate;
+                    break;
                 case "--out":
                     if (string.IsNullOrWhiteSpace(val)) return Invalid("--out cannot be empty.");
                     outDir = val;
@@ -245,6 +254,7 @@ public sealed record ParseResult(ParseOutcome Outcome, LoadOptions? Options, str
                 InboxDuplicates = inboxDuplicates,
                 InboxCheck = inboxCheck,
                 Affinity = affinity,
+                RabbitSeparateConnections = rabbitSeparateConnections,
                 OutDirectory = outDir,
             },
             null);

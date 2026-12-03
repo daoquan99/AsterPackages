@@ -178,19 +178,38 @@ Từ `1.0.0-rc.2`, `Aster.Messaging.Persistence.MongoDb` thay index claim cũ `i
 
 ---
 
-## 7. Khuyến nghị cấu hình theo mục tiêu chục–trăm nghìn msg/s
+## 7. Tinh chỉnh RabbitMQ: Tách kết nối, Ack Batching & Prefetch (ADR-035, ADR-038)
+
+```csharp
+messaging.AddTransport<RabbitMqTransport>("rabbitmq", t =>
+{
+    t.ConnectionString(rabbitUri);
+    t.SeparateConsumerConnection = true;                  // Mặc định true (<name>-publish / <name>-consume)
+    t.PublisherChannelCount = 16;                         // 1..16, mặc định Clamp(ProcessorCount, 1, 16)
+    t.ConsumerAckBatchSize = 32;                          // 1..4096, mặc định 32
+    t.ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(5); // >0..30s, mặc định 5 ms
+});
+```
+
+- **Tách kết nối Publish/Consume (`SeparateConsumerConnection = true`, ADR-038):** Mặc định mở hai kết nối độc lập (`<ClientProvidedName>-publish` cho publish/send/redelivery/DLQ/admin và `<ClientProvidedName>-consume` cho consumer và temporary reply queue), tránh tình trạng `basic.ack` xếp sau frame publish lớn hoặc bị nghẽn theo TCP backpressure/credit-flow của publisher. Đặt `SeparateConsumerConnection = false` nếu cần giữ hành vi dùng chung 1 kết nối như `1.0.0-rc.2`.
+- **Cumulative Ack Batching & Phục hồi kênh (ADR-035 + N1):** Consumer gom `basic.ack(multiple: true)` theo dải `DeliveryTag` liên tục theo `ConsumerAckBatchSize` (tự giới hạn `<= Math.Max(1, prefetch / 2)`) và `ConsumerAckFlushInterval`, tự mở kẹt head-of-line khi có handler chậm. Sau khi kết nối phục hồi, consumer tạo `IChannel` mới + `ChannelAckBatcher` mới để khôi phục ack batching mà vẫn giữ nguyên **at-least-once**.
+- **Prefetch cho Quorum Queue:** Mặc định khi `PrefetchCount == null` là `Math.Clamp(Math.Max(64, concurrency * 4), 1, 65535)`. Lưu ý với **quorum queue**, vòng xác nhận ack phía broker có độ trễ cao hơn classic queue nên prefetch thấp (như `64`) có thể tạo trần thông lượng trên một consumer; **khuyến nghị `PrefetchCount` tối ưu cho quorum queue hiện đang đo** (sẽ cập nhật sau khi có kết quả đo chính thức với `--rabbit-separate-connections` trong `Aster.LoadHarness`).
+
+---
+
+## 8. Khuyến nghị cấu hình theo mục tiêu chục–trăm nghìn msg/s
 
 | Kịch bản | Mục tiêu gợi ý | Cấu hình khuyến nghị |
 |---|---|---|
 | **Kafka Publish / E2E** | Hàng chục nghìn msg/s | `IBatchPublishEndpoint.PublishBatch` (`batch-size` ~`100`–`500`), `ProducerLinger = 5 ms`, `ProducerBatchSizeBytes = 65_536`–`131_072`, `ProducerCompression = Lz4`, `DefaultPartitionCount >= 6`, gán `PartitionKey` phân tán đều, `PartitionQueueCapacity = 256` (giảm nếu payload lớn), `ConcurrentMessageLimit = 8`–`16`. |
-| **RabbitMQ Publish / E2E** | Chục nghìn msg/s | `IBatchPublishEndpoint.PublishBatch` (`batch-size` `100`), `PublisherChannelCount = 8`–`16`, `PrefetchCount = 64`–`256`, `ConcurrentMessageLimit = 16`–`32`, queue thường hoặc quorum tùy độ bền yêu cầu. |
+| **RabbitMQ Publish / E2E** | Chục nghìn msg/s | `IBatchPublishEndpoint.PublishBatch` (`batch-size` `100`), `SeparateConsumerConnection = true` (mặc định), `PublisherChannelCount = 8`–`16`, `ConsumerAckBatchSize = 32`, `ConcurrentMessageLimit = 16`–`32`; khuyến nghị `PrefetchCount` cho quorum queue **đang đo** (mặc định thư viện khi `null` là `Clamp(max(64, concurrency * 4), 1, 65535)`). |
 | **Redis Streams Publish / E2E** | Chục nghìn – trăm nghìn msg/s | `IBatchPublishEndpoint.PublishBatch`, `PrefetchCount = 64`–`256`, `ConcurrentMessageLimit = 8`–`32`, giảm `MaxMessageBytes` phù hợp kích thước payload thật, bật `noeviction` + AOF theo yêu cầu bền vững. |
 | **Transactional Outbox (SQL Server / PostgreSQL / MongoDB)** | Hàng nghìn – chục nghìn msg/s relay | `OutboxDispatcherOptions.BatchSize = 100`–`500`, `MaxPublishConcurrency = 16`–`32`, tăng `Max Pool Size >= MaxPublishConcurrency + 4` (PG) / `MaxConnectionPoolSize = 128` (Mongo), dùng `ix_claim_v2` (Mongo), bật cleanup/TTL giữ bảng outbox gọn. |
 | **Consumer Inbox dưới bão trùng lặp** | Giảm tải DB transaction | Bật `InboxDuplicateCheck.CheckFirst` khi tỉ lệ trùng lặp cao; giữ `InsertFirst` khi tỉ lệ trùng lặp thấp. |
 
 ---
 
-## 8. Chạy Load Harness (`Aster.LoadHarness`) và Bảng kết quả
+## 9. Chạy Load Harness (`Aster.LoadHarness`) và Bảng kết quả
 
 > **Giới hạn phạm vi đo:** `Aster.LoadHarness` chạy trên một máy trạm đơn lẻ với Docker Desktop (container broker/DB bị giới hạn **2 CPU / 2 GiB RAM**; `MSSQL_MEMORY_LIMIT_MB=2048`). Client và container chạy chung host và mạng ảo, và Testcontainers không báo cáo CPU% của broker/DB. **Không** suy diễn các số đo này thành năng lực (capacity) môi trường production phân tán — chỉ dùng để so sánh trước/sau trên cùng máy và cùng cấu hình (ADR-025).
 
@@ -199,6 +218,9 @@ Từ `1.0.0-rc.2`, `Aster.Messaging.Persistence.MongoDb` thay index claim cũ `i
 ```powershell
 # Chạy 1 kịch bản cụ thể (lặp 3 lần, 100k message, batch 100)
 pwsh eng/scripts/load.ps1 -Scenario kafka.e2e -Label after -Messages 100000 -Warmup 5000 -PublishMode batch -BatchSize 100 -KafkaLingerMs 5 -KafkaBatchBytes 65536 -KafkaCompression lz4 -Repeat 3
+
+# Đo rabbitmq.e2e đối chứng tách/gộp connection (mặc định true)
+dotnet run -c Release --project tests/Load/Aster.LoadHarness -- --scenario rabbitmq.e2e --messages 100000 --warmup 5000 --publish-mode batch --batch-size 100 --rabbit-separate-connections true --repeat 3
 
 # Hoặc chạy toàn bộ kịch bản đã cài đặt
 pwsh eng/scripts/load.ps1 -Scenario all -Label after -Repeat 3

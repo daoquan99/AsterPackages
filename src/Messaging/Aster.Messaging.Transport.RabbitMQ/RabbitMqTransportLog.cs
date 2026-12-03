@@ -156,6 +156,18 @@ internal static partial class RabbitMqTransportLog
         int sizeBytes,
         int maxSizeBytes);
 
+    [LoggerMessage(
+        EventId = 4016,
+        Level = LogLevel.Information,
+        Message = "RabbitMQ transport '{TransportName}' consumer connection connected to broker.")]
+    public static partial void ConsumerConnectionConnected(ILogger logger, string transportName);
+
+    [LoggerMessage(
+        EventId = 4017,
+        Level = LogLevel.Information,
+        Message = "RabbitMQ transport '{TransportName}' recovered consumer connection.")]
+    public static partial void ConsumerConnectionRecovered(ILogger logger, string transportName);
+
     private const int MaxLoggedValueLength = 128;
 
     /// <summary>

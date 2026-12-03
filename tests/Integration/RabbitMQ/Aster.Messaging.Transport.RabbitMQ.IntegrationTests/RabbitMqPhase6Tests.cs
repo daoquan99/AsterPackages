@@ -701,7 +701,7 @@ public sealed class RabbitMqPhase6Tests(RabbitMqContainerFixture fixture)
         Volatile.Write(ref recovering, 1);
         try
         {
-            var ownerConnection = transport.TryGetOpenConnection();
+            var ownerConnection = transport.TryGetOpenConsumerConnection();
             Assert.NotNull(ownerConnection);
             await using var adminChannel = await ownerConnection.CreateChannelAsync();
             await adminChannel.QueueDeleteAsync(endpoint.Name, ifUnused: false, ifEmpty: false);

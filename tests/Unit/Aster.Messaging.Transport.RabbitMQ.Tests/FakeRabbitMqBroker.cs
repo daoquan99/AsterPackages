@@ -22,6 +22,13 @@ internal sealed record BrokerQueuedMessage(
     BasicProperties Properties,
     int DeliveryAttempts = 0);
 
+internal sealed record PublishedRecord(
+    string? ConnectionName,
+    string Exchange,
+    string RoutingKey,
+    IReadOnlyBasicProperties Properties,
+    byte[] Body);
+
 internal sealed class FakeRabbitMqConnection : IConnection
 {
     private readonly ConcurrentQueue<FakeRabbitMqChannel> _channels = new();
@@ -29,7 +36,17 @@ internal sealed class FakeRabbitMqConnection : IConnection
     private bool _isOpen = true;
     private int _channelSeq;
 
-    public FakeRabbitMqBroker Broker { get; } = new();
+    public FakeRabbitMqConnection() : this(null, null)
+    {
+    }
+
+    public FakeRabbitMqConnection(FakeRabbitMqBroker? broker, string? clientProvidedName = null)
+    {
+        Broker = broker ?? new FakeRabbitMqBroker();
+        ClientProvidedName = clientProvidedName ?? "fake-connection";
+    }
+
+    public FakeRabbitMqBroker Broker { get; }
 
     public List<CreateChannelOptions?> CreatedChannelOptions { get; } = [];
 
@@ -50,11 +67,11 @@ internal sealed class FakeRabbitMqConnection : IConnection
     public IProtocol Protocol => Protocols.AMQP_0_9_1;
     public IDictionary<string, object?> ServerProperties { get; } = new Dictionary<string, object?>();
     public IEnumerable<ShutdownReportEntry> ShutdownReport => [];
-    public string? ClientProvidedName => "fake-connection";
+    public string? ClientProvidedName { get; }
 
     public event AsyncEventHandler<CallbackExceptionEventArgs>? CallbackExceptionAsync { add { } remove { } }
     public event AsyncEventHandler<ShutdownEventArgs>? ConnectionShutdownAsync;
-    public event AsyncEventHandler<AsyncEventArgs>? RecoverySucceededAsync { add { } remove { } }
+    public event AsyncEventHandler<AsyncEventArgs>? RecoverySucceededAsync;
     public event AsyncEventHandler<ConnectionRecoveryErrorEventArgs>? ConnectionRecoveryErrorAsync { add { } remove { } }
     public event AsyncEventHandler<ConsumerTagChangedAfterRecoveryEventArgs>? ConsumerTagChangeAfterRecoveryAsync { add { } remove { } }
     public event AsyncEventHandler<QueueNameChangedAfterRecoveryEventArgs>? QueueNameChangedAfterRecoveryAsync { add { } remove { } }
@@ -74,7 +91,7 @@ internal sealed class FakeRabbitMqConnection : IConnection
 
             CreatedChannelOptions.Add(options);
             var num = Interlocked.Increment(ref _channelSeq);
-            var channel = new FakeRabbitMqChannel(num, options, Broker);
+            var channel = new FakeRabbitMqChannel(num, options, Broker, this);
             _channels.Enqueue(channel);
             return Task.FromResult<IChannel>(channel);
         }
@@ -82,9 +99,51 @@ internal sealed class FakeRabbitMqConnection : IConnection
 
     public Task UpdateSecretAsync(string newSecret, string reason, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
-    public async Task CloseAsync(ushort reasonCode, string reasonText, TimeSpan timeout, bool abort, CancellationToken cancellationToken = default)
+    public Task CloseAsync(ushort reasonCode, string reasonText, TimeSpan timeout, bool abort, CancellationToken cancellationToken = default)
+        => CloseInternalAsync(new ShutdownEventArgs(ShutdownInitiator.Application, reasonCode, reasonText));
+
+    public Task SimulatePeerShutdownAsync(ushort replyCode = 320, string replyText = "simulated peer connection shutdown")
+        => CloseInternalAsync(new ShutdownEventArgs(ShutdownInitiator.Peer, replyCode, replyText));
+
+    public async Task SimulateRecoverySucceededAsync(bool autoRecoverOldChannels = false)
     {
-        ShutdownEventArgs args;
+        FakeRabbitMqChannel[] channels;
+        AsyncEventHandler<AsyncEventArgs>? handler;
+        lock (_gate)
+        {
+            _isOpen = true;
+            CloseReason = null;
+            channels = _channels.ToArray();
+            handler = RecoverySucceededAsync;
+        }
+
+        if (autoRecoverOldChannels)
+        {
+            foreach (var ch in channels)
+            {
+                if (ch.ConsumedQueue is not null && !ch.WasExplicitlyClosedByApplication)
+                {
+                    ch.SimulateAutoRecoverForTest();
+                }
+            }
+        }
+
+        if (handler is not null)
+        {
+            await handler(this, new AsyncEventArgs(CancellationToken.None)).ConfigureAwait(false);
+        }
+    }
+
+    public async Task SimulateConnectionDropAndRecoveryAsync(bool autoRecoverOldChannels = false)
+    {
+        await SimulatePeerShutdownAsync().ConfigureAwait(false);
+        await SimulateRecoverySucceededAsync(autoRecoverOldChannels).ConfigureAwait(false);
+    }
+
+    private async Task CloseInternalAsync(ShutdownEventArgs args)
+    {
+        FakeRabbitMqChannel[] channels;
+        AsyncEventHandler<ShutdownEventArgs>? handler;
         lock (_gate)
         {
             if (!_isOpen)
@@ -93,11 +152,17 @@ internal sealed class FakeRabbitMqConnection : IConnection
             }
 
             _isOpen = false;
-            args = new ShutdownEventArgs(ShutdownInitiator.Application, reasonCode, reasonText);
             CloseReason = args;
+            channels = _channels.ToArray();
+            handler = ConnectionShutdownAsync;
         }
 
-        if (ConnectionShutdownAsync is { } handler)
+        foreach (var ch in channels)
+        {
+            await ch.CloseAsync(args, abort: false, CancellationToken.None).ConfigureAwait(false);
+        }
+
+        if (handler is not null)
         {
             await handler(this, args).ConfigureAwait(false);
         }
@@ -113,11 +178,29 @@ internal sealed class FakeRabbitMqBroker
     private readonly object _gate = new();
     private readonly Dictionary<string, Queue<BrokerQueuedMessage>> _queues = new(StringComparer.Ordinal);
     private readonly List<DeadLetterPublishRecord> _deadLetters = [];
+    private readonly List<PublishedRecord> _published = [];
     private FakeRabbitMqChannel? _activeConsumerChannel;
+
+    public bool AutoRouteDefaultExchangeSends { get; set; }
+    public Exception? DeadLetterPublishException { get; set; }
+    public Func<Task>? BeforeDeadLetterPublishAsync { get; set; }
 
     public IReadOnlyList<DeadLetterPublishRecord> DeadLetters
     {
         get { lock (_gate) return _deadLetters.ToArray(); }
+    }
+
+    public IReadOnlyList<PublishedRecord> Published
+    {
+        get { lock (_gate) return _published.ToArray(); }
+    }
+
+    public void RecordPublished(string? connectionName, string exchange, string routingKey, IReadOnlyBasicProperties properties, byte[] body)
+    {
+        lock (_gate)
+        {
+            _published.Add(new PublishedRecord(connectionName, exchange, routingKey, properties, body));
+        }
     }
 
     public int QueueDepth(string queue)
@@ -251,13 +334,16 @@ internal sealed class FakeRabbitMqChannel : IChannel
     private ushort _prefetchCount;
     private ushort _dispatchConcurrency;
 
-    public FakeRabbitMqChannel(int channelNumber, CreateChannelOptions? options, FakeRabbitMqBroker broker)
+    public FakeRabbitMqChannel(int channelNumber, CreateChannelOptions? options, FakeRabbitMqBroker broker, FakeRabbitMqConnection? ownerConnection = null)
     {
         ChannelNumber = channelNumber;
         _broker = broker;
+        OwnerConnection = ownerConnection;
         _dispatchConcurrency = options?.ConsumerDispatchConcurrency ?? 1;
     }
 
+    public FakeRabbitMqConnection? OwnerConnection { get; }
+    public bool WasExplicitlyClosedByApplication => CloseReason?.Initiator == ShutdownInitiator.Application;
     public int ChannelNumber { get; }
     public ShutdownEventArgs? CloseReason { get; private set; }
     public IAsyncBasicConsumer? DefaultConsumer { get; set; }
@@ -521,7 +607,7 @@ internal sealed class FakeRabbitMqChannel : IChannel
         throw new AlreadyClosedException(args);
     }
 
-    public ValueTask BasicPublishAsync<TProperties>(
+    public async ValueTask BasicPublishAsync<TProperties>(
         string exchange,
         string routingKey,
         bool mandatory,
@@ -534,12 +620,42 @@ internal sealed class FakeRabbitMqChannel : IChannel
             EnsureOpenLocked();
         }
 
+        var bodyBytes = body.ToArray();
+        _broker.RecordPublished(OwnerConnection?.ClientProvidedName, exchange, routingKey, basicProperties, bodyBytes);
+
         if (exchange == RabbitMqEnvelopeMapper.DeadLetterExchangeName)
         {
-            _broker.RecordDeadLetter(new DeadLetterPublishRecord(exchange, routingKey, basicProperties, body.ToArray()));
-        }
+            if (_broker.BeforeDeadLetterPublishAsync is { } beforeDlq)
+            {
+                await beforeDlq().ConfigureAwait(false);
+            }
 
-        return ValueTask.CompletedTask;
+            if (_broker.DeadLetterPublishException is { } dlqEx)
+            {
+                throw dlqEx;
+            }
+
+            _broker.RecordDeadLetter(new DeadLetterPublishRecord(exchange, routingKey, basicProperties, bodyBytes));
+        }
+        else if (_broker.AutoRouteDefaultExchangeSends && string.IsNullOrEmpty(exchange) && !string.IsNullOrEmpty(routingKey))
+        {
+            var propsCopy = new BasicProperties
+            {
+                MessageId = basicProperties.MessageId,
+                Type = basicProperties.Type,
+                ContentType = basicProperties.ContentType,
+                CorrelationId = basicProperties.CorrelationId,
+                Headers = basicProperties.Headers is null
+                    ? new Dictionary<string, object?>(StringComparer.Ordinal)
+                    : new Dictionary<string, object?>(basicProperties.Headers, StringComparer.Ordinal),
+            };
+            _broker.Enqueue(routingKey, new BrokerQueuedMessage(
+                basicProperties.MessageId ?? Guid.NewGuid().ToString("N"),
+                basicProperties.Type ?? "orders.created",
+                1,
+                bodyBytes,
+                propsCopy));
+        }
     }
 
     public ValueTask BasicPublishAsync<TProperties>(string exchange, string routingKey, bool mandatory, TProperties basicProperties, ReadOnlyMemory<byte> body, IDisposable? propertiesLifetime, CancellationToken cancellationToken = default) where TProperties : IReadOnlyBasicProperties, IAmqpHeader
@@ -591,6 +707,22 @@ internal sealed class FakeRabbitMqChannel : IChannel
     {
         var args = new ShutdownEventArgs(ShutdownInitiator.Peer, replyCode, replyText);
         await CloseCoreAsync(args).ConfigureAwait(false);
+    }
+
+    internal void SimulateAutoRecoverForTest()
+    {
+        lock (_gate)
+        {
+            Volatile.Write(ref _isOpen, 1);
+            CloseReason = null;
+            _cancelled = false;
+            _nextDeliveryTag = 0;
+        }
+
+        if (ConsumedQueue is not null)
+        {
+            _broker.RegisterConsumerChannel(this);
+        }
     }
 
     public Task CloseAsync(ushort replyCode = 200, string replyText = "Goodbye", bool abort = false, CancellationToken cancellationToken = default)
