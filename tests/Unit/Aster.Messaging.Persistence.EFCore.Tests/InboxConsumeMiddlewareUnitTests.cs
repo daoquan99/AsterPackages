@@ -47,6 +47,7 @@ public sealed class InboxConsumeMiddlewareUnitTests
         Assert.Equal(1, dbConn.CommitTxCount);
         Assert.Equal(0, dbConn.RollbackTxCount);
         var cmd = Assert.Single(dbConn.ExecutedCommands);
+        Assert.Contains("OUTPUT 1", cmd.CommandText, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("WHERE NOT EXISTS", cmd.CommandText, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("[messaging].[InboxMessages]", cmd.CommandText, StringComparison.Ordinal);
     }
@@ -54,7 +55,7 @@ public sealed class InboxConsumeMiddlewareUnitTests
     [Fact]
     public async Task InsertFirst_DuplicateZeroRows_RollsBackAndSuppressesWithoutException()
     {
-        var dbConn = new FakeSqlConnection { NextNonQueryResult = 0 };
+        var dbConn = new FakeSqlConnection { NextScalarResult = null };
         var options = new DbContextOptionsBuilder<TestInboxDbContext>()
             .UseSqlServer(dbConn)
             .Options;
@@ -224,7 +225,7 @@ public sealed class InboxConsumeMiddlewareUnitTests
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var dbConn = new FakeSqlConnection
         {
-            OnExecuteNonQuery = cmd =>
+            OnExecuteScalar = cmd =>
             {
                 if (!cmd.CommandText.Contains("InboxMessages", StringComparison.Ordinal))
                 {
@@ -232,7 +233,7 @@ public sealed class InboxConsumeMiddlewareUnitTests
                 }
 
                 var msgId = (string)cmd.Parameters[2].Value!;
-                return seen.Add(msgId) ? 1 : 0;
+                return seen.Add(msgId) ? 1 : null;
             },
         };
 
@@ -312,6 +313,121 @@ public sealed class InboxConsumeMiddlewareUnitTests
         Assert.Contains("[custom_msg].[InboxMessages]", cmd.CommandText, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task CheckFirst_ExecutionStrategyRetriesOnFailure_WrapsCheckInExecutionStrategy()
+    {
+        var checkAttempts = 0;
+        var dbConn = new FakeSqlConnection
+        {
+            OnExecuteScalar = cmd =>
+            {
+                if (cmd.CommandText.Contains("SELECT TOP (1) 1", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (Interlocked.Increment(ref checkAttempts) == 1)
+                    {
+                        throw new TransientRetryTestException("Transient failure during CheckFirst probe");
+                    }
+
+                    return null;
+                }
+
+                return 1;
+            },
+        };
+
+        var options = new DbContextOptionsBuilder<TestInboxDbContext>()
+            .UseSqlServer(dbConn, sql => sql.ExecutionStrategy(deps => new RetryOnceTransientStrategy(deps)))
+            .Options;
+
+        await using var dbContext = new TestInboxDbContext(options);
+        using var services = BuildServices(dbContext);
+        var middleware = CreateMiddleware<TestInboxDbContext>(InboxDuplicateCheck.CheckFirst);
+        var msgCtx = CreateMiddlewareContext(services, typeof(DummyConsumer), "ep-1", "mem", "cf-retry-1");
+
+        var nextRuns = 0;
+        await middleware.Invoke(msgCtx, () =>
+        {
+            Interlocked.Increment(ref nextRuns);
+            return Task.CompletedTask;
+        });
+
+        Assert.Equal(2, checkAttempts);
+        Assert.Equal(1, nextRuns);
+        Assert.Equal(1, dbConn.CommitTxCount);
+    }
+
+    [Fact]
+    public async Task InsertFirst_And_CheckFirst_CustomColumnNames_UsesMappedColumnNames()
+    {
+        var dbConn = new FakeSqlConnection
+        {
+            OnExecuteScalar = cmd => cmd.CommandText.Contains("SELECT TOP (1) 1", StringComparison.OrdinalIgnoreCase) ? null : 1,
+        };
+        var options = new DbContextOptionsBuilder<CustomColumnTestInboxDbContext>()
+            .UseSqlServer(dbConn)
+            .Options;
+
+        await using var dbContext = new CustomColumnTestInboxDbContext(options);
+        var sc = new ServiceCollection();
+        sc.AddSingleton(dbContext);
+        using var services = sc.BuildServiceProvider();
+
+        var opts = new AsterInboxOptions { DuplicateCheck = InboxDuplicateCheck.CheckFirst };
+        opts.Consumers.Add(typeof(DummyConsumer));
+        var middleware = new InboxConsumeMiddleware<CustomColumnTestInboxDbContext>(
+            [new InboxOptionsHolder<CustomColumnTestInboxDbContext>(opts)],
+            new FakeConstraintClassifier("PK_InboxMessages"));
+
+        var msgCtx = CreateMiddlewareContext(services, typeof(DummyConsumer), "ep-1", "mem", "col-1");
+        await middleware.Invoke(msgCtx, () => Task.CompletedTask);
+
+        Assert.Equal(2, dbConn.ExecutedCommands.Count);
+        var checkSql = dbConn.ExecutedCommands[0].CommandText;
+        var insertSql = dbConn.ExecutedCommands[1].CommandText;
+
+        Assert.Contains("[consumer_col]", checkSql, StringComparison.Ordinal);
+        Assert.Contains("[transport_col]", checkSql, StringComparison.Ordinal);
+        Assert.Contains("[msg_id_col]", checkSql, StringComparison.Ordinal);
+        Assert.DoesNotContain("[ConsumerName]", checkSql, StringComparison.Ordinal);
+
+        Assert.Contains("[consumer_col]", insertSql, StringComparison.Ordinal);
+        Assert.Contains("[transport_col]", insertSql, StringComparison.Ordinal);
+        Assert.Contains("[msg_id_col]", insertSql, StringComparison.Ordinal);
+        Assert.Contains("[msg_type_col]", insertSql, StringComparison.Ordinal);
+        Assert.Contains("[processed_at_col]", insertSql, StringComparison.Ordinal);
+        Assert.DoesNotContain("[ConsumerName]", insertSql, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ResolveSqlSpec_InvalidSchema_ThrowsArgumentException()
+    {
+        var dbConn = new FakeSqlConnection();
+        var options = new DbContextOptionsBuilder<TestInboxDbContext>()
+            .UseSqlServer(dbConn)
+            .Options;
+
+        await using var dbContext = new TestInboxDbContext(options);
+        using var services = BuildServices(dbContext);
+
+        // Build an unmapped context where schema comes from AsterInboxOptions directly.
+        var unmappedOptions = new DbContextOptionsBuilder<UnmappedInboxDbContext>()
+            .UseSqlServer(dbConn)
+            .Options;
+        await using var unmappedDb = new UnmappedInboxDbContext(unmappedOptions);
+        var sc = new ServiceCollection();
+        sc.AddSingleton(unmappedDb);
+        using var unmappedServices = sc.BuildServiceProvider();
+
+        var opts = new AsterInboxOptions { Schema = "bad-schema;", DuplicateCheck = InboxDuplicateCheck.InsertFirst };
+        opts.Consumers.Add(typeof(DummyConsumer));
+        var middleware = new InboxConsumeMiddleware<UnmappedInboxDbContext>(
+            [new InboxOptionsHolder<UnmappedInboxDbContext>(opts)],
+            new FakeConstraintClassifier("PK_InboxMessages"));
+
+        var msgCtx = CreateMiddlewareContext(unmappedServices, typeof(DummyConsumer), "ep-1", "mem", "invalid-schema-1");
+        await Assert.ThrowsAsync<ArgumentException>(() => middleware.Invoke(msgCtx, () => Task.CompletedTask));
+    }
+
     private static ServiceProvider BuildServices(TestInboxDbContext dbContext)
     {
         var sc = new ServiceCollection();
@@ -386,6 +502,24 @@ public sealed class InboxConsumeMiddlewareUnitTests
             modelBuilder.ConfigureAsterInboxEntities(AsterStoreDialect.SqlServer, schema: "custom_msg", excludeFromMigrations: true);
         }
     }
+
+    private sealed class CustomColumnTestInboxDbContext(DbContextOptions<CustomColumnTestInboxDbContext> options) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureAsterInboxEntities(AsterStoreDialect.SqlServer, excludeFromMigrations: true);
+            modelBuilder.Entity<InboxMessage>(entity =>
+            {
+                entity.Property(e => e.ConsumerName).HasColumnName("consumer_col");
+                entity.Property(e => e.TransportName).HasColumnName("transport_col");
+                entity.Property(e => e.MessageId).HasColumnName("msg_id_col");
+                entity.Property(e => e.MessageType).HasColumnName("msg_type_col");
+                entity.Property(e => e.ProcessedAtUtc).HasColumnName("processed_at_col");
+            });
+        }
+    }
+
+    private sealed class UnmappedInboxDbContext(DbContextOptions<UnmappedInboxDbContext> options) : DbContext(options);
 
     private sealed class DummyBusinessRow
     {
@@ -479,9 +613,10 @@ public sealed class InboxConsumeMiddlewareUnitTests
         public int CommitTxCount { get; private set; }
         public int RollbackTxCount { get; private set; }
         public int NextNonQueryResult { get; set; } = 1;
-        public object? NextScalarResult { get; set; }
+        public object? NextScalarResult { get; set; } = 1;
         public Exception? NextNonQueryException { get; set; }
         public Func<DbCommand, int>? OnExecuteNonQuery { get; set; }
+        public Func<DbCommand, object?>? OnExecuteScalar { get; set; }
         public List<(string CommandText, object?[] ParamValues)> ExecutedCommands { get; } = [];
 
         [AllowNull]
@@ -581,7 +716,13 @@ public sealed class InboxConsumeMiddlewareUnitTests
         public override object? ExecuteScalar()
         {
             connection.ExecutedCommands.Add((CommandText, _parameters.Cast<DbParameter>().Select(p => p.Value).ToArray()));
-            return connection.NextScalarResult;
+            if (connection.NextNonQueryException is { } ex)
+            {
+                connection.NextNonQueryException = null;
+                throw ex;
+            }
+
+            return connection.OnExecuteScalar is { } handler ? handler(this) : connection.NextScalarResult;
         }
 
         protected override DbParameter CreateDbParameter() => new FakeDbParameter();
@@ -595,7 +736,8 @@ public sealed class InboxConsumeMiddlewareUnitTests
                 throw ex;
             }
 
-            return new FakeScalarDataReader(connection.NextScalarResult);
+            var scalar = connection.OnExecuteScalar is { } handler ? handler(this) : connection.NextScalarResult;
+            return new FakeScalarDataReader(scalar);
         }
     }
 
@@ -607,7 +749,7 @@ public sealed class InboxConsumeMiddlewareUnitTests
         public override int FieldCount => 1;
         public override bool HasRows => _hasRow;
         public override bool IsClosed => false;
-        public override int RecordsAffected => 0;
+        public override int RecordsAffected => -1;
         public override int Depth => 0;
         public override object this[int ordinal] => scalar!;
         public override object this[string name] => scalar!;

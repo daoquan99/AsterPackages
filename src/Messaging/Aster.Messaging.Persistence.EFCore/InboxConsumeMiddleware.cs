@@ -4,6 +4,7 @@ using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -95,17 +96,26 @@ internal sealed class InboxConsumeMiddleware<TDbContext> : IConsumeMiddleware
         var messageType = context.ConsumeContext.Envelope.MessageType;
 
         var sqlSpec = ResolveSqlSpec(dbContext, consumerConfig.Schema);
+        var strategy = dbContext.Database.CreateExecutionStrategy();
 
         if (consumerConfig.DuplicateCheck == InboxDuplicateCheck.CheckFirst)
         {
             var alreadyProcessed = sqlSpec is not null
-                ? await CheckInboxExistsFastAsync(
-                    dbContext,
-                    sqlSpec,
-                    context.EndpointName,
-                    context.TransportName,
-                    messageId,
-                    ct).ConfigureAwait(false)
+                ? (strategy.RetriesOnFailure
+                    ? await strategy.ExecuteAsync(() => CheckInboxExistsFastAsync(
+                        dbContext,
+                        sqlSpec,
+                        context.EndpointName,
+                        context.TransportName,
+                        messageId,
+                        ct)).ConfigureAwait(false)
+                    : await CheckInboxExistsFastAsync(
+                        dbContext,
+                        sqlSpec,
+                        context.EndpointName,
+                        context.TransportName,
+                        messageId,
+                        ct).ConfigureAwait(false))
                 : await dbContext.Set<InboxMessage>()
                     .AsNoTracking()
                     .AnyAsync(
@@ -127,7 +137,6 @@ internal sealed class InboxConsumeMiddleware<TDbContext> : IConsumeMiddleware
             }
         }
 
-        var strategy = dbContext.Database.CreateExecutionStrategy();
         var suppressedDuplicate = false;
 
         if (strategy.RetriesOnFailure)
@@ -266,11 +275,11 @@ internal sealed class InboxConsumeMiddleware<TDbContext> : IConsumeMiddleware
                 context: dbContext,
                 logger: commandLogger);
 
-            var rowsAffected = await rawCommand.RelationalCommand
-                .ExecuteNonQueryAsync(paramObject, ct)
+            var scalar = await rawCommand.RelationalCommand
+                .ExecuteScalarAsync(paramObject, ct)
                 .ConfigureAwait(false);
 
-            return rowsAffected > 0;
+            return scalar is not null && scalar is not DBNull;
         }
         catch (DbException ex) when (IsInboxDbExceptionDuplicate(ex))
         {
@@ -426,57 +435,78 @@ internal sealed class InboxConsumeMiddleware<TDbContext> : IConsumeMiddleware
         var schema = entityType?.GetSchema() ?? configuredSchema;
         var tableName = entityType?.GetTableName() ?? "InboxMessages";
 
-        if (!string.IsNullOrEmpty(schema))
-        {
-            PersistenceSchemaValidation.ValidateSchema(schema, nameof(schema));
-        }
-
-        PersistenceSchemaValidation.ValidateSchema(tableName, nameof(tableName));
-
-        return SqlCache.GetOrAdd((providerName!, schema ?? string.Empty, tableName), static key =>
-        {
-            var isPg = string.Equals(key.ProviderName, PostgreSqlProviderName, StringComparison.Ordinal);
-            if (isPg)
+        return SqlCache.GetOrAdd(
+            (providerName!, schema ?? string.Empty, tableName),
+            static (key, et) =>
             {
-                var table = string.IsNullOrEmpty(key.Schema)
-                    ? $"\"{key.TableName}\""
-                    : $"\"{key.Schema}\".\"{key.TableName}\"";
+                if (!string.IsNullOrEmpty(key.Schema))
+                {
+                    PersistenceSchemaValidation.ValidateSchema(key.Schema, nameof(schema));
+                }
+
+                PersistenceSchemaValidation.ValidateSchema(key.TableName, nameof(tableName));
+
+                var storeObject = et is not null && StoreObjectIdentifier.Create(et, StoreObjectType.Table) is { } created
+                    ? created
+                    : StoreObjectIdentifier.Table(key.TableName, string.IsNullOrEmpty(key.Schema) ? null : key.Schema);
+
+                var consumerCol = GetValidatedColumnName(et, storeObject, nameof(InboxMessage.ConsumerName));
+                var transportCol = GetValidatedColumnName(et, storeObject, nameof(InboxMessage.TransportName));
+                var messageIdCol = GetValidatedColumnName(et, storeObject, nameof(InboxMessage.MessageId));
+                var messageTypeCol = GetValidatedColumnName(et, storeObject, nameof(InboxMessage.MessageType));
+                var processedAtCol = GetValidatedColumnName(et, storeObject, nameof(InboxMessage.ProcessedAtUtc));
+
+                var isPg = string.Equals(key.ProviderName, PostgreSqlProviderName, StringComparison.Ordinal);
+                if (isPg)
+                {
+                    var table = string.IsNullOrEmpty(key.Schema)
+                        ? $"\"{key.TableName}\""
+                        : $"\"{key.Schema}\".\"{key.TableName}\"";
+
+                    return new InboxSqlSpec(
+                        IsPostgreSql: true,
+                        InsertIfNotExistsSql: $$"""
+                            INSERT INTO {{table}} ("{{consumerCol}}", "{{transportCol}}", "{{messageIdCol}}", "{{messageTypeCol}}", "{{processedAtCol}}")
+                            VALUES ({0}, {1}, {2}, {3}, {4})
+                            ON CONFLICT ("{{consumerCol}}", "{{transportCol}}", "{{messageIdCol}}") DO NOTHING
+                            RETURNING 1;
+                            """,
+                        CheckExistsSql: $$"""
+                            SELECT 1
+                            FROM {{table}}
+                            WHERE "{{consumerCol}}" = {0} AND "{{transportCol}}" = {1} AND "{{messageIdCol}}" = {2}
+                            LIMIT 1;
+                            """);
+                }
+
+                var sqlTable = string.IsNullOrEmpty(key.Schema)
+                    ? $"[{key.TableName}]"
+                    : $"[{key.Schema}].[{key.TableName}]";
 
                 return new InboxSqlSpec(
-                    IsPostgreSql: true,
+                    IsPostgreSql: false,
                     InsertIfNotExistsSql: $$"""
-                        INSERT INTO {{table}} ("ConsumerName", "TransportName", "MessageId", "MessageType", "ProcessedAtUtc")
-                        VALUES ({0}, {1}, {2}, {3}, {4})
-                        ON CONFLICT ("ConsumerName", "TransportName", "MessageId") DO NOTHING;
+                        INSERT INTO {{sqlTable}} ([{{consumerCol}}], [{{transportCol}}], [{{messageIdCol}}], [{{messageTypeCol}}], [{{processedAtCol}}])
+                        OUTPUT 1
+                        SELECT {0}, {1}, {2}, {3}, {4}
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM {{sqlTable}}
+                            WHERE [{{consumerCol}}] = {0} AND [{{transportCol}}] = {1} AND [{{messageIdCol}}] = {2}
+                        );
                         """,
                     CheckExistsSql: $$"""
-                        SELECT 1
-                        FROM {{table}}
-                        WHERE "ConsumerName" = {0} AND "TransportName" = {1} AND "MessageId" = {2}
-                        LIMIT 1;
+                        SELECT TOP (1) 1
+                        FROM {{sqlTable}}
+                        WHERE [{{consumerCol}}] = {0} AND [{{transportCol}}] = {1} AND [{{messageIdCol}}] = {2};
                         """);
-            }
+            },
+            entityType);
+    }
 
-            var sqlTable = string.IsNullOrEmpty(key.Schema)
-                ? $"[{key.TableName}]"
-                : $"[{key.Schema}].[{key.TableName}]";
-
-            return new InboxSqlSpec(
-                IsPostgreSql: false,
-                InsertIfNotExistsSql: $$"""
-                    INSERT INTO {{sqlTable}} ([ConsumerName], [TransportName], [MessageId], [MessageType], [ProcessedAtUtc])
-                    SELECT {0}, {1}, {2}, {3}, {4}
-                    WHERE NOT EXISTS (
-                        SELECT 1 FROM {{sqlTable}}
-                        WHERE [ConsumerName] = {0} AND [TransportName] = {1} AND [MessageId] = {2}
-                    );
-                    """,
-                CheckExistsSql: $$"""
-                    SELECT TOP (1) 1
-                    FROM {{sqlTable}}
-                    WHERE [ConsumerName] = {0} AND [TransportName] = {1} AND [MessageId] = {2};
-                    """);
-        });
+    private static string GetValidatedColumnName(IEntityType? entityType, StoreObjectIdentifier storeObject, string propertyName)
+    {
+        var columnName = entityType?.FindProperty(propertyName)?.GetColumnName(storeObject) ?? propertyName;
+        return PersistenceSchemaValidation.ValidateSchema(columnName, propertyName);
     }
 
     private bool IsInboxDuplicate(DbUpdateException ex) =>

@@ -32,6 +32,7 @@ public sealed class PostgreSqlInboxRoundTripTests(PostgreSqlContainerFixture fix
         Assert.Equal(1, u1.TxCommitted);
         Assert.Equal(0, u1.CommandErrors);
         Assert.Contains("ON CONFLICT", u1.Commands[0], StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("RETURNING 1", u1.Commands[0], StringComparison.OrdinalIgnoreCase);
 
         Assert.Single(d1.Commands);
         Assert.Equal(1, d1.TxStarted);

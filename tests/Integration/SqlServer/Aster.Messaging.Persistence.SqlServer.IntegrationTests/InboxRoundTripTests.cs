@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Data.Common;
 using System.Diagnostics;
 using Aster.Messaging;
 using Aster.Messaging.Persistence;
@@ -210,6 +211,60 @@ public sealed class InboxRoundTripTests(SqlServerContainerFixture fixture, ITest
             await tracker.WaitForCountAsync(1);
 
             Assert.Equal(2, Volatile.Read(ref consumerRuns));
+            Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [inventory].[StockReservations];"));
+            Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[InboxMessages];"));
+        }
+        finally
+        {
+            await host.StopAsync();
+        }
+    }
+
+    [Fact]
+    public async Task SqlServer_Inbox_SetNocountOn_ProcessesUniqueOnce_AndSuppressesDuplicate()
+    {
+        await using var db = await fixture.CreateDatabaseAsync(migrateMessagingSchema: true);
+        await db.EnsureBusinessTablesAsync();
+
+        var consumerRuns = 0;
+        var tracker = new DeliveryTracker();
+        var nocountInterceptor = new SetNocountOnConnectionInterceptor();
+
+        using var host = Host.CreateDefaultBuilder()
+            .ConfigureServices(services =>
+            {
+                services.AddDbContext<InventoryDbContext>(o => o
+                    .UseSqlServer(db.ConnectionString)
+                    .AddInterceptors(nocountInterceptor));
+                services.AddSingleton(tracker);
+                services.AddSingleton(new RetryConsumerState(() => Interlocked.Increment(ref consumerRuns)));
+                services.AddAsterMessaging(m =>
+                {
+                    m.AddTransport<InMemoryTransport>("mem");
+                    m.AddConsumer<NocountCountingConsumer>();
+                    m.ConfigureEndpoint<NocountCountingConsumer>(e => e.Name = "sql-nocount-on");
+                    m.UseConsumeMiddleware<ProbeOuterMiddleware>(ConsumeMiddlewarePosition.Outer);
+                });
+                services.AddAsterSqlServerOutboxStore(db.ConnectionString);
+                services.AddAsterInbox<InventoryDbContext>(o => o.Consumers.Add(typeof(NocountCountingConsumer)));
+            })
+            .Build();
+
+        await host.StartAsync();
+        try
+        {
+            var publisher = host.Services.GetRequiredService<IPublishEndpoint>();
+            var msgId = $"sql-nocount-{Guid.NewGuid():N}";
+            var ev = new OrderCreatedEvent(Guid.NewGuid(), "ORD-NOCOUNT-1", 10m);
+
+            await publisher.Publish(ev, new PublishOptions { MessageId = msgId });
+            await tracker.WaitForCountAsync(1);
+
+            await publisher.Publish(ev, new PublishOptions { MessageId = msgId });
+            await tracker.WaitForCountAsync(2);
+
+            Assert.True(nocountInterceptor.AppliedCount > 0);
+            Assert.Equal(1, Volatile.Read(ref consumerRuns));
             Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [inventory].[StockReservations];"));
             Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[InboxMessages];"));
         }
@@ -432,6 +487,47 @@ public sealed class InboxRoundTripTests(SqlServerContainerFixture fixture, ITest
     }
 
     private sealed class SimulatedTransientBeforeCommitException : Exception;
+
+    private sealed class NocountCountingConsumer(InventoryDbContext db, RetryConsumerState state) : IConsumer<OrderCreatedEvent>
+    {
+        public Task Consume(ConsumeContext<OrderCreatedEvent> context)
+        {
+            state.IncrementRun();
+            db.Reservations.Add(new StockReservation
+            {
+                Id = Guid.NewGuid(),
+                OrderNumber = context.Message.OrderNumber,
+                Quantity = 1,
+            });
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SetNocountOnConnectionInterceptor : DbConnectionInterceptor
+    {
+        private int _appliedCount;
+
+        public int AppliedCount => Volatile.Read(ref _appliedCount);
+
+        public override void ConnectionOpened(DbConnection connection, ConnectionEndEventData eventData)
+        {
+            using var cmd = connection.CreateCommand();
+            cmd.CommandText = "SET NOCOUNT ON;";
+            cmd.ExecuteNonQuery();
+            Interlocked.Increment(ref _appliedCount);
+        }
+
+        public override async Task ConnectionOpenedAsync(
+            DbConnection connection,
+            ConnectionEndEventData eventData,
+            CancellationToken cancellationToken = default)
+        {
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = "SET NOCOUNT ON;";
+            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            Interlocked.Increment(ref _appliedCount);
+        }
+    }
 
     private sealed class EfRoundTripProbe : IObserver<DiagnosticListener>, IObserver<KeyValuePair<string, object?>>, IDisposable
     {
