@@ -51,6 +51,8 @@ Aster.Messaging.Transport.IMessageTransport.Provisioner.get -> Aster.Messaging.T
 Aster.Messaging.Transport.IMessageTransport.Publisher.get -> Aster.Messaging.Transport.ITransportPublisher!
 Aster.Messaging.Transport.IMessageTransport.Start(string! transportName, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
 Aster.Messaging.Transport.IMessageTransport.Stop(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+Aster.Messaging.Transport.ITransportBatchPublisher
+Aster.Messaging.Transport.ITransportBatchPublisher.PublishBatch(System.Collections.Generic.IReadOnlyList<Aster.Messaging.Transport.TransportBatchItem>! items, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyList<Aster.Messaging.Transport.TransportBatchResult!>!>!
 Aster.Messaging.Transport.ITransportCapabilities
 Aster.Messaging.Transport.ITransportCapabilities.ConcurrentConsumers.get -> bool
 Aster.Messaging.Transport.ITransportCapabilities.DelayedDelivery.get -> bool
@@ -88,6 +90,21 @@ Aster.Messaging.Transport.TransportAddress.RoutingKey.init -> void
 Aster.Messaging.Transport.TransportAddress.TransportAddress(string! TransportName, string! Destination, string? RoutingKey = null) -> void
 Aster.Messaging.Transport.TransportAddress.TransportName.get -> string!
 Aster.Messaging.Transport.TransportAddress.TransportName.init -> void
+Aster.Messaging.Transport.TransportBatch
+Aster.Messaging.Transport.TransportBatchItem
+Aster.Messaging.Transport.TransportBatchItem.Deconstruct(out Aster.Messaging.MessageEnvelope! Envelope, out string? Destination) -> void
+Aster.Messaging.Transport.TransportBatchItem.Destination.get -> string?
+Aster.Messaging.Transport.TransportBatchItem.Destination.init -> void
+Aster.Messaging.Transport.TransportBatchItem.Envelope.get -> Aster.Messaging.MessageEnvelope!
+Aster.Messaging.Transport.TransportBatchItem.Envelope.init -> void
+Aster.Messaging.Transport.TransportBatchItem.Equals(Aster.Messaging.Transport.TransportBatchItem other) -> bool
+Aster.Messaging.Transport.TransportBatchItem.TransportBatchItem() -> void
+Aster.Messaging.Transport.TransportBatchItem.TransportBatchItem(Aster.Messaging.MessageEnvelope! Envelope, string? Destination) -> void
+Aster.Messaging.Transport.TransportBatchResult
+Aster.Messaging.Transport.TransportBatchResult.Error.get -> System.Exception?
+Aster.Messaging.Transport.TransportBatchResult.Result.get -> Aster.Messaging.Transport.TransportPublishResult?
+Aster.Messaging.Transport.TransportBatchResult.TransportBatchResult(Aster.Messaging.Transport.TransportPublishResult! result) -> void
+Aster.Messaging.Transport.TransportBatchResult.TransportBatchResult(System.Exception! error) -> void
 Aster.Messaging.Transport.TransportCapabilities
 Aster.Messaging.Transport.TransportCapabilities.<Clone>$() -> Aster.Messaging.Transport.TransportCapabilities!
 Aster.Messaging.Transport.TransportCapabilities.ConcurrentConsumers.get -> bool
@@ -161,6 +178,7 @@ Aster.Messaging.Transport.TransportUnavailableException
 Aster.Messaging.Transport.TransportUnavailableException.TransportUnavailableException() -> void
 Aster.Messaging.Transport.TransportUnavailableException.TransportUnavailableException(string? message) -> void
 Aster.Messaging.Transport.TransportUnavailableException.TransportUnavailableException(string? message, System.Exception? innerException) -> void
+const Aster.Messaging.Transport.TransportBatch.MaxItems = 1000 -> int
 override Aster.Messaging.Transport.DeadLetterMessageInfo.Equals(object? obj) -> bool
 override Aster.Messaging.Transport.DeadLetterMessageInfo.GetHashCode() -> int
 override Aster.Messaging.Transport.DeadLetterMessageInfo.ToString() -> string!
@@ -170,6 +188,7 @@ override Aster.Messaging.Transport.EndpointDefinition.ToString() -> string!
 override Aster.Messaging.Transport.TransportAddress.Equals(object? obj) -> bool
 override Aster.Messaging.Transport.TransportAddress.GetHashCode() -> int
 override Aster.Messaging.Transport.TransportAddress.ToString() -> string!
+override Aster.Messaging.Transport.TransportBatchItem.GetHashCode() -> int
 override Aster.Messaging.Transport.TransportCapabilities.Equals(object? obj) -> bool
 override Aster.Messaging.Transport.TransportCapabilities.GetHashCode() -> int
 override Aster.Messaging.Transport.TransportCapabilities.ToString() -> string!
@@ -183,6 +202,8 @@ static Aster.Messaging.Transport.EndpointDefinition.operator !=(Aster.Messaging.
 static Aster.Messaging.Transport.EndpointDefinition.operator ==(Aster.Messaging.Transport.EndpointDefinition? left, Aster.Messaging.Transport.EndpointDefinition? right) -> bool
 static Aster.Messaging.Transport.TransportAddress.operator !=(Aster.Messaging.Transport.TransportAddress? left, Aster.Messaging.Transport.TransportAddress? right) -> bool
 static Aster.Messaging.Transport.TransportAddress.operator ==(Aster.Messaging.Transport.TransportAddress? left, Aster.Messaging.Transport.TransportAddress? right) -> bool
+static Aster.Messaging.Transport.TransportBatchItem.operator !=(Aster.Messaging.Transport.TransportBatchItem left, Aster.Messaging.Transport.TransportBatchItem right) -> bool
+static Aster.Messaging.Transport.TransportBatchItem.operator ==(Aster.Messaging.Transport.TransportBatchItem left, Aster.Messaging.Transport.TransportBatchItem right) -> bool
 static Aster.Messaging.Transport.TransportCapabilities.operator !=(Aster.Messaging.Transport.TransportCapabilities? left, Aster.Messaging.Transport.TransportCapabilities? right) -> bool
 static Aster.Messaging.Transport.TransportCapabilities.operator ==(Aster.Messaging.Transport.TransportCapabilities? left, Aster.Messaging.Transport.TransportCapabilities? right) -> bool
 static Aster.Messaging.Transport.TransportHealth.operator !=(Aster.Messaging.Transport.TransportHealth left, Aster.Messaging.Transport.TransportHealth right) -> bool
@@ -190,5 +211,7 @@ static Aster.Messaging.Transport.TransportHealth.operator ==(Aster.Messaging.Tra
 static Aster.Messaging.Transport.TransportPublishResult.operator !=(Aster.Messaging.Transport.TransportPublishResult? left, Aster.Messaging.Transport.TransportPublishResult? right) -> bool
 static Aster.Messaging.Transport.TransportPublishResult.operator ==(Aster.Messaging.Transport.TransportPublishResult? left, Aster.Messaging.Transport.TransportPublishResult? right) -> bool
 virtual Aster.Messaging.Transport.TransportMessageHandler.Invoke(Aster.Messaging.Transport.TransportMessage! message, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task!
+~override Aster.Messaging.Transport.TransportBatchItem.Equals(object obj) -> bool
+~override Aster.Messaging.Transport.TransportBatchItem.ToString() -> string
 ~override Aster.Messaging.Transport.TransportHealth.Equals(object obj) -> bool
 ~override Aster.Messaging.Transport.TransportHealth.ToString() -> string

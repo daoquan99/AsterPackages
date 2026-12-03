@@ -1,4 +1,1 @@
 #nullable enable
-Aster.Messaging.ITransportEnvelopeBatchPublisher
-Aster.Messaging.ITransportEnvelopeBatchPublisher.PublishBatch(string! transportName, System.Collections.Generic.IReadOnlyList<Aster.Messaging.Transport.TransportBatchItem>! items, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyList<Aster.Messaging.Transport.TransportBatchResult!>!>!
-Aster.Messaging.ITransportEnvelopeBatchPublisher.SupportsNativeBatch(string! transportName) -> bool

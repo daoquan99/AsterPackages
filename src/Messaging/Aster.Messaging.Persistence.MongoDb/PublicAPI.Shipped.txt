@@ -1,1 +1,42 @@
 #nullable enable
+Aster.Messaging.Persistence.MongoDb.AsterMongoInboxOptions
+Aster.Messaging.Persistence.MongoDb.AsterMongoInboxOptions.AsterMongoInboxOptions() -> void
+Aster.Messaging.Persistence.MongoDb.AsterMongoInboxOptions.Consumers.get -> System.Collections.Generic.ISet<System.Type!>!
+Aster.Messaging.Persistence.MongoDb.AsterMongoInboxOptions.DuplicateCheck.get -> Aster.Messaging.Persistence.InboxDuplicateCheck
+Aster.Messaging.Persistence.MongoDb.AsterMongoInboxOptions.DuplicateCheck.set -> void
+Aster.Messaging.Persistence.MongoDb.AsterMongoMessagingOptions
+Aster.Messaging.Persistence.MongoDb.AsterMongoMessagingOptions.AsterMongoMessagingOptions() -> void
+Aster.Messaging.Persistence.MongoDb.AsterMongoMessagingOptions.CollectionPrefix.get -> string!
+Aster.Messaging.Persistence.MongoDb.AsterMongoMessagingOptions.CollectionPrefix.set -> void
+Aster.Messaging.Persistence.MongoDb.AsterMongoMessagingOptions.CompletedSagaRetention.get -> System.TimeSpan?
+Aster.Messaging.Persistence.MongoDb.AsterMongoMessagingOptions.CompletedSagaRetention.set -> void
+Aster.Messaging.Persistence.MongoDb.AsterMongoMessagingOptions.CreateIndexes.get -> bool
+Aster.Messaging.Persistence.MongoDb.AsterMongoMessagingOptions.CreateIndexes.set -> void
+Aster.Messaging.Persistence.MongoDb.AsterMongoMessagingOptions.DatabaseName.get -> string?
+Aster.Messaging.Persistence.MongoDb.AsterMongoMessagingOptions.DatabaseName.set -> void
+Aster.Messaging.Persistence.MongoDb.AsterMongoMessagingOptions.DefaultTransport.get -> string?
+Aster.Messaging.Persistence.MongoDb.AsterMongoMessagingOptions.DefaultTransport.set -> void
+Aster.Messaging.Persistence.MongoDb.AsterMongoMessagingOptions.ProcessedInboxRetention.get -> System.TimeSpan?
+Aster.Messaging.Persistence.MongoDb.AsterMongoMessagingOptions.ProcessedInboxRetention.set -> void
+Aster.Messaging.Persistence.MongoDb.AsterMongoMessagingOptions.PublishedOutboxRetention.get -> System.TimeSpan?
+Aster.Messaging.Persistence.MongoDb.AsterMongoMessagingOptions.PublishedOutboxRetention.set -> void
+Aster.Messaging.Persistence.MongoDb.AsterMongoMessagingOptions.ReplayHorizon.get -> System.TimeSpan
+Aster.Messaging.Persistence.MongoDb.AsterMongoMessagingOptions.ReplayHorizon.set -> void
+Aster.Messaging.Persistence.MongoDb.AsterMongoSagaStoreOptions
+Aster.Messaging.Persistence.MongoDb.AsterMongoSagaStoreOptions.AsterMongoSagaStoreOptions() -> void
+Aster.Messaging.Persistence.MongoDb.AsterMongoSagaStoreOptions.Sagas.get -> System.Collections.Generic.ISet<System.Type!>!
+Aster.Messaging.Persistence.MongoDb.IMongoConsumeSession
+Aster.Messaging.Persistence.MongoDb.IMongoConsumeSession.Session.get -> MongoDB.Driver.IClientSessionHandle!
+Aster.Messaging.Persistence.MongoDb.IMongoOutboxPublisher
+Aster.Messaging.Persistence.MongoDb.IMongoOutboxPublisher.EnqueueAsync<TMessage>(MongoDB.Driver.IClientSessionHandle! session, TMessage message, Aster.Messaging.Persistence.MongoDb.MongoOutboxPublishOptions? options = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+Aster.Messaging.Persistence.MongoDb.MongoOutboxPublishOptions
+Aster.Messaging.Persistence.MongoDb.MongoOutboxPublishOptions.MongoOutboxPublishOptions() -> void
+Aster.Messaging.Persistence.MongoDb.MongoOutboxPublishOptions.NotBefore.get -> System.DateTimeOffset?
+Aster.Messaging.Persistence.MongoDb.MongoOutboxPublishOptions.NotBefore.set -> void
+Aster.Messaging.Persistence.MongoDb.MongoOutboxPublishOptions.SendTo.get -> string?
+Aster.Messaging.Persistence.MongoDb.MongoOutboxPublishOptions.SendTo.set -> void
+Aster.Messaging.Persistence.MongoDb.MongoOutboxPublishOptions.Transports.get -> System.Collections.Generic.IList<string!>!
+Microsoft.Extensions.DependencyInjection.AsterMongoMessagingServiceCollectionExtensions
+static Microsoft.Extensions.DependencyInjection.AsterMongoMessagingServiceCollectionExtensions.AddAsterMongoInbox(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services, System.Action<Aster.Messaging.Persistence.MongoDb.AsterMongoInboxOptions!>! configure) -> Microsoft.Extensions.DependencyInjection.IServiceCollection!
+static Microsoft.Extensions.DependencyInjection.AsterMongoMessagingServiceCollectionExtensions.AddAsterMongoMessaging(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services, System.Action<Aster.Messaging.Persistence.MongoDb.AsterMongoMessagingOptions!>! configure) -> Microsoft.Extensions.DependencyInjection.IServiceCollection!
+static Microsoft.Extensions.DependencyInjection.AsterMongoMessagingServiceCollectionExtensions.AddAsterMongoSagaStore(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services, System.Action<Aster.Messaging.Persistence.MongoDb.AsterMongoSagaStoreOptions!>! configure) -> Microsoft.Extensions.DependencyInjection.IServiceCollection!

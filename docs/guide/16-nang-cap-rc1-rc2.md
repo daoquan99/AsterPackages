@@ -115,3 +115,32 @@ Transport Redis Streams trên `StackExchange.Redis` `3.4.35`, hỗ trợ `Publis
 ### D. `Aster.Messaging.Serialization.NewtonsoftJson` (Mới)
 
 Package mở rộng tùy chọn cho hệ thống legacy cần giữ wire format PascalCase, `[JsonProperty]`, hoặc custom `Newtonsoft.Json.JsonConverter` (`UseNewtonsoftJson(...)`), **không** đưa phụ thuộc `Newtonsoft.Json` vào `Aster.Messaging` core. Mặc định khóa an toàn deny-all đối với mọi `$type` (`DenyAllSerializationBinder`) và cung cấp `AllowListSerializationBinder`, ép `MaxDepth = 64`, từ chối trailing content và byte UTF-8 không hợp lệ. Xem [15 — Serializer `Newtonsoft.Json`](15-newtonsoft-json.md).
+
+---
+
+## 5. `Aster.Messaging.Transport.RabbitMQ`: Cumulative Ack Batching & Prefetch mặc định mới (ADR-035)
+
+Consumer RabbitMQ sử dụng `ChannelAckBatcher` để gộp `BasicAckAsync(multiple: true)` theo dải `DeliveryTag` liên tục (chỉ tiến watermark qua các tag đã hoàn tất hoặc đã xử lý non-ack xong; không bao giờ ack vượt qua tag đang chạy dở, nack/DLQ hoặc `LeftUnacked`), đồng thời tự mở kẹt head-of-line bằng ack đơn khi có message chậm/đang retry.
+
+### Option mới và thay đổi mặc định trên `RabbitMqTransport`
+
+- **`ConsumerAckBatchSize`:** mặc định **`32`** (hợp lệ **`1..4096`**). Ngưỡng batch hiệu dụng của mỗi consumer được tự động chặn theo `Math.Min(ConsumerAckBatchSize, Math.Max(1, prefetch / 2))` để không làm nghẽn consumer có prefetch nhỏ.
+- **`ConsumerAckFlushInterval`:** mặc định **`5 ms`** (hợp lệ **`> 0` và `<= 30 s`**).
+- **Prefetch mặc định (`EndpointDefinition.PrefetchCount == null`):** tăng từ `Math.Max(16, concurrency)` lên **`Math.Clamp(Math.Max(64, concurrency * 4), 1, 65535)`**. Giá trị `PrefetchCount` đặt tường minh và `ConsumerDispatchConcurrency = ConcurrentMessageLimit ?? 1` được giữ nguyên.
+
+### Hành vi người dùng cần lưu ý
+
+1. **Độ trễ ack ở tải thấp:** Khi lưu lượng thấp hơn ngưỡng batch hiệu dụng, broker có thể nhận `basic.ack` trễ tối đa `ConsumerAckFlushInterval` (mặc định `5 ms`), hoặc được flush ngay khi `Stop()`/`DisposeAsync()`. Nếu cần ack tức thì cho từng message, đặt `ConsumerAckBatchSize = 1`.
+2. **Ngữ nghĩa at-least-once không đổi:** Nếu kênh/kết nối sập trước khi lô ack được flush tới broker (hoặc `Stop()`/`FlushAndDisposeAsync` hết timeout), các message chưa được broker ack sẽ được redeliver (consumer vẫn phải idempotent).
+3. **Bộ nhớ khi dùng prefetch mặc định:** Vì prefetch mặc định tăng lên ít nhất `64` (và `4 × ConcurrentMessageLimit`), hãy đặt `PrefetchCount` tường minh trên endpoint nếu payload rất lớn hoặc chạy nhiều endpoint trên máy giới hạn RAM.
+
+---
+
+## 6. `OutboxDispatcher`: Native-Batch Chunking & `PublishTimeout` (ADR-034)
+
+Trong `Aster.Messaging.Persistence`, `OutboxDispatcher.RunNativeBatchTransportAsync` không còn cắt kích thước chunk theo `Math.Min(MaxPublishConcurrency, TransportBatch.MaxItems)` mà dùng trọn **`TransportBatch.MaxItems` (`1000`)**, trong khi `MaxPublishConcurrency` dùng để giới hạn số permit semaphore (`Math.Min(chunk.Count, MaxPublishConcurrency)`). Các chunk trên cùng transport vẫn chạy tuần tự.
+
+### Hành vi người dùng cần lưu ý
+
+1. **`PublishTimeout` áp dụng cho cả chunk:** Một deadline `PublishTimeout` giờ bao phủ toàn bộ native-batch chunk (tối đa `min(BatchSize, 1000)` message thay vì từng lô `<= MaxPublishConcurrency`). Cần bảo đảm `(BatchSize × kích thước payload trung bình) / băng thông khả dụng < PublishTimeout` (và vẫn giữ `PublishTimeout * 2 < LeaseDuration`).
+2. **Phạm vi ảnh hưởng khi lỗi giữa chunk (`R10-1`):** Nếu một item gặp lỗi retryable/reschedule ở giữa chunk, các item cùng `PartitionKey` đứng sau nó **trong cùng chunk** vẫn có thể được gửi đi trong lần `PublishBatch` đó; các chunk tiếp theo trong pass sẽ bỏ qua và nhả lease toàn bộ item còn lại cùng `PartitionKey` mà không tăng `AttemptCount`.

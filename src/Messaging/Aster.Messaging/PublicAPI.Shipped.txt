@@ -74,6 +74,9 @@ Aster.Messaging.IMessagingTopology.DefaultTransport.get -> string!
 Aster.Messaging.IMessagingTopology.EndpointConsumers.get -> System.Collections.Generic.IReadOnlyDictionary<string!, System.Type!>!
 Aster.Messaging.IMessagingTopology.Endpoints.get -> System.Collections.Generic.IReadOnlyList<Aster.Messaging.Transport.EndpointDefinition!>!
 Aster.Messaging.IMessagingTopology.Transports.get -> System.Collections.Generic.IReadOnlyList<string!>!
+Aster.Messaging.ITransportEnvelopeBatchPublisher
+Aster.Messaging.ITransportEnvelopeBatchPublisher.PublishBatch(string! transportName, System.Collections.Generic.IReadOnlyList<Aster.Messaging.Transport.TransportBatchItem>! items, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyList<Aster.Messaging.Transport.TransportBatchResult!>!>!
+Aster.Messaging.ITransportEnvelopeBatchPublisher.SupportsNativeBatch(string! transportName) -> bool
 Aster.Messaging.ITransportEnvelopePublisher
 Aster.Messaging.ITransportEnvelopePublisher.Publish(string! transportName, Aster.Messaging.MessageEnvelope! envelope, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Aster.Messaging.Transport.TransportPublishResult!>!
 Aster.Messaging.ITransportEnvelopePublisher.Send(string! transportName, string! destination, Aster.Messaging.MessageEnvelope! envelope, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Aster.Messaging.Transport.TransportPublishResult!>!

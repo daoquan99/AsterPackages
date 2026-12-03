@@ -1,1 +1,8 @@
 #nullable enable
+Aster.Messaging.Persistence.PostgreSql.AsterPostgreSqlMessagingSchemaDbContext
+Aster.Messaging.Persistence.PostgreSql.AsterPostgreSqlMessagingSchemaDbContext.AsterPostgreSqlMessagingSchemaDbContext(Microsoft.EntityFrameworkCore.DbContextOptions<Aster.Messaging.Persistence.PostgreSql.AsterPostgreSqlMessagingSchemaDbContext!>! options) -> void
+Aster.Messaging.Persistence.PostgreSql.AsterPostgreSqlMessagingSchemaMigrator
+Aster.Messaging.Persistence.PostgreSql.AsterPostgreSqlMessagingServiceCollectionExtensions
+static Aster.Messaging.Persistence.PostgreSql.AsterPostgreSqlMessagingSchemaMigrator.MigrateAsync(System.IServiceProvider! services, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+static Aster.Messaging.Persistence.PostgreSql.AsterPostgreSqlMessagingServiceCollectionExtensions.AddAsterPostgreSqlMessagingSchema(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services, string! connectionString, string! schema = "messaging") -> Microsoft.Extensions.DependencyInjection.IServiceCollection!
+static Aster.Messaging.Persistence.PostgreSql.AsterPostgreSqlMessagingServiceCollectionExtensions.AddAsterPostgreSqlOutboxStore(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services, string! connectionString, string! schema = "messaging") -> Microsoft.Extensions.DependencyInjection.IServiceCollection!

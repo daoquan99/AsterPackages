@@ -17,6 +17,10 @@ Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ClientProvidedName.get -> s
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ClientProvidedName.set -> void
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ConfigureTls(System.Action<Aster.Messaging.Transport.RabbitMQ.RabbitMqTlsOptions!>! configure) -> Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport!
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ConnectionString(string! uri) -> Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport!
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ConsumerAckBatchSize.get -> int
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ConsumerAckBatchSize.set -> void
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ConsumerAckFlushInterval.get -> System.TimeSpan
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ConsumerAckFlushInterval.set -> void
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.CreateConsumer(Aster.Messaging.Transport.EndpointDefinition! endpoint, Aster.Messaging.Transport.TransportMessageHandler! handler) -> Aster.Messaging.Transport.ITransportConsumer!
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.DisposeAsync() -> System.Threading.Tasks.ValueTask
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.InitialConnectRetryDelay.get -> System.TimeSpan
