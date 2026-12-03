@@ -4,6 +4,11 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
 
 ## [Unreleased]
 
+### Added
+- **Transactional outbox batch enqueue (`Aster.Messaging.Persistence.EFCore`, `Aster.Messaging.Persistence.MongoDb`, `Aster.LoadHarness`):**
+  - Added `IOutboxPublisher<TDbContext>.EnqueueBatchAsync<TMessage>` (both scoped and explicit `TDbContext` overloads) and `IMongoOutboxPublisher.EnqueueBatchAsync<TMessage>` accepting `1..1000` messages with per-item options callbacks, full pre-stage/pre-write validation parity (all-or-nothing on validation error, duplicate `MessageId` rejection within a batch), single-`AddRange` / single-`BulkWriteAsync` session round-trip execution, monotonic RFC 9562 UUIDv7 batch delivery ID ordering, and atomic commit/rollback with business state (ADR-036).
+  - Added `outbox.sqlserver.enqueue-batch`, `outbox.postgresql.enqueue-batch`, and `outbox.mongodb.enqueue-batch` load scenarios to `Aster.LoadHarness` and `eng/scripts/load.ps1` (`-Scenario outbox-batch`, parameterized by `--batch-size` / `-BatchSize`).
+
 ## [1.0.0-rc.2] — 2026-12-03
 
 > **Upgrade guide:** See [docs/guide/16-nang-cap-rc1-rc2.md](docs/guide/16-nang-cap-rc1-rc2.md) (Vietnamese) and [docs/site/articles/migration-guide.md](docs/site/articles/migration-guide.md) (English) for step-by-step migration instructions, breaking changes, and behavioral notes when upgrading from `1.0.0-rc.1`.

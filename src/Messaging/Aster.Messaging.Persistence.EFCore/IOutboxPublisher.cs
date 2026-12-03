@@ -55,6 +55,52 @@ public interface IOutboxPublisher<TDbContext>
         OutboxPublishOptions? options = null,
         CancellationToken cancellationToken = default)
         where TMessage : notnull;
+
+    /// <summary>
+    /// Validates all <paramref name="messages"/> and stages an <see cref="OutboxMessage"/> and one
+    /// <see cref="OutboxDelivery"/> per target transport for each message onto the scoped
+    /// <typeparamref name="TDbContext"/> without saving changes.
+    /// Business entities and outbox rows commit atomically when the caller saves <typeparamref name="TDbContext"/>.
+    /// </summary>
+    /// <typeparam name="TMessage">The message CLR type decorated with <see cref="AsterMessageAttribute"/>.</typeparam>
+    /// <param name="messages">The messages to enqueue (1 to 1000).</param>
+    /// <param name="options">Optional callback evaluated once per message in order to supply outbox routing, scheduling, and envelope metadata.</param>
+    /// <param name="cancellationToken">A token to observe before staging entities.</param>
+    /// <returns>A completed task once all outbox entities have been added to the context change tracker.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="messages"/> or any element in <paramref name="messages"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="messages"/> count is 0 or greater than 1000, or <see cref="OutboxPublishOptions.NotBefore"/> exceeds 365 days in the future.</exception>
+    /// <exception cref="ArgumentException">A target transport is unknown, <see cref="OutboxPublishOptions.SendTo"/> is invalid, a duplicate <see cref="MessageOptions.MessageId"/> appears in the batch, or envelope validation fails.</exception>
+    /// <exception cref="InvalidOperationException">No target transport is configured or outbox entities are not mapped on <typeparamref name="TDbContext"/>.</exception>
+    /// <exception cref="NotSupportedException">The configured serializer produces a non-JSON content type.</exception>
+    Task EnqueueBatchAsync<TMessage>(
+        IReadOnlyList<TMessage> messages,
+        Func<TMessage, OutboxPublishOptions?>? options = null,
+        CancellationToken cancellationToken = default)
+        where TMessage : notnull;
+
+    /// <summary>
+    /// Validates all <paramref name="messages"/> and stages an <see cref="OutboxMessage"/> and one
+    /// <see cref="OutboxDelivery"/> per target transport for each message onto the explicitly supplied
+    /// <paramref name="dbContext"/> without saving changes.
+    /// Business entities and outbox rows commit atomically when the caller saves <paramref name="dbContext"/>.
+    /// </summary>
+    /// <typeparam name="TMessage">The message CLR type decorated with <see cref="AsterMessageAttribute"/>.</typeparam>
+    /// <param name="dbContext">The target <typeparamref name="TDbContext"/> instance to stage outbox entities onto.</param>
+    /// <param name="messages">The messages to enqueue (1 to 1000).</param>
+    /// <param name="options">Optional callback evaluated once per message in order to supply outbox routing, scheduling, and envelope metadata.</param>
+    /// <param name="cancellationToken">A token to observe before staging entities.</param>
+    /// <returns>A completed task once all outbox entities have been added to <paramref name="dbContext"/>.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="dbContext"/>, <paramref name="messages"/>, or any element in <paramref name="messages"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="messages"/> count is 0 or greater than 1000, or <see cref="OutboxPublishOptions.NotBefore"/> exceeds 365 days in the future.</exception>
+    /// <exception cref="ArgumentException">A target transport is unknown, <see cref="OutboxPublishOptions.SendTo"/> is invalid, a duplicate <see cref="MessageOptions.MessageId"/> appears in the batch, or envelope validation fails.</exception>
+    /// <exception cref="InvalidOperationException">No target transport is configured or outbox entities are not mapped on <typeparamref name="TDbContext"/>.</exception>
+    /// <exception cref="NotSupportedException">The configured serializer produces a non-JSON content type.</exception>
+    Task EnqueueBatchAsync<TMessage>(
+        TDbContext dbContext,
+        IReadOnlyList<TMessage> messages,
+        Func<TMessage, OutboxPublishOptions?>? options = null,
+        CancellationToken cancellationToken = default)
+        where TMessage : notnull;
 }
 
 internal sealed class OutboxOptionsHolder<TDbContext>
@@ -71,6 +117,8 @@ internal sealed class OutboxOptionsHolder<TDbContext>
 internal sealed class OutboxPublisher<TDbContext> : IOutboxPublisher<TDbContext>
     where TDbContext : DbContext
 {
+    internal const int MaxBatchMessages = 1000;
+
     private readonly IServiceProvider _serviceProvider;
     private readonly IMessageEnvelopeFactory _envelopeFactory;
     private readonly IMessagingTopology _topology;
@@ -121,13 +169,114 @@ internal sealed class OutboxPublisher<TDbContext> : IOutboxPublisher<TDbContext>
         ArgumentNullException.ThrowIfNull(message);
         cancellationToken.ThrowIfCancellationRequested();
 
+        EnsureOutboxMapped(dbContext);
+
+        var nowUtc = _timeProvider.GetUtcNow();
+        var ordinal = 0;
+        var outboxMessage = BuildOutboxMessage(message, options, nowUtc, batchTimestampMs: null, ref ordinal);
+        dbContext.Add(outboxMessage);
+        return Task.CompletedTask;
+    }
+
+    public Task EnqueueBatchAsync<TMessage>(
+        IReadOnlyList<TMessage> messages,
+        Func<TMessage, OutboxPublishOptions?>? options = null,
+        CancellationToken cancellationToken = default)
+        where TMessage : notnull
+    {
+        ArgumentNullException.ThrowIfNull(messages);
+        if (messages.Count is 0 or > MaxBatchMessages)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(messages),
+                messages.Count,
+                $"EnqueueBatchAsync accepts between 1 and {MaxBatchMessages} messages.");
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var dbContext = _serviceProvider.GetRequiredService<TDbContext>();
+        return EnqueueBatchAsync(dbContext, messages, options, cancellationToken);
+    }
+
+    public Task EnqueueBatchAsync<TMessage>(
+        TDbContext dbContext,
+        IReadOnlyList<TMessage> messages,
+        Func<TMessage, OutboxPublishOptions?>? options = null,
+        CancellationToken cancellationToken = default)
+        where TMessage : notnull
+    {
+        ArgumentNullException.ThrowIfNull(dbContext);
+        ArgumentNullException.ThrowIfNull(messages);
+        if (messages.Count is 0 or > MaxBatchMessages)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(messages),
+                messages.Count,
+                $"EnqueueBatchAsync accepts between 1 and {MaxBatchMessages} messages.");
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        EnsureOutboxMapped(dbContext);
+
+        var count = messages.Count;
+        var outboxMessages = new List<OutboxMessage>(count);
+        var nowUtc = _timeProvider.GetUtcNow();
+        var batchTimestampMs = nowUtc.ToUnixTimeMilliseconds();
+        var deliveryOrdinal = 0;
+        HashSet<string>? seenMessageIds = null;
+
+        for (var i = 0; i < count; i++)
+        {
+            var message = messages[i];
+            if (message is null)
+            {
+                throw new ArgumentNullException(nameof(messages), $"Message at index {i} is null.");
+            }
+
+            var itemOptions = options?.Invoke(message);
+            var outboxMessage = BuildOutboxMessage(message, itemOptions, nowUtc, batchTimestampMs, ref deliveryOrdinal);
+
+            if (seenMessageIds is null && itemOptions?.MessageId is not null)
+            {
+                seenMessageIds = new HashSet<string>(count, StringComparer.Ordinal);
+                for (var j = 0; j < i; j++)
+                {
+                    seenMessageIds.Add(outboxMessages[j].MessageId);
+                }
+            }
+
+            if (seenMessageIds is not null && !seenMessageIds.Add(outboxMessage.MessageId))
+            {
+                throw new ArgumentException($"Duplicate MessageId '{outboxMessage.MessageId}' in batch.", nameof(messages));
+            }
+
+            outboxMessages.Add(outboxMessage);
+        }
+
+        // Stage all entities only after every item in the batch succeeds validation.
+        dbContext.Set<OutboxMessage>().AddRange(outboxMessages);
+        return Task.CompletedTask;
+    }
+
+    private static void EnsureOutboxMapped(TDbContext dbContext)
+    {
         if (dbContext.Model.FindEntityType(typeof(OutboxMessage)) is null
             || dbContext.Model.FindEntityType(typeof(OutboxDelivery)) is null)
         {
             throw new InvalidOperationException(
                 $"Outbox entity not mapped on '{typeof(TDbContext).Name}'. Call {nameof(AsterMessagingModelBuilderExtensions.ConfigureAsterOutboxEntities)}() in OnModelCreating.");
         }
+    }
 
+    private OutboxMessage BuildOutboxMessage<TMessage>(
+        TMessage message,
+        OutboxPublishOptions? options,
+        DateTimeOffset nowUtc,
+        long? batchTimestampMs,
+        ref int deliveryOrdinal)
+        where TMessage : notnull
+    {
         var targetTransports = ResolveAndNormalizeTransports(options);
 
         string? validatedSendTo = null;
@@ -139,7 +288,6 @@ internal sealed class OutboxPublisher<TDbContext> : IOutboxPublisher<TDbContext>
         DateTime? scheduledNextAttemptAtUtc = null;
         if (options?.NotBefore is { } notBefore)
         {
-            var nowUtc = _timeProvider.GetUtcNow();
             var notBeforeUtc = notBefore.ToUniversalTime();
             if (notBeforeUtc > nowUtc.AddDays(365))
             {
@@ -192,9 +340,13 @@ internal sealed class OutboxPublisher<TDbContext> : IOutboxPublisher<TDbContext>
 
         foreach (var transportName in targetTransports)
         {
+            var deliveryId = batchTimestampMs.HasValue
+                ? PersistenceSchemaValidation.NewBatchSequentialGuid(batchTimestampMs.Value, deliveryOrdinal++)
+                : PersistenceSchemaValidation.NewSequentialGuid();
+
             outboxMessage.Deliveries.Add(new OutboxDelivery
             {
-                Id = PersistenceSchemaValidation.NewSequentialGuid(),
+                Id = deliveryId,
                 OutboxMessageId = outboxMessageId,
                 TransportName = transportName,
                 Destination = destination,
@@ -207,8 +359,7 @@ internal sealed class OutboxPublisher<TDbContext> : IOutboxPublisher<TDbContext>
             });
         }
 
-        dbContext.Add(outboxMessage);
-        return Task.CompletedTask;
+        return outboxMessage;
     }
 
     private List<string> ResolveAndNormalizeTransports(OutboxPublishOptions? options)

@@ -133,6 +133,27 @@ public interface IMongoOutboxPublisher
         MongoOutboxPublishOptions? options = null,
         CancellationToken cancellationToken = default)
         where TMessage : notnull;
+
+    /// <summary>
+    /// Validates all <paramref name="messages"/> and inserts outbox delivery documents in a single
+    /// ordered bulk write within the active transaction bound to <paramref name="session"/>.
+    /// </summary>
+    /// <typeparam name="TMessage">The message contract type decorated with <see cref="AsterMessageAttribute"/>.</typeparam>
+    /// <param name="session">An active MongoDB client session currently inside a transaction on the registered <c>IMongoClient</c>.</param>
+    /// <param name="messages">The messages to enqueue (1 to 1000).</param>
+    /// <param name="options">Optional callback evaluated once per message in order to supply delivery routing, scheduling, and metadata options.</param>
+    /// <param name="cancellationToken">A token to observe while inserting outbox documents.</param>
+    /// <returns>A task representing the asynchronous batch enqueue operation.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="session"/>, <paramref name="messages"/>, or any element in <paramref name="messages"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="messages"/> count is 0 or greater than 1000, or <see cref="MongoOutboxPublishOptions.NotBefore"/> exceeds 365 days in the future.</exception>
+    /// <exception cref="ArgumentException"><paramref name="session"/> belongs to a different <c>IMongoClient</c>, a target transport is unknown, <see cref="MongoOutboxPublishOptions.SendTo"/> is invalid, a duplicate <see cref="MessageOptions.MessageId"/> appears in the batch, or envelope validation fails.</exception>
+    /// <exception cref="InvalidOperationException"><paramref name="session"/> is not currently inside a transaction, or no target transport is configured.</exception>
+    Task EnqueueBatchAsync<TMessage>(
+        IClientSessionHandle session,
+        IReadOnlyList<TMessage> messages,
+        Func<TMessage, MongoOutboxPublishOptions?>? options = null,
+        CancellationToken cancellationToken = default)
+        where TMessage : notnull;
 }
 
 /// <summary>

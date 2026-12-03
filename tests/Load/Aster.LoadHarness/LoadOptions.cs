@@ -62,14 +62,17 @@ public sealed record ParseResult(ParseOutcome Outcome, LoadOptions? Options, str
         "kafka.publish",
         "kafka.e2e",
         "outbox.sqlserver.enqueue",
+        "outbox.sqlserver.enqueue-batch",
         "outbox.sqlserver.rabbitmq",
         "outbox.sqlserver.kafka",
         "inbox.sqlserver",
         "outbox.postgresql.enqueue",
+        "outbox.postgresql.enqueue-batch",
         "outbox.postgresql.rabbitmq",
         "redis.publish",
         "redis.e2e",
         "outbox.mongodb.enqueue",
+        "outbox.mongodb.enqueue-batch",
         "outbox.mongodb.rabbitmq",
     };
 

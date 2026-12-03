@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using Aster.Messaging;
@@ -14,6 +15,7 @@ internal static partial class MongoValidation
     public const int MaxNotBeforeDays = 365;
     public const int MaxSagaDataBytes = 1024 * 1024;
     public const int MaxBatchDeliveries = 5000;
+    public const int MaxBatchPublishMessages = 1000;
     public const int BatchChunkSize = 500;
     public const int MaxAdminQueryCount = 1000;
     public const double SafeAttemptTimeoutSecondsThreshold = 50.0;
@@ -169,6 +171,29 @@ internal static partial class MongoValidation
 #else
         return Guid.NewGuid();
 #endif
+    }
+
+    public static Guid NewBatchSequentialGuid(long unixMs, int ordinal)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(ordinal);
+
+        Span<byte> bytes = stackalloc byte[16];
+        RandomNumberGenerator.Fill(bytes[9..]);
+
+        var effectiveMs = unixMs + ((long)ordinal >> 18);
+        var subOrdinal = ordinal & 0x3FFFF;
+
+        bytes[0] = (byte)(effectiveMs >> 40);
+        bytes[1] = (byte)(effectiveMs >> 32);
+        bytes[2] = (byte)(effectiveMs >> 24);
+        bytes[3] = (byte)(effectiveMs >> 16);
+        bytes[4] = (byte)(effectiveMs >> 8);
+        bytes[5] = (byte)effectiveMs;
+        bytes[6] = (byte)(0x70 | ((subOrdinal >> 14) & 0x0F));
+        bytes[7] = (byte)((subOrdinal >> 6) & 0xFF);
+        bytes[8] = (byte)(0x80 | (subOrdinal & 0x3F));
+
+        return new Guid(bytes, bigEndian: true);
     }
 
     public static IReadOnlyList<string> ResolveTargetTransports(
