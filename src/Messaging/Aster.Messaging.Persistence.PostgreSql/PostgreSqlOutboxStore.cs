@@ -66,12 +66,12 @@ internal sealed class PostgreSqlOutboxStore : IOutboxStore, IOutboxBatchStore, I
 
         _claimSql = $"""
             WITH candidates AS (
-                SELECT d."Id", d."NextAttemptAtUtc" AS "SortNextAttemptAtUtc", d."CreatedAtUtc" AS "SortCreatedAtUtc"
+                SELECT d."Id", d."NextAttemptAtUtc" AS "SortNextAttemptAtUtc", d."CreatedAtUtc" AS "SortCreatedAtUtc", d."Sequence" AS "SortSequence"
                 FROM {qSchema}."OutboxDeliveries" d
                 WHERE d."Status" < 2
                   AND d."NextAttemptAtUtc" <= now()
                   AND d."TransportName" = ANY(@transports)
-                ORDER BY d."NextAttemptAtUtc" ASC, d."CreatedAtUtc" ASC
+                ORDER BY d."NextAttemptAtUtc" ASC, d."CreatedAtUtc" ASC, d."Sequence" ASC
                 LIMIT @batchSize
                 FOR UPDATE OF d SKIP LOCKED
             ),
@@ -93,7 +93,8 @@ internal sealed class PostgreSqlOutboxStore : IOutboxStore, IOutboxBatchStore, I
                     d."RoutingKey",
                     d."OutboxMessageId",
                     c."SortNextAttemptAtUtc",
-                    c."SortCreatedAtUtc"
+                    c."SortCreatedAtUtc",
+                    c."SortSequence"
             )
             SELECT
                 u."Id",
@@ -116,7 +117,7 @@ internal sealed class PostgreSqlOutboxStore : IOutboxStore, IOutboxBatchStore, I
                 m."PartitionKey"
             FROM updated u
             LEFT JOIN {qSchema}."OutboxMessages" m ON m."Id" = u."OutboxMessageId"
-            ORDER BY u."SortNextAttemptAtUtc" ASC, u."SortCreatedAtUtc" ASC, u."Id" ASC;
+            ORDER BY u."SortNextAttemptAtUtc" ASC, u."SortCreatedAtUtc" ASC, u."SortSequence" ASC, u."Id" ASC;
             """;
 
         _markPublishedSql = $"""
@@ -551,50 +552,59 @@ internal sealed class PostgreSqlOutboxStore : IOutboxStore, IOutboxBatchStore, I
         {
             await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
 
-            long pending = 0;
-            long leased = 0;
-            long deadLettered = 0;
-            TimeSpan? oldestPendingAge = null;
-
-            var cmd1 = conn.CreateCommand();
-            await using (cmd1.ConfigureAwait(false))
+            // Use a single REPEATABLE READ snapshot so pending/leased counts, dead-lettered count, and oldest age agree cleanly.
+            var tx = await conn.BeginTransactionAsync(IsolationLevel.RepeatableRead, cancellationToken).ConfigureAwait(false);
+            await using (tx.ConfigureAwait(false))
             {
-                cmd1.CommandText = _statCountsSql;
-                var reader = await cmd1.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-                await using (reader.ConfigureAwait(false))
+                long pending = 0;
+                long leased = 0;
+                long deadLettered = 0;
+                TimeSpan? oldestPendingAge = null;
+
+                var cmd1 = conn.CreateCommand();
+                await using (cmd1.ConfigureAwait(false))
                 {
-                    if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                    cmd1.Transaction = tx;
+                    cmd1.CommandText = _statCountsSql;
+                    var reader = await cmd1.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                    await using (reader.ConfigureAwait(false))
                     {
-                        pending = reader.IsDBNull(0) ? 0 : reader.GetInt64(0);
-                        leased = reader.IsDBNull(1) ? 0 : reader.GetInt64(1);
+                        if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                        {
+                            pending = reader.IsDBNull(0) ? 0 : reader.GetInt64(0);
+                            leased = reader.IsDBNull(1) ? 0 : reader.GetInt64(1);
+                        }
                     }
                 }
-            }
 
-            var cmd2 = conn.CreateCommand();
-            await using (cmd2.ConfigureAwait(false))
-            {
-                cmd2.CommandText = _statDeadLetteredSql;
-                var dlqObj = await cmd2.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-                deadLettered = dlqObj is null or DBNull ? 0 : Convert.ToInt64(dlqObj, System.Globalization.CultureInfo.InvariantCulture);
-            }
-
-            if (pending > 0)
-            {
-                var cmd3 = conn.CreateCommand();
-                await using (cmd3.ConfigureAwait(false))
+                var cmd2 = conn.CreateCommand();
+                await using (cmd2.ConfigureAwait(false))
                 {
-                    cmd3.CommandText = _statOldestPendingSql;
-                    var ageObj = await cmd3.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-                    if (ageObj is not null and not DBNull)
+                    cmd2.Transaction = tx;
+                    cmd2.CommandText = _statDeadLetteredSql;
+                    var dlqObj = await cmd2.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+                    deadLettered = dlqObj is null or DBNull ? 0 : Convert.ToInt64(dlqObj, System.Globalization.CultureInfo.InvariantCulture);
+                }
+
+                if (pending > 0)
+                {
+                    var cmd3 = conn.CreateCommand();
+                    await using (cmd3.ConfigureAwait(false))
                     {
-                        var seconds = Convert.ToDouble(ageObj, System.Globalization.CultureInfo.InvariantCulture);
-                        oldestPendingAge = TimeSpan.FromSeconds(Math.Max(0.0, seconds));
+                        cmd3.Transaction = tx;
+                        cmd3.CommandText = _statOldestPendingSql;
+                        var ageObj = await cmd3.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+                        if (ageObj is not null and not DBNull)
+                        {
+                            var seconds = Convert.ToDouble(ageObj, System.Globalization.CultureInfo.InvariantCulture);
+                            oldestPendingAge = TimeSpan.FromSeconds(Math.Max(0.0, seconds));
+                        }
                     }
                 }
-            }
 
-            return new OutboxStatistics(pending, leased, deadLettered, oldestPendingAge);
+                await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+                return new OutboxStatistics(pending, leased, deadLettered, oldestPendingAge);
+            }
         }
     }
 

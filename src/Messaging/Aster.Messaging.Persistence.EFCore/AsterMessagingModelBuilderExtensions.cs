@@ -290,11 +290,17 @@ public static partial class AsterMessagingModelBuilderExtensions
                 .HasMaxLength(4000)
                 .IsRequired(false);
 
+            entity.Property(e => e.Sequence)
+                .HasColumnName("Sequence")
+                .HasColumnType("bigint")
+                .ValueGeneratedOnAdd()
+                .IsRequired();
+
             entity.HasIndex(e => new { e.OutboxMessageId, e.TransportName, e.Destination })
                 .IsUnique()
                 .HasDatabaseName("UX_OutboxDeliveries_Message_Transport_Destination");
 
-            entity.HasIndex(e => new { e.NextAttemptAtUtc, e.CreatedAtUtc })
+            entity.HasIndex(e => new { e.NextAttemptAtUtc, e.CreatedAtUtc, e.Sequence })
                 .HasDatabaseName("IX_OutboxDeliveries_Claim")
                 .HasFilter(isPostgreSql ? "\"Status\" < 2" : "[Status] < 2");
 

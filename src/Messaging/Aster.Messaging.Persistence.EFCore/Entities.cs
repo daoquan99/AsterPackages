@@ -156,6 +156,12 @@ public sealed class OutboxDelivery
     /// Gets or sets the non-sensitive last error summary (up to 4000 characters, never containing payload or secrets).
     /// </summary>
     public string? LastError { get; set; }
+
+    /// <summary>
+    /// Gets or sets the database-generated monotonic identity sequence used as a deterministic FIFO tie-breaker
+    /// when multiple deliveries share <see cref="NextAttemptAtUtc"/> and <see cref="CreatedAtUtc"/>.
+    /// </summary>
+    public long Sequence { get; set; }
 }
 
 /// <summary>

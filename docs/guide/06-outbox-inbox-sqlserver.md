@@ -308,3 +308,14 @@ Xem thêm ví dụ CLI thực tế trong [`samples/ModularMonolith.Sample/Sample
 | **Warning `EventId 3005`:** `Inbox DbContext '...' uses a retrying EF Core execution strategy while consumer '...' ... has MaxAttempts > 1` | Bật `EnableRetryOnFailure` của EF Core đồng thời bật `MaxAttempts > 1` của ASTER Messaging ⇒ tổng số lần thử nhân lên (`MaxAttempts × (1 + provider retries)`). Ngoài ra lưu ý `InboxConsumeMiddleware` gọi `ChangeTracker.Clear()` đầu mỗi lần thử lại. | Tắt retry một phía (giữ ASTER `MaxAttempts = 1` hoặc tắt `EnableRetryOnFailure` trên DbContext đó) và không giữ entity tracked qua outer middleware. |
 | **Warning `EventId 3201`:** `ProcessedInboxRetention (...) is shorter than the effective redelivery and replay horizon (...)` | Thời gian giữ `InboxMessages` ngắn hơn `max(2 × tổng_redelivery_dài_nhất, ReplayHorizon)` nên message replay/redelivery có thể lọt qua bước chống trùng. | Tăng `ProcessedInboxRetention` tối thiểu gấp đôi tổng thời gian redelivery hoặc lớn hơn `ReplayHorizon`. |
 | `NotSupportedException: ASTER Messaging v1 schema migrations only support the 'messaging' schema` | Truyền schema khác `"messaging"` vào `AddAsterMessagingSchema`. | Giữ nguyên schema mặc định `"messaging"` ở v1. |
+
+## 7. Nâng cấp bảng lớn có sẵn dữ liệu (`AddOutboxDeliverySequence`)
+
+Migration `AddOutboxDeliverySequence` thêm cột `Sequence bigint IDENTITY(1,1) NOT NULL` vào `[messaging].[OutboxDeliveries]` và tạo lại index lọc `IX_OutboxDeliveries_Claim` với khóa `(NextAttemptAtUtc, CreatedAtUtc, Sequence) INCLUDE (TransportName)` để đảm bảo thứ tự FIFO tất định khi nhiều bản ghi trùng `NextAttemptAtUtc` và `CreatedAtUtc`:
+
+- **Tác động khóa trên bảng lớn:** `ALTER TABLE ... ADD Sequence bigint NOT NULL IDENTITY(1,1)` điền giá trị cho toàn bộ dòng hiện có dưới khóa `Sch-M`, đồng thời xóa/tạo lại `IX_OutboxDeliveries_Claim`.
+- **Khuyến nghị vận hành khi bảng `OutboxDeliveries` có hàng triệu dòng:**
+  1. Dọn dẹp trước các bản ghi `Published` (`Status = 2`) cũ trước giờ bảo trì để thu gọn kích thước bảng.
+  2. Xuất script SQL qua `dotnet ef migrations script` hoặc kiểm thử trên bản sao production để ước lượng thời gian khóa thực tế.
+  3. Chạy migration trong cửa sổ bảo trì hoặc tạm dừng ghi/claim outbox ngắn hạn trong lúc `DROP INDEX` / `ADD Sequence` / `CREATE INDEX` thực thi.
+  4. Không tự chèn cột `Sequence` bằng tay: cột `IDENTITY` do SQL Server tự cấp; các lệnh `INSERT` / `SqlBulkCopy` có danh sách cột tường minh không cần truyền `Sequence`.

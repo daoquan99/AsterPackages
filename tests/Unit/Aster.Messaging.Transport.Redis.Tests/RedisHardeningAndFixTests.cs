@@ -1024,6 +1024,97 @@ public sealed class RedisHardeningAndFixTests
     }
 
     [Fact]
+    public async Task P2_10_ConsumerGroupMissing_RateLimitsConsecutiveWarnings_AndResetsOnRecovery()
+    {
+        var fakeTime = new FakeTimeProvider(new DateTimeOffset(2026, 6, 15, 12, 0, 0, TimeSpan.Zero));
+        var logger = new CapturingLogger<RedisTransport>();
+        var db = new ProgrammableDatabasePort();
+        var factory = new ProgrammablePortFactory(db);
+
+        await using var transport = new RedisTransport(logger, fakeTime, factory)
+            .EndPoints("127.0.0.1:6379");
+        await transport.Start("redis").WaitAsync(SafetyTimeout);
+
+        var ep = new EndpointDefinition(
+            "ep-nogroup-throttle",
+            "redis",
+            [new MessageContractId("orders.nogroup.throttle", 1)],
+            4,
+            1,
+            true);
+        await transport.Provisioner.Provision(ep);
+        var streamKey = RedisValidation.FormatEndpointStreamKey("aster", ep.Name);
+
+        var mode = 0; // 0 = throw NOGROUP, 1 = healthy empty read
+        var noGroupPolls = 0;
+        var healthyPollSeen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        db.OnStreamReadGroup = (key, _, _, _, _) =>
+        {
+            if (key.ToString() != streamKey)
+            {
+                return Task.FromResult(Array.Empty<StreamEntry>());
+            }
+
+            if (Volatile.Read(ref mode) == 0)
+            {
+                Interlocked.Increment(ref noGroupPolls);
+                throw ServerException(RedisErrorKind.Unknown, "NOGROUP No such key or consumer group");
+            }
+
+            healthyPollSeen.TrySetResult();
+            return Task.FromResult(Array.Empty<StreamEntry>());
+        };
+
+        var consumer = transport.CreateConsumer(ep, (_, _) => Task.CompletedTask);
+        await consumer.Start().WaitAsync(SafetyTimeout);
+
+        // Advance FakeTimeProvider in 150ms steps so DelaySafeAsync(100ms) yields >= 3 polls without elapsing the 30s log cooldown.
+        var deadline = DateTime.UtcNow.Add(SafetyTimeout);
+        while (Volatile.Read(ref noGroupPolls) < 3 && DateTime.UtcNow < deadline)
+        {
+            fakeTime.Advance(TimeSpan.FromMilliseconds(150));
+            await Task.Delay(10);
+        }
+
+        Assert.True(Volatile.Read(ref noGroupPolls) >= 3);
+        Assert.Equal(1, logger.Entries.Count(e => e.Level == LogLevel.Warning && e.EventId.Id == 2812));
+
+        // Advancing FakeTimeProvider past cooldown permits the next throttled warning.
+        fakeTime.Advance(TimeSpan.FromSeconds(35));
+        var targetPollsAfterCooldown = Volatile.Read(ref noGroupPolls) + 2;
+        while (Volatile.Read(ref noGroupPolls) < targetPollsAfterCooldown && DateTime.UtcNow < deadline)
+        {
+            fakeTime.Advance(TimeSpan.FromMilliseconds(150));
+            await Task.Delay(10);
+        }
+
+        Assert.Equal(2, logger.Entries.Count(e => e.Level == LogLevel.Warning && e.EventId.Id == 2812));
+
+        // Recover once (ClearConsumerGroupMissing resets throttle) then fail again immediately -> logs without waiting for cooldown.
+        Volatile.Write(ref mode, 1);
+        while (!healthyPollSeen.Task.IsCompleted && DateTime.UtcNow < deadline)
+        {
+            fakeTime.Advance(TimeSpan.FromMilliseconds(150));
+            await Task.Delay(10);
+        }
+
+        await healthyPollSeen.Task.WaitAsync(SafetyTimeout);
+        await Task.Delay(25);
+        Volatile.Write(ref mode, 0);
+
+        var pollsBeforeSecondOutage = Volatile.Read(ref noGroupPolls);
+        while (Volatile.Read(ref noGroupPolls) < pollsBeforeSecondOutage + 2 && DateTime.UtcNow < deadline)
+        {
+            fakeTime.Advance(TimeSpan.FromMilliseconds(150));
+            await Task.Delay(10);
+        }
+
+        Assert.True(logger.Entries.Count(e => e.Level == LogLevel.Warning && e.EventId.Id == 2812) >= 3);
+
+        await transport.Stop().WaitAsync(SafetyTimeout);
+    }
+
+    [Fact]
     public async Task P2_7_PasswordProvider_InvokedOnceAtStart_AndCachedAcrossReconnectAndAdminProbe()
     {
         var passwordCalls = 0;

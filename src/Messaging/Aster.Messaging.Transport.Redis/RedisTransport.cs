@@ -28,7 +28,9 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
     private readonly ConcurrentDictionary<string, MessageContractId[]> _provisionedEndpoints = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _knownStreamKeys = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<(string StreamKey, string GroupName), byte> _knownGroups = new();
+    private static readonly TimeSpan MissingGroupWarningCooldown = TimeSpan.FromSeconds(30);
     private readonly ConcurrentDictionary<(string StreamKey, string GroupName), byte> _missingGroups = new();
+    private readonly ConcurrentDictionary<(string StreamKey, string GroupName), long> _missingGroupLogLastUtcTicks = new();
     private readonly ConcurrentDictionary<(string StreamKey, string EntryId), int> _lastKnownDeliveryCounts = new();
     private readonly ConcurrentDictionary<string, CachedRouteEntry> _sendRouteCache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _dlqAdminLocks = new(StringComparer.Ordinal);
@@ -1243,11 +1245,46 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
     internal void ReportConsumerGroupMissing(string streamKey, string endpointName) =>
         _missingGroups.TryAdd((streamKey, endpointName), 0);
 
+    internal bool ShouldLogConsumerGroupMissing(string streamKey, string endpointName)
+    {
+        var key = (streamKey, endpointName);
+        var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
+
+        while (true)
+        {
+            if (!_missingGroupLogLastUtcTicks.TryGetValue(key, out var lastTicks))
+            {
+                if (_missingGroupLogLastUtcTicks.TryAdd(key, nowTicks))
+                {
+                    return true;
+                }
+
+                continue;
+            }
+
+            if (nowTicks - lastTicks < MissingGroupWarningCooldown.Ticks)
+            {
+                return false;
+            }
+
+            if (_missingGroupLogLastUtcTicks.TryUpdate(key, nowTicks, lastTicks))
+            {
+                return true;
+            }
+        }
+    }
+
     internal void ClearConsumerGroupMissing(string streamKey, string endpointName)
     {
+        var key = (streamKey, endpointName);
         if (!_missingGroups.IsEmpty)
         {
-            _missingGroups.TryRemove((streamKey, endpointName), out _);
+            _missingGroups.TryRemove(key, out _);
+        }
+
+        if (!_missingGroupLogLastUtcTicks.IsEmpty)
+        {
+            _missingGroupLogLastUtcTicks.TryRemove(key, out _);
         }
     }
 

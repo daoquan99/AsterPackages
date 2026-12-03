@@ -97,6 +97,7 @@ internal sealed class MongoOutboxStore : IOutboxStore, IOutboxBatchStore, IOutbo
                     ["transportName"] = new BsonDocument
                     {
                         ["$type"] = "string",
+                        ["$not"] = new BsonDocument("$type", "array"),
                         ["$in"] = transportArray
                     },
                     ["$expr"] = new BsonDocument("$lte", new BsonArray { "$nextAttemptAtUtc", "$$NOW" })

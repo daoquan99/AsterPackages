@@ -178,6 +178,7 @@ public sealed class PostgreSqlIntegrationTests(PostgreSqlContainerFixture fixtur
         AssertCol(columns, "OutboxDeliveries", "PublishedAtUtc", "timestamp with time zone", null, "YES");
         AssertCol(columns, "OutboxDeliveries", "DeadLetteredAtUtc", "timestamp with time zone", null, "YES");
         AssertCol(columns, "OutboxDeliveries", "LastError", "character varying", 4000, "YES");
+        AssertCol(columns, "OutboxDeliveries", "Sequence", "bigint", null, "NO");
 
         AssertCol(columns, "InboxMessages", "ConsumerName", "character varying", 200, "NO");
         AssertCol(columns, "InboxMessages", "TransportName", "character varying", 128, "NO");
@@ -1131,12 +1132,12 @@ public sealed class PostgreSqlIntegrationTests(PostgreSqlContainerFixture fixtur
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             EXPLAIN (FORMAT JSON)
-            SELECT d."Id", d."NextAttemptAtUtc" AS "SortNextAttemptAtUtc", d."CreatedAtUtc" AS "SortCreatedAtUtc"
+            SELECT d."Id", d."NextAttemptAtUtc" AS "SortNextAttemptAtUtc", d."CreatedAtUtc" AS "SortCreatedAtUtc", d."Sequence" AS "SortSequence"
             FROM "messaging"."OutboxDeliveries" d
             WHERE d."Status" < 2
               AND d."NextAttemptAtUtc" <= now()
               AND d."TransportName" = ANY(@transports)
-            ORDER BY d."NextAttemptAtUtc" ASC, d."CreatedAtUtc" ASC
+            ORDER BY d."NextAttemptAtUtc" ASC, d."CreatedAtUtc" ASC, d."Sequence" ASC
             LIMIT @batchSize
             FOR UPDATE OF d SKIP LOCKED;
             """;

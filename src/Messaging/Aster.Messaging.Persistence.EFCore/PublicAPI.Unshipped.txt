@@ -1,1 +1,3 @@
 #nullable enable
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDelivery.Sequence.get -> long
+Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDelivery.Sequence.set -> void

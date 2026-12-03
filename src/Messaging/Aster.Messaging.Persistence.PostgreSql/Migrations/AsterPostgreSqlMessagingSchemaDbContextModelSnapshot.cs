@@ -118,6 +118,13 @@ namespace Aster.Messaging.Persistence.PostgreSql.Migrations
                         .HasColumnType("varchar(256)")
                         .HasColumnName("RoutingKey");
 
+                    b.Property<long>("Sequence")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasColumnName("Sequence");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityAlwaysColumn(b.Property<long>("Sequence"));
+
                     b.Property<short>("Status")
                         .HasColumnType("smallint")
                         .HasColumnName("Status");
@@ -131,12 +138,12 @@ namespace Aster.Messaging.Persistence.PostgreSql.Migrations
                     b.HasKey("Id")
                         .HasName("PK_OutboxDeliveries");
 
-                    b.HasIndex("NextAttemptAtUtc", "CreatedAtUtc")
-                        .HasDatabaseName("IX_OutboxDeliveries_Claim")
-                        .HasFilter("\"Status\" < 2");
-
                     b.HasIndex("Status", "PublishedAtUtc")
                         .HasDatabaseName("IX_OutboxDeliveries_Cleanup");
+
+                    b.HasIndex("NextAttemptAtUtc", "CreatedAtUtc", "Sequence")
+                        .HasDatabaseName("IX_OutboxDeliveries_Claim")
+                        .HasFilter("\"Status\" < 2");
 
                     b.HasIndex("OutboxMessageId", "TransportName", "Destination")
                         .IsUnique()

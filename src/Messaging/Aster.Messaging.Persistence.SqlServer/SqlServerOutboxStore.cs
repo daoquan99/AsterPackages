@@ -174,7 +174,8 @@ internal sealed class SqlServerOutboxStore : IOutboxStore, IOutboxBatchStore, IO
                 RoutingKey nvarchar(256) NULL,
                 OutboxMessageId uniqueidentifier NOT NULL,
                 NextAttemptAtUtc datetime2(7) NOT NULL,
-                CreatedAtUtc datetime2(7) NOT NULL
+                CreatedAtUtc datetime2(7) NOT NULL,
+                Sequence bigint NOT NULL
             );
 
             WITH c AS (
@@ -185,6 +186,7 @@ internal sealed class SqlServerOutboxStore : IOutboxStore, IOutboxBatchStore, IO
                     d.LeaseUntilUtc,
                     d.NextAttemptAtUtc,
                     d.CreatedAtUtc,
+                    d.Sequence,
                     d.AttemptCount,
                     d.TransportName,
                     d.Destination,
@@ -194,7 +196,7 @@ internal sealed class SqlServerOutboxStore : IOutboxStore, IOutboxBatchStore, IO
                 WHERE d.Status < 2
                   AND d.NextAttemptAtUtc <= @now
                   AND d.TransportName IN ({inClause})
-                ORDER BY d.NextAttemptAtUtc, d.CreatedAtUtc
+                ORDER BY d.NextAttemptAtUtc, d.CreatedAtUtc, d.Sequence
             )
             UPDATE c
             SET Status = 1,
@@ -211,8 +213,9 @@ internal sealed class SqlServerOutboxStore : IOutboxStore, IOutboxBatchStore, IO
                 inserted.RoutingKey,
                 inserted.OutboxMessageId,
                 deleted.NextAttemptAtUtc,
-                inserted.CreatedAtUtc
-            INTO @claimed (Id, LeaseToken, AttemptCount, TransportName, Destination, RoutingKey, OutboxMessageId, NextAttemptAtUtc, CreatedAtUtc);
+                inserted.CreatedAtUtc,
+                inserted.Sequence
+            INTO @claimed (Id, LeaseToken, AttemptCount, TransportName, Destination, RoutingKey, OutboxMessageId, NextAttemptAtUtc, CreatedAtUtc, Sequence);
 
             SELECT
                 cl.Id,
@@ -235,7 +238,7 @@ internal sealed class SqlServerOutboxStore : IOutboxStore, IOutboxBatchStore, IO
                 m.PartitionKey
             FROM @claimed cl
             LEFT JOIN [{_schema}].[OutboxMessages] m ON m.Id = cl.OutboxMessageId
-            ORDER BY cl.NextAttemptAtUtc, cl.CreatedAtUtc, cl.Id;
+            ORDER BY cl.NextAttemptAtUtc, cl.CreatedAtUtc, cl.Sequence, cl.Id;
             """;
 
         return ExecuteWithDeadlockRetry(

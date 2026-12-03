@@ -1288,6 +1288,7 @@ public sealed class MongoIntegrationTests(MongoTestFixture fixture)
             var store = spSetup.GetRequiredService<IOutboxStore>();
             var claimed = await store.Claim(10, TimeSpan.FromSeconds(30), ["inmemory"], CancellationToken.None);
             Assert.Contains(claimed, c => c.Envelope.MessageType == "it.order.created.v1");
+            Assert.DoesNotContain(claimed, c => c.DeliveryId == idArrayTransport);
             var poisonClaim = claimed.Single(c => c.DeliveryId == idBadDest);
             Assert.Equal(string.Empty, poisonClaim.Destination);
             Assert.Equal(string.Empty, poisonClaim.Envelope.MessageId);
@@ -1327,6 +1328,16 @@ public sealed class MongoIntegrationTests(MongoTestFixture fixture)
                     .Find(new BsonDocument { ["env.type"] = "it.order.created.v1", ["status"] = (int)OutboxDeliveryStatus.Published })
                     .FirstOrDefaultAsync(CancellationToken.None);
                 Assert.NotNull(validSnap);
+
+                var arrayTransportDoc = await client.GetDatabase(dbName).GetCollection<RawBsonDocument>("aster_outbox")
+                    .Find(new BsonDocument("_id", new BsonBinaryData(idArrayTransport, GuidRepresentation.Standard)))
+                    .FirstOrDefaultAsync(CancellationToken.None);
+                Assert.NotNull(arrayTransportDoc);
+                using (arrayTransportDoc)
+                {
+                    Assert.Equal((int)OutboxDeliveryStatus.Pending, arrayTransportDoc["status"].AsInt32);
+                    Assert.Equal(0, arrayTransportDoc["attemptCount"].AsInt32);
+                }
             }
             finally
             {
