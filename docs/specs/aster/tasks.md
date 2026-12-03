@@ -368,3 +368,8 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
 - w5-release d2f4c1d: Version 1.0.0-rc.2; PublicAPI Unshipped → Shipped (EFCore *REMOVED* entries = declared move to Aster.Messaging.Persistence with type forward; AddAsterOutboxDispatcher moved class — source-compatible, binary-breaking vs rc.1, documented in guide 16); CHANGELOG [1.0.0-rc.2] — 2026-12-03.
 - QA candidate/w5c @1099640: PASS — build 0 warn (no RS00xx); unit/arch/contract 3 TFM same counts as W5b; Unshipped empty ×18; pack 20 nupkg + 18 snupkg all 1.0.0-rc.2; package-smoke PASS (SDK 9.0.300/net8.0 floor, 11.0.100/net10.0 ceiling); frozen unchanged; verify-parity. Integration Docker: Not run this gate (no src change vs 49211db, which passed W5b QA; R10-26 known flake applies).
 - Backlog post-rc.2: RabbitMQ consume still bottleneck (p50 ~4 s); recreate channel after recovery to regain ack batching; benchmark CPU affinity on hybrid CPUs; SQL outbox `Sequence` tie-breaker (R10-26); Kafka truncated-log P2; ~30 deferred NITs.
+
+### 2026-12-03 — Phase 11 — W1 gate (`p11-w1-affinity`)
+- `p11-w1-affinity` (`80ed519`, CPU topology P/E-core detection, `bench.ps1 -Affinity/-Repeat/-Seed`, `load.ps1`/LoadHarness `--affinity`) merged into `integration/aster-p6` (`f221480`).
+- Verification on `candidate/p11-w1`: `dotnet build Aster.slnx -c Release` 0 warnings; `Aster.Architecture.Tests` 285/285 × 3 TFMs; `Aster.LoadHarness.Tests` 34/34; `Aster.Benchmarks.Messaging --verify-parity` PASS; `bench.ps1`/`load.ps1 -WhatIf` PASS; `PublicAPI.Shipped.txt` & frozen tests unchanged.
+- Deferred NIT (W5 backlog): multi-processor-group > 64 LP physical host test / NIT.
