@@ -59,6 +59,28 @@ public sealed class AsterGeneratedMediatorRegistrar
         List<NotificationHandlerRegistration> notificationHandlers,
         HashSet<Type> handlerConcreteTypes)
     {
+        if (_requests.Count == 0 && _notifications.Count == 0)
+        {
+            return;
+        }
+
+        if (_requests.Count == 1 && _notifications.Count == 0)
+        {
+            RegisterRequestEntry(_requests[0], requestHandlers, requestDispatcherFactories, handlerConcreteTypes);
+            return;
+        }
+
+        if (_requests.Count == 0 && _notifications.Count == 1)
+        {
+            var entry = _notifications[0];
+            handlerConcreteTypes.Add(entry.HandlerType);
+            notificationHandlers.Add(new NotificationHandlerRegistration(
+                entry.HandlerType,
+                [entry.NotificationType],
+                [entry.InvokerFactory]));
+            return;
+        }
+
         var handlerTypes = new List<Type>();
         var seenHandlers = new HashSet<Type>();
         foreach (var entry in _requests)
@@ -88,16 +110,7 @@ public sealed class AsterGeneratedMediatorRegistrar
                     continue;
                 }
 
-                var key = (entry.RequestType, entry.ResponseType);
-                if (requestHandlers.TryGetValue(key, out var existingHandler))
-                {
-                    throw new InvalidOperationException(
-                        $"Multiple request handlers registered for request '{key.RequestType.FullName ?? key.RequestType.Name}' (response '{key.ResponseType.FullName ?? key.ResponseType.Name}'): '{existingHandler.FullName ?? existingHandler.Name}' and '{handlerType.FullName ?? handlerType.Name}'.");
-                }
-
-                requestHandlers.Add(key, handlerType);
-                requestDispatcherFactories[key] = entry.DispatcherFactory;
-                handlerConcreteTypes.Add(handlerType);
+                RegisterRequestEntry(entry, requestHandlers, requestDispatcherFactories, handlerConcreteTypes);
             }
 
             List<NotificationEntry>? declared = null;
@@ -137,6 +150,24 @@ public sealed class AsterGeneratedMediatorRegistrar
 
             notificationHandlers.Add(new NotificationHandlerRegistration(handlerType, declaredTypes, factories));
         }
+    }
+
+    private static void RegisterRequestEntry(
+        in RequestEntry entry,
+        Dictionary<(Type RequestType, Type ResponseType), Type> requestHandlers,
+        Dictionary<(Type RequestType, Type ResponseType), Func<Type[], RequestDispatcherBase>> requestDispatcherFactories,
+        HashSet<Type> handlerConcreteTypes)
+    {
+        var key = (entry.RequestType, entry.ResponseType);
+        if (requestHandlers.TryGetValue(key, out var existingHandler))
+        {
+            throw new InvalidOperationException(
+                $"Multiple request handlers registered for request '{key.RequestType.FullName ?? key.RequestType.Name}' (response '{key.ResponseType.FullName ?? key.ResponseType.Name}'): '{existingHandler.FullName ?? existingHandler.Name}' and '{entry.HandlerType.FullName ?? entry.HandlerType.Name}'.");
+        }
+
+        requestHandlers.Add(key, entry.HandlerType);
+        requestDispatcherFactories[key] = entry.DispatcherFactory;
+        handlerConcreteTypes.Add(entry.HandlerType);
     }
 
     private readonly record struct RequestEntry(

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using Aster.Messaging.Transport;
 
@@ -186,53 +187,132 @@ internal sealed partial class MessagingRuntime
         var telemetryEnabled = telemetry.Enabled;
         var transportItems = new TransportBatchItem[count];
         var contractIds = telemetryEnabled ? new MessageContractId[count] : null;
-        HashSet<string>? seenMessageIds = null;
+        var serializer = _config.Serializer;
+        var contentType = serializer.ContentType;
+        var contentTypeValidated = _hasValidatedContentType && ReferenceEquals(contentType, _validatedContentType);
+        var maxBodyBytes = _config.MaxMessageBodyBytes;
+        var timeProvider = _timeProvider;
+        Type? lastRuntimeType = null;
+        MessageContractId lastContractId = default;
 
         try
         {
-            for (var i = 0; i < count; i++)
+            var outerActivity = options is null ? Activity.Current : null;
+            if (fixedTransportName is not null && options is null && outerActivity is null)
             {
-                var msg = messages[i];
-                if (msg is null)
+                for (var i = 0; i < count; i++)
                 {
-                    throw new ArgumentNullException(nameof(messages), $"Message at index {i} is null.");
-                }
-
-                if (fixedTransportName is null)
-                {
-                    var itemTransport = ResolveTransportName(transportSelector!(msg));
-                    if (canonicalTransport is null)
+                    var msg = messages[i];
+                    if (msg is null)
                     {
-                        canonicalTransport = itemTransport;
-                        transport = GetTransportForPublish(canonicalTransport, allowWhileStopping);
+                        throw new ArgumentNullException(nameof(messages), $"Message at index {i} is null.");
                     }
-                    else if (!string.Equals(canonicalTransport, itemTransport, StringComparison.OrdinalIgnoreCase))
+
+                    var runtimeType = msg.GetType();
+                    MessageContractId contractId;
+                    if (runtimeType == lastRuntimeType)
                     {
-                        throw new ArgumentException("All messages in a batch must target the same transport.");
+                        contractId = lastContractId;
                     }
-                }
-
-                var itemOptions = options?.Invoke(msg);
-                var envelope = BuildOutgoingEnvelope(msg, itemOptions, transport!.Capabilities.MaxHeaderCount, out var contractId);
-
-                if (seenMessageIds is null && itemOptions?.MessageId is not null)
-                {
-                    seenMessageIds = new HashSet<string>(count, StringComparer.Ordinal);
-                    for (var j = 0; j < i; j++)
+                    else
                     {
-                        seenMessageIds.Add(transportItems[j].Envelope.MessageId);
+                        contractId = ResolveOutgoingContractId(msg, runtimeType);
+                        lastRuntimeType = runtimeType;
+                        lastContractId = contractId;
+                    }
+
+                    var envelope = BuildFastBatchOutgoingEnvelope(
+                        msg,
+                        runtimeType,
+                        contractId,
+                        serializer,
+                        contentType,
+                        ref contentTypeValidated,
+                        maxBodyBytes,
+                        timeProvider);
+
+                    transportItems[i] = new TransportBatchItem(envelope, Destination: null);
+                    if (contractIds is not null)
+                    {
+                        contractIds[i] = contractId;
                     }
                 }
+            }
+            else
+            {
+                HashSet<string>? seenMessageIds = null;
+                var transportMaxHeaders = transport?.Capabilities.MaxHeaderCount;
 
-                if (seenMessageIds is not null && !seenMessageIds.Add(envelope.MessageId))
+                for (var i = 0; i < count; i++)
                 {
-                    throw new ArgumentException($"Duplicate MessageId '{envelope.MessageId}' in batch.", nameof(messages));
-                }
+                    var msg = messages[i];
+                    if (msg is null)
+                    {
+                        throw new ArgumentNullException(nameof(messages), $"Message at index {i} is null.");
+                    }
 
-                transportItems[i] = new TransportBatchItem(envelope, Destination: null);
-                if (contractIds is not null)
-                {
-                    contractIds[i] = contractId;
+                    if (fixedTransportName is null)
+                    {
+                        var itemTransport = ResolveTransportName(transportSelector!(msg));
+                        if (canonicalTransport is null)
+                        {
+                            canonicalTransport = itemTransport;
+                            transport = GetTransportForPublish(canonicalTransport, allowWhileStopping);
+                            transportMaxHeaders = transport.Capabilities.MaxHeaderCount;
+                        }
+                        else if (!string.Equals(canonicalTransport, itemTransport, StringComparison.OrdinalIgnoreCase))
+                        {
+                            throw new ArgumentException("All messages in a batch must target the same transport.");
+                        }
+                    }
+
+                    var itemOptions = options?.Invoke(msg);
+                    var runtimeType = msg.GetType();
+                    MessageContractId contractId;
+                    if (runtimeType == lastRuntimeType)
+                    {
+                        contractId = lastContractId;
+                    }
+                    else
+                    {
+                        contractId = ResolveOutgoingContractId(msg, runtimeType);
+                        lastRuntimeType = runtimeType;
+                        lastContractId = contractId;
+                    }
+
+                    var currentActivity = options is null ? outerActivity : Activity.Current;
+                    var envelope = BuildBatchOutgoingEnvelope(
+                        msg,
+                        runtimeType,
+                        contractId,
+                        itemOptions,
+                        transportMaxHeaders,
+                        serializer,
+                        contentType,
+                        ref contentTypeValidated,
+                        maxBodyBytes,
+                        timeProvider,
+                        currentActivity);
+
+                    if (seenMessageIds is null && itemOptions?.MessageId is not null)
+                    {
+                        seenMessageIds = new HashSet<string>(count, StringComparer.Ordinal);
+                        for (var j = 0; j < i; j++)
+                        {
+                            seenMessageIds.Add(transportItems[j].Envelope.MessageId);
+                        }
+                    }
+
+                    if (seenMessageIds is not null && !seenMessageIds.Add(envelope.MessageId))
+                    {
+                        throw new ArgumentException($"Duplicate MessageId '{envelope.MessageId}' in batch.", nameof(messages));
+                    }
+
+                    transportItems[i] = new TransportBatchItem(envelope, Destination: null);
+                    if (contractIds is not null)
+                    {
+                        contractIds[i] = contractId;
+                    }
                 }
             }
         }
@@ -292,6 +372,11 @@ internal sealed partial class MessagingRuntime
             }
         }
 
+        if (!telemetryEnabled && transport!.Publisher is ITransportBatchPublisher nativeBatch)
+        {
+            return ExecuteNativeBatchPublishAsync(canonicalTransport!, nativeBatch, transportItems, cancellationToken);
+        }
+
         var batchTask = ExecuteBatchCoreAsync(
             canonicalTransport!,
             transport!,
@@ -304,18 +389,308 @@ internal sealed partial class MessagingRuntime
 
         if (batchTask.IsCompletedSuccessfully)
         {
-            try
-            {
-                ValidateAndThrowBatchFailures(canonicalTransport!, transportItems, batchTask.Result);
-                return Task.CompletedTask;
-            }
-            catch (Exception ex)
-            {
-                return Task.FromException(ex);
-            }
+            return CompleteNativeBatchPublishWithValidation(canonicalTransport!, transportItems, batchTask.Result);
         }
 
         return AwaitPublishBatchResultsAsync(canonicalTransport!, transportItems, batchTask);
+    }
+
+    private MessageContractId ResolveOutgoingContractId(object message, Type runtimeType)
+    {
+        if (_config.Registry.TryGetByType(runtimeType, out var registeredContract))
+        {
+            return registeredContract.Id;
+        }
+
+        var contractId = GetContractId(runtimeType);
+        if (!contractId.HasValue)
+        {
+            throw new ArgumentException(
+                $"Message type '{runtimeType.FullName}' must be decorated with [{nameof(AsterMessageAttribute)}].",
+                nameof(message));
+        }
+
+        if (_config.Registry.TryGetByName(contractId.Value.Name, contractId.Value.Version, out var registered)
+            && registered.ClrType != runtimeType)
+        {
+            throw new ArgumentException(
+                $"Message contract '{contractId.Value}' is registered for CLR type '{registered.ClrType.FullName}', not '{runtimeType.FullName}'.",
+                nameof(message));
+        }
+
+        return contractId.Value;
+    }
+
+    private static ArgumentException CreateBodyTooLargeException(int bodyLength, int maxBodyBytes, MessageEnvelope? envelope = null)
+    {
+        _ = envelope;
+        return new ArgumentException(
+            $"Message body size ({bodyLength} bytes) exceeds MaxMessageBodyBytes ({maxBodyBytes}).",
+            nameof(envelope));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private MessageEnvelope BuildFastBatchOutgoingEnvelope(
+        object message,
+        Type runtimeType,
+        MessageContractId contractId,
+        IMessageSerializer serializer,
+        string contentType,
+        ref bool contentTypeValidated,
+        int maxBodyBytes,
+        TimeProvider timeProvider)
+    {
+        var body = serializer.Serialize(message, runtimeType);
+        if (body.Length > maxBodyBytes)
+        {
+            throw CreateBodyTooLargeException(body.Length, maxBodyBytes);
+        }
+
+        if (!contentTypeValidated)
+        {
+            EnvelopeValidation.ValidateContentType(contentType);
+            _validatedContentType = contentType;
+            _hasValidatedContentType = true;
+            contentTypeValidated = true;
+        }
+
+        var nowUtc = timeProvider.GetUtcNow();
+        var messageId = GenerateMessageId(nowUtc);
+
+        return new MessageEnvelope(
+            MessageId: messageId,
+            MessageType: contractId.Name,
+            SchemaVersion: contractId.Version,
+            ContentType: contentType,
+            CreatedAtUtc: nowUtc,
+            CorrelationId: null,
+            CausationId: null,
+            TraceParent: null,
+            TenantId: null,
+            PartitionKey: null,
+            Headers: EmptyHeaders,
+            Body: body);
+    }
+
+    private MessageEnvelope BuildBatchOutgoingEnvelope(
+        object message,
+        Type runtimeType,
+        MessageContractId contractId,
+        PublishOptions? options,
+        int? transportMaxHeaders,
+        IMessageSerializer serializer,
+        string contentType,
+        ref bool contentTypeValidated,
+        int maxBodyBytes,
+        TimeProvider timeProvider,
+        Activity? activity)
+    {
+        if (options is null && activity is null)
+        {
+            return BuildFastBatchOutgoingEnvelope(
+                message,
+                runtimeType,
+                contractId,
+                serializer,
+                contentType,
+                ref contentTypeValidated,
+                maxBodyBytes,
+                timeProvider);
+        }
+
+        var body = serializer.Serialize(message, runtimeType);
+        var nowUtc = timeProvider.GetUtcNow();
+        var userMessageId = options?.MessageId;
+        var messageId = userMessageId ?? GenerateMessageId(nowUtc);
+
+        string? traceParent = null;
+        string? traceState = null;
+        if (activity is { IdFormat: ActivityIdFormat.W3C })
+        {
+            traceParent = activity.Id;
+            if (!string.IsNullOrEmpty(activity.TraceStateString) && activity.TraceStateString.Length <= MessagingTelemetry.MaxTraceStateLength)
+            {
+                traceState = activity.TraceStateString;
+            }
+        }
+
+        var optionHeaderCount = options?.Headers.Count ?? 0;
+        IReadOnlyDictionary<string, string> headersCopy;
+        var hasHeaders = optionHeaderCount > 0 || traceState is not null;
+        if (!hasHeaders)
+        {
+            headersCopy = EmptyHeaders;
+        }
+        else
+        {
+            var dict = new Dictionary<string, string>(optionHeaderCount + (traceState is not null ? 1 : 0), StringComparer.Ordinal);
+            if (optionHeaderCount > 0)
+            {
+                foreach (var kvp in options!.Headers)
+                {
+                    if (kvp.Key is null)
+                    {
+                        throw new ArgumentException("Header key cannot be null.", nameof(options));
+                    }
+
+                    if (EnvelopeValidation.IsReservedUserHeader(kvp.Key))
+                    {
+                        throw new ArgumentException($"Header key '{kvp.Key}' is reserved and cannot be used in MessageOptions.Headers.", nameof(options));
+                    }
+
+                    if (kvp.Value is null)
+                    {
+                        throw new ArgumentException("Header value cannot be null.", nameof(options));
+                    }
+
+                    dict[kvp.Key] = kvp.Value;
+                }
+            }
+
+            if (traceState is not null)
+            {
+                dict["tracestate"] = traceState;
+            }
+
+            headersCopy = dict;
+        }
+
+        var envelope = new MessageEnvelope(
+            MessageId: messageId,
+            MessageType: contractId.Name,
+            SchemaVersion: contractId.Version,
+            ContentType: contentType,
+            CreatedAtUtc: nowUtc,
+            CorrelationId: options?.CorrelationId,
+            CausationId: options?.CausationId,
+            TraceParent: traceParent,
+            TenantId: options?.TenantId,
+            PartitionKey: options?.PartitionKey,
+            Headers: headersCopy,
+            Body: body);
+
+        EnvelopeValidation.ValidateBuiltOutgoing(
+            envelope,
+            maxBodyBytes,
+            transportMaxHeaders,
+            validateMessageId: userMessageId is not null,
+            validateContentType: !contentTypeValidated,
+            validateHeaders: hasHeaders);
+
+        if (!contentTypeValidated)
+        {
+            _validatedContentType = contentType;
+            _hasValidatedContentType = true;
+            contentTypeValidated = true;
+        }
+
+        return envelope;
+    }
+
+    private Task ExecuteNativeBatchPublishAsync(
+        string transportName,
+        ITransportBatchPublisher nativeBatch,
+        TransportBatchItem[] transportItems,
+        CancellationToken cancellationToken)
+    {
+        var count = transportItems.Length;
+        Task<IReadOnlyList<TransportBatchResult>> nativeTask;
+        try
+        {
+            nativeTask = nativeBatch.PublishBatch(transportItems, cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            if (ex is OperationCanceledException && cancellationToken.IsCancellationRequested)
+            {
+                return Task.FromCanceled(cancellationToken);
+            }
+
+            var errResults = HandleNativeBatchException(ex, transportName, count, rethrowTransportUnavailable: false, cancellationToken);
+            return CompleteNativeBatchPublishWithValidation(transportName, transportItems, errResults);
+        }
+
+        if (nativeTask.IsCompletedSuccessfully)
+        {
+            var nativeResults = nativeTask.Result;
+            if (nativeResults is TransportBatchResult[] array && array.Length == count)
+            {
+                for (var i = 0; i < array.Length; i++)
+                {
+                    var r = array[i];
+                    if (r is null || r.Result is not { Routed: true, Confirmed: true })
+                    {
+                        return CompleteNativeBatchPublishWithValidation(
+                            transportName,
+                            transportItems,
+                            NormalizeNativeBatchResults(transportName, count, nativeResults));
+                    }
+                }
+
+                return Task.CompletedTask;
+            }
+
+            return CompleteNativeBatchPublishWithValidation(
+                transportName,
+                transportItems,
+                NormalizeNativeBatchResults(transportName, count, nativeResults));
+        }
+
+        return AwaitNativeBatchPublishAsync(transportName, transportItems, nativeTask, cancellationToken);
+    }
+
+    private Task CompleteNativeBatchPublishWithValidation(
+        string canonicalTransport,
+        TransportBatchItem[] transportItems,
+        IReadOnlyList<TransportBatchResult> results)
+    {
+        try
+        {
+            ValidateAndThrowBatchFailures(canonicalTransport, transportItems, results);
+            return Task.CompletedTask;
+        }
+        catch (Exception ex)
+        {
+            return Task.FromException(ex);
+        }
+    }
+
+    private async Task AwaitNativeBatchPublishAsync(
+        string transportName,
+        TransportBatchItem[] transportItems,
+        Task<IReadOnlyList<TransportBatchResult>> nativeTask,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyList<TransportBatchResult> nativeResults;
+        try
+        {
+            nativeResults = await nativeTask.ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            var errResults = HandleNativeBatchException(ex, transportName, transportItems.Length, rethrowTransportUnavailable: false, cancellationToken);
+            ValidateAndThrowBatchFailures(transportName, transportItems, errResults);
+            return;
+        }
+
+        if (nativeResults is TransportBatchResult[] array && array.Length == transportItems.Length)
+        {
+            for (var i = 0; i < array.Length; i++)
+            {
+                var r = array[i];
+                if (r is null || r.Result is not { Routed: true, Confirmed: true })
+                {
+                    var normalized = NormalizeNativeBatchResults(transportName, transportItems.Length, nativeResults);
+                    ValidateAndThrowBatchFailures(transportName, transportItems, normalized);
+                    return;
+                }
+            }
+
+            return;
+        }
+
+        var fallbackNormalized = NormalizeNativeBatchResults(transportName, transportItems.Length, nativeResults);
+        ValidateAndThrowBatchFailures(transportName, transportItems, fallbackNormalized);
     }
 
     private async Task AwaitPublishBatchResultsAsync(
@@ -336,6 +711,11 @@ internal sealed partial class MessagingRuntime
         for (var i = 0; i < results.Count; i++)
         {
             var r = results[i];
+            if (r.Result is { Routed: true, Confirmed: true })
+            {
+                continue;
+            }
+
             if (r.Error is { } err)
             {
                 failures ??= [];

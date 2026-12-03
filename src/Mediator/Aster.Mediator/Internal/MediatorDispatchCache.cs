@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Aster.Mediator.Internal;
@@ -16,11 +17,19 @@ internal abstract class RequestDispatcherBase<TResponse> : RequestDispatcherBase
         CancellationToken ct);
 }
 
-internal sealed class RequestDispatcher<TRequest, TResponse>(
-    Type handlerType,
-    Type[] behaviorTypes) : RequestDispatcherBase<TResponse>
+internal sealed class RequestDispatcher<TRequest, TResponse> : RequestDispatcherBase<TResponse>
     where TRequest : IRequest<TResponse>
 {
+    internal readonly Type HandlerType;
+    internal readonly Type[] BehaviorTypes;
+
+    public RequestDispatcher(Type handlerType, Type[] behaviorTypes)
+    {
+        HandlerType = handlerType;
+        BehaviorTypes = behaviorTypes;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public override Task<TResponse> Handle(
         IRequest<TResponse> request,
         IServiceProvider serviceProvider,
@@ -28,13 +37,13 @@ internal sealed class RequestDispatcher<TRequest, TResponse>(
     {
         var typedRequest = (TRequest)request;
 
-        if (behaviorTypes.Length == 0)
+        if (BehaviorTypes.Length == 0)
         {
-            var handler = (IRequestHandler<TRequest, TResponse>)serviceProvider.GetRequiredService(handlerType);
+            var handler = (IRequestHandler<TRequest, TResponse>)serviceProvider.GetRequiredService(HandlerType);
             return handler.Handle(typedRequest, ct);
         }
 
-        return new PipelineInvocation<TRequest, TResponse>(typedRequest, serviceProvider, behaviorTypes, handlerType, ct)
+        return new PipelineInvocation<TRequest, TResponse>(typedRequest, serviceProvider, this, ct)
             .Invoke(0);
     }
 }
@@ -64,6 +73,7 @@ internal sealed class NotificationDispatcher(NotificationInvokerBase[] invokers)
 {
     public static readonly NotificationDispatcher Empty = new([]);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Task Publish(
         INotification notification,
         IServiceProvider serviceProvider,
@@ -179,12 +189,38 @@ internal readonly record struct DispatchKey(Type Request, Type Response);
 
 internal sealed class MediatorDispatchCache(MediatorRegistry registry)
 {
+    private sealed class DispatchKeyComparer : IEqualityComparer<DispatchKey>
+    {
+        public static readonly DispatchKeyComparer Instance = new();
+
+        public bool Equals(DispatchKey x, DispatchKey y) =>
+            ReferenceEquals(x.Request, y.Request) && ReferenceEquals(x.Response, y.Response);
+
+        public int GetHashCode(DispatchKey obj) =>
+            HashCode.Combine(RuntimeHelpers.GetHashCode(obj.Request), RuntimeHelpers.GetHashCode(obj.Response));
+    }
+
+    private sealed class LastRequestEntry(Type requestType, Type responseType, RequestDispatcherBase dispatcher)
+    {
+        public Type RequestType { get; } = requestType;
+        public Type ResponseType { get; } = responseType;
+        public RequestDispatcherBase Dispatcher { get; } = dispatcher;
+    }
+
+    private sealed class LastNotificationEntry(Type notificationType, NotificationDispatcher dispatcher)
+    {
+        public Type NotificationType { get; } = notificationType;
+        public NotificationDispatcher Dispatcher { get; } = dispatcher;
+    }
+
     // Built dispatchers are stored directly; the Lazy<> maps exist only while a key is being built for the first time,
     // so every key is built exactly once even under concurrent first calls (WrapperBuildCount semantics preserved).
-    private readonly ConcurrentDictionary<DispatchKey, RequestDispatcherBase> _requestDispatchers = new();
-    private readonly ConcurrentDictionary<DispatchKey, Lazy<RequestDispatcherBase>> _pendingRequestDispatchers = new();
+    private readonly ConcurrentDictionary<DispatchKey, RequestDispatcherBase> _requestDispatchers = new(DispatchKeyComparer.Instance);
+    private readonly ConcurrentDictionary<DispatchKey, Lazy<RequestDispatcherBase>> _pendingRequestDispatchers = new(DispatchKeyComparer.Instance);
     private readonly ConcurrentDictionary<Type, NotificationDispatcher> _notificationDispatchers = new();
     private readonly ConcurrentDictionary<Type, Lazy<NotificationDispatcher>> _pendingNotificationDispatchers = new();
+    private LastRequestEntry? _lastRequest;
+    private LastNotificationEntry? _lastNotification;
     private int _wrapperBuildCount;
     private int _makeGenericTypeCount;
 
@@ -194,33 +230,62 @@ internal sealed class MediatorDispatchCache(MediatorRegistry registry)
 
     internal void IncrementMakeGenericTypeCount() => Interlocked.Increment(ref _makeGenericTypeCount);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public RequestDispatcherBase<TResponse> GetRequestDispatcher<TResponse>(Type requestType)
     {
-        var key = new DispatchKey(requestType, typeof(TResponse));
-        if (_requestDispatchers.TryGetValue(key, out var existing))
+        var last = Volatile.Read(ref _lastRequest);
+        if (last is not null
+            && ReferenceEquals(last.RequestType, requestType)
+            && ReferenceEquals(last.ResponseType, typeof(TResponse)))
         {
-            return (RequestDispatcherBase<TResponse>)existing;
+            return (RequestDispatcherBase<TResponse>)last.Dispatcher;
         }
 
-        return (RequestDispatcherBase<TResponse>)GetOrBuildRequestDispatcher(key);
+        return GetRequestDispatcherSlow<TResponse>(requestType);
     }
 
-    public NotificationDispatcher GetNotificationDispatcher(Type notificationType)
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private RequestDispatcherBase<TResponse> GetRequestDispatcherSlow<TResponse>(Type requestType)
     {
-        if (_notificationDispatchers.TryGetValue(notificationType, out var existing))
+        var key = new DispatchKey(requestType, typeof(TResponse));
+        if (!_requestDispatchers.TryGetValue(key, out var dispatcher))
         {
-            return existing;
+            dispatcher = GetOrBuildRequestDispatcher(key);
         }
 
-        var lazy = _pendingNotificationDispatchers.GetOrAdd(
-            notificationType,
-            t => new Lazy<NotificationDispatcher>(
-                () => _notificationDispatchers.TryGetValue(t, out var built) ? built : BuildNotificationDispatcher(t),
-                LazyThreadSafetyMode.ExecutionAndPublication));
+        Volatile.Write(ref _lastRequest, new LastRequestEntry(requestType, typeof(TResponse), dispatcher));
+        return (RequestDispatcherBase<TResponse>)dispatcher;
+    }
 
-        var dispatcher = lazy.Value;
-        _notificationDispatchers.TryAdd(notificationType, dispatcher);
-        _pendingNotificationDispatchers.TryRemove(new KeyValuePair<Type, Lazy<NotificationDispatcher>>(notificationType, lazy));
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public NotificationDispatcher GetNotificationDispatcher(Type notificationType)
+    {
+        var last = Volatile.Read(ref _lastNotification);
+        if (last is not null && ReferenceEquals(last.NotificationType, notificationType))
+        {
+            return last.Dispatcher;
+        }
+
+        return GetNotificationDispatcherSlow(notificationType);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private NotificationDispatcher GetNotificationDispatcherSlow(Type notificationType)
+    {
+        if (!_notificationDispatchers.TryGetValue(notificationType, out var dispatcher))
+        {
+            var lazy = _pendingNotificationDispatchers.GetOrAdd(
+                notificationType,
+                t => new Lazy<NotificationDispatcher>(
+                    () => _notificationDispatchers.TryGetValue(t, out var built) ? built : BuildNotificationDispatcher(t),
+                    LazyThreadSafetyMode.ExecutionAndPublication));
+
+            dispatcher = lazy.Value;
+            _notificationDispatchers.TryAdd(notificationType, dispatcher);
+            _pendingNotificationDispatchers.TryRemove(new KeyValuePair<Type, Lazy<NotificationDispatcher>>(notificationType, lazy));
+        }
+
+        Volatile.Write(ref _lastNotification, new LastNotificationEntry(notificationType, dispatcher));
         return dispatcher;
     }
 

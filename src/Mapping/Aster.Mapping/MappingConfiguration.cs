@@ -173,6 +173,11 @@ public sealed class MappingConfiguration
 
         _built = true;
 
+        if (_maps.Count == 0 && _converters.Count == 0)
+        {
+            return BuildGeneratedOnlyMapper();
+        }
+
         var planner = new MappingPlanner(_maps, _converters, _configErrors, _generatedMaps.Select(g => g.Key));
         var plans = planner.ValidateAndPlan(out var errors);
 
@@ -195,6 +200,30 @@ public sealed class MappingConfiguration
         var compileCounter = new CompileCounter();
         var compiler = new MappingCompiler(_maxDepth, compileCounter, InlineNestedMaps, _generatedMaps);
         return compiler.Compile(plans, _converters);
+    }
+
+    private CompiledMapper BuildGeneratedOnlyMapper()
+    {
+        List<string>? errors = _configErrors.Count > 0 ? [.. _configErrors] : null;
+
+        for (var i = 0; i < _generatedMaps.Count; i++)
+        {
+            var generated = _generatedMaps[i];
+            var current = MappingFingerprint.Compute(generated.SourceType, generated.DestinationType);
+            if (!string.Equals(current, generated.Fingerprint, StringComparison.Ordinal))
+            {
+                errors ??= [];
+                errors.Add(
+                    $"Generated map for '{TypeNameFormatter.Format(generated.SourceType)} -> {TypeNameFormatter.Format(generated.DestinationType)}' is stale; rebuild the project that declares it.");
+            }
+        }
+
+        if (errors is not null)
+        {
+            throw new MappingConfigurationException(errors);
+        }
+
+        return new CompiledMapper(_generatedMaps, _maxDepth, new CompileCounter());
     }
 
     internal void ThrowIfBuilt()

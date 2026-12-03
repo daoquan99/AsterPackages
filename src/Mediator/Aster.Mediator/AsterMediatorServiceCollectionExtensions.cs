@@ -45,7 +45,7 @@ public static class AsterMediatorServiceCollectionExtensions
         var requestHandlers = new Dictionary<(Type RequestType, Type ResponseType), Type>();
         var notificationHandlers = new List<NotificationHandlerRegistration>();
         var handlerConcreteTypes = new HashSet<Type>();
-        var requestDispatcherFactories = new Dictionary<(Type RequestType, Type ResponseType), Func<Type[], RequestDispatcherBase>>();
+        Dictionary<(Type RequestType, Type ResponseType), Func<Type[], RequestDispatcherBase>>? requestDispatcherFactories = null;
 
         for (var i = 0; i < options.Assemblies.Count; i++)
         {
@@ -54,6 +54,7 @@ public static class AsterMediatorServiceCollectionExtensions
             {
                 var registrar = new AsterGeneratedMediatorRegistrar();
                 module.Register(registrar);
+                requestDispatcherFactories ??= new Dictionary<(Type RequestType, Type ResponseType), Func<Type[], RequestDispatcherBase>>();
                 registrar.Apply(requestHandlers, requestDispatcherFactories, notificationHandlers, handlerConcreteTypes);
                 options.GeneratedModuleUseCount++;
             }

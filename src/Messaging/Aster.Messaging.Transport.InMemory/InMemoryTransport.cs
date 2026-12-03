@@ -982,30 +982,133 @@ public sealed class InMemoryTransport
         }
 
         var count = items.Count;
-        var results = new TransportBatchResult?[count];
+        TransportBatchResult?[]? results = null;
+        string? firstMessageType = null;
+        var firstSchemaVersion = 0;
+        var isHomogeneousPublish = true;
+
         for (var i = 0; i < count; i++)
         {
             var item = items[i];
             if (item.Envelope is null)
             {
+                results ??= new TransportBatchResult?[count];
                 results[i] = new TransportBatchResult(
                     new ArgumentNullException(nameof(items), $"Batch item at index {i} has a null envelope."));
+                isHomogeneousPublish = false;
                 continue;
             }
 
             if (TryValidateReservedHeaders(item.Envelope) is { } headerError)
             {
+                results ??= new TransportBatchResult?[count];
                 results[i] = new TransportBatchResult(headerError);
+                isHomogeneousPublish = false;
                 continue;
             }
 
             if (item.Destination is { Length: 0 })
             {
+                results ??= new TransportBatchResult?[count];
                 results[i] = new TransportBatchResult(
                     new ArgumentException("The value cannot be an empty string.", nameof(items)));
+                isHomogeneousPublish = false;
+                continue;
+            }
+
+            if (isHomogeneousPublish)
+            {
+                if (item.Destination is not null)
+                {
+                    isHomogeneousPublish = false;
+                }
+                else if (i == 0)
+                {
+                    firstMessageType = item.Envelope.MessageType;
+                    firstSchemaVersion = item.Envelope.SchemaVersion;
+                }
+                else if (item.Envelope.SchemaVersion != firstSchemaVersion
+                    || !string.Equals(item.Envelope.MessageType, firstMessageType, StringComparison.Ordinal))
+                {
+                    isHomogeneousPublish = false;
+                }
             }
         }
 
+        if (isHomogeneousPublish)
+        {
+            EndpointQueue[]? targets;
+            string transportName;
+            lock (_gate)
+            {
+                if (_state != TransportState.Started)
+                {
+                    return Task.FromException<IReadOnlyList<TransportBatchResult>>(
+                        new InvalidOperationException($"InMemoryTransport is in state '{_state}' and is not accepting operations."));
+                }
+
+                transportName = _transportName;
+                _bindings.TryGetValue(new MessageContractId(firstMessageType!, firstSchemaVersion), out targets);
+            }
+
+            if (targets is null || targets.Length == 0)
+            {
+                var unroutedResults = new TransportBatchResult[count];
+                Array.Fill(unroutedResults, CachedUnroutedBatchResult);
+                return Task.FromResult<IReadOnlyList<TransportBatchResult>>(unroutedResults);
+            }
+
+            if (targets.Length == 1)
+            {
+                var target = targets[0];
+                var targetName = target.Name;
+                var writer = target.Channel.Writer;
+                for (var i = 0; i < count; i++)
+                {
+                    var tm = CreateDeliveredMessage(items[i].Envelope, transportName, targetName);
+                    if (!writer.TryWrite(tm))
+                    {
+                        var slowResults = new TransportBatchResult?[count];
+                        if (i > 0)
+                        {
+                            Array.Fill(slowResults, CachedRoutedBatchResult, 0, i);
+                        }
+
+                        return PublishBatchHomogeneousSlowAsync(items, slowResults, targets, count, i, 0, tm, transportName, cancellationToken);
+                    }
+                }
+
+                var routedResults = new TransportBatchResult[count];
+                Array.Fill(routedResults, CachedRoutedBatchResult);
+                return Task.FromResult<IReadOnlyList<TransportBatchResult>>(routedResults);
+            }
+
+            for (var i = 0; i < count; i++)
+            {
+                var env = items[i].Envelope;
+                for (var t = 0; t < targets.Length; t++)
+                {
+                    var target = targets[t];
+                    var tm = CreateDeliveredMessage(env, transportName, target.Name);
+                    if (!target.Channel.Writer.TryWrite(tm))
+                    {
+                        var slowResults = new TransportBatchResult?[count];
+                        if (i > 0)
+                        {
+                            Array.Fill(slowResults, CachedRoutedBatchResult, 0, i);
+                        }
+
+                        return PublishBatchHomogeneousSlowAsync(items, slowResults, targets, count, i, t, tm, transportName, cancellationToken);
+                    }
+                }
+            }
+
+            var fanOutResults = new TransportBatchResult[count];
+            Array.Fill(fanOutResults, CachedRoutedBatchResult);
+            return Task.FromResult<IReadOnlyList<TransportBatchResult>>(fanOutResults);
+        }
+
+        results ??= new TransportBatchResult?[count];
         var resolvedTargets = ArrayPool<ResolvedBatchTarget>.Shared.Rent(count);
         var transferredToSlowPath = false;
 
@@ -1126,6 +1229,48 @@ public sealed class InMemoryTransport
         }
     }
 
+    private async Task<IReadOnlyList<TransportBatchResult>> PublishBatchHomogeneousSlowAsync(
+        IReadOnlyList<TransportBatchItem> items,
+        TransportBatchResult?[] results,
+        EndpointQueue[] targets,
+        int count,
+        int startIndex,
+        int startTargetIndex,
+        TransportMessage pendingMessage,
+        string transportName,
+        CancellationToken cancellationToken)
+    {
+        for (var i = startIndex; i < count; i++)
+        {
+            var env = items[i].Envelope;
+            var firstTarget = i == startIndex ? startTargetIndex : 0;
+            for (var t = firstTarget; t < targets.Length; t++)
+            {
+                var target = targets[t];
+                var tm = i == startIndex && t == startTargetIndex
+                    ? pendingMessage
+                    : CreateDeliveredMessage(env, transportName, target.Name);
+                try
+                {
+                    await target.Channel.Writer.WriteAsync(tm, cancellationToken).ConfigureAwait(false);
+                }
+                catch (ChannelClosedException)
+                {
+                    if (IsDisposed())
+                    {
+                        throw new InvalidOperationException("InMemoryTransport has been disposed.");
+                    }
+
+                    target.RecordDiscardedWhileStopping();
+                }
+            }
+
+            results[i] = CachedRoutedBatchResult;
+        }
+
+        return results!;
+    }
+
     private async Task<IReadOnlyList<TransportBatchResult>> PublishBatchSlowAsync(
         IReadOnlyList<TransportBatchItem> items,
         TransportBatchResult?[] results,
@@ -1221,7 +1366,7 @@ public sealed class InMemoryTransport
 
     private static ArgumentException? TryValidateReservedHeaders(MessageEnvelope envelope)
     {
-        if (envelope.Headers is null || envelope.Headers.Count == 0)
+        if (envelope.Headers is null || ReferenceEquals(envelope.Headers, EmptyHeaders) || envelope.Headers.Count == 0)
         {
             return null;
         }
@@ -1290,7 +1435,7 @@ public sealed class InMemoryTransport
         inReplyTo = null;
 
         var bodyCopy = source.Body.ToArray();
-        if (source.Headers is null || source.Headers.Count == 0)
+        if (source.Headers is null || ReferenceEquals(source.Headers, EmptyHeaders) || source.Headers.Count == 0)
         {
             return source with
             {
@@ -1336,7 +1481,7 @@ public sealed class InMemoryTransport
     private static MessageEnvelope CloneEnvelope(MessageEnvelope source)
     {
         var bodyCopy = source.Body.ToArray();
-        var headersCopy = source.Headers is null || source.Headers.Count == 0
+        var headersCopy = source.Headers is null || ReferenceEquals(source.Headers, EmptyHeaders) || source.Headers.Count == 0
             ? EmptyHeaders
             : new Dictionary<string, string>(source.Headers, StringComparer.Ordinal);
 
