@@ -800,4 +800,100 @@ public sealed class RabbitMqSeparateConnectionTests
         await consumer.Stop();
         await transport.Stop();
     }
+
+    [Fact]
+    public async Task Recovery_ConsumerRecoveryCount_RemainsZeroUntilNewChannelAndBatcherAttached()
+    {
+        var (broker, created) = CreateDualConnectionHarness();
+        var hooks = CreateHooksForHarness(broker, created);
+
+        await using var transport = new RabbitMqTransport
+        {
+            ClientProvidedName = "svc",
+            SeparateConsumerConnection = true,
+            ConsumerAckBatchSize = 4,
+            ConsumerAckFlushInterval = TimeSpan.FromSeconds(10),
+        }.ConnectionString("amqp://guest:guest@localhost:5672/");
+        transport.TestHooks = hooks;
+
+        await transport.Start("rmq");
+        var conConn = created.Single(c => c.Factory.ClientProvidedName == "svc-consume").Connection;
+
+        var ep = new EndpointDefinition(
+            "orders",
+            "rmq",
+            [new MessageContractId("orders.created", 1)],
+            PrefetchCount: 32,
+            ConcurrentMessageLimit: 4,
+            Durable: true);
+        await transport.Provisioner.Provision(ep);
+
+        var postRecoveryHandled = 0;
+        var postRecoveryBatchDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var consumer = transport.CreateConsumer(ep, (msg, _) =>
+        {
+            if (msg.Envelope.MessageId.StartsWith("post-", StringComparison.Ordinal)
+                && Interlocked.Increment(ref postRecoveryHandled) == 4)
+            {
+                postRecoveryBatchDone.TrySetResult();
+            }
+
+            return Task.CompletedTask;
+        });
+
+        var enteredRecoveryAfterBasicConsume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRecoveryAfterBasicConsume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        try
+        {
+            await consumer.Start();
+            var ch1 = conConn.LatestConsumerChannel!;
+            Assert.Equal(0, transport.ConsumerRecoveryCount);
+
+            hooks.AfterBasicConsume = async _ =>
+            {
+                enteredRecoveryAfterBasicConsume.TrySetResult();
+                await releaseRecoveryAfterBasicConsume.Task.ConfigureAwait(false);
+            };
+
+            await conConn.SimulateConnectionDropAndRecoveryAsync(autoRecoverOldChannels: true);
+            await enteredRecoveryAfterBasicConsume.Task.WaitAsync(SafetyTimeout);
+
+            // ConsumerRecoveryCount must remain 0 until recovery finishes attaching the new channel and batcher.
+            Assert.Equal(0, transport.ConsumerRecoveryCount);
+
+            releaseRecoveryAfterBasicConsume.TrySetResult();
+
+            await WaitUntilAsync(
+                () => transport.ConsumerRecoveryCount == 1,
+                "ConsumerRecoveryCount incremented after new channel and batcher attached");
+            Assert.Equal(1, transport.ConsumerRecoveryCount);
+
+            var ch2 = conConn.LatestConsumerChannel!;
+            Assert.NotSame(ch1, ch2);
+
+            var batchAcksBeforePost = transport.ConsumerBatchAckCount;
+            for (var i = 1; i <= 4; i++)
+            {
+                broker.Enqueue("orders", CreateBrokerMessage($"post-{i}"));
+            }
+
+            await postRecoveryBatchDone.Task.WaitAsync(SafetyTimeout);
+            await WaitUntilAsync(
+                () => transport.ConsumerBatchAckCount > batchAcksBeforePost && ch2.Acks.Any(a => a.Multiple),
+                "new channel batch-acked post-recovery deliveries with multiple=true");
+
+            Assert.Contains(ch2.Acks, a => a.Multiple);
+            Assert.True(transport.ConsumerBatchAckCount > batchAcksBeforePost);
+
+            await consumer.Stop();
+            Assert.Equal(0, ch2.UnackedCount);
+            await transport.Stop();
+        }
+        finally
+        {
+            releaseRecoveryAfterBasicConsume.TrySetResult();
+        }
+    }
 }

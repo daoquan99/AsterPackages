@@ -402,7 +402,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         }
     }
 
-    private async Task AttachConsumerAsync(CancellationToken cancellationToken)
+    private async Task<bool> AttachConsumerAsync(CancellationToken cancellationToken)
     {
         await _lifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -411,12 +411,12 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             {
                 if (_state != ConsumerState.Started)
                 {
-                    return;
+                    return false;
                 }
 
                 if (_channel is { IsOpen: true } && !string.IsNullOrEmpty(_consumerTag))
                 {
-                    return;
+                    return false;
                 }
             }
 
@@ -511,15 +511,15 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                     await batcher.FlushAndDisposeAsync(ChannelCloseTimeout).ConfigureAwait(false);
                     await CancelBrokerConsumerSafeAsync(channel, consumerTag).ConfigureAwait(false);
                     await CloseChannelSafeAsync(channel).ConfigureAwait(false);
+                    return false;
                 }
                 else
                 {
                     if (Endpoint.Temporary) _transport.TestHooks?.OnReplyConsumerAttached?.Invoke();
                     if (_transport.TestHooks?.AfterBasicConsume is { } afterBasicConsume)
                         await afterBasicConsume(Endpoint.Name).ConfigureAwait(false);
+                    return true;
                 }
-
-                return;
 
             CloseEarly:
                 if (batcher is not null)
@@ -528,6 +528,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                 }
 
                 await CloseChannelSafeAsync(channel).ConfigureAwait(false);
+                return false;
             }
             catch
             {
@@ -968,8 +969,6 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                 return;
             }
 
-            _transport.RecordConsumerRecovery();
-
             if (_recovering)
             {
                 _recoveryPending = true;
@@ -1019,8 +1018,11 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                         {
                             await _transport.EnsureEndpointProvisionedOnBrokerAsync(Endpoint, _recoveryToken).ConfigureAwait(false);
                         }
-                        await AttachConsumerAsync(_recoveryToken).ConfigureAwait(false);
-                        RabbitMqTransportLog.ConsumerRecovered(_logger, _transport.TransportName, Endpoint.Name);
+                        if (await AttachConsumerAsync(_recoveryToken).ConfigureAwait(false))
+                        {
+                            _transport.RecordConsumerRecovery();
+                            RabbitMqTransportLog.ConsumerRecovered(_logger, _transport.TransportName, Endpoint.Name);
+                        }
                         recovered = true;
                         break;
                     }
