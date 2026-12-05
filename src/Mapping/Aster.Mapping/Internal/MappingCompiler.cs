@@ -853,10 +853,16 @@ internal sealed class MappingCompiler
     /// Enum fields sorted by <see cref="MemberInfo.MetadataToken"/> (= declaration order), so for aliased values the first
     /// declared name wins deterministically, matching the source generator (tech-design-p6-p9 §R1.8).
     /// </summary>
-    internal static FieldInfo[] GetEnumFieldsInMetadataOrder(Type enumType) =>
-        enumType.GetFields(BindingFlags.Public | BindingFlags.Static)
-            .OrderBy(f => f.MetadataToken)
-            .ToArray();
+    internal static FieldInfo[] GetEnumFieldsInMetadataOrder(Type enumType)
+    {
+        var fields = enumType.GetFields(BindingFlags.Public | BindingFlags.Static);
+        if (fields.Length > 1)
+        {
+            Array.Sort(fields, static (a, b) => a.MetadataToken.CompareTo(b.MetadataToken));
+        }
+
+        return fields;
+    }
 
     private sealed class ParameterReplacer(ParameterExpression oldParameter, Expression replacement) : ExpressionVisitor
     {

@@ -161,7 +161,7 @@ internal static class MappingFingerprint
                 }
 
                 ref var slot = ref CollectionsMarshal.GetValueRefOrAddDefault(byName, prop.Name, out var exists);
-                if (!exists || IsMoreDerived(prop, slot!))
+                if (!exists || MappingPlanner.IsMoreDerived(prop, slot!))
                 {
                     slot = prop;
                 }
@@ -171,45 +171,20 @@ internal static class MappingFingerprint
             return;
         }
 
-        var seenTypes = new HashSet<Type>();
-        var queue = new Queue<Type>();
-        var seenMembers = new HashSet<(Type DeclaringType, string Name)>();
-        var ifaceProps = new Dictionary<string, PropertyInfo>(StringComparer.Ordinal);
-
-        seenTypes.Add(type);
-        queue.Enqueue(type);
-
-        while (queue.Count > 0)
+        var collected = MappingPlanner.CollectPublicProperties(type);
+        if (collected.Length == 0)
         {
-            var current = queue.Dequeue();
-            var declared = current.GetProperties(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly);
-            for (var i = 0; i < declared.Length; i++)
-            {
-                var prop = declared[i];
-                if (prop.GetIndexParameters().Length != 0)
-                {
-                    continue;
-                }
+            return;
+        }
 
-                var declaringType = prop.DeclaringType ?? current;
-                if (seenMembers.Add((declaringType, prop.Name)))
-                {
-                    ref var slot = ref CollectionsMarshal.GetValueRefOrAddDefault(ifaceProps, prop.Name, out var exists);
-                    if (!exists || IsMoreDerived(prop, slot!))
-                    {
-                        slot = prop;
-                    }
-                }
-            }
-
-            var parents = current.GetInterfaces();
-            for (var i = 0; i < parents.Length; i++)
+        var ifaceProps = new Dictionary<string, PropertyInfo>(collected.Length, StringComparer.Ordinal);
+        for (var i = 0; i < collected.Length; i++)
+        {
+            var prop = collected[i];
+            ref var slot = ref CollectionsMarshal.GetValueRefOrAddDefault(ifaceProps, prop.Name, out var exists);
+            if (!exists || MappingPlanner.IsMoreDerived(prop, slot!))
             {
-                var parent = parents[i];
-                if (seenTypes.Add(parent))
-                {
-                    queue.Enqueue(parent);
-                }
+                slot = prop;
             }
         }
 
@@ -261,35 +236,6 @@ internal static class MappingFingerprint
         }
     }
 
-    private static bool IsMoreDerived(PropertyInfo candidate, PropertyInfo best)
-    {
-        var candidateDeclaring = candidate.DeclaringType;
-        var bestDeclaring = best.DeclaringType;
-        if (candidateDeclaring is null || bestDeclaring is null)
-        {
-            return false;
-        }
-
-        if (candidateDeclaring.IsSubclassOf(bestDeclaring))
-        {
-            return true;
-        }
-
-        if (candidateDeclaring.IsInterface)
-        {
-            var interfaces = candidateDeclaring.GetInterfaces();
-            for (var i = 0; i < interfaces.Length; i++)
-            {
-                if (ReferenceEquals(interfaces[i], bestDeclaring))
-                {
-                    return true;
-                }
-            }
-        }
-
-        return false;
-    }
-
     private static void CollectEnums(Type type, ref HashSet<Type>? enums)
     {
         if (type.IsByRef || type.IsPointer)
@@ -328,7 +274,7 @@ internal static class MappingFingerprint
         }
 
         builder.Append('=');
-        var fields = GetEnumFieldsInMetadataOrder(enumType);
+        var fields = MappingCompiler.GetEnumFieldsInMetadataOrder(enumType);
         for (var i = 0; i < fields.Length; i++)
         {
             if (i > 0)
@@ -341,17 +287,6 @@ internal static class MappingFingerprint
                 .Append(':')
                 .Append(Convert.ToString(field.GetRawConstantValue(), CultureInfo.InvariantCulture));
         }
-    }
-
-    private static FieldInfo[] GetEnumFieldsInMetadataOrder(Type enumType)
-    {
-        var fields = enumType.GetFields(BindingFlags.Public | BindingFlags.Static);
-        if (fields.Length > 1)
-        {
-            Array.Sort(fields, static (a, b) => a.MetadataToken.CompareTo(b.MetadataToken));
-        }
-
-        return fields;
     }
 
     private static void AppendProperty(StringBuilder builder, PropertyInfo property)
@@ -370,30 +305,16 @@ internal static class MappingFingerprint
         if (setMethod is { IsPublic: true })
         {
             builder.Append('w');
-            if (IsInitOnly(setMethod))
+            if (MappingPlanner.IsInitOnly(setMethod))
             {
                 builder.Append('i');
             }
         }
 
-        if (property.IsDefined(typeof(RequiredMemberAttribute), inherit: false))
+        if (MappingPlanner.IsRequired(property))
         {
             builder.Append('q');
         }
-    }
-
-    private static bool IsInitOnly(MethodInfo setMethod)
-    {
-        var modifiers = setMethod.ReturnParameter.GetRequiredCustomModifiers();
-        for (var i = 0; i < modifiers.Length; i++)
-        {
-            if (ReferenceEquals(modifiers[i], typeof(IsExternalInit)))
-            {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     private static void AppendConstructor(StringBuilder builder, ConstructorInfo ctor, ref HashSet<Type>? enums)

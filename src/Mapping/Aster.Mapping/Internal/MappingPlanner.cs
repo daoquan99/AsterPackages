@@ -791,23 +791,42 @@ internal sealed class MappingPlanner
         PropertyInfo? best = null;
         foreach (var candidate in group)
         {
-            if (best is null)
+            if (best is null || IsMoreDerived(candidate, best))
             {
                 best = candidate;
-                continue;
-            }
-
-            if (candidate.DeclaringType is not null && best.DeclaringType is not null)
-            {
-                if (candidate.DeclaringType.IsSubclassOf(best.DeclaringType)
-                    || (candidate.DeclaringType.IsInterface && candidate.DeclaringType.GetInterfaces().Contains(best.DeclaringType)))
-                {
-                    best = candidate;
-                }
             }
         }
 
         return best!;
+    }
+
+    internal static bool IsMoreDerived(PropertyInfo candidate, PropertyInfo best)
+    {
+        var candidateDeclaring = candidate.DeclaringType;
+        var bestDeclaring = best.DeclaringType;
+        if (candidateDeclaring is null || bestDeclaring is null)
+        {
+            return false;
+        }
+
+        if (candidateDeclaring.IsSubclassOf(bestDeclaring))
+        {
+            return true;
+        }
+
+        if (candidateDeclaring.IsInterface)
+        {
+            var interfaces = candidateDeclaring.GetInterfaces();
+            for (var i = 0; i < interfaces.Length; i++)
+            {
+                if (ReferenceEquals(interfaces[i], bestDeclaring))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private static PropertyInfo? FindMatchingWritableProperty(
@@ -835,9 +854,26 @@ internal sealed class MappingPlanner
     }
 
     internal static bool IsInitOnly(PropertyInfo property) =>
-        property.SetMethod?.ReturnParameter
-            .GetRequiredCustomModifiers()
-            .Contains(typeof(IsExternalInit)) == true;
+        IsInitOnly(property.SetMethod);
+
+    internal static bool IsInitOnly(MethodInfo? setMethod)
+    {
+        if (setMethod is null)
+        {
+            return false;
+        }
+
+        var modifiers = setMethod.ReturnParameter.GetRequiredCustomModifiers();
+        for (var i = 0; i < modifiers.Length; i++)
+        {
+            if (ReferenceEquals(modifiers[i], typeof(IsExternalInit)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     internal static bool IsRequired(PropertyInfo property) =>
         property.IsDefined(typeof(RequiredMemberAttribute), inherit: false);

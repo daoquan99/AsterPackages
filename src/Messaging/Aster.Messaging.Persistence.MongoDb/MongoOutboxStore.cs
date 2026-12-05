@@ -97,6 +97,12 @@ internal sealed class MongoOutboxStore : IOutboxStore, IOutboxBatchStore, IOutbo
             {
                 var remaining = maxCount - collected.Count;
 
+                var idFilter = new BsonDocument("$type", "binData");
+                if (excludedIds.Count > 0)
+                {
+                    idFilter["$nin"] = new BsonArray(excludedIds);
+                }
+
                 var step1Filter = new BsonDocument
                 {
                     ["status"] = new BsonDocument("$lt", (int)OutboxDeliveryStatus.Published),
@@ -106,12 +112,9 @@ internal sealed class MongoOutboxStore : IOutboxStore, IOutboxBatchStore, IOutbo
                         ["$not"] = new BsonDocument("$type", "array"),
                         ["$in"] = transportArray
                     },
-                    ["$expr"] = new BsonDocument("$lte", new BsonArray { "$nextAttemptAtUtc", "$$NOW" })
+                    ["$expr"] = new BsonDocument("$lte", new BsonArray { "$nextAttemptAtUtc", "$$NOW" }),
+                    ["_id"] = idFilter
                 };
-                if (excludedIds.Count > 0)
-                {
-                    step1Filter["_id"] = new BsonDocument("$nin", new BsonArray(excludedIds));
-                }
 
                 var candidates = await collection
                     .Find(step1Filter)

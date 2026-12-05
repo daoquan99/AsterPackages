@@ -1608,122 +1608,24 @@ internal sealed partial class MessagingRuntime
         bool forceGeneratedMessageId = false)
     {
         var runtimeType = message.GetType();
-        if (_config.Registry.TryGetByType(runtimeType, out var registeredContract))
-        {
-            resolvedContractId = registeredContract.Id;
-        }
-        else
-        {
-            var contractId = GetContractId(runtimeType);
-            if (!contractId.HasValue)
-            {
-                throw new ArgumentException(
-                    $"Message type '{runtimeType.FullName}' must be decorated with [{nameof(AsterMessageAttribute)}].",
-                    nameof(message));
-            }
+        resolvedContractId = ResolveOutgoingContractId(message, runtimeType);
+        var serializer = _config.Serializer;
+        var contentType = serializer.ContentType;
+        var contentTypeValidated = _hasValidatedContentType && ReferenceEquals(contentType, _validatedContentType);
 
-            if (_config.Registry.TryGetByName(contractId.Value.Name, contractId.Value.Version, out var registered)
-                && registered.ClrType != runtimeType)
-            {
-                throw new ArgumentException(
-                    $"Message contract '{contractId.Value}' is registered for CLR type '{registered.ClrType.FullName}', not '{runtimeType.FullName}'.",
-                    nameof(message));
-            }
-
-            resolvedContractId = contractId.Value;
-        }
-
-        var body = _config.Serializer.Serialize(message, runtimeType);
-        var nowUtc = _timeProvider.GetUtcNow();
-        var userMessageId = forceGeneratedMessageId ? null : options?.MessageId;
-        var messageId = userMessageId ?? GenerateMessageId(nowUtc);
-
-        var activity = Activity.Current;
-        string? traceParent = null;
-        string? traceState = null;
-        if (activity is { IdFormat: ActivityIdFormat.W3C })
-        {
-            traceParent = activity.Id;
-            // NIT9: tracestate longer than 512 characters is not propagated; baggage is never read or written.
-            if (!string.IsNullOrEmpty(activity.TraceStateString) && activity.TraceStateString.Length <= MessagingTelemetry.MaxTraceStateLength)
-            {
-                traceState = activity.TraceStateString;
-            }
-        }
-
-        var optionHeaderCount = options?.Headers.Count ?? 0;
-        IReadOnlyDictionary<string, string> headersCopy;
-        var hasHeaders = optionHeaderCount > 0 || traceState is not null;
-        if (!hasHeaders)
-        {
-            headersCopy = EmptyHeaders;
-        }
-        else
-        {
-            var dict = new Dictionary<string, string>(optionHeaderCount + (traceState is not null ? 1 : 0), StringComparer.Ordinal);
-            if (optionHeaderCount > 0)
-            {
-                foreach (var kvp in options!.Headers)
-                {
-                    if (kvp.Key is null)
-                    {
-                        throw new ArgumentException("Header key cannot be null.", nameof(options));
-                    }
-
-                    if (EnvelopeValidation.IsReservedUserHeader(kvp.Key))
-                    {
-                        throw new ArgumentException($"Header key '{kvp.Key}' is reserved and cannot be specified in MessageOptions.Headers.", nameof(options));
-                    }
-
-                    if (kvp.Value is null)
-                    {
-                        throw new ArgumentException("Header value cannot be null.", nameof(options));
-                    }
-
-                    dict[kvp.Key] = kvp.Value;
-                }
-            }
-
-            if (traceState is not null)
-            {
-                dict["tracestate"] = traceState;
-            }
-
-            headersCopy = dict;
-        }
-
-        var contentType = _config.Serializer.ContentType;
-        var contentTypeAlreadyValidated = _hasValidatedContentType && ReferenceEquals(contentType, _validatedContentType);
-
-        var envelope = new MessageEnvelope(
-            MessageId: messageId,
-            MessageType: resolvedContractId.Name,
-            SchemaVersion: resolvedContractId.Version,
-            ContentType: contentType,
-            CreatedAtUtc: nowUtc,
-            CorrelationId: options?.CorrelationId,
-            CausationId: options?.CausationId,
-            TraceParent: traceParent,
-            TenantId: options?.TenantId,
-            PartitionKey: options?.PartitionKey,
-            Headers: headersCopy,
-            Body: body);
-
-        EnvelopeValidation.ValidateBuiltOutgoing(
-            envelope,
-            _config.MaxMessageBodyBytes,
+        return BuildOutgoingEnvelopeCore(
+            message,
+            runtimeType,
+            resolvedContractId,
+            options,
             transportMaxHeaders,
-            validateMessageId: userMessageId is not null,
-            validateContentType: !contentTypeAlreadyValidated,
-            validateHeaders: hasHeaders);
-
-        if (!contentTypeAlreadyValidated)
-        {
-            _validatedContentType = contentType;
-            _hasValidatedContentType = true;
-        }
-
-        return envelope;
+            serializer,
+            contentType,
+            ref contentTypeValidated,
+            _config.MaxMessageBodyBytes,
+            _timeProvider,
+            Activity.Current,
+            forceGeneratedMessageId);
     }
 
     private MessageContractId? GetContractId(Type runtimeType) =>
