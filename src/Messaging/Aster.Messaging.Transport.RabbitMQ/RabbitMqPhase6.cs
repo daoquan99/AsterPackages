@@ -46,6 +46,11 @@ public sealed partial class RabbitMqTransport
                 return new(TransportHealthStatus.Degraded, "transport-recovering");
             }
 
+            if (_publishConnectionBlocked)
+            {
+                return new(TransportHealthStatus.Degraded, "publish-connection-blocked");
+            }
+
             if (Volatile.Read(ref _attachedReplyConsumerCount) < _temporaryEndpointCount)
             {
                 return new(TransportHealthStatus.Degraded, "reply-endpoint-detached");
@@ -219,6 +224,10 @@ public sealed partial class RabbitMqTransport
             EnterInFlightPublish();
             entered = true;
             var connection = TryGetOpenConnection() ?? throw new TransportUnavailableException("RabbitMQ transport is not connected.");
+            if (IsPublishConnectionBlocked)
+            {
+                throw new TransportUnavailableException("RabbitMQ publish connection is blocked by the broker.");
+            }
             IChannel channel;
             try
             {
@@ -460,6 +469,8 @@ public sealed partial class RabbitMqTransport
     /// </summary>
     private async Task PublishConfirmedCopyAsync(string exchange, string destination, BasicProperties properties, ReadOnlyMemory<byte> body, CancellationToken ct)
     {
+        var blockedToken = GetPublishBlockedTokenOrThrow("dead-letter or redelivery publish", allowWhenStopping: true);
+
         PublisherChannelSlot[] slots;
         lock (_gate)
         {
@@ -468,7 +479,7 @@ public sealed partial class RabbitMqTransport
 
         var slot = SelectIdleFirstSlot(slots, ref _nextDeadLetterSlot, "dead-letter");
         properties.DeliveryMode = DeliveryModes.Persistent;
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct, blockedToken);
         timeout.CancelAfter(_publishTimeout);
         var token = timeout.Token;
         var acquired = false;
@@ -509,12 +520,26 @@ public sealed partial class RabbitMqTransport
                 }
             }
         }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && blockedToken.IsCancellationRequested && !IsStoppingOrStopped())
+        {
+            if (acquired)
+            {
+                await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+
+            throw new TransportUnavailableException("RabbitMQ publish connection is blocked by the broker.");
+        }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             if (acquired)
             {
                 // An abandoned confirm leaves the channel state unknown: never reuse it.
                 await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+
+            if (IsPublishConnectionBlocked)
+            {
+                throw new TransportUnavailableException("RabbitMQ publish connection is blocked by the broker.");
             }
 
             throw new MessagingException("RabbitMQ publish confirm timed out.");

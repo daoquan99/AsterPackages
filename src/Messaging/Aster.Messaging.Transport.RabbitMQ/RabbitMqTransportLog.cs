@@ -168,6 +168,58 @@ internal static partial class RabbitMqTransportLog
         Message = "RabbitMQ transport '{TransportName}' recovered consumer connection.")]
     public static partial void ConsumerConnectionRecovered(ILogger logger, string transportName);
 
+    [LoggerMessage(
+        EventId = 4018,
+        Level = LogLevel.Warning,
+        Message = "RabbitMQ transport '{TransportName}' publish connection was blocked by the broker (reason='{Reason}'); pausing durable consumers.")]
+    public static partial void PublishConnectionBlocked(ILogger logger, string transportName, string reason);
+
+    [LoggerMessage(
+        EventId = 4019,
+        Level = LogLevel.Information,
+        Message = "RabbitMQ transport '{TransportName}' publish connection was unblocked by the broker; resuming durable consumers.")]
+    public static partial void PublishConnectionUnblocked(ILogger logger, string transportName);
+
+    [LoggerMessage(
+        EventId = 4020,
+        Level = LogLevel.Warning,
+        Message = "RabbitMQ transport '{TransportName}' configures {PublisherChannelCount} publisher channels plus {DeadLetterChannelCount} dead-letter channels, exceeding negotiated broker channel_max ({ChannelMax}); concurrent operations may encounter ChannelAllocationException.")]
+    public static partial void PublisherChannelsExceedBrokerChannelMax(
+        ILogger logger,
+        string transportName,
+        int publisherChannelCount,
+        int deadLetterChannelCount,
+        ushort channelMax);
+
+    [LoggerMessage(
+        EventId = 4021,
+        Level = LogLevel.Debug,
+        Message = "ChannelAckBatcher counter drift reconciled on transport '{TransportName}' endpoint '{EndpointName}' (expectedAboveWatermark={ExpectedCount}, drained={DrainedCount}).")]
+    public static partial void AckBatcherCounterDrift(
+        ILogger logger,
+        string transportName,
+        string endpointName,
+        int expectedCount,
+        int drainedCount);
+
+    [LoggerMessage(
+        EventId = 4022,
+        Level = LogLevel.Warning,
+        Message = "Durable consumer on transport '{TransportName}' endpoint '{EndpointName}' paused because publish connection is unavailable or blocked.")]
+    public static partial void DurableConsumerPausedForPublishUnavailable(
+        ILogger logger,
+        string transportName,
+        string endpointName);
+
+    [LoggerMessage(
+        EventId = 4023,
+        Level = LogLevel.Information,
+        Message = "Durable consumer on transport '{TransportName}' endpoint '{EndpointName}' resumed after publish connection became available.")]
+    public static partial void DurableConsumerResumedAfterPublishAvailable(
+        ILogger logger,
+        string transportName,
+        string endpointName);
+
     private const int MaxLoggedValueLength = 128;
 
     /// <summary>

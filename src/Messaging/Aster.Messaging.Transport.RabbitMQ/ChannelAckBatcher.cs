@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Numerics;
 using Microsoft.Extensions.Logging;
 using RabbitMQ.Client;
@@ -502,6 +503,8 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
             end = Math.Min(end, _poisonedMinTag - 1);
         }
 
+        var expectedCount = _aboveWatermarkReadyCount;
+        var drained = 0;
         if (start <= end)
         {
             for (var t = start; t <= end; t++)
@@ -512,8 +515,20 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
                     var msgId = _ringMsgIds[idx] ?? string.Empty;
                     _ring[idx] = StateAckedIndividually;
                     _ringMsgIds[idx] = null;
+                    drained++;
                     (_individualAckQueue ??= new Queue<(ulong, string)>()).Enqueue((t, msgId));
                 }
+            }
+        }
+
+        if (drained != expectedCount)
+        {
+            Debug.Assert(
+                drained == expectedCount,
+                $"ChannelAckBatcher above-watermark ready counter drifted: expected {expectedCount}, drained {drained}.");
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                RabbitMqTransportLog.AckBatcherCounterDrift(_logger, _transportName, _endpointName, expectedCount, drained);
             }
         }
 

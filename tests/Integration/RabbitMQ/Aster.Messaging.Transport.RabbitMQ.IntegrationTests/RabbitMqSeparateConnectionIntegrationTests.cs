@@ -232,7 +232,7 @@ public sealed class RabbitMqSeparateConnectionIntegrationTests(RabbitMqContainer
     }
 
     [Fact]
-    public async Task KillPublishConnection_ViaManagementApi_ConsumeContinuesUninterrupted()
+    public async Task KillPublishConnection_ViaManagementApi_ReplyContinuesAndDurablePausesThenResumes()
     {
         const int duringKillCount = 30;
         var (uri, vhost) = await fixture.CreateIsolatedVhostAsync();
@@ -291,9 +291,24 @@ public sealed class RabbitMqSeparateConnectionIntegrationTests(RabbitMqContainer
             Durable: true);
         await transport.Provisioner.Provision(ep);
 
+        var replyEpName = "aster.reply." + Guid.NewGuid().ToString("N");
+        var replyEp = new EndpointDefinition(
+            replyEpName,
+            "rmq",
+            [],
+            PrefetchCount: 16,
+            ConcurrentMessageLimit: 2,
+            Durable: false)
+        {
+            Temporary = true,
+        };
+        await transport.Provisioner.Provision(replyEp);
+
         var receivedIds = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
-        var duringKillDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allExtReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var afterRecoverDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var replyReceived = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
+        var replyDuringKillDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         await using var consumer = transport.CreateConsumer(ep, (msg, _) =>
         {
@@ -302,7 +317,7 @@ public sealed class RabbitMqSeparateConnectionIntegrationTests(RabbitMqContainer
             {
                 if (receivedIds.TryAdd(id, 0) && receivedIds.Count == duringKillCount)
                 {
-                    duringKillDone.TrySetResult();
+                    allExtReceived.TrySetResult();
                 }
             }
             else if (id == "after-pub-recover")
@@ -312,9 +327,21 @@ public sealed class RabbitMqSeparateConnectionIntegrationTests(RabbitMqContainer
 
             return Task.CompletedTask;
         });
-        await consumer.Start();
 
-        // External raw publisher connection so messages still arrive on the queue while transport's publish connection is down.
+        await using var replyConsumer = transport.CreateConsumer(replyEp, (msg, _) =>
+        {
+            if (replyReceived.TryAdd(msg.Envelope.MessageId, 0) && replyReceived.Count == 5)
+            {
+                replyDuringKillDone.TrySetResult();
+            }
+
+            return Task.CompletedTask;
+        });
+
+        await consumer.Start();
+        await replyConsumer.Start();
+
+        // External raw publisher connection so messages still arrive while transport's publish connection is down.
         var extFactory = new ConnectionFactory { Uri = new Uri(uri), ClientProvidedName = "external-producer" };
         await using var extConn = await extFactory.CreateConnectionAsync();
         await using var extCh = await extConn.CreateChannelAsync(new CreateChannelOptions(true, true));
@@ -324,14 +351,26 @@ public sealed class RabbitMqSeparateConnectionIntegrationTests(RabbitMqContainer
         var publishBrokerConn = conns.Single(c => c.ConnectionName == $"{clientName}-publish");
         using (var req = new HttpRequestMessage(HttpMethod.Delete, $"connections/{Uri.EscapeDataString(publishBrokerConn.BrokerName)}"))
         {
-            req.Headers.Add("X-Reason", "p11-kill-publish-connection");
+            req.Headers.Add("X-Reason", "p12-kill-publish-connection");
             using var resp = await fixture.ManagementClient.SendAsync(req);
             resp.EnsureSuccessStatusCode();
         }
 
         await pubDropped.Task.WaitAsync(SafetyTimeout);
 
-        // Immediately produce 30 messages from external connection while transport's publish connection is killed/recovering.
+        // Temporary reply consumer on -consume continues receiving uninterrupted while -publish is recovering.
+        for (var i = 1; i <= 5; i++)
+        {
+            var replyEnv = CreateEnvelope(contractName, $"reply-{i}");
+            var replyProps = RabbitMqEnvelopeMapper.ToBasicProperties(replyEnv);
+            await extCh.BasicPublishAsync(string.Empty, replyEpName, mandatory: true, replyProps, replyEnv.Body);
+        }
+
+        await replyDuringKillDone.Task.WaitAsync(SafetyTimeout);
+        Assert.Equal(0, Volatile.Read(ref conShutdownCount));
+        Assert.True(conConn.IsOpen);
+
+        // Produce 30 durable messages from external connection; durable consumer resumes after publish recovers with zero loss/DLQ.
         for (var i = 1; i <= duringKillCount; i++)
         {
             var env = CreateEnvelope(contractName, $"ext-{i}");
@@ -339,7 +378,14 @@ public sealed class RabbitMqSeparateConnectionIntegrationTests(RabbitMqContainer
             await extCh.BasicPublishAsync(string.Empty, epName, mandatory: true, props, env.Body);
         }
 
-        await duringKillDone.Task.WaitAsync(SafetyTimeout);
+        // Publish connection recovers and durable consumer automatically resumes and drains all messages.
+        await pubRecovered.Task.WaitAsync(SafetyTimeout);
+        await allExtReceived.Task.WaitAsync(SafetyTimeout);
+
+        var afterRes = await transport.Publisher.Send(CreateEnvelope(contractName, "after-pub-recover"), epName);
+        Assert.True(afterRes.Confirmed && afterRes.Routed);
+        await afterRecoverDone.Task.WaitAsync(SafetyTimeout);
+
         using (var info = await fixture.WaitForQueueInfoAsync(
             vhost,
             epName,
@@ -350,18 +396,20 @@ public sealed class RabbitMqSeparateConnectionIntegrationTests(RabbitMqContainer
             Assert.Equal(0, info.RootElement.GetProperty("messages_unacknowledged").GetInt32());
         }
 
-        // Consumer connection never dropped or restarted.
-        Assert.Equal(0, Volatile.Read(ref conShutdownCount));
-        Assert.Equal(0, transport.ConsumerUnexpectedShutdownCount);
-        Assert.Equal(0, transport.ConsumerRecoveryCount);
+        using (var dlqInfo = await fixture.WaitForQueueInfoAsync(
+            vhost,
+            epName + ".dead-letter",
+            root => root.TryGetProperty("messages", out _),
+            SafetyTimeout))
+        {
+            Assert.Equal(0, dlqInfo.RootElement.GetProperty("messages").GetInt32());
+        }
 
-        // Publish connection recovers and works again.
-        await pubRecovered.Task.WaitAsync(SafetyTimeout);
-        var afterRes = await transport.Publisher.Send(CreateEnvelope(contractName, "after-pub-recover"), epName);
-        Assert.True(afterRes.Confirmed && afterRes.Routed);
-        await afterRecoverDone.Task.WaitAsync(SafetyTimeout);
+        // Consumer TCP connection never dropped.
+        Assert.Equal(0, Volatile.Read(ref conShutdownCount));
         Assert.Equal(TransportHealthStatus.Healthy, ((ITransportHealthProbe)transport).GetHealth().Status);
 
+        await replyConsumer.Stop();
         await consumer.Stop();
         await transport.Stop();
     }

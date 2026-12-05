@@ -104,7 +104,10 @@ public static class LoadReporter
                 InboxCheck: options.InboxCheck == InboxCheckMode.CheckFirst ? "check-first" : "insert-first",
                 Affinity: options.Affinity,
                 RabbitSeparateConnections: options.RabbitSeparateConnections,
-                RabbitPublisherChannels: options.RabbitPublisherChannels));
+                RabbitPublisherChannels: options.RabbitPublisherChannels,
+                RabbitAutoPrefetch: options.RabbitAutoPrefetch ? true : null,
+                RabbitPrefetchBudgetBytes: options.RabbitPrefetchBudgetBytes,
+                RabbitMaxMessageBytes: options.RabbitMaxMessageBytes));
 
         return JsonSerializer.Serialize(dto, JsonOptions);
     }
@@ -147,7 +150,10 @@ public static class LoadReporter
         string InboxCheck,
         string Affinity,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? RabbitSeparateConnections,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? RabbitPublisherChannels);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? RabbitPublisherChannels,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? RabbitAutoPrefetch,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? RabbitPrefetchBudgetBytes,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? RabbitMaxMessageBytes);
 
     public static string BuildSummaryMarkdown(
         string commitSha,
@@ -191,7 +197,14 @@ public static class LoadReporter
         sb.AppendLine(CultureInfo.InvariantCulture, $"- **Process affinity:** {affinityText}");
         sb.AppendLine(CultureInfo.InvariantCulture, $"- **Power source:** {power.DisplayText}");
         sb.AppendLine("- **Container limits:** 2 CPU (`NanoCPUs=2000000000`), 2 GiB RAM (`MSSQL_MEMORY_LIMIT_MB=2048` for SQL Server)");
-        sb.AppendLine(CultureInfo.InvariantCulture, $"- **Knobs:** `publish-mode={(options.PublishMode == PublishMode.Batch ? "batch" : "single")}`, `batch-size={options.BatchSize}`, `outbox-concurrency={options.OutboxConcurrency}`, `outbox-batch={options.OutboxBatch}`, `kafka-linger-ms={options.KafkaLingerMs?.ToString(CultureInfo.InvariantCulture) ?? "default"}`, `kafka-batch-bytes={options.KafkaBatchBytes?.ToString(CultureInfo.InvariantCulture) ?? "default"}`, `kafka-compression={options.KafkaCompression.ToString().ToLowerInvariant()}`, `inbox-check={(options.InboxCheck == InboxCheckMode.CheckFirst ? "check-first" : "insert-first")}`, `affinity={options.Affinity}`, `rabbit-separate-connections={(options.RabbitSeparateConnections is { } sep ? (sep ? "true" : "false") : "default")}`, `rabbit-publisher-channels={options.RabbitPublisherChannels?.ToString(CultureInfo.InvariantCulture) ?? "default"}`");
+        var prefetchDisplay = options.RabbitAutoPrefetch ? "auto" : options.Prefetch.ToString(CultureInfo.InvariantCulture);
+        var budgetDisplay = options.RabbitPrefetchBudgetBytes switch
+        {
+            null => "default",
+            0 => "unlimited",
+            { } bytes => bytes.ToString(CultureInfo.InvariantCulture),
+        };
+        sb.AppendLine(CultureInfo.InvariantCulture, $"- **Knobs:** `publish-mode={(options.PublishMode == PublishMode.Batch ? "batch" : "single")}`, `batch-size={options.BatchSize}`, `outbox-concurrency={options.OutboxConcurrency}`, `outbox-batch={options.OutboxBatch}`, `kafka-linger-ms={options.KafkaLingerMs?.ToString(CultureInfo.InvariantCulture) ?? "default"}`, `kafka-batch-bytes={options.KafkaBatchBytes?.ToString(CultureInfo.InvariantCulture) ?? "default"}`, `kafka-compression={options.KafkaCompression.ToString().ToLowerInvariant()}`, `inbox-check={(options.InboxCheck == InboxCheckMode.CheckFirst ? "check-first" : "insert-first")}`, `affinity={options.Affinity}`, `prefetch={prefetchDisplay}`, `rabbit-separate-connections={(options.RabbitSeparateConnections is { } sep ? (sep ? "true" : "false") : "default")}`, `rabbit-publisher-channels={options.RabbitPublisherChannels?.ToString(CultureInfo.InvariantCulture) ?? "default"}`, `rabbit-prefetch-budget-bytes={budgetDisplay}`, `rabbit-max-message-bytes={options.RabbitMaxMessageBytes?.ToString(CultureInfo.InvariantCulture) ?? "default"}`");
         sb.AppendLine();
         sb.AppendLine("## Results");
         sb.AppendLine();

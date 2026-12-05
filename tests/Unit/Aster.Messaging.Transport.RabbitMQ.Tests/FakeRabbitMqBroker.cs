@@ -62,7 +62,7 @@ internal sealed class FakeRabbitMqConnection : IConnection
 
     public int LocalPort => 56720;
     public int RemotePort => 5672;
-    public ushort ChannelMax => 2047;
+    public ushort ChannelMax { get; set; } = 2047;
     public IDictionary<string, object?> ClientProperties { get; } = new Dictionary<string, object?>();
     public ShutdownEventArgs? CloseReason { get; private set; }
     public AmqpTcpEndpoint Endpoint { get; } = new("localhost");
@@ -107,8 +107,8 @@ internal sealed class FakeRabbitMqConnection : IConnection
     public Task CloseAsync(ushort reasonCode, string reasonText, TimeSpan timeout, bool abort, CancellationToken cancellationToken = default)
         => CloseInternalAsync(new ShutdownEventArgs(ShutdownInitiator.Application, reasonCode, reasonText));
 
-    public Task SimulatePeerShutdownAsync(ushort replyCode = 320, string replyText = "simulated peer connection shutdown")
-        => CloseInternalAsync(new ShutdownEventArgs(ShutdownInitiator.Peer, replyCode, replyText));
+    public Task SimulatePeerShutdownAsync(ushort replyCode = 320, string replyText = "simulated peer connection shutdown", object? senderOverride = null)
+        => CloseInternalAsync(new ShutdownEventArgs(ShutdownInitiator.Peer, replyCode, replyText), senderOverride);
 
     public async Task SimulateRecoverySucceededAsync(
         bool autoRecoverOldChannels = false,
@@ -163,7 +163,7 @@ internal sealed class FakeRabbitMqConnection : IConnection
         await SimulateRecoverySucceededAsync(autoRecoverOldChannels, honorTopologyRecoveryFilter).ConfigureAwait(false);
     }
 
-    public async Task SimulateConnectionBlockedAsync(string reason = "low memory watermark")
+    public async Task SimulateConnectionBlockedAsync(string reason = "low memory watermark", object? senderOverride = null)
     {
         AsyncEventHandler<ConnectionBlockedEventArgs>? handler;
         lock (_gate)
@@ -173,11 +173,11 @@ internal sealed class FakeRabbitMqConnection : IConnection
 
         if (handler is not null)
         {
-            await handler(this, new ConnectionBlockedEventArgs(reason, CancellationToken.None)).ConfigureAwait(false);
+            await handler(senderOverride ?? this, new ConnectionBlockedEventArgs(reason, CancellationToken.None)).ConfigureAwait(false);
         }
     }
 
-    public async Task SimulateConnectionUnblockedAsync()
+    public async Task SimulateConnectionUnblockedAsync(object? senderOverride = null)
     {
         AsyncEventHandler<AsyncEventArgs>? handler;
         lock (_gate)
@@ -187,7 +187,7 @@ internal sealed class FakeRabbitMqConnection : IConnection
 
         if (handler is not null)
         {
-            await handler(this, new AsyncEventArgs(CancellationToken.None)).ConfigureAwait(false);
+            await handler(senderOverride ?? this, new AsyncEventArgs(CancellationToken.None)).ConfigureAwait(false);
         }
     }
 
@@ -198,7 +198,7 @@ internal sealed class FakeRabbitMqConnection : IConnection
         bool Exclusive,
         IDictionary<string, object?>? Arguments) : IRecordedConsumer;
 
-    private async Task CloseInternalAsync(ShutdownEventArgs args)
+    private async Task CloseInternalAsync(ShutdownEventArgs args, object? senderOverride = null)
     {
         FakeRabbitMqChannel[] channels;
         AsyncEventHandler<ShutdownEventArgs>? handler;
@@ -222,7 +222,7 @@ internal sealed class FakeRabbitMqConnection : IConnection
 
         if (handler is not null)
         {
-            await handler(this, args).ConfigureAwait(false);
+            await handler(senderOverride ?? this, args).ConfigureAwait(false);
         }
     }
 

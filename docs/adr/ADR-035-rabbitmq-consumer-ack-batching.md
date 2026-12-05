@@ -42,3 +42,16 @@ Phân tích `RabbitMqTransportConsumer` và `RabbitMqEnvelopeMapper` cho thấy 
 ## Phụ lục cập nhật — `R11-01` (Phase 11, Prefetch mặc định cho Quorum Queue)
 
 Sau khi tách kết nối publish/consume (ADR-038), đo kiểm chứng trên `rabbitmq.e2e` (quorum queue, `concurrency = 16`, 512 B payload) cho thấy mặc định cũ `Math.Clamp(Math.Max(64, concurrency * 4), 1, 65535)` (ra `64`) bị nghẽn vòng Raft confirm (`10.7k–11.5k msg/s`, `p50 ~4.1–4.5 s`). Các mốc cao hơn cho thấy `256` đạt `21.1k msg/s`, `512` đạt `21.3k msg/s`, và `1024` đạt `22.2k msg/s` (`25.0k` peak) với `p50 197.9 ms`, `p99 495.1 ms` và broker RAM `185 MiB`. Vì vậy công thức mặc định khi `Endpoint.PrefetchCount == null` được cập nhật thành `Math.Clamp(Math.Max(256, concurrency * 64), 1, 1024)` (trong khi `Endpoint.PrefetchCount` đặt tường minh vẫn giữ nguyên dải `1..65535`). Đồng thời `DrainAboveWatermarkReadyToAckLocked` trong `ChannelAckBatcher` được bổ sung cơ chế tự đối soát `_aboveWatermarkReadyCount` về `0` sau khi quét `[start..end]` để tránh lặp rỗng trong `FlushLoopAsync` nếu bộ đếm lệch.
+
+## Phụ lục cập nhật — Bộ nhớ client & giới hạn prefetch mặc định (Phase 12)
+
+1. **Tách công thức mặc định theo loại queue (`Endpoint.Temporary`):**
+   - Công thức quorum queue `Math.Clamp(Math.Max(256, concurrency * 64), 1, 1024)` chỉ áp dụng cho **durable quorum queue** (`!Endpoint.Temporary`).
+   - **Classic exclusive temporary reply queue** (`Endpoint.Temporary == true`) dùng mức nhẹ hơn: `Math.Clamp(Math.Max(16, concurrency * 4), 1, 64)`.
+2. **Giới hạn theo ngân sách bộ nhớ client (`RabbitMqTransport.ConsumerPrefetchMemoryBudgetBytes`):**
+   - Ở `1.0.0-rc.3`, prefetch mặc định `1024` với `MaxMessageSizeBytes` mặc định `16 MiB` có thể cho phép client kéo tối đa `1024 × 16 MiB = 16 GiB / endpoint` nếu queue chứa nhiều message lớn, dễ gây OOM trong container.
+   - Bổ sung option `public long? ConsumerPrefetchMemoryBudgetBytes { get; set; }` trên `RabbitMqTransport` với mặc định **`256 MiB` (`268,435,456` bytes)** (`> 0` hoặc `null` để tắt giới hạn ngân sách). Khi `Endpoint.PrefetchCount == null` và `ConsumerPrefetchMemoryBudgetBytes != null`, prefetch tự động bị trần bởi:
+     $$\text{effectivePrefetch} = \min\Big(\text{desired},\ \max\big(1,\ \lfloor \text{ConsumerPrefetchMemoryBudgetBytes} / \text{MaxMessageSizeBytes} \rfloor\big)\Big)$$
+     và không bao giờ đặt AMQP `prefetchCount: 0` (unbounded).
+   - **Đánh đổi & cách tinh chỉnh:** Với `MaxMessageSizeBytes` mặc định `16 MiB`, ngân sách `256 MiB` giới hạn prefetch tự động ở `16` (`256 MiB` tối đa/endpoint). Các workload payload nhỏ (ví dụ `512 B`) muốn dùng lại `PrefetchCount == null` ở mức `256`–`1024` cho quorum queue nên giảm `MaxMessageSizeBytes` sát kích thước thực tế (ví dụ `<= 256 KiB` cho phép đủ `1024`), tăng/đặt `ConsumerPrefetchMemoryBudgetBytes = null`, hoặc cấu hình tường minh `EndpointDefinition.PrefetchCount` (`1..65535`, luôn được giữ nguyên theo chỉ định của người dùng).
+3. **Chẩn đoán đối soát bộ đếm `ChannelAckBatcher`:** `DrainAboveWatermarkReadyToAckLocked` ghi nhận số phần tử thực tế rút ra từ ring trước khi đặt `_aboveWatermarkReadyCount = 0`, gắn `Debug.Assert` và `LogLevel.Debug` (`EventId 4021`) nếu phát hiện sai lệch bộ đếm.

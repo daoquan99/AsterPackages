@@ -158,6 +158,45 @@ public sealed class RabbitMqPhase6AdminFixTests(RabbitMqContainerFixture fixture
     }
 
     [Fact]
+    public async Task PublishConfirmedCopy_AndAdminCreateChannel_WithSeparateConsumerConnectionTrue_WhenChannelMaxReached_ThrowsTransportUnavailableException()
+    {
+        var (uri, _) = await fixture.CreateIsolatedVhostAsync();
+        await using var transport = new RabbitMqTransport
+        {
+            RequestedChannelMaxForTesting = 2,
+            SeparateConsumerConnection = true,
+            PublishTimeout = TimeSpan.FromSeconds(5),
+        }.ConnectionString(uri);
+        await transport.Start("rmq");
+        var endpoint = Endpoint(10_000);
+        await transport.Provisioner.Provision(endpoint);
+
+        // With SeparateConsumerConnection=true, the consumer resides on -consume, leaving both channels on -publish
+        // available so publisher (channel 1) + ScheduleRedelivery (dead-letter channel 2) succeed before hitting ChannelMax=2.
+        var consumed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var consumer = transport.CreateConsumer(endpoint, (_, _) =>
+        {
+            consumed.TrySetResult();
+            return Task.CompletedTask;
+        });
+        await consumer.Start();
+        await transport.Publisher.Send(Envelope("consume-isolated"), endpoint.Name);
+        await consumed.Task.WaitAsync(SafetyTimeout);
+
+        var scheduler = (ITransportRedeliveryScheduler)(object)transport;
+        await scheduler.ScheduleRedelivery(
+            new TransportMessage(Envelope("redelivery-uses-ch2"), "rmq", endpoint.Name, 1, 0),
+            endpoint.RedeliveryIntervals[0],
+            1);
+
+        // Now -publish holds channel 1 (publisher slot) and channel 2 (dead-letter slot);
+        // Admin.Inspect needs a 3rd channel on -publish and must throw TransportUnavailableException while consumer remains healthy.
+        await Assert.ThrowsAsync<TransportUnavailableException>(() =>
+            ((IDeadLetterQueueAdmin)(object)transport).Inspect(endpoint.Name, 1));
+        Assert.Equal(TransportHealthStatus.Healthy, ((ITransportHealthProbe)transport).GetHealth().Status);
+    }
+
+    [Fact]
     public async Task AdminInspect_WhenPublishConfirmedCopyHitsChannelAllocationException_ThrowsTransportUnavailableAndPreservesMessage()
     {
         var (uri, _) = await fixture.CreateIsolatedVhostAsync();

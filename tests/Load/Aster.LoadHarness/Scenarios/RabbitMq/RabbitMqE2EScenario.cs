@@ -48,13 +48,21 @@ public sealed class RabbitMqE2EScenario : ILoadScenario
                     {
                         t.PublisherChannelCount = pubChannels;
                     }
+                    if (options.RabbitPrefetchBudgetBytes is { } budgetBytes)
+                    {
+                        t.ConsumerPrefetchMemoryBudgetBytes = budgetBytes == 0 ? null : budgetBytes;
+                    }
+                    if (options.RabbitMaxMessageBytes is { } maxMsgBytes)
+                    {
+                        t.MaxMessageSizeBytes = maxMsgBytes;
+                    }
                 });
                 m.AddConsumer<LoadTestConsumer>();
                 m.ConfigureEndpoint<LoadTestConsumer>(e =>
                 {
                     e.Name = epName;
                     e.Transport = "rmq";
-                    e.PrefetchCount = options.Prefetch;
+                    e.PrefetchCount = options.RabbitAutoPrefetch ? null : options.Prefetch;
                     e.ConcurrentMessageLimit = options.ConsumerConcurrency;
                 });
             });

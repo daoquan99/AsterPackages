@@ -47,6 +47,9 @@ public sealed record LoadOptions
     public string Affinity { get; init; } = "auto";
     public bool? RabbitSeparateConnections { get; init; }
     public int? RabbitPublisherChannels { get; init; }
+    public bool RabbitAutoPrefetch { get; init; }
+    public long? RabbitPrefetchBudgetBytes { get; init; }
+    public int? RabbitMaxMessageBytes { get; init; }
     public string? OutDirectory { get; init; }
 }
 
@@ -114,6 +117,9 @@ public sealed record ParseResult(ParseOutcome Outcome, LoadOptions? Options, str
         var affinity = "auto";
         bool? rabbitSeparateConnections = null;
         int? rabbitPublisherChannels = null;
+        var rabbitAutoPrefetch = false;
+        long? rabbitPrefetchBudgetBytes = null;
+        int? rabbitMaxMessageBytes = null;
         string? outDir = null;
 
         for (var i = 0; i < args.Length; i++)
@@ -145,7 +151,15 @@ public sealed record ParseResult(ParseOutcome Outcome, LoadOptions? Options, str
                     if (!TryParsePositiveInt(val, flag, 1, 1024, out consumerConcurrency, out err)) return Invalid(err!);
                     break;
                 case "--prefetch":
-                    if (!TryParsePositiveInt(val, flag, 1, 65535, out prefetch, out err)) return Invalid(err!);
+                    if (string.Equals(val, "auto", StringComparison.OrdinalIgnoreCase))
+                    {
+                        rabbitAutoPrefetch = true;
+                    }
+                    else
+                    {
+                        rabbitAutoPrefetch = false;
+                        if (!TryParsePositiveInt(val, flag, 1, 65535, out prefetch, out err)) return Invalid(err!);
+                    }
                     break;
                 case "--repeat":
                     if (!TryParsePositiveInt(val, flag, 1, 100, out repeat, out err)) return Invalid(err!);
@@ -232,6 +246,25 @@ public sealed record ParseResult(ParseOutcome Outcome, LoadOptions? Options, str
                     if (!TryParsePositiveInt(val, flag, 1, 128, out var pubChannels, out err)) return Invalid(err!);
                     rabbitPublisherChannels = pubChannels;
                     break;
+                case "--rabbit-prefetch-budget-bytes":
+                    if (string.Equals(val, "none", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(val, "unlimited", StringComparison.OrdinalIgnoreCase))
+                    {
+                        rabbitPrefetchBudgetBytes = 0L;
+                    }
+                    else if (!long.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out var budgetBytes) || budgetBytes <= 0)
+                    {
+                        return Invalid($"Option '{flag}' expects a positive integer byte budget or 'none'/'unlimited' (got '{val}').");
+                    }
+                    else
+                    {
+                        rabbitPrefetchBudgetBytes = budgetBytes;
+                    }
+                    break;
+                case "--rabbit-max-message-bytes":
+                    if (!TryParsePositiveInt(val, flag, 1, int.MaxValue, out var maxMsgBytes, out err)) return Invalid(err!);
+                    rabbitMaxMessageBytes = maxMsgBytes;
+                    break;
                 case "--out":
                     if (string.IsNullOrWhiteSpace(val)) return Invalid("--out cannot be empty.");
                     outDir = val;
@@ -271,6 +304,9 @@ public sealed record ParseResult(ParseOutcome Outcome, LoadOptions? Options, str
                 Affinity = affinity,
                 RabbitSeparateConnections = rabbitSeparateConnections,
                 RabbitPublisherChannels = rabbitPublisherChannels,
+                RabbitAutoPrefetch = rabbitAutoPrefetch,
+                RabbitPrefetchBudgetBytes = rabbitPrefetchBudgetBytes,
+                RabbitMaxMessageBytes = rabbitMaxMessageBytes,
                 OutDirectory = outDir,
             },
             null);

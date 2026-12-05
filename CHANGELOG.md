@@ -4,6 +4,22 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
 
 ## [Unreleased]
 
+### Added
+- **`Aster.Messaging.Transport.RabbitMQ`:** Added `RabbitMqTransport.ConsumerPrefetchMemoryBudgetBytes` (`long?`, default `256 MiB`, `268,435,456` bytes; set `null` to disable) to bound automatic per-endpoint client prefetch buffering when `EndpointDefinition.PrefetchCount` is `null` (ADR-035 client memory appendix), while preserving explicit `EndpointDefinition.PrefetchCount` verbatim.
+- **`Aster.LoadHarness`:** Added `--prefetch auto`, `--rabbit-prefetch-budget-bytes <n|none>`, and `--rabbit-max-message-bytes <n>` options for `rabbitmq.e2e` measurement.
+
+### Changed
+- **`Aster.Messaging.Transport.RabbitMQ`:**
+  - Separated automatic default prefetch formulas for durable quorum queues (`Math.Clamp(Math.Max(256, concurrency * 64), 1, 1024)`) vs. temporary classic exclusive reply queues (`Math.Clamp(Math.Max(16, concurrency * 4), 1, 64)`), each capped at `Math.Max(1, (int)(ConsumerPrefetchMemoryBudgetBytes / MaxMessageSizeBytes))` when a memory budget is set.
+  - Updated publish outage and broker `ConnectionBlocked` handling (ADR-038): `RabbitMqTransport` monitors `ConnectionBlockedAsync` / `ConnectionUnblockedAsync` on the publish connection (reporting `Degraded` `"publish-connection-blocked"` via `ITransportHealthProbe.GetHealth()` and failing publish/send/batch/admin calls fast with `TransportUnavailableException`), keeps `-consume` and temporary reply consumers attached, and pauses durable consumers (`basic.cancel` + bounded in-flight drain + channel close) while leaving interrupted in-flight deliveries unacked for broker requeue instead of dead-lettering them to the DLQ during infrastructure unavailability; durable consumers resume automatically upon publish recovery or unblock.
+  - Added startup `channel_max` validation warning (`EventId 4020`, `PublisherChannelsExceedBrokerChannelMax`) when `PublisherChannelCount + DeadLetterChannelCount > connection.ChannelMax` (for non-zero `ChannelMax`).
+
+### Fixed
+- **`Aster.Messaging.Transport.RabbitMQ`:**
+  - Configured `TopologyRecoveryFilter { ConsumerFilter = static _ => false }` on consumer-hosting RabbitMQ connections so `RabbitMQ.Client` does not auto-re-consume on stale channels prior to `RabbitMqTransportConsumer` channel replacement, eliminating double requeues (`+1` `x-delivery-count` once instead of twice) during recovery.
+  - Removed the unguarded `BasicAckForHandlerAsync` fallback path in `RabbitMqTransportConsumer` so every handler completion settles strictly through `ChannelAckBatcher` with channel-generation protection.
+  - Added `Debug.Assert` and `LogLevel.Debug` (`EventId 4021`, `AckBatcherCounterDrift`) diagnostics in `ChannelAckBatcher.DrainAboveWatermarkReadyToAckLocked` if above-watermark ready counter reconciliation detects drift.
+
 ## [1.0.0-rc.3] — 2026-12-03
 
 > **Upgrade guide:** See [docs/guide/17-nang-cap-rc2-rc3.md](docs/guide/17-nang-cap-rc2-rc3.md) (Vietnamese) and [docs/site/articles/migration-guide.md](docs/site/articles/migration-guide.md) (English) for step-by-step migration instructions, database/index upgrade guidance, and behavioral notes when upgrading from `1.0.0-rc.2`.
