@@ -1,6 +1,5 @@
 using System.Collections.Immutable;
 using System.Reflection;
-using System.Runtime.CompilerServices;
 using Aster.Mapping;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
@@ -88,8 +87,21 @@ internal static class GeneratorHarness
         return Assembly.Load(stream.ToArray());
     }
 
-    /// <summary>Directory of this source file (snapshots live next to the tests).</summary>
-    public static string SourceDirectory([CallerFilePath] string path = "") => Path.GetDirectoryName(path)!;
+    /// <summary>Directory containing the generator snapshots, resolved from the repository root (<c>Aster.slnx</c>).</summary>
+    public static string SourceDirectory() =>
+        Path.Combine(FindRepoRoot(), "tests", "Unit", "Aster.Mapping.SourceGenerator.Tests", "Snapshots");
+
+    private static string FindRepoRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "Aster.slnx")))
+        {
+            dir = dir.Parent;
+        }
+
+        return dir?.FullName
+            ?? throw new InvalidOperationException($"Could not locate repository root containing 'Aster.slnx' above '{AppContext.BaseDirectory}'.");
+    }
 
     internal sealed record RunResult(
         GeneratorDriver Driver,

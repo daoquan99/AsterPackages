@@ -68,6 +68,33 @@ try {
         $env:MSSQL_MEMORY_LIMIT_MB = '2048'
     }
 
+    $needsSampleBuild = ($selectedKeys -contains 'SqlServer') -and
+        (-not $Disruptive) -and
+        (-not $NoBuild) -and
+        (($TargetFrameworks -contains 'net10.0') -or ($TargetFrameworks -contains 'net11.0'))
+
+    if ($needsSampleBuild) {
+        $sampleProject = 'samples/ModularMonolith.Sample/ModularMonolith.Sample.csproj'
+        $fullSampleProject = Join-Path $repoRoot $sampleProject
+        if (-not (Test-Path $fullSampleProject)) {
+            throw "Sample project not found: ./$sampleProject"
+        }
+
+        $sampleArgs = @('build', $sampleProject, '-c', $Configuration)
+        $sampleDisplayCmd = 'dotnet ' + ($sampleArgs -join ' ')
+
+        if ($PSCmdlet.ShouldProcess($sampleDisplayCmd, 'Build ModularMonolith.Sample for SqlServer integration tests')) {
+            Write-Host "=== [Sample] $sampleDisplayCmd ==="
+            & dotnet @sampleArgs
+            if ($LASTEXITCODE -ne 0) {
+                throw "Sample build failed with exit code $LASTEXITCODE."
+            }
+        }
+        else {
+            Write-Output $sampleDisplayCmd
+        }
+    }
+
     foreach ($key in $selectedKeys) {
         $relProject = $catalog[$key]
         $fullProject = Join-Path $repoRoot $relProject

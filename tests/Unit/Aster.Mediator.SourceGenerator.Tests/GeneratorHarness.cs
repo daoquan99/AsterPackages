@@ -1,5 +1,4 @@
 using System.Collections.Immutable;
-using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
@@ -84,9 +83,9 @@ internal static partial class GeneratorHarness
     /// Compares against <c>Snapshots/&lt;name&gt;.verified.txt</c>; on mismatch writes <c>.received.txt</c> and fails.
     /// Snapshot updates are manual and reviewed (test-plan-p6-p9 §5.3).
     /// </summary>
-    public static void VerifySnapshot(string actual, string name, [CallerFilePath] string callerPath = "")
+    public static void VerifySnapshot(string actual, string name)
     {
-        var directory = Path.Combine(Path.GetDirectoryName(callerPath)!, "Snapshots");
+        var directory = Path.Combine(FindRepoRoot(), "tests", "Unit", "Aster.Mediator.SourceGenerator.Tests", "Snapshots");
         var verifiedPath = Path.Combine(directory, name + ".verified.txt");
         var receivedPath = Path.Combine(directory, name + ".received.txt");
         var normalized = Normalize(actual);
@@ -119,6 +118,18 @@ internal static partial class GeneratorHarness
             })
             .Select(static p => (MetadataReference)MetadataReference.CreateFromFile(p))
             .ToImmutableArray();
+    }
+
+    private static string FindRepoRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "Aster.slnx")))
+        {
+            dir = dir.Parent;
+        }
+
+        return dir?.FullName
+            ?? throw new InvalidOperationException($"Could not locate repository root containing 'Aster.slnx' above '{AppContext.BaseDirectory}'.");
     }
 
     [GeneratedRegex("(GeneratedCode\\(\"Aster\\.Mediator\\.SourceGenerator\", \")[^\"]*(\"\\))")]
