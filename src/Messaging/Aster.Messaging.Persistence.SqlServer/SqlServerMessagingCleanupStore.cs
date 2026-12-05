@@ -20,29 +20,36 @@ internal sealed partial class SqlServerMessagingCleanupStore : IMessagingCleanup
         var nowExpr = _timeProvider is null ? "SYSUTCDATETIME()" : "@now";
 
         // Deletes messages only when they have at least one delivery and ALL deliveries are Published
-        // with PublishedAtUtc strictly older than cutoff. Cascading FK removes child deliveries.
+        // with PublishedAtUtc strictly older than cutoff. Driving from IX_OutboxDeliveries_Cleanup avoids
+        // scanning recent/pending OutboxMessages and prevents eager-spool/READ-COMMITTED phantom deletes
+        // of concurrently committed (OutboxMessage, OutboxDelivery) rows when RCSI is disabled.
+        // Cascading FK removes child deliveries.
         _deletePublishedSql = $"""
             DECLARE @cutoff datetime2(7) = DATEADD(second, -@ageSec, DATEADD(millisecond, -@ageMs, {nowExpr}));
 
-            ;WITH targets AS (
+            ;WITH candidates AS (
+                SELECT DISTINCT d.OutboxMessageId
+                FROM [{validatedSchema}].[OutboxDeliveries] d WITH (INDEX(IX_OutboxDeliveries_Cleanup))
+                WHERE d.Status = 2
+                  AND d.PublishedAtUtc IS NOT NULL
+                  AND d.PublishedAtUtc < @cutoff
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM [{validatedSchema}].[OutboxDeliveries] d2 WITH (INDEX(UX_OutboxDeliveries_Message_Transport_Destination), FORCESEEK, HOLDLOCK)
+                      WHERE d2.OutboxMessageId = d.OutboxMessageId
+                        AND (d2.Status <> 2 OR d2.PublishedAtUtc IS NULL OR d2.PublishedAtUtc >= @cutoff)
+                  )
+            ),
+            targets AS (
                 SELECT TOP (@batch) m.Id
-                FROM [{validatedSchema}].[OutboxMessages] m
-                WHERE EXISTS (
-                    SELECT 1
-                    FROM [{validatedSchema}].[OutboxDeliveries] d
-                    WHERE d.OutboxMessageId = m.Id
-                )
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM [{validatedSchema}].[OutboxDeliveries] d
-                    WHERE d.OutboxMessageId = m.Id
-                      AND (d.Status <> 2 OR d.PublishedAtUtc IS NULL OR d.PublishedAtUtc >= @cutoff)
-                )
+                FROM candidates c
+                INNER JOIN [{validatedSchema}].[OutboxMessages] m ON m.Id = c.OutboxMessageId
                 ORDER BY m.CreatedAtUtc
             )
             DELETE m
             FROM [{validatedSchema}].[OutboxMessages] m
-            INNER JOIN targets t ON t.Id = m.Id;
+            INNER JOIN targets t ON t.Id = m.Id
+            OPTION (NO_PERFORMANCE_SPOOL);
             """;
 
         _deleteInboxSql = $"""
