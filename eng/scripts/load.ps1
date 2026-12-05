@@ -65,6 +65,21 @@ param(
     [ValidateRange(1, 128)]
     [Nullable[int]] $RabbitPublisherChannels,
 
+    [string] $SoakDuration,
+    [string] $SoakWarmup,
+    [string] $SampleInterval,
+    [Nullable[double]] $TargetRate,
+    [Nullable[double]] $MaxRssGrowthPct,
+    [string] $ChaosFaults,
+    [Nullable[int]] $ChaosPauseSeconds,
+    [Nullable[int]] $ChaosRounds,
+    [string] $ChaosInterval,
+    [string] $ChaosRecoveryTimeout,
+
+    [ValidateSet('auto', 'broker', 'db', 'both')]
+    [string] $ChaosTarget,
+    [Nullable[double]] $ChaosMaxDupRatio,
+
     [string] $ArtifactsDir,
     [string] $OutputPath,
     [switch] $Smoke,
@@ -177,6 +192,20 @@ try {
         'outbox.mongodb.enqueue-batch'
     )
 
+    $soakScenarios = @(
+        'soak.rabbitmq.e2e',
+        'soak.kafka.e2e',
+        'soak.outbox.sqlserver.rabbitmq'
+    )
+
+    $chaosScenarios = @(
+        'chaos.rabbitmq.e2e',
+        'chaos.kafka.e2e',
+        'chaos.redis.e2e',
+        'chaos.outbox.sqlserver.rabbitmq',
+        'chaos.outbox.postgresql.rabbitmq'
+    )
+
     $selectedScenarios = [System.Collections.Generic.List[string]]::new()
     $expandedItems = @($Scenario | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     if ($expandedItems.Count -eq 0) {
@@ -205,7 +234,7 @@ try {
             }
             foreach ($s in ($rawList -split ',')) {
                 $trimmed = $s.Trim()
-                if ($trimmed -and -not $selectedScenarios.Contains($trimmed)) {
+                if ($trimmed -and ($trimmed -notlike 'soak.*') -and ($trimmed -notlike 'chaos.*') -and -not $selectedScenarios.Contains($trimmed)) {
                     $selectedScenarios.Add($trimmed)
                 }
             }
@@ -219,6 +248,20 @@ try {
         }
         elseif ($item -eq 'outbox-batch') {
             foreach ($s in $outboxBatchScenarios) {
+                if (-not $selectedScenarios.Contains($s)) {
+                    $selectedScenarios.Add($s)
+                }
+            }
+        }
+        elseif ($item -eq 'soak') {
+            foreach ($s in $soakScenarios) {
+                if (-not $selectedScenarios.Contains($s)) {
+                    $selectedScenarios.Add($s)
+                }
+            }
+        }
+        elseif ($item -eq 'chaos') {
+            foreach ($s in $chaosScenarios) {
                 if (-not $selectedScenarios.Contains($s)) {
                     $selectedScenarios.Add($s)
                 }
@@ -302,6 +345,7 @@ try {
         $scOutDir = Join-Path $ArtifactsDir $sc
         New-Item -ItemType Directory -Force -Path $scOutDir | Out-Null
 
+        $isSoakOrChaos = ($sc -like 'soak.*') -or ($sc -like 'chaos.*')
         $cliArgs = [System.Collections.Generic.List[string]]@(
             '--scenario', $sc,
             '--messages', $Messages.ToString($inv),
@@ -309,19 +353,41 @@ try {
             '--payload-bytes', $PayloadBytes.ToString($inv),
             '--producers', $Producers.ToString($inv),
             '--consumer-concurrency', $ConsumerConcurrency.ToString($inv),
-            '--prefetch', $Prefetch.ToString($inv),
             '--repeat', $Repeat.ToString($inv),
-            '--max-duration', $MaxDuration,
             '--publish-mode', $PublishMode,
             '--batch-size', $BatchSize.ToString($inv),
-            '--outbox-concurrency', $OutboxConcurrency.ToString($inv),
-            '--outbox-batch', $OutboxBatch.ToString($inv),
             '--kafka-compression', $KafkaCompression,
             '--inbox-duplicates', $InboxDuplicates.ToString('0.###', $inv),
             '--inbox-check', $InboxCheck,
             '--affinity', $Affinity,
             '--out', $scOutDir
         )
+
+        if (-not $isSoakOrChaos -or $PSBoundParameters.ContainsKey('Prefetch')) {
+            $cliArgs.Add('--prefetch'); $cliArgs.Add($Prefetch.ToString($inv))
+        }
+        if (-not $isSoakOrChaos -or $PSBoundParameters.ContainsKey('MaxDuration')) {
+            $cliArgs.Add('--max-duration'); $cliArgs.Add($MaxDuration)
+        }
+        if (-not $isSoakOrChaos -or $PSBoundParameters.ContainsKey('OutboxConcurrency')) {
+            $cliArgs.Add('--outbox-concurrency'); $cliArgs.Add($OutboxConcurrency.ToString($inv))
+        }
+        if (-not $isSoakOrChaos -or $PSBoundParameters.ContainsKey('OutboxBatch')) {
+            $cliArgs.Add('--outbox-batch'); $cliArgs.Add($OutboxBatch.ToString($inv))
+        }
+
+        if ($SoakDuration) { $cliArgs.Add('--soak-duration'); $cliArgs.Add($SoakDuration) }
+        if ($SoakWarmup) { $cliArgs.Add('--soak-warmup'); $cliArgs.Add($SoakWarmup) }
+        if ($SampleInterval) { $cliArgs.Add('--sample-interval'); $cliArgs.Add($SampleInterval) }
+        if ($null -ne $TargetRate) { $cliArgs.Add('--target-rate'); $cliArgs.Add(([double]$TargetRate).ToString($inv)) }
+        if ($null -ne $MaxRssGrowthPct) { $cliArgs.Add('--max-rss-growth-pct'); $cliArgs.Add(([double]$MaxRssGrowthPct).ToString($inv)) }
+        if ($ChaosFaults) { $cliArgs.Add('--chaos-faults'); $cliArgs.Add($ChaosFaults) }
+        if ($null -ne $ChaosPauseSeconds) { $cliArgs.Add('--chaos-pause-seconds'); $cliArgs.Add(([int]$ChaosPauseSeconds).ToString($inv)) }
+        if ($null -ne $ChaosRounds) { $cliArgs.Add('--chaos-rounds'); $cliArgs.Add(([int]$ChaosRounds).ToString($inv)) }
+        if ($ChaosInterval) { $cliArgs.Add('--chaos-interval'); $cliArgs.Add($ChaosInterval) }
+        if ($ChaosRecoveryTimeout) { $cliArgs.Add('--chaos-recovery-timeout'); $cliArgs.Add($ChaosRecoveryTimeout) }
+        if ($ChaosTarget) { $cliArgs.Add('--chaos-target'); $cliArgs.Add($ChaosTarget) }
+        if ($null -ne $ChaosMaxDupRatio) { $cliArgs.Add('--chaos-max-dup-ratio'); $cliArgs.Add(([double]$ChaosMaxDupRatio).ToString($inv)) }
 
         if ($null -ne $KafkaLingerMs) {
             $cliArgs.Add('--kafka-linger-ms')

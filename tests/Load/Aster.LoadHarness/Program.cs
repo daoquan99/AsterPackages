@@ -76,7 +76,10 @@ internal static class Program
         var currentRunStart = Stopwatch.GetTimestamp();
         var cancelled = false;
 
-        await using var context = new LoadRunContext();
+        await using var context = new LoadRunContext
+        {
+            OutputDirectory = outDir,
+        };
         Console.CancelKeyPress += cancelHandler;
         try
         {
@@ -245,6 +248,10 @@ internal static class Program
         output.WriteLine("    [--kafka-linger-ms <n>] [--kafka-batch-bytes <n>] [--kafka-compression none|lz4|zstd|gzip|snappy]");
         output.WriteLine("    [--inbox-duplicates 0.0] [--inbox-check insert-first|check-first] [--affinity auto|none|<hexmask>]");
         output.WriteLine("    [--rabbit-separate-connections true|false] [--rabbit-publisher-channels <1..128>] [--out artifacts/load/<sha>]");
+        output.WriteLine("    [--soak-duration <1s..24h>] [--soak-warmup <0s..24h>] [--sample-interval <1s..1h>]");
+        output.WriteLine("    [--target-rate <msg/s>] [--max-rss-growth-pct <10>]");
+        output.WriteLine("    [--chaos-faults all|kill-connection,pause,restart] [--chaos-pause-seconds <30>] [--chaos-rounds <1>]");
+        output.WriteLine("    [--chaos-interval <10s>] [--chaos-recovery-timeout <120s>] [--chaos-target auto|broker|db|both] [--chaos-max-dup-ratio <0.5>]");
         output.WriteLine();
         var discovered = DiscoverScenarios().Keys.OrderBy(k => k, StringComparer.Ordinal).ToArray();
         output.WriteLine($"Implemented scenarios ({discovered.Length}): {(discovered.Length == 0 ? "(none)" : string.Join(", ", discovered))}");

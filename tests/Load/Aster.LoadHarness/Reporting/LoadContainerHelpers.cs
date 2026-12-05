@@ -1,7 +1,12 @@
 using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using DotNet.Testcontainers.Containers;
 using Testcontainers.Kafka;
 using Testcontainers.MsSql;
+using Testcontainers.PostgreSql;
 using Testcontainers.RabbitMq;
+using Testcontainers.Redis;
 
 namespace Aster.LoadHarness.Reporting;
 
@@ -14,33 +19,67 @@ public static class LoadContainerHelpers
     public const string RabbitMqImage = "rabbitmq:4.1-management";
     public const string KafkaImage = "confluentinc/cp-kafka:7.9.0";
     public const string SqlServerImage = "mcr.microsoft.com/mssql/server:2022-CU20-ubuntu-22.04";
+    public const string PostgreSqlImage = "postgres:17-alpine";
+    public const string RedisImage = "redis:7.4-alpine";
 
     internal const string RabbitMqUsername = "guest";
     internal const string RabbitMqPassword = "guest";
     internal const string SqlServerPassword = "AsterLoad!Passw0rd2026";
+    internal const string PostgreSqlPassword = "AsterLoad!Pg2026";
 
-    public static RabbitMqContainer BuildRabbitMqContainer()
+    public static int FindUnusedTcpPort()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        return ((IPEndPoint)listener.LocalEndpoint).Port;
+    }
+
+    public static RabbitMqContainer BuildRabbitMqContainer() => BuildRabbitMqContainer(exposeManagement: false);
+
+    public static RabbitMqContainer BuildRabbitMqContainer(bool exposeManagement, int? fixedAmqpPort = null, int? fixedManagementPort = null)
     {
         var builder = new RabbitMqBuilder(RabbitMqImage)
             .WithUsername(RabbitMqUsername)
             .WithPassword(RabbitMqPassword);
+        if (fixedAmqpPort.HasValue)
+        {
+            builder = builder.WithPortBinding(fixedAmqpPort.Value, 5672);
+        }
+
+        if (exposeManagement)
+        {
+            builder = fixedManagementPort.HasValue
+                ? builder.WithPortBinding(fixedManagementPort.Value, 15672)
+                : builder.WithPortBinding(15672, assignRandomHostPort: true);
+        }
+
         return LoadRunContext.ApplyContainerLimits<RabbitMqBuilder, RabbitMqContainer, RabbitMqConfiguration>(builder).Build();
     }
 
-    public static KafkaContainer BuildKafkaContainer()
+    public static KafkaContainer BuildKafkaContainer(int? fixedHostPort = null)
     {
         var builder = new KafkaBuilder(KafkaImage)
             .WithKRaft()
             .WithEnvironment("KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS", "0")
             .WithEnvironment("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "false");
+        if (fixedHostPort.HasValue)
+        {
+            builder = builder.WithPortBinding(fixedHostPort.Value, KafkaBuilder.KafkaPort);
+        }
+
         return LoadRunContext.ApplyContainerLimits<KafkaBuilder, KafkaContainer, KafkaConfiguration>(builder).Build();
     }
 
-    public static MsSqlContainer BuildSqlServerContainer()
+    public static MsSqlContainer BuildSqlServerContainer(int? fixedHostPort = null)
     {
         var builder = new MsSqlBuilder(SqlServerImage)
             .WithPassword(SqlServerPassword)
             .WithEnvironment("MSSQL_MEMORY_LIMIT_MB", "2048");
+        if (fixedHostPort.HasValue)
+        {
+            builder = builder.WithPortBinding(fixedHostPort.Value, MsSqlBuilder.MsSqlPort);
+        }
+
         var limited = LoadRunContext.ApplyContainerLimits<MsSqlBuilder, MsSqlContainer, MsSqlConfiguration>(builder)
             .WithCreateParameterModifier(p =>
             {
@@ -52,6 +91,72 @@ public static class LoadContainerHelpers
                 }
             });
         return limited.Build();
+    }
+
+    public static PostgreSqlContainer BuildPostgreSqlContainer(int? fixedHostPort = null)
+    {
+        var builder = new PostgreSqlBuilder(PostgreSqlImage)
+            .WithUsername("postgres")
+            .WithPassword(PostgreSqlPassword)
+            .WithDatabase("postgres");
+        if (fixedHostPort.HasValue)
+        {
+            builder = builder.WithPortBinding(fixedHostPort.Value, PostgreSqlBuilder.PostgreSqlPort);
+        }
+
+        return LoadRunContext.ApplyContainerLimits<PostgreSqlBuilder, PostgreSqlContainer, PostgreSqlConfiguration>(builder)
+            .Build();
+    }
+
+    public static RedisContainer BuildRedisContainer(int? fixedHostPort = null, bool appendOnly = false)
+    {
+        var builder = new RedisBuilder(RedisImage);
+        if (fixedHostPort.HasValue)
+        {
+            builder = builder.WithPortBinding(fixedHostPort.Value, RedisBuilder.RedisPort);
+        }
+
+        if (appendOnly)
+        {
+            builder = builder.WithCommand("redis-server", "--appendonly", "yes", "--appendfsync", "everysec");
+        }
+
+        return LoadRunContext.ApplyContainerLimits<RedisBuilder, RedisContainer, RedisConfiguration>(builder)
+            .Build();
+    }
+
+    public static async Task<TContainer> StartWithFixedPortRetryAsync<TContainer>(
+        Func<int, TContainer> buildContainer,
+        LoadRunContext context,
+        CancellationToken cancellationToken)
+        where TContainer : IContainer
+    {
+        Exception? lastError = null;
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var port = FindUnusedTcpPort();
+            var container = buildContainer(port);
+            try
+            {
+                await container.StartAsync(cancellationToken).ConfigureAwait(false);
+                context.RegisterForDisposal(container);
+                return container;
+            }
+            catch (Exception ex) when (attempt < 2 && !cancellationToken.IsCancellationRequested)
+            {
+                lastError = ex;
+                await DisposeQuietlyAsync(container).ConfigureAwait(false);
+                await Task.Delay(500, cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                await DisposeQuietlyAsync(container).ConfigureAwait(false);
+                throw;
+            }
+        }
+
+        throw lastError ?? new InvalidOperationException("Failed to start container on a fixed host port.");
     }
 
     public static async Task<string> ResolveImageWithDigestAsync(string imageTag, CancellationToken cancellationToken)
