@@ -327,41 +327,58 @@ public sealed class RabbitMqSeparateConnectionTests
 
         var m1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseM1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var allDelivered = 0;
+        var enteredCount = 0;
         var threeEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var completedCount = 0;
+        var threeCompleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         await using var consumer = transport.CreateConsumer(ep, async (msg, ct) =>
         {
+            if (Interlocked.Increment(ref enteredCount) == 3)
+            {
+                threeEntered.TrySetResult();
+            }
+
             if (msg.Envelope.MessageId == "m-1")
             {
                 m1Entered.TrySetResult();
                 await releaseM1.Task.WaitAsync(ct).ConfigureAwait(false);
             }
 
-            if (Interlocked.Increment(ref allDelivered) == 3)
+            if (Interlocked.Increment(ref completedCount) == 3)
             {
-                threeEntered.TrySetResult();
+                threeCompleted.TrySetResult();
             }
         });
         await consumer.Start();
         var conCh = conConn.LatestConsumerChannel!;
 
-        broker.Enqueue("orders", CreateBrokerMessage("m-1"));
-        broker.Enqueue("orders", CreateBrokerMessage("m-2"));
-        broker.Enqueue("orders", CreateBrokerMessage("m-3"));
+        try
+        {
+            broker.Enqueue("orders", CreateBrokerMessage("m-1"));
+            broker.Enqueue("orders", CreateBrokerMessage("m-2"));
+            broker.Enqueue("orders", CreateBrokerMessage("m-3"));
 
-        await m1Entered.Task.WaitAsync(SafetyTimeout);
-        var stopTask = transport.Stop();
+            // Ensure all 3 deliveries have entered OnReceivedAsync/handler (and are tracked in-flight)
+            // BEFORE transport.Stop() transitions the consumer into Stopping and stops accepting new deliveries.
+            await m1Entered.Task.WaitAsync(SafetyTimeout);
+            await threeEntered.Task.WaitAsync(SafetyTimeout);
+            var stopTask = transport.Stop();
 
-        // While m-1 is still in-flight, Stop must not close consumer channel or connections yet.
-        await Task.Delay(25);
-        Assert.False(stopTask.IsCompleted);
-        Assert.True(conConn.IsOpen);
-        Assert.True(pubConn.IsOpen);
+            // While m-1 is still in-flight, Stop must not close consumer channel or connections yet.
+            await Task.Delay(25);
+            Assert.False(stopTask.IsCompleted);
+            Assert.True(conConn.IsOpen);
+            Assert.True(pubConn.IsOpen);
 
-        releaseM1.TrySetResult();
-        await threeEntered.Task.WaitAsync(SafetyTimeout);
-        await stopTask.WaitAsync(SafetyTimeout);
+            releaseM1.TrySetResult();
+            await threeCompleted.Task.WaitAsync(SafetyTimeout);
+            await stopTask.WaitAsync(SafetyTimeout);
+        }
+        finally
+        {
+            releaseM1.TrySetResult();
+        }
 
         Assert.False(conConn.IsOpen);
         Assert.False(pubConn.IsOpen);
