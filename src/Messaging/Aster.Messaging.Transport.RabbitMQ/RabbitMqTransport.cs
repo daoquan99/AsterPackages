@@ -55,6 +55,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
     private const int DeadLetterChannelCount = 2;
     private const int MinConsumerAckBatchSize = 1;
     private const int MaxConsumerAckBatchSize = 4096;
+    private const long DefaultConsumerPrefetchMemoryBudgetBytes = 256L * 1024 * 1024;
 
     private static readonly TimeSpan MaxConnectRetryDelay = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan MaxConsumerAckFlushInterval = TimeSpan.FromSeconds(30);
@@ -87,6 +88,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
     private int _maxMessageSizeBytes = 16 * 1024 * 1024;
     private int _consumerAckBatchSize = 32;
     private TimeSpan _consumerAckFlushInterval = TimeSpan.FromMilliseconds(5);
+    private long? _consumerPrefetchMemoryBudgetBytes = DefaultConsumerPrefetchMemoryBudgetBytes;
     private bool _separateConsumerConnection = true;
     private TransportCapabilities? _frozenCapabilities;
 
@@ -434,6 +436,76 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         }
     }
 
+    /// <summary>
+    /// Gets or sets the per-consumer client memory budget in bytes used to cap automatic default prefetch when
+    /// <see cref="EndpointDefinition.PrefetchCount"/> is <see langword="null"/>. Defaults to 256 MiB
+    /// (<c>268,435,456</c> bytes).
+    /// <para>
+    /// When set, automatic default prefetch uses the quorum formula
+    /// <c>Math.Clamp(Math.Max(256, concurrency * 64), 1, 1024)</c> for durable queues or
+    /// <c>Math.Clamp(Math.Max(16, concurrency * 4), 1, 64)</c> for temporary exclusive reply queues, and caps that
+    /// value at <c>Math.Max(1, (int)(budget / MaxMessageSizeBytes))</c> so per-endpoint client buffering remains bounded
+    /// without ever emitting AMQP <c>prefetchCount: 0</c> (unbounded). Set to <see langword="null"/> to disable the memory
+    /// budget cap, or specify <see cref="EndpointDefinition.PrefetchCount"/> explicitly (which is always honored verbatim).
+    /// </para>
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">Assigned value is less than or equal to 0.</exception>
+    /// <exception cref="InvalidOperationException">Assigned after the transport has started.</exception>
+    public long? ConsumerPrefetchMemoryBudgetBytes
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _consumerPrefetchMemoryBudgetBytes;
+            }
+        }
+        set
+        {
+            if (value is <= 0)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(value),
+                    "ConsumerPrefetchMemoryBudgetBytes must be greater than zero when specified.");
+            }
+
+            lock (_gate)
+            {
+                EnsureMutableLocked(nameof(ConsumerPrefetchMemoryBudgetBytes));
+                _consumerPrefetchMemoryBudgetBytes = value;
+            }
+        }
+    }
+
+    internal ushort ComputeEffectivePrefetch(EndpointDefinition endpoint)
+    {
+        if (endpoint.PrefetchCount is { } explicitPrefetch)
+        {
+            return (ushort)Math.Clamp(explicitPrefetch, 1, ushort.MaxValue);
+        }
+
+        var concurrency = (int)(endpoint.ConcurrentMessageLimit ?? 1);
+        var desired = endpoint.Temporary
+            ? Math.Clamp(Math.Max(16, concurrency * 4), 1, 64)
+            : Math.Clamp(Math.Max(256, concurrency * 64), 1, 1024);
+
+        long? budget;
+        int maxMessageSize;
+        lock (_gate)
+        {
+            budget = _consumerPrefetchMemoryBudgetBytes;
+            maxMessageSize = _maxMessageSizeBytes;
+        }
+
+        if (budget is { } budgetBytes)
+        {
+            var memoryCapped = (int)Math.Clamp(budgetBytes / maxMessageSize, 1L, (long)ushort.MaxValue);
+            desired = Math.Min(desired, memoryCapped);
+        }
+
+        return (ushort)Math.Clamp(desired, 1, ushort.MaxValue);
+    }
+
     internal RabbitMqTestHooks? TestHooks { get; set; }
 
     internal long PublisherChannelResetCount => Interlocked.Read(ref _publisherChannelResetCount);
@@ -714,9 +786,14 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
             publishFactory = BuildConnectionFactory(
                 validatedUri,
                 transportName,
-                separateConsumerConnection ? "-publish" : null);
+                separateConsumerConnection ? "-publish" : null,
+                disableClientConsumerTopologyRecovery: !separateConsumerConnection);
             consumerFactory = separateConsumerConnection
-                ? BuildConnectionFactory(validatedUri, transportName, "-consume")
+                ? BuildConnectionFactory(
+                    validatedUri,
+                    transportName,
+                    "-consume",
+                    disableClientConsumerTopologyRecovery: true)
                 : null;
 
             InitializePublisherPool();
@@ -1160,7 +1237,11 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         }
     }
 
-    private ConnectionFactory BuildConnectionFactory(Uri validatedUri, string transportName, string? clientNameSuffix = null)
+    private ConnectionFactory BuildConnectionFactory(
+        Uri validatedUri,
+        string transportName,
+        string? clientNameSuffix = null,
+        bool disableClientConsumerTopologyRecovery = false)
     {
         var baseName = string.IsNullOrWhiteSpace(_clientProvidedName)
             ? $"aster-{transportName}"
@@ -1177,6 +1258,14 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                 ? baseName
                 : string.Concat(baseName, clientNameSuffix),
         };
+
+        if (disableClientConsumerTopologyRecovery)
+        {
+            factory.TopologyRecoveryFilter = new TopologyRecoveryFilter
+            {
+                ConsumerFilter = static _ => false,
+            };
+        }
 
         if (RequestedChannelMaxForTesting is { } channelMax)
         {

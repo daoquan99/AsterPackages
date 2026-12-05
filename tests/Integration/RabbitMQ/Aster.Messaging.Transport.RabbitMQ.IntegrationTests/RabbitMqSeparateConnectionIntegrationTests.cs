@@ -366,6 +366,146 @@ public sealed class RabbitMqSeparateConnectionIntegrationTests(RabbitMqContainer
         await transport.Stop();
     }
 
+    [Fact]
+    public async Task KillConsumerConnection_QuorumQueue_SingleRequeue_DeliveryCountIsTwo()
+    {
+        const int totalMessages = 20;
+        var (uri, vhost) = await fixture.CreateIsolatedVhostAsync();
+        var clientName = UniqueName("single-requeue");
+
+        await using var transport = new RabbitMqTransport
+        {
+            ClientProvidedName = clientName,
+            SeparateConsumerConnection = true,
+            ConsumerAckBatchSize = 32,
+            ConsumerAckFlushInterval = TimeSpan.FromSeconds(30),
+        }.ConnectionString(uri);
+        await transport.Start("rmq");
+
+        var conConn = transport.TryGetOpenConsumerConnection()!;
+        var conDropped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var conRecovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        conConn.ConnectionShutdownAsync += (_, e) =>
+        {
+            if (e.Initiator != ShutdownInitiator.Application)
+            {
+                conDropped.TrySetResult();
+            }
+
+            return Task.CompletedTask;
+        };
+        conConn.RecoverySucceededAsync += (_, _) =>
+        {
+            conRecovered.TrySetResult();
+            return Task.CompletedTask;
+        };
+
+        var contractName = UniqueName("evt.singlerequeue");
+        var epName = UniqueName("singlerequeue-ep");
+        var ep = new EndpointDefinition(
+            epName,
+            "rmq",
+            [new MessageContractId(contractName, 1)],
+            PrefetchCount: 64,
+            ConcurrentMessageLimit: 4,
+            Durable: true);
+        await transport.Provisioner.Provision(ep);
+
+        var maxDeliveryCountById = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+        var firstPassIds = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
+        var postRecoveredDeliveryIds = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
+        var firstPassDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var postRecoveredPhase = 0;
+
+        await using var consumer = transport.CreateConsumer(ep, (msg, _) =>
+        {
+            var id = msg.Envelope.MessageId;
+            maxDeliveryCountById.AddOrUpdate(id, msg.DeliveryCount, (_, prev) => Math.Max(prev, msg.DeliveryCount));
+
+            if (Volatile.Read(ref postRecoveredPhase) == 0)
+            {
+                if (firstPassIds.TryAdd(id, 0) && firstPassIds.Count == totalMessages)
+                {
+                    firstPassDone.TrySetResult();
+                }
+
+                return Task.CompletedTask;
+            }
+
+            postRecoveredDeliveryIds.TryAdd(id, 0);
+            return Task.CompletedTask;
+        });
+
+        await consumer.Start();
+
+        var batchPublisher = Assert.IsAssignableFrom<ITransportBatchPublisher>(transport.Publisher);
+        var items = Enumerable.Range(1, totalMessages)
+            .Select(i => new TransportBatchItem(CreateEnvelope(contractName, $"msg-{i}"), Destination: epName))
+            .ToArray();
+        var pubResults = await batchPublisher.PublishBatch(items);
+        Assert.All(pubResults, r => Assert.True(r.Result is { Confirmed: true, Routed: true }));
+
+        // All 20 messages are handled on ch1 and remain unacked in ChannelAckBatcher (< batchSize=32, long flush interval).
+        await firstPassDone.Task.WaitAsync(SafetyTimeout);
+        using (var preKillInfo = await fixture.WaitForQueueInfoAsync(
+            vhost,
+            epName,
+            root => root.TryGetProperty("messages_unacknowledged", out var u) && u.GetInt32() == totalMessages,
+            SafetyTimeout))
+        {
+            Assert.Equal(totalMessages, preKillInfo.RootElement.GetProperty("messages_unacknowledged").GetInt32());
+        }
+
+        var conns = await WaitForVhostConnectionsByPrefixAsync(vhost, clientName, expectedCount: 2, SafetyTimeout);
+        var consumeBrokerConn = conns.Single(c => c.ConnectionName == $"{clientName}-consume");
+        Volatile.Write(ref postRecoveredPhase, 1);
+        using (var req = new HttpRequestMessage(HttpMethod.Delete, $"connections/{Uri.EscapeDataString(consumeBrokerConn.BrokerName)}"))
+        {
+            req.Headers.Add("X-Reason", "p12-single-requeue-check");
+            using var resp = await fixture.ManagementClient.SendAsync(req);
+            resp.EnsureSuccessStatusCode();
+        }
+
+        await conDropped.Task.WaitAsync(SafetyTimeout);
+        await conRecovered.Task.WaitAsync(SafetyTimeout);
+
+        await WaitUntilAsync(
+            () => transport.ConsumerRecoveryCount >= 1 && postRecoveredDeliveryIds.Count == totalMessages,
+            "all 20 unacked messages redelivered once post-recovery");
+
+        // Send 12 more messages to trigger the 32-message batch threshold so the broker drains immediately
+        // instead of waiting for ConsumerAckFlushInterval (30 s).
+        var triggerItems = Enumerable.Range(1, 12)
+            .Select(i => new TransportBatchItem(CreateEnvelope(contractName, $"flush-{i}"), Destination: epName))
+            .ToArray();
+        await batchPublisher.PublishBatch(triggerItems);
+
+        using (var drained = await fixture.WaitForQueueInfoAsync(
+            vhost,
+            epName,
+            root => root.TryGetProperty("messages_ready", out var r) && r.GetInt32() == 0
+                    && root.TryGetProperty("messages_unacknowledged", out var u) && u.GetInt32() == 0,
+            SafetyTimeout))
+        {
+            Assert.Equal(0, drained.RootElement.GetProperty("messages_unacknowledged").GetInt32());
+        }
+
+        // Before TopologyRecoveryFilter.ConsumerFilter = false, RabbitMQ.Client auto-re-consumed ch1 on recovery
+        // and Aster then closed ch1, incrementing quorum x-delivery-count twice (DeliveryCount == 3) instead of once (DeliveryCount == 2).
+        var originalMessages = maxDeliveryCountById
+            .Where(kvp => kvp.Key.StartsWith("msg-", StringComparison.Ordinal))
+            .ToArray();
+        Assert.Equal(totalMessages, originalMessages.Length);
+        Assert.All(
+            originalMessages,
+            kvp => Assert.True(
+                kvp.Value == 2,
+                $"Expected DeliveryCount == 2 (x-delivery-count == 1) for '{kvp.Key}' after single connection kill, but observed {kvp.Value}."));
+
+        await consumer.Stop();
+        await transport.Stop();
+    }
+
     private static async Task WaitUntilAsync(Func<bool> condition, string description)
     {
         var deadline = DateTime.UtcNow + SafetyTimeout;

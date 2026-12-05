@@ -65,7 +65,7 @@ public sealed class RabbitMqSeparateConnectionTests
         {
             CreateConnectionOverride = (factory, _) =>
             {
-                var conn = new FakeRabbitMqConnection(broker, factory.ClientProvidedName);
+                var conn = new FakeRabbitMqConnection(broker, factory.ClientProvidedName, factory.TopologyRecoveryFilter);
                 lock (created)
                 {
                     created.Add((factory, conn));
@@ -776,10 +776,16 @@ public sealed class RabbitMqSeparateConnectionTests
     }
 
     [Theory]
-    [InlineData(1, null, 256)]
-    [InlineData(16, null, 1024)]
-    [InlineData(16, 64, 64)]
+    [InlineData(16 * 1024 * 1024, false, 1, null, 16)]
+    [InlineData(16 * 1024 * 1024, false, 16, null, 16)]
+    [InlineData(256 * 1024, false, 1, null, 256)]
+    [InlineData(256 * 1024, false, 16, null, 1024)]
+    [InlineData(256 * 1024, true, 4, null, 16)]
+    [InlineData(256 * 1024, true, 16, null, 64)]
+    [InlineData(16 * 1024 * 1024, false, 16, 64, 64)]
     public async Task AttachConsumer_BasicQosAsync_UsesR11DefaultOrExplicitPrefetch(
+        int maxMessageSizeBytes,
+        bool temporary,
         int concurrency,
         int? configuredPrefetch,
         ushort expectedPrefetch)
@@ -790,6 +796,7 @@ public sealed class RabbitMqSeparateConnectionTests
         {
             ClientProvidedName = "svc",
             SeparateConsumerConnection = true,
+            MaxMessageSizeBytes = maxMessageSizeBytes,
         }.ConnectionString("amqp://guest:guest@localhost:5672/");
         transport.TestHooks = CreateHooksForHarness(broker, created);
 
@@ -797,12 +804,15 @@ public sealed class RabbitMqSeparateConnectionTests
         var conConn = created.Single(c => c.Factory.ClientProvidedName == "svc-consume").Connection;
 
         var ep = new EndpointDefinition(
-            "orders",
+            temporary ? "orders.reply" : "orders",
             "rmq",
-            [new MessageContractId("orders.created", 1)],
+            temporary ? [] : [new MessageContractId("orders.created", 1)],
             PrefetchCount: configuredPrefetch,
             ConcurrentMessageLimit: concurrency,
-            Durable: true);
+            Durable: !temporary)
+        {
+            Temporary = temporary,
+        };
         await transport.Provisioner.Provision(ep);
 
         await using var consumer = transport.CreateConsumer(ep, (_, _) => Task.CompletedTask);
@@ -913,4 +923,320 @@ public sealed class RabbitMqSeparateConnectionTests
             releaseRecoveryAfterBasicConsume.TrySetResult();
         }
     }
+
+    [Fact]
+    public async Task ConsumerConnection_Recovery_DisablesClientConsumerTopologyRecovery_PreventingDoubleRequeue()
+    {
+        var (broker, created) = CreateDualConnectionHarness();
+        var hooks = CreateHooksForHarness(broker, created);
+
+        await using var transport = new RabbitMqTransport
+        {
+            ClientProvidedName = "svc",
+            SeparateConsumerConnection = true,
+            ConsumerAckBatchSize = 8,
+            ConsumerAckFlushInterval = TimeSpan.FromSeconds(10),
+        }.ConnectionString("amqp://guest:guest@localhost:5672/");
+        transport.TestHooks = hooks;
+
+        await transport.Start("rmq");
+        var conEntry = created.Single(c => c.Factory.ClientProvidedName == "svc-consume");
+        var conFactory = conEntry.Factory;
+        var conConn = conEntry.Connection;
+
+        Assert.True(conFactory.TopologyRecoveryEnabled);
+        var recorded = new DummyRecordedConsumer("ctag-1", "orders", AutoAck: false, Exclusive: false, Arguments: null);
+        Assert.False(conFactory.TopologyRecoveryFilter.ConsumerFilter(recorded));
+
+        var ep = new EndpointDefinition(
+            "orders",
+            "rmq",
+            [new MessageContractId("orders.created", 1)],
+            PrefetchCount: 16,
+            ConcurrentMessageLimit: 2,
+            Durable: true);
+        await transport.Provisioner.Provision(ep);
+
+        var firstDeliveryEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstDelivery = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var postRecoveryDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var deliveryCountsSeen = new ConcurrentQueue<int>();
+        var firstSeen = 0;
+
+        await using var consumer = transport.CreateConsumer(ep, async (msg, _) =>
+        {
+            deliveryCountsSeen.Enqueue(msg.DeliveryCount);
+            if (Interlocked.Increment(ref firstSeen) == 1)
+            {
+                firstDeliveryEntered.TrySetResult();
+                await releaseFirstDelivery.Task.ConfigureAwait(false);
+                return;
+            }
+
+            postRecoveryDone.TrySetResult();
+        });
+
+        try
+        {
+            await consumer.Start();
+            var ch1 = conConn.LatestConsumerChannel!;
+
+            broker.Enqueue("orders", CreateBrokerMessage("m-1"));
+            await firstDeliveryEntered.Task.WaitAsync(SafetyTimeout);
+
+            // Simulate broker recovery honoring ConnectionFactory.TopologyRecoveryFilter.
+            // With ConsumerFilter == false, RabbitMQ.Client does NOT auto-re-consume on ch1 before Aster closes ch1,
+            // so m-1 is requeued cleanly once and delivered on ch2 with DeliveryCount == 2 (not 3).
+            await conConn.SimulateConnectionDropAndRecoveryAsync(
+                autoRecoverOldChannels: true,
+                honorTopologyRecoveryFilter: true);
+
+            await postRecoveryDone.Task.WaitAsync(SafetyTimeout);
+            releaseFirstDelivery.TrySetResult();
+
+            await WaitUntilAsync(
+                () => transport.ConsumerRecoveryCount == 1,
+                "consumer recovered on ch2");
+
+            var ch2 = conConn.LatestConsumerChannel!;
+            Assert.NotSame(ch1, ch2);
+            Assert.Empty(ch1.Acks);
+            Assert.Equal([1, 2], deliveryCountsSeen.OrderBy(x => x).ToArray());
+
+            await consumer.Stop();
+            await transport.Stop();
+        }
+        finally
+        {
+            releaseFirstDelivery.TrySetResult();
+        }
+    }
+
+    [Fact]
+    public async Task PublishConnection_Shutdown_PausesDurableConsumer_NoInfraDlq_AndResumesOnRecovery()
+    {
+        var (broker, created) = CreateDualConnectionHarness();
+        var hooks = CreateHooksForHarness(broker, created);
+
+        await using var transport = new RabbitMqTransport
+        {
+            ClientProvidedName = "svc",
+            SeparateConsumerConnection = true,
+            ConsumerAckBatchSize = 1,
+            ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(5),
+        }.ConnectionString("amqp://guest:guest@localhost:5672/");
+        transport.TestHooks = hooks;
+
+        await transport.Start("rmq");
+        var pubConn = created.Single(c => c.Factory.ClientProvidedName == "svc-publish").Connection;
+        var conConn = created.Single(c => c.Factory.ClientProvidedName == "svc-consume").Connection;
+
+        var ep = new EndpointDefinition(
+            "orders",
+            "rmq",
+            [new MessageContractId("orders.created", 1)],
+            PrefetchCount: 16,
+            ConcurrentMessageLimit: 2,
+            Durable: true);
+        await transport.Provisioner.Provision(ep);
+
+        var handled = new ConcurrentQueue<string>();
+        await using var consumer = transport.CreateConsumer(ep, async (msg, ct) =>
+        {
+            await transport.Publisher.Publish(CreateEnvelope($"out-{msg.Envelope.MessageId}"), ct);
+            handled.Enqueue(msg.Envelope.MessageId);
+        });
+        await consumer.Start();
+        var ch1 = conConn.LatestConsumerChannel!;
+
+        broker.Enqueue("orders", CreateBrokerMessage("m-1"));
+        await WaitUntilAsync(() => handled.Count == 1, "m-1 handled before publish drop");
+
+        // Drop ONLY publish connection: consumer MUST pause durable consumption (cancel/close channel)
+        // and MUST NOT pull or dead-letter m-2..m-5 while publish connection is unavailable.
+        await pubConn.SimulatePeerShutdownAsync();
+        await WaitUntilAsync(
+            () => !ch1.IsOpen || ch1.OpsOrder.Any(op => op.StartsWith("cancel:", StringComparison.Ordinal)),
+            "durable consumer paused when publish connection dropped");
+
+        for (var i = 2; i <= 5; i++)
+        {
+            broker.Enqueue("orders", CreateBrokerMessage($"m-{i}"));
+        }
+
+        await Task.Delay(100);
+        Assert.Single(handled);
+        Assert.Empty(broker.DeadLetters);
+        Assert.Empty(ch1.Rejects);
+
+        // Recover publish connection -> consumer automatically resumes and drains m-2..m-5 with zero loss and zero DLQ.
+        await pubConn.SimulateRecoverySucceededAsync();
+        await WaitUntilAsync(() => handled.Count == 5, "all remaining messages processed after publish connection recovery");
+        await WaitUntilAsync(() => broker.QueueDepth("orders") == 0, "queue drained after resume");
+
+        Assert.Empty(broker.DeadLetters);
+        Assert.DoesNotContain(conConn.Channels, c => c.Rejects.Count > 0);
+
+        await consumer.Stop();
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task PublishConnection_Blocked_PausesDurableConsumer_NoInfraDlq_AndResumesOnUnblock()
+    {
+        var (broker, created) = CreateDualConnectionHarness();
+        var hooks = CreateHooksForHarness(broker, created);
+
+        await using var transport = new RabbitMqTransport
+        {
+            ClientProvidedName = "svc",
+            SeparateConsumerConnection = true,
+            ConsumerAckBatchSize = 1,
+            ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(5),
+        }.ConnectionString("amqp://guest:guest@localhost:5672/");
+        transport.TestHooks = hooks;
+
+        await transport.Start("rmq");
+        var pubConn = created.Single(c => c.Factory.ClientProvidedName == "svc-publish").Connection;
+        var conConn = created.Single(c => c.Factory.ClientProvidedName == "svc-consume").Connection;
+
+        var ep = new EndpointDefinition(
+            "orders",
+            "rmq",
+            [new MessageContractId("orders.created", 1)],
+            PrefetchCount: 16,
+            ConcurrentMessageLimit: 2,
+            Durable: true);
+        await transport.Provisioner.Provision(ep);
+
+        var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handled = new ConcurrentQueue<string>();
+
+        await using var consumer = transport.CreateConsumer(ep, async (msg, ct) =>
+        {
+            if (msg.Envelope.MessageId == "in-flight-blocked")
+            {
+                firstEntered.TrySetResult();
+                await releaseFirst.Task.ConfigureAwait(false);
+            }
+
+            await transport.Publisher.Publish(CreateEnvelope($"out-{msg.Envelope.MessageId}"), ct);
+            handled.Enqueue(msg.Envelope.MessageId);
+        });
+
+        try
+        {
+            await consumer.Start();
+            var ch1 = conConn.LatestConsumerChannel!;
+
+            broker.Enqueue("orders", CreateBrokerMessage("in-flight-blocked"));
+            await firstEntered.Task.WaitAsync(SafetyTimeout);
+
+            // Simulate RabbitMQ connection.blocked alarm on publish connection.
+            await pubConn.SimulateConnectionBlockedAsync("memory");
+
+            var health = ((ITransportHealthProbe)transport).GetHealth();
+            Assert.Equal(TransportHealthStatus.Degraded, health.Status);
+            Assert.Equal("publish-connection-blocked", health.Description);
+
+            await Assert.ThrowsAsync<TransportUnavailableException>(() =>
+                transport.Publisher.Publish(CreateEnvelope("blocked-pub")));
+
+            // Release in-flight handler so it attempts publish under blocked alarm -> TransportUnavailableException.
+            // Must NOT be dead-lettered or basic.reject(requeue:false).
+            releaseFirst.TrySetResult();
+
+            await WaitUntilAsync(
+                () => !ch1.IsOpen || ch1.OpsOrder.Any(op => op.StartsWith("cancel:", StringComparison.Ordinal)),
+                "durable consumer paused while publish connection blocked");
+
+            broker.Enqueue("orders", CreateBrokerMessage("queued-during-block-1"));
+            broker.Enqueue("orders", CreateBrokerMessage("queued-during-block-2"));
+            await Task.Delay(100);
+
+            Assert.Empty(handled);
+            Assert.Empty(broker.DeadLetters);
+            Assert.Empty(ch1.Rejects);
+
+            // Unblock publish connection -> Healthy and consumer resumes and processes all queued deliveries.
+            await pubConn.SimulateConnectionUnblockedAsync();
+            Assert.Equal(TransportHealthStatus.Healthy, ((ITransportHealthProbe)transport).GetHealth().Status);
+
+            await WaitUntilAsync(() => handled.Count == 3, "in-flight and queued messages processed after unblock");
+            await WaitUntilAsync(() => broker.QueueDepth("orders") == 0, "queue drained after unblock");
+
+            Assert.Empty(broker.DeadLetters);
+            Assert.DoesNotContain(conConn.Channels, c => c.Rejects.Count > 0);
+
+            await consumer.Stop();
+            await transport.Stop();
+        }
+        finally
+        {
+            releaseFirst.TrySetResult();
+        }
+    }
+
+    [Fact]
+    public async Task TemporaryReplyConsumer_RemainsAttached_WhenPublishConnectionBlockedOrDown()
+    {
+        var (broker, created) = CreateDualConnectionHarness();
+        var hooks = CreateHooksForHarness(broker, created);
+
+        await using var transport = new RabbitMqTransport
+        {
+            ClientProvidedName = "svc",
+            SeparateConsumerConnection = true,
+            ConsumerAckBatchSize = 1,
+            ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(5),
+        }.ConnectionString("amqp://guest:guest@localhost:5672/");
+        transport.TestHooks = hooks;
+
+        await transport.Start("rmq");
+        var pubConn = created.Single(c => c.Factory.ClientProvidedName == "svc-publish").Connection;
+        var conConn = created.Single(c => c.Factory.ClientProvidedName == "svc-consume").Connection;
+
+        var replyEp = new EndpointDefinition(
+            "aster.reply.test",
+            "rmq",
+            [],
+            PrefetchCount: 16,
+            ConcurrentMessageLimit: 2,
+            Durable: false)
+        {
+            Temporary = true,
+        };
+        await transport.Provisioner.Provision(replyEp);
+
+        var replyCount = 0;
+        await using var consumer = transport.CreateConsumer(replyEp, (_, _) =>
+        {
+            Interlocked.Increment(ref replyCount);
+            return Task.CompletedTask;
+        });
+        await consumer.Start();
+        var replyCh = conConn.LatestConsumerChannel!;
+
+        await pubConn.SimulateConnectionBlockedAsync("memory");
+        Assert.True(replyCh.IsOpen);
+        broker.Enqueue(replyEp.Name, CreateBrokerMessage("reply-1"));
+        await WaitUntilAsync(() => Volatile.Read(ref replyCount) == 1, "reply received while publish blocked");
+
+        await pubConn.SimulateConnectionUnblockedAsync();
+        await pubConn.SimulatePeerShutdownAsync();
+        Assert.True(replyCh.IsOpen);
+        broker.Enqueue(replyEp.Name, CreateBrokerMessage("reply-2"));
+        await WaitUntilAsync(() => Volatile.Read(ref replyCount) == 2, "reply received while publish down");
+
+        await consumer.Stop();
+        await transport.Stop();
+    }
+
+    private sealed record DummyRecordedConsumer(
+        string ConsumerTag,
+        string Queue,
+        bool AutoAck,
+        bool Exclusive,
+        IDictionary<string, object?>? Arguments) : IRecordedConsumer;
 }

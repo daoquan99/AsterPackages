@@ -1,1 +1,3 @@
 #nullable enable
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ConsumerPrefetchMemoryBudgetBytes.get -> long?
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ConsumerPrefetchMemoryBudgetBytes.set -> void

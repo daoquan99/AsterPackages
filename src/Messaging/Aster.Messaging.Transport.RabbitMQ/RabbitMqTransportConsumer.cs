@@ -425,7 +425,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             var connectEpoch = _transport.ConsumerConnectionEpoch;
 
             ushort concurrency = (ushort)(Endpoint.ConcurrentMessageLimit ?? 1);
-            ushort prefetch = (ushort)Math.Clamp(Endpoint.PrefetchCount ?? Math.Clamp(Math.Max(256, (int)concurrency * 64), 1, 1024), 1, ushort.MaxValue);
+            ushort prefetch = _transport.ComputeEffectivePrefetch(Endpoint);
 
             var options = new CreateChannelOptions(
                 publisherConfirmationsEnabled: false,

@@ -35,15 +35,20 @@ internal sealed class FakeRabbitMqConnection : IConnection
     private readonly object _gate = new();
     private bool _isOpen = true;
     private int _channelSeq;
+    private readonly TopologyRecoveryFilter? _topologyRecoveryFilter;
 
-    public FakeRabbitMqConnection() : this(null, null)
+    public FakeRabbitMqConnection() : this(null, null, null)
     {
     }
 
-    public FakeRabbitMqConnection(FakeRabbitMqBroker? broker, string? clientProvidedName = null)
+    public FakeRabbitMqConnection(
+        FakeRabbitMqBroker? broker,
+        string? clientProvidedName = null,
+        TopologyRecoveryFilter? topologyRecoveryFilter = null)
     {
         Broker = broker ?? new FakeRabbitMqBroker();
         ClientProvidedName = clientProvidedName ?? "fake-connection";
+        _topologyRecoveryFilter = topologyRecoveryFilter;
     }
 
     public FakeRabbitMqBroker Broker { get; }
@@ -76,8 +81,8 @@ internal sealed class FakeRabbitMqConnection : IConnection
     public event AsyncEventHandler<ConsumerTagChangedAfterRecoveryEventArgs>? ConsumerTagChangeAfterRecoveryAsync { add { } remove { } }
     public event AsyncEventHandler<QueueNameChangedAfterRecoveryEventArgs>? QueueNameChangedAfterRecoveryAsync { add { } remove { } }
     public event AsyncEventHandler<RecoveringConsumerEventArgs>? RecoveringConsumerAsync { add { } remove { } }
-    public event AsyncEventHandler<ConnectionBlockedEventArgs>? ConnectionBlockedAsync { add { } remove { } }
-    public event AsyncEventHandler<AsyncEventArgs>? ConnectionUnblockedAsync { add { } remove { } }
+    public event AsyncEventHandler<ConnectionBlockedEventArgs>? ConnectionBlockedAsync;
+    public event AsyncEventHandler<AsyncEventArgs>? ConnectionUnblockedAsync;
 
     public Task<IChannel> CreateChannelAsync(CreateChannelOptions? options = null, CancellationToken cancellationToken = default)
     {
@@ -105,7 +110,9 @@ internal sealed class FakeRabbitMqConnection : IConnection
     public Task SimulatePeerShutdownAsync(ushort replyCode = 320, string replyText = "simulated peer connection shutdown")
         => CloseInternalAsync(new ShutdownEventArgs(ShutdownInitiator.Peer, replyCode, replyText));
 
-    public async Task SimulateRecoverySucceededAsync(bool autoRecoverOldChannels = false)
+    public async Task SimulateRecoverySucceededAsync(
+        bool autoRecoverOldChannels = false,
+        bool honorTopologyRecoveryFilter = false)
     {
         FakeRabbitMqChannel[] channels;
         AsyncEventHandler<AsyncEventArgs>? handler;
@@ -123,6 +130,20 @@ internal sealed class FakeRabbitMqConnection : IConnection
             {
                 if (ch.ConsumedQueue is not null && !ch.WasExplicitlyClosedByApplication)
                 {
+                    if (honorTopologyRecoveryFilter && _topologyRecoveryFilter?.ConsumerFilter is { } consumerFilter)
+                    {
+                        var recorded = new FakeRecordedConsumer(
+                            ch.ConsumerTag ?? string.Empty,
+                            ch.ConsumedQueue,
+                            AutoAck: false,
+                            Exclusive: false,
+                            Arguments: null);
+                        if (!consumerFilter(recorded))
+                        {
+                            continue;
+                        }
+                    }
+
                     ch.SimulateAutoRecoverForTest();
                 }
             }
@@ -134,11 +155,48 @@ internal sealed class FakeRabbitMqConnection : IConnection
         }
     }
 
-    public async Task SimulateConnectionDropAndRecoveryAsync(bool autoRecoverOldChannels = false)
+    public async Task SimulateConnectionDropAndRecoveryAsync(
+        bool autoRecoverOldChannels = false,
+        bool honorTopologyRecoveryFilter = false)
     {
         await SimulatePeerShutdownAsync().ConfigureAwait(false);
-        await SimulateRecoverySucceededAsync(autoRecoverOldChannels).ConfigureAwait(false);
+        await SimulateRecoverySucceededAsync(autoRecoverOldChannels, honorTopologyRecoveryFilter).ConfigureAwait(false);
     }
+
+    public async Task SimulateConnectionBlockedAsync(string reason = "low memory watermark")
+    {
+        AsyncEventHandler<ConnectionBlockedEventArgs>? handler;
+        lock (_gate)
+        {
+            handler = ConnectionBlockedAsync;
+        }
+
+        if (handler is not null)
+        {
+            await handler(this, new ConnectionBlockedEventArgs(reason, CancellationToken.None)).ConfigureAwait(false);
+        }
+    }
+
+    public async Task SimulateConnectionUnblockedAsync()
+    {
+        AsyncEventHandler<AsyncEventArgs>? handler;
+        lock (_gate)
+        {
+            handler = ConnectionUnblockedAsync;
+        }
+
+        if (handler is not null)
+        {
+            await handler(this, new AsyncEventArgs(CancellationToken.None)).ConfigureAwait(false);
+        }
+    }
+
+    private sealed record FakeRecordedConsumer(
+        string ConsumerTag,
+        string Queue,
+        bool AutoAck,
+        bool Exclusive,
+        IDictionary<string, object?>? Arguments) : IRecordedConsumer;
 
     private async Task CloseInternalAsync(ShutdownEventArgs args)
     {
@@ -360,6 +418,7 @@ internal sealed class FakeRabbitMqChannel : IChannel
     public TimeSpan ContinuationTimeout { get; set; } = TimeSpan.FromSeconds(20);
 
     public string? ConsumedQueue { get; private set; }
+    public string? ConsumerTag { get { lock (_gate) return _consumerTag; } }
     public ushort PrefetchCount { get { lock (_gate) return _prefetchCount; } }
     public bool PrefetchGlobal { get; private set; }
     public ushort DispatchConcurrency => _dispatchConcurrency;
