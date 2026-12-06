@@ -527,3 +527,38 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
     - PostgreSql: 58.
     - Redis: 49 passed / 4 skipped.
     - Mongo: 68.
+
+### 2026-12-07 — Phase 12 Wave B2 merged: Dapper persistence (ADR-039)
+- **Scope.** Lane `ai/p12-dapper` (agy; base, cont–cont5, fix1 fc7b1ce, integration sync 1afe118, fix2 85ecf10), merged `--no-ff` at a844bc8 via `candidate/p12-b2`.
+- **New packages:** `Aster.Messaging.Persistence.Dapper`, `.Dapper.SqlServer`, `.Dapper.PostgreSql`.
+  - Atomic outbox on the caller's `DbConnection`/`DbTransaction`.
+  - Bulk paths: `SqlBulkCopy` (`KeepNulls|CheckConstraints`) and Npgsql `COPY BINARY`.
+  - Schema parity with the EF stores; inbox dedupe; saga store; cleanup (two-step recheck pattern).
+  - No Dapper Plus.
+- **Review round 1: BLOCKED, P1-1.** Batch delivery Ids had 24 random bits, so PK collisions were possible under load.
+- **fix1:**
+  - Ids now carry 48 random bits plus a 13-bit sub-ordinal, encoded in both Guid and SqlGuid order (needed so FIFO survives `ColumnOrderHints`).
+  - Enqueue writes are savepoint-guarded.
+  - Wrapped connections fall back to the multi-row path.
+  - `ConsumerName` is validated at startup instead of being truncated.
+  - The `Pkcs` transitive pin is justified in ADR-039 (NU1902/NU1903 on the SqlClient graph).
+- **Review round 2: APPROVED** with a new P2-A: the savepoint name was reused across calls, so a pre-send cancel could roll back to an earlier enqueue (silent loss).
+- **fix2:** per-call unique savepoint names; PG single enqueue reduced to one command.
+- **Review round 3: APPROVED,** 0 P0 / 0 P1 / 0 P2.
+- **Backlog NITs:**
+  - Add an `XACT_ABORT ON` cancel IT, or document the behaviour.
+  - Remove the dead `savepointCreated` variable.
+  - Drop error 3708 from the rollback filter.
+  - Fix the CHANGELOG byte range.
+  - Document "ambiguous on cancel" for PG.
+- **QA on candidate (a844bc8).**
+  - Build: 0 warnings. Frozen tests 23/23. Existing `PublicAPI.Shipped` unchanged; the 3 new Dapper Shipped files are header-only.
+  - Unit tests all pass on 3 TFMs (Architecture 304, Dapper 50, Messaging 441/440, RabbitMQ 168, Kafka 238, ...).
+  - Docker × 3 TFMs:
+    - Dapper SqlServer 32; Dapper PostgreSql 30.
+    - EF SqlServer 169 (net8.0) / 175; EF PostgreSql 58.
+    - RabbitMQ: 160 passed / 2 skipped, plus Disruptive 9/9.
+    - Kafka: 51 passed / 5 skipped, plus Disruptive 5/5.
+    - Redis: 49 passed / 4 skipped.
+    - Mongo: 68.
+  - Persistence benchmark `--verify-parity` passes.
