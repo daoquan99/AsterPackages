@@ -14,6 +14,7 @@ namespace Aster.LoadHarness.Reporting;
 public sealed class LoadTrackerRouter
 {
     private readonly ConcurrentDictionary<string, LoadCorrectnessTracker> _trackers = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, SoakSequenceTracker> _soakTrackers = new(StringComparer.Ordinal);
 
     public void Register(string runId, LoadCorrectnessTracker tracker)
     {
@@ -22,7 +23,18 @@ public sealed class LoadTrackerRouter
         _trackers[runId] = tracker;
     }
 
-    public void Unregister(string runId) => _trackers.TryRemove(runId, out _);
+    public void Register(string runId, SoakSequenceTracker tracker)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(runId);
+        ArgumentNullException.ThrowIfNull(tracker);
+        _soakTrackers[runId] = tracker;
+    }
+
+    public void Unregister(string runId)
+    {
+        _trackers.TryRemove(runId, out _);
+        _soakTrackers.TryRemove(runId, out _);
+    }
 
     public bool TryRoute(LoadTestMessage message, bool recordLatency = true)
     {
@@ -35,6 +47,20 @@ public sealed class LoadTrackerRouter
             else
             {
                 tracker.RecordArrivalOnly(message.Sequence);
+            }
+
+            return true;
+        }
+
+        if (_soakTrackers.TryGetValue(message.RunId, out var soakTracker))
+        {
+            if (recordLatency)
+            {
+                soakTracker.RecordDelivery(message.Sequence, message.SentTimestamp);
+            }
+            else
+            {
+                soakTracker.RecordArrivalOnly(message.Sequence);
             }
 
             return true;

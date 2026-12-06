@@ -136,7 +136,7 @@ public sealed class LoadCapabilitiesTests
             m.AddMessageContract<LoadTestMessage>();
         });
         outboxServices.AddAsterSqlServerOutboxStore(
-            "Server=127.0.0.1,1433;Database=aster_probe;User Id=sa;Password=Probe!Passw0rd1;Encrypt=false;TrustServerCertificate=true;");
+            $"Server=127.0.0.1,1433;Database=aster_probe;User Id=sa;Password={LoadContainerHelpers.CreateEphemeralPassword()};Encrypt=false;TrustServerCertificate=true;");
         using var outboxSp = outboxServices.BuildServiceProvider();
         if (outboxSp.GetService<IOutboxBatchStore>() is not null)
         {
