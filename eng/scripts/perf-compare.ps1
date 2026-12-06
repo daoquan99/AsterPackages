@@ -32,7 +32,6 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Compare', 'Store')]
     [string] $Action = 'Compare',
 
     [string[]] $InputPath = @(),
@@ -50,14 +49,11 @@ param(
 
     [string] $BaselineDir,
 
-    [ValidateRange(0.0, 1000.0)]
-    [double] $MicroThresholdPct = 5.0,
+    [string] $MicroThresholdPct = '5.0',
 
-    [ValidateRange(0.0, 1000.0)]
-    [double] $LoadThresholdPct = 10.0,
+    [string] $LoadThresholdPct = '10.0',
 
-    [ValidateRange(0.0, 1000.0)]
-    [double] $ControlThresholdPct = 20.0,
+    [string] $ControlThresholdPct = '20.0',
 
     [string] $ControlBenchmark = 'Baseline_StjDirect',
 
@@ -69,7 +65,6 @@ param(
     [string] $MarkdownPath,
     [string] $JsonPath,
 
-    [ValidateSet('Both', 'Markdown', 'Json', 'None')]
     [string] $OutputFormat = 'Both'
 )
 
@@ -78,11 +73,30 @@ $ErrorActionPreference = 'Stop'
 
 $inv = [System.Globalization.CultureInfo]::InvariantCulture
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..' '..')).Path
-if ([string]::IsNullOrWhiteSpace($BaselineDir)) {
-    $BaselineDir = Join-Path $repoRoot (Join-Path 'artifacts' 'perf-baselines')
-}
-elseif (-not [IO.Path]::IsPathRooted($BaselineDir)) {
-    $BaselineDir = Join-Path $repoRoot $BaselineDir
+
+function Resolve-ThresholdPercent {
+    param(
+        [string] $Name,
+        [string] $RawValue
+    )
+
+    if ([string]::IsNullOrEmpty($RawValue)) {
+        throw "Parameter -$Name is invalid (empty). Expected a non-negative decimal number matching '^\d+(\.\d+)?$' between 0 and 1000."
+    }
+    if ($RawValue -notmatch '^\d+(\.\d+)?$' -or $RawValue -notmatch '\A\d+(\.\d+)?\z') {
+        throw "Parameter -$Name '$RawValue' is invalid. Expected a non-negative decimal number matching '^\d+(\.\d+)?$' (e.g. '5' or '5.5')."
+    }
+
+    $parsed = 0.0
+    if (-not [double]::TryParse($RawValue, [System.Globalization.NumberStyles]::AllowDecimalPoint, $inv, [ref]$parsed) -or
+        [double]::IsNaN($parsed) -or [double]::IsInfinity($parsed)) {
+        throw "Parameter -$Name '$RawValue' could not be parsed as a finite number."
+    }
+    if ($parsed -lt 0.0 -or $parsed -gt 1000.0) {
+        throw "Parameter -$Name '$RawValue' is out of range. Must be between 0 and 1000."
+    }
+
+    return [double]$parsed
 }
 
 function Get-OptionalProp {
@@ -953,7 +967,7 @@ function Invoke-ComparePerf {
         baselineMedianNs  = 0.0
         candidateMedianNs = 0.0
         deltaPercent      = 0.0
-        thresholdPercent  = $ControlThresholdPct
+        thresholdPercent  = $script:ControlThresholdPctValue
         withinThreshold   = $null
         details           = "Control benchmark '$ControlBenchmark' was not present in either run."
     }
@@ -1039,11 +1053,11 @@ function Invoke-ComparePerf {
             $ctrlDelta = (($cCtrlMed - $bCtrlMed) / $bCtrlMed) * 100.0
             $absDelta = [Math]::Abs($ctrlDelta)
 
-            if ($absDelta -gt $ControlThresholdPct) {
+            if ($absDelta -gt $script:ControlThresholdPctValue) {
                 $controlInvalidMessages.Add([string]::Format(
                     $inv,
                     "Noisy machine detected: '{0}' ({1}) shifted by {2} (outside +/-{3:F1}% threshold).",
-                    $ControlBenchmark, $bKey, (Format-SignedPercent $ctrlDelta), $ControlThresholdPct))
+                    $ControlBenchmark, $bKey, (Format-SignedPercent $ctrlDelta), $script:ControlThresholdPctValue))
                 if ($null -eq $worstInvalidInfo -or $absDelta -gt $worstInvalidInfo.absDelta) {
                     $worstInvalidInfo = [ordered]@{
                         bMed     = $bCtrlMed
@@ -1092,7 +1106,7 @@ function Invoke-ComparePerf {
             $controlCheck.details = [string]::Format(
                 $inv,
                 "Control '{0}' within +/-{1:F1}% threshold ({2}).",
-                $ControlBenchmark, $ControlThresholdPct, (Format-SignedPercent $displayControl.delta))
+                $ControlBenchmark, $script:ControlThresholdPctValue, (Format-SignedPercent $displayControl.delta))
         }
     }
 
@@ -1166,11 +1180,11 @@ function Invoke-ComparePerf {
         elseif ($invalidReasons.Count -gt 0) {
             $verdict = 'INVALID'
         }
-        elseif ((-not $rangesOverlap) -and ($cMin -gt $bMax) -and ($deltaPct -gt $MicroThresholdPct)) {
+        elseif ((-not $rangesOverlap) -and ($cMin -gt $bMax) -and ($deltaPct -gt $script:MicroThresholdPctValue)) {
             $verdict = 'REGRESSION'
             $microRegressions++
         }
-        elseif ((-not $rangesOverlap) -and ($cMax -lt $bMin) -and ((-$deltaPct) -gt $MicroThresholdPct)) {
+        elseif ((-not $rangesOverlap) -and ($cMax -lt $bMin) -and ((-$deltaPct) -gt $script:MicroThresholdPctValue)) {
             $verdict = 'IMPROVED'
             $microImprovements++
         }
@@ -1335,11 +1349,11 @@ function Invoke-ComparePerf {
         elseif ((-not $cStatusAllowed) -or $statusMismatch -or $baselineInvalid -or $invalidReasons.Count -gt 0) {
             $verdict = 'INVALID'
         }
-        elseif ((-not $rangesOverlap) -and ($cMax -lt $bMin) -and ($slowdownPct -gt $LoadThresholdPct)) {
+        elseif ((-not $rangesOverlap) -and ($cMax -lt $bMin) -and ($slowdownPct -gt $script:LoadThresholdPctValue)) {
             $verdict = 'REGRESSION'
             $loadRegressions++
         }
-        elseif ((-not $rangesOverlap) -and ($cMin -gt $bMax) -and ($deltaPct -gt $LoadThresholdPct)) {
+        elseif ((-not $rangesOverlap) -and ($cMin -gt $bMax) -and ($deltaPct -gt $script:LoadThresholdPctValue)) {
             $verdict = 'IMPROVED'
             $loadImprovements++
         }
@@ -1446,9 +1460,9 @@ function Invoke-ComparePerf {
             machine = $candBundle.machine
         }
         thresholds     = [ordered]@{
-            microPercent   = $MicroThresholdPct
-            loadPercent    = $LoadThresholdPct
-            controlPercent = $ControlThresholdPct
+            microPercent   = $script:MicroThresholdPctValue
+            loadPercent    = $script:LoadThresholdPctValue
+            controlPercent = $script:ControlThresholdPctValue
         }
         controlCheck   = $controlCheck
         summary        = [ordered]@{
@@ -1517,6 +1531,24 @@ function Invoke-ComparePerf {
 }
 
 try {
+    if ([string]::IsNullOrWhiteSpace($BaselineDir)) {
+        $BaselineDir = Join-Path $repoRoot (Join-Path 'artifacts' 'perf-baselines')
+    }
+    elseif (-not [IO.Path]::IsPathRooted($BaselineDir)) {
+        $BaselineDir = Join-Path $repoRoot $BaselineDir
+    }
+
+    if ($Action -notin @('Compare', 'Store')) {
+        throw "Invalid -Action '$Action'. Expected 'Compare' or 'Store'."
+    }
+    if ($OutputFormat -notin @('Both', 'Markdown', 'Json', 'None')) {
+        throw "Invalid -OutputFormat '$OutputFormat'. Expected 'Both', 'Markdown', 'Json', or 'None'."
+    }
+
+    $script:MicroThresholdPctValue = Resolve-ThresholdPercent -Name 'MicroThresholdPct' -RawValue $MicroThresholdPct
+    $script:LoadThresholdPctValue = Resolve-ThresholdPercent -Name 'LoadThresholdPct' -RawValue $LoadThresholdPct
+    $script:ControlThresholdPctValue = Resolve-ThresholdPercent -Name 'ControlThresholdPct' -RawValue $ControlThresholdPct
+
     if ($Action -eq 'Store') {
         $code = Invoke-StoreBaseline
         exit $code

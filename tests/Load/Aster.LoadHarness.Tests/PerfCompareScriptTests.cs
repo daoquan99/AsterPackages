@@ -1194,6 +1194,112 @@ public sealed class PerfCompareScriptTests
         Assert.False(string.IsNullOrWhiteSpace(result.StdErr));
     }
 
+    [Theory]
+    [InlineData("-MicroThresholdPct", "abc")]
+    [InlineData("-MicroThresholdPct", "5000")]
+    [InlineData("-MicroThresholdPct", "5,5")]
+    [InlineData("-MicroThresholdPct", "-1")]
+    [InlineData("-MicroThresholdPct", "")]
+    [InlineData("-LoadThresholdPct", "abc")]
+    [InlineData("-LoadThresholdPct", "5000")]
+    [InlineData("-LoadThresholdPct", "5,5")]
+    [InlineData("-ControlThresholdPct", "5000")]
+    [InlineData("-ControlThresholdPct", "5,5")]
+    public async Task Compare_InvalidThresholdParameter_Exits3ToolingError(string paramName, string badValue)
+    {
+        using var temp = new TempDir();
+        var basePath = Path.Combine(temp.Path, "base.json");
+        var candPath = Path.Combine(temp.Path, "cand.json");
+        var outDir = Path.Combine(temp.Path, "out");
+
+        WriteMicroSummary(
+            basePath,
+            [("A4.Baseline_StjDirect", "A4", "Baseline_StjDirect", 220.0, 215.0, 225.0, 232.0)]);
+        WriteMicroSummary(
+            candPath,
+            [("A4.Baseline_StjDirect", "A4", "Baseline_StjDirect", 221.0, 216.0, 226.0, 232.0)]);
+
+        var result = await RunPerfCompareAsync(
+            "-Baseline", basePath,
+            "-Candidate", candPath,
+            paramName, badValue,
+            "-OutDir", outDir,
+            "-OutputFormat", "None");
+
+        Assert.Equal(3, result.ExitCode);
+        Assert.False(string.IsNullOrWhiteSpace(result.StdErr));
+        Assert.False(File.Exists(Path.Combine(outDir, "perf-compare.json")));
+    }
+
+    [Theory]
+    [InlineData("-Action", "Foo")]
+    [InlineData("-Action", "")]
+    [InlineData("-OutputFormat", "Xml")]
+    [InlineData("-OutputFormat", "")]
+    public async Task Compare_InvalidActionOrOutputFormat_Exits3ToolingError(string paramName, string badValue)
+    {
+        using var temp = new TempDir();
+        var basePath = Path.Combine(temp.Path, "base.json");
+        var candPath = Path.Combine(temp.Path, "cand.json");
+
+        WriteMicroSummary(
+            basePath,
+            [("A4.Baseline_StjDirect", "A4", "Baseline_StjDirect", 220.0, 215.0, 225.0, 232.0)]);
+        WriteMicroSummary(
+            candPath,
+            [("A4.Baseline_StjDirect", "A4", "Baseline_StjDirect", 221.0, 216.0, 226.0, 232.0)]);
+
+        var args = paramName == "-Action"
+            ? new[] { "-Action", badValue, "-Baseline", basePath, "-Candidate", candPath }
+            : new[] { "-Action", "Compare", "-Baseline", basePath, "-Candidate", candPath, paramName, badValue };
+
+        var result = await RunPerfCompareAsync(args);
+
+        Assert.Equal(3, result.ExitCode);
+        Assert.False(string.IsNullOrWhiteSpace(result.StdErr));
+    }
+
+    [Fact]
+    public async Task CompareMicro_ValidDecimalThreshold_Works()
+    {
+        using var temp = new TempDir();
+        var basePath = Path.Combine(temp.Path, "base.json");
+        var candPath = Path.Combine(temp.Path, "cand.json");
+
+        // Disjoint [95, 100] vs [101, 109], median +5.3% (> default 5.0%, <= 5.5%)
+        WriteMicroSummary(
+            basePath,
+            [
+                ("A4.Baseline_StjDirect", "A4", "Baseline_StjDirect", 220.0, 215.0, 225.0, 232.0),
+                ("M.Borderline", "M", "Borderline", 100.0, 95.0, 100.0, 128.0),
+            ]);
+        WriteMicroSummary(
+            candPath,
+            [
+                ("A4.Baseline_StjDirect", "A4", "Baseline_StjDirect", 221.0, 216.0, 226.0, 232.0),
+                ("M.Borderline", "M", "Borderline", 105.3, 101.0, 109.0, 128.0),
+            ]);
+
+        var result = await RunPerfCompareAsync(
+            "-Baseline", basePath,
+            "-Candidate", candPath,
+            "-MicroThresholdPct", "5.5",
+            "-LoadThresholdPct", "12.5",
+            "-ControlThresholdPct", "25.5",
+            "-OutputFormat", "Json",
+            "-RequireControl");
+
+        Assert.Equal(0, result.ExitCode);
+        using var doc = JsonDocument.Parse(result.StdOut);
+        Assert.Equal("PASS", doc.RootElement.GetProperty("status").GetString());
+        var thresholds = doc.RootElement.GetProperty("thresholds");
+        Assert.Equal(5.5, thresholds.GetProperty("microPercent").GetDouble(), 3);
+        Assert.Equal(12.5, thresholds.GetProperty("loadPercent").GetDouble(), 3);
+        Assert.Equal(25.5, thresholds.GetProperty("controlPercent").GetDouble(), 3);
+        var row = Assert.Single(doc.RootElement.GetProperty("micro").EnumerateArray(), r => r.GetProperty("methodName").GetString() == "Borderline");
+        Assert.Equal("PASS", row.GetProperty("verdict").GetString());
+    }
+
     [Fact]
     public async Task CompareLoad_PassedNoConsumerMatched_Passes()
     {

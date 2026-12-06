@@ -76,6 +76,41 @@ jobs:
             10.0.x
             11.0.x
 
+      - name: Validate workflow_dispatch inputs
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        shell: pwsh
+        env:
+          PERF_REPEAT: ${{ inputs.repeat || '3' }}
+          MICRO_THRESHOLD_PCT: ${{ inputs.micro_threshold_pct || '5' }}
+          LOAD_THRESHOLD_PCT: ${{ inputs.load_threshold_pct || '10' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $inv = [System.Globalization.CultureInfo]::InvariantCulture
+          if ($env:PERF_REPEAT -notmatch '\A\d+\z') {
+            Write-Error "Invalid workflow_dispatch input repeat='$($env:PERF_REPEAT)': expected an integer between 1 and 100." -ErrorAction Continue
+            exit 3
+          }
+          $repeatInt = 0
+          if (-not [int]::TryParse($env:PERF_REPEAT, [System.Globalization.NumberStyles]::None, $inv, [ref]$repeatInt) -or $repeatInt -lt 1 -or $repeatInt -gt 100) {
+            Write-Error "Invalid workflow_dispatch input repeat='$($env:PERF_REPEAT)': must be between 1 and 100." -ErrorAction Continue
+            exit 3
+          }
+          foreach ($entry in @(
+            @{ Name = 'micro_threshold_pct'; Value = $env:MICRO_THRESHOLD_PCT },
+            @{ Name = 'load_threshold_pct'; Value = $env:LOAD_THRESHOLD_PCT }
+          )) {
+            $raw = $entry.Value
+            if ($raw -notmatch '^\d+(\.\d+)?$' -or $raw -notmatch '\A\d+(\.\d+)?\z') {
+              Write-Error "Invalid workflow_dispatch input $($entry.Name)='$raw': expected a number matching '^\d+(\.\d+)?$' between 0 and 1000." -ErrorAction Continue
+              exit 3
+            }
+            $parsed = 0.0
+            if (-not [double]::TryParse($raw, [System.Globalization.NumberStyles]::AllowDecimalPoint, $inv, [ref]$parsed) -or $parsed -lt 0.0 -or $parsed -gt 1000.0) {
+              Write-Error "Invalid workflow_dispatch input $($entry.Name)='$raw': must be between 0 and 1000." -ErrorAction Continue
+              exit 3
+            }
+          }
+
       - name: Shut down dotnet build servers before measurement
         shell: pwsh
         run: |
@@ -230,6 +265,24 @@ jobs:
           GITHUB_REF: ${{ github.ref }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $inv = [System.Globalization.CultureInfo]::InvariantCulture
+          foreach ($entry in @(
+            @{ Name = 'micro_threshold_pct'; Value = $env:MICRO_THRESHOLD_PCT },
+            @{ Name = 'load_threshold_pct'; Value = $env:LOAD_THRESHOLD_PCT }
+          )) {
+            $raw = $entry.Value
+            if ($raw -notmatch '^\d+(\.\d+)?$' -or $raw -notmatch '\A\d+(\.\d+)?\z') {
+              Add-Content -Path $env:GITHUB_OUTPUT -Value "status=TOOLING_ERROR"
+              Write-Error "Invalid $($entry.Name)='$raw': expected a number matching '^\d+(\.\d+)?$' between 0 and 1000." -ErrorAction Continue
+              exit 3
+            }
+            $parsed = 0.0
+            if (-not [double]::TryParse($raw, [System.Globalization.NumberStyles]::AllowDecimalPoint, $inv, [ref]$parsed) -or $parsed -lt 0.0 -or $parsed -gt 1000.0) {
+              Add-Content -Path $env:GITHUB_OUTPUT -Value "status=TOOLING_ERROR"
+              Write-Error "Invalid $($entry.Name)='$raw': must be between 0 and 1000." -ErrorAction Continue
+              exit 3
+            }
+          }
           if ($env:UPDATE_BASELINE -eq 'true' -and $env:GITHUB_REF -ne 'refs/heads/main') {
             Write-Error "Cannot promote perf-baseline-linux-x64 from ref '$($env:GITHUB_REF)'; baseline promotion is restricted to 'refs/heads/main'." -ErrorAction Continue
             exit 1
@@ -250,8 +303,12 @@ jobs:
           $candDir = "artifacts/perf-current/$sha"
           if ($env:HAS_BASELINE -ne 'true') {
             $canBootstrap = ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') -and ($env:BOOTSTRAP_BASELINE -eq 'true') -and ($env:GITHUB_REF -eq 'refs/heads/main') -and ($env:RUN_LOAD -eq 'true')
+            $willPromote = ($env:UPDATE_BASELINE -eq 'true') -and ($env:GITHUB_REF -eq 'refs/heads/main') -and ($env:RUN_LOAD -eq 'true')
             if ($env:GITHUB_EVENT_NAME -eq 'schedule') {
               Write-Host "::warning::No stored baseline artifact (perf-baseline-linux-x64) found on scheduled run (it may have expired after 90-day retention). Auto-bootstrap is disabled; run workflow_dispatch on main with bootstrap_baseline=true to seed a new baseline."
+            }
+            elseif ($willPromote) {
+              Write-Host "::notice::No stored baseline artifact (perf-baseline-linux-x64) found; publishing current run as baseline because update_baseline=true on main."
             }
             elseif ($canBootstrap) {
               Write-Host "::notice::No stored baseline artifact (perf-baseline-linux-x64) found; bootstrapping initial baseline from this workflow_dispatch run on main."
@@ -260,7 +317,10 @@ jobs:
               Write-Host "::warning::No stored baseline artifact (perf-baseline-linux-x64) found; skipping comparison and baseline bootstrap."
             }
             if ($env:GITHUB_STEP_SUMMARY) {
-              $seedNote = if ($canBootstrap) {
+              $seedNote = if ($willPromote) {
+                'This run on `main` with `update_baseline=true` will publish the current run as the stored baseline.'
+              }
+              elseif ($canBootstrap) {
                 'This `workflow_dispatch` run on `main` with `bootstrap_baseline=true` will seed the baseline.'
               }
               else {
