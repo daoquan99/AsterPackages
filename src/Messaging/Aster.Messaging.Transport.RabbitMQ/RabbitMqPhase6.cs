@@ -470,6 +470,187 @@ public sealed partial class RabbitMqTransport
     internal static bool IsChannelLevelRefusal(OperationInterruptedException exception, IConnection? connection) =>
         IsChannelLevelRefusal(exception.ShutdownReason, connection);
 
+    internal bool IsChannelLevelRefusalForPublish(
+        ShutdownEventArgs? reason,
+        IConnection? connection,
+        bool basicPublishInvoked,
+        string? exchangeName,
+        bool isRetryAttempt0)
+    {
+        if (!IsChannelLevelRefusal(reason, connection))
+        {
+            return false;
+        }
+
+        var vhost = Volatile.Read(ref _virtualHost);
+        if (!basicPublishInvoked)
+        {
+            // Frame never left for the broker: keep pre-dispatch retries working as before at attempt 0,
+            // and on attempt >= 1 fail unavailable if the shutdown explicitly blamed another exchange.
+            return isRetryAttempt0 || !IsChannelLevelRefusalForDifferentExchange(reason!, exchangeName, vhost);
+        }
+
+        return IsChannelLevelRefusalMatchingTargetExchange(reason!, exchangeName, vhost);
+    }
+
+    internal static bool IsChannelLevelRefusalMatchingTargetExchange(
+        ShutdownEventArgs reason,
+        string? exchangeName,
+        string? virtualHost)
+    {
+        var replyText = reason.ReplyText;
+        if (string.IsNullOrEmpty(replyText))
+        {
+            return false;
+        }
+
+        if (reason.ReplyCode == Constants.NotFound)
+        {
+            if (string.IsNullOrEmpty(exchangeName))
+            {
+                // Default exchange "" always exists; a 404 no-exchange shutdown cannot originate from a Send/default-exchange publish.
+                return false;
+            }
+
+            return MatchesExchangeResourceTail(replyText.AsSpan(), "NOT_FOUND - no exchange '", exchangeName, virtualHost, allowRefusedSuffix: false);
+        }
+
+        if (reason.ReplyCode == Constants.AccessRefused)
+        {
+            return MatchesAccessRefusedExchange(replyText, exchangeName, virtualHost);
+        }
+
+        return false;
+    }
+
+    internal static bool IsChannelLevelRefusalForDifferentExchange(
+        ShutdownEventArgs reason,
+        string? exchangeName,
+        string? virtualHost)
+    {
+        var replyText = reason.ReplyText;
+        if (string.IsNullOrEmpty(replyText))
+        {
+            return false;
+        }
+
+        if (reason.ReplyCode == Constants.NotFound)
+        {
+            if (!replyText.StartsWith("NOT_FOUND - no exchange '", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            return !IsChannelLevelRefusalMatchingTargetExchange(reason, exchangeName, virtualHost);
+        }
+
+        if (reason.ReplyCode == Constants.AccessRefused
+            && (replyText.StartsWith("ACCESS_REFUSED - write access to exchange '", StringComparison.Ordinal)
+                || replyText.StartsWith("ACCESS_REFUSED - access to exchange '", StringComparison.Ordinal)
+                || replyText.StartsWith("ACCESS_REFUSED - cannot publish to internal exchange '", StringComparison.Ordinal)
+                || (replyText.Contains("' in exchange '", StringComparison.Ordinal)
+                    && (replyText.StartsWith("ACCESS_REFUSED - write access to topic '", StringComparison.Ordinal)
+                        || replyText.StartsWith("ACCESS_REFUSED - access to topic '", StringComparison.Ordinal)))))
+        {
+            return !IsChannelLevelRefusalMatchingTargetExchange(reason, exchangeName, virtualHost);
+        }
+
+        return false;
+    }
+
+    private static bool MatchesAccessRefusedExchange(string replyText, string? exchangeName, string? virtualHost)
+    {
+        if (string.IsNullOrEmpty(exchangeName))
+        {
+            // RabbitMQ authorizes default-exchange publishes against resource name "amq.default".
+            return MatchesAccessRefusedNamedExchange(replyText, "amq.default", virtualHost)
+                || MatchesAccessRefusedNamedExchange(replyText, string.Empty, virtualHost);
+        }
+
+        return MatchesAccessRefusedNamedExchange(replyText, exchangeName, virtualHost);
+    }
+
+    private static bool MatchesAccessRefusedNamedExchange(string replyText, string targetExchange, string? virtualHost)
+    {
+        var span = replyText.AsSpan();
+        if (MatchesExchangeResourceTail(span, "ACCESS_REFUSED - write access to exchange '", targetExchange, virtualHost, allowRefusedSuffix: true)
+            || MatchesExchangeResourceTail(span, "ACCESS_REFUSED - access to exchange '", targetExchange, virtualHost, allowRefusedSuffix: true)
+            || MatchesExchangeResourceTail(span, "ACCESS_REFUSED - cannot publish to internal exchange '", targetExchange, virtualHost, allowRefusedSuffix: false))
+        {
+            return true;
+        }
+
+        if (span.StartsWith("ACCESS_REFUSED - write access to topic '", StringComparison.Ordinal)
+            || span.StartsWith("ACCESS_REFUSED - access to topic '", StringComparison.Ordinal))
+        {
+            var markerIdx = span.IndexOf("' in exchange '", StringComparison.Ordinal);
+            if (markerIdx >= 0)
+            {
+                var afterMarker = span.Slice(markerIdx + "' in exchange '".Length);
+                return MatchesExchangeResourceTail(afterMarker, ReadOnlySpan<char>.Empty, targetExchange, virtualHost, allowRefusedSuffix: true);
+            }
+        }
+
+        return false;
+    }
+
+    private static bool MatchesExchangeResourceTail(
+        ReadOnlySpan<char> replyText,
+        ReadOnlySpan<char> prefix,
+        string targetExchange,
+        string? virtualHost,
+        bool allowRefusedSuffix)
+    {
+        if (!replyText.StartsWith(prefix, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var afterPrefix = replyText.Slice(prefix.Length);
+        if (!afterPrefix.StartsWith(targetExchange, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var afterExchange = afterPrefix.Slice(targetExchange.Length);
+        if (afterExchange.IsEmpty || afterExchange[0] != '\'')
+        {
+            return false;
+        }
+
+        var tail = afterExchange.Slice(1);
+        if (tail.IsEmpty)
+        {
+            return true;
+        }
+
+        if (allowRefusedSuffix && tail.StartsWith(" refused", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        const string VhostPrefix = " in vhost '";
+        if (!tail.StartsWith(VhostPrefix, StringComparison.Ordinal) || virtualHost is null)
+        {
+            return false;
+        }
+
+        var afterVhostPrefix = tail.Slice(VhostPrefix.Length);
+        if (!afterVhostPrefix.StartsWith(virtualHost, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var afterVhost = afterVhostPrefix.Slice(virtualHost.Length);
+        if (afterVhost.IsEmpty || afterVhost[0] != '\'')
+        {
+            return false;
+        }
+
+        var endTail = afterVhost.Slice(1);
+        return endTail.IsEmpty || (allowRefusedSuffix && endTail.StartsWith(" refused", StringComparison.Ordinal));
+    }
+
     /// <summary>
     /// Mandatory + confirmed publish on the bounded dead-letter channel pool (<see cref="DeadLetterChannelCount"/> slots)
     /// backed by the publisher/admin connection (kept separate from the consumer connection so publish flow control
@@ -500,6 +681,7 @@ public sealed partial class RabbitMqTransport
                 throw new InvalidOperationException("RabbitMqTransport is stopping or stopped.");
             }
 
+            token.ThrowIfCancellationRequested();
             if (!slot.InFlightGate.Wait(0, CancellationToken.None))
             {
                 await slot.InFlightGate.WaitAsync(token).ConfigureAwait(false);
@@ -514,19 +696,27 @@ public sealed partial class RabbitMqTransport
                 ChannelSessionState? channelState = null;
                 CancellationTokenSource? attemptCts = null;
                 var basicPublishInvoked = false;
+                var writeGateHeld = false;
                 try
                 {
+                    token.ThrowIfCancellationRequested();
                     if (!slot.WriteGate.Wait(0, CancellationToken.None))
                     {
                         await slot.WriteGate.WaitAsync(token).ConfigureAwait(false);
                     }
 
+                    writeGateHeld = true;
+
                     Task publishTask;
                     try
                     {
-                        enteredBrokerSection = true;
+                        token.ThrowIfCancellationRequested();
+
                         using var guard = slot.Guard.Enter();
-                        channel = await slot.GetOrCreateChannelLockedAsync(this, token).ConfigureAwait(false);
+                        channel = await slot.GetOrCreateChannelLockedAsync(
+                            this,
+                            onBeforeBrokerCreateChannel: () => enteredBrokerSection = true,
+                            cancellationToken: token).ConfigureAwait(false);
                         channelState = slot.TryAcquireChannelState(channel);
                         if (channelState is null || !channel.IsOpen || channelState.IsShutdownRequested)
                         {
@@ -538,17 +728,26 @@ public sealed partial class RabbitMqTransport
                         attemptCts = CancellationTokenSource.CreateLinkedTokenSource(token, channelState.ShutdownCts.Token);
                         var attemptToken = attemptCts.Token;
 
+                        token.ThrowIfCancellationRequested();
+                        enteredBrokerSection = true;
                         basicPublishInvoked = true;
                         publishTask = channel.BasicPublishAsync(exchange, destination, mandatory: true, properties, body, attemptToken).AsTask();
                     }
                     catch (Exception ex) when (ex is not PublishException)
                     {
-                        await slot.ResetChannelCoreAsync(channel).ConfigureAwait(false);
+                        if (channel is not null && (ex is not OperationCanceledException || enteredBrokerSection || !channel.IsOpen))
+                        {
+                            await slot.ResetChannelCoreAsync(channel).ConfigureAwait(false);
+                        }
+
                         throw;
                     }
                     finally
                     {
-                        slot.ReleaseWriteGate();
+                        if (writeGateHeld)
+                        {
+                            slot.ReleaseWriteGate();
+                        }
                     }
 
                     await publishTask.ConfigureAwait(false);
@@ -566,7 +765,8 @@ public sealed partial class RabbitMqTransport
                         channelState,
                         attempt,
                         isSend: true,
-                        exchangeName: null).ConfigureAwait(false);
+                        basicPublishInvoked: basicPublishInvoked,
+                        exchangeName: exchange).ConfigureAwait(false);
                     if (shouldRetry)
                     {
                         continue;
@@ -584,17 +784,23 @@ public sealed partial class RabbitMqTransport
                     }
 
                     var refusal = IsChannelLevelRefusal(ex, connection);
+                    var refusalForPublish = IsChannelLevelRefusalForPublish(
+                        ex.ShutdownReason,
+                        connection,
+                        basicPublishInvoked,
+                        exchange,
+                        isRetryAttempt0: attempt == 0);
                     if (ex.ShutdownReason is { Initiator: not ShutdownInitiator.Application } && !refusal)
                     {
                         _declaredExchanges.Clear();
                     }
 
-                    if (attempt == 0 && ((!basicPublishInvoked && ex is AlreadyClosedException) || refusal))
+                    if (attempt == 0 && ((!basicPublishInvoked && ex is AlreadyClosedException) || refusalForPublish))
                     {
                         continue;
                     }
 
-                    if (refusal)
+                    if (refusalForPublish)
                     {
                         throw new MessagingException($"RabbitMQ refused the operation (replyCode={ex.ShutdownReason?.ReplyCode ?? 0}).");
                     }

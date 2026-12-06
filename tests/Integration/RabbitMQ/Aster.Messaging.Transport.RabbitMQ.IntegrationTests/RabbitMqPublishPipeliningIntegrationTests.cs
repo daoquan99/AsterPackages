@@ -165,6 +165,7 @@ public sealed class RabbitMqPublishPipeliningIntegrationTests(RabbitMqContainerF
     }
 
     [Fact]
+    [Trait("Category", "Disruptive")]
     public async Task KillPublishConnection_ViaManagementApi_While64PlusPublishesInFlightOnSingleChannel_ZeroLossOfConfirmed_ZeroDuplicates()
     {
         const int concurrentWorkers = 96;
@@ -342,6 +343,7 @@ public sealed class RabbitMqPublishPipeliningIntegrationTests(RabbitMqContainerF
     }
 
     [Fact]
+    [Trait("Category", "Disruptive")]
     public async Task ClosePublisherChannel_While64PlusPublishesInFlightOnSingleChannel_ConnectionStaysOpen_ZeroLoss_ZeroDuplicates_CapacityRestored()
     {
         const int concurrentWorkers = 96;
@@ -503,7 +505,7 @@ public sealed class RabbitMqPublishPipeliningIntegrationTests(RabbitMqContainerF
         var ep = new EndpointDefinition(epName, "rmq", [new MessageContractId(contractName, 1)], PrefetchCount: 64, ConcurrentMessageLimit: 8, Durable: true);
         await transport.Provisioner.Provision(ep);
 
-        var received = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
+        var received = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
         var seedReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var waveDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -516,7 +518,8 @@ public sealed class RabbitMqPublishPipeliningIntegrationTests(RabbitMqContainerF
             }
             else if (id.StartsWith("wave-", StringComparison.Ordinal))
             {
-                if (received.TryAdd(id, 0) && received.Count == waveSize)
+                received.AddOrUpdate(id, 1, (_, c) => c + 1);
+                if (received.Count == waveSize)
                 {
                     waveDone.TrySetResult();
                 }
@@ -558,9 +561,198 @@ public sealed class RabbitMqPublishPipeliningIntegrationTests(RabbitMqContainerF
         }
 
         Assert.Equal(waveSize, received.Count);
+        Assert.All(received, kvp => Assert.Equal(1, kvp.Value));
         Assert.Equal(64, transport.AvailablePublisherInFlightPermitsForTesting);
 
         await consumer.Stop();
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task Publish_TwoExchangesOnSingleChannel_ExchangeBDeletedOutOfBand_QuorumQueueA_ZeroDuplicates_BRecovers()
+    {
+        const int aTotal = 96;
+        const int triggerBAfterADispatched = 40;
+        var (uri, vhost) = await fixture.CreateIsolatedVhostAsync();
+
+        var burstActive = 0;
+        var aDispatched = 0;
+        var readyForB = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var transport = new RabbitMqTransport
+        {
+            PublisherChannelCount = 1,
+            MaxInFlightPublishesPerChannel = 128,
+            SeparateConsumerConnection = true,
+            PublishTimeout = TimeSpan.FromSeconds(15),
+            ConsumerAckBatchSize = 1,
+            ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(5),
+            TestHooks = new RabbitMqTestHooks
+            {
+                BeforeBasicPublish = _ =>
+                {
+                    if (Volatile.Read(ref burstActive) == 1
+                        && Interlocked.Increment(ref aDispatched) == triggerBAfterADispatched)
+                    {
+                        readyForB.TrySetResult();
+                    }
+
+                    return Task.CompletedTask;
+                },
+            },
+        }.ConnectionString(uri);
+        await transport.Start("rmq");
+
+        var contractA = UniqueName("evt.pipea");
+        var contractB = UniqueName("evt.pipeb");
+        var exchangeB = $"aster.{contractB}.v1";
+        var epAName = UniqueName("pipea-q");
+        var epBName = UniqueName("pipeb-q");
+        var epA = new EndpointDefinition(epAName, "rmq", [new MessageContractId(contractA, 1)], PrefetchCount: 128, ConcurrentMessageLimit: 16, Durable: true);
+        var epB = new EndpointDefinition(epBName, "rmq", [new MessageContractId(contractB, 1)], PrefetchCount: 16, ConcurrentMessageLimit: 4, Durable: true);
+        await transport.Provisioner.Provision(epA);
+        await transport.Provisioner.Provision(epB);
+
+        var receivedA = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+        var receivedB = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+        var seedAReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var seedBReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bAfterDeleteReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var consumerA = transport.CreateConsumer(epA, (msg, _) =>
+        {
+            var id = msg.Envelope.MessageId;
+            if (id == "seed-a")
+            {
+                seedAReceived.TrySetResult();
+            }
+            else
+            {
+                receivedA.AddOrUpdate(id, 1, (_, c) => c + 1);
+            }
+
+            return Task.CompletedTask;
+        });
+
+        await using var consumerB = transport.CreateConsumer(epB, (msg, _) =>
+        {
+            var id = msg.Envelope.MessageId;
+            if (id == "seed-b")
+            {
+                seedBReceived.TrySetResult();
+            }
+            else if (id == "b-after-delete")
+            {
+                receivedB.AddOrUpdate(id, 1, (_, c) => c + 1);
+                bAfterDeleteReceived.TrySetResult();
+            }
+
+            return Task.CompletedTask;
+        });
+
+        await consumerA.Start();
+        await consumerB.Start();
+
+        Assert.True((await transport.Publisher.Publish(CreateEnvelope(contractA, "seed-a")).WaitAsync(SafetyTimeout)).Confirmed);
+        Assert.True((await transport.Publisher.Publish(CreateEnvelope(contractB, "seed-b")).WaitAsync(SafetyTimeout)).Confirmed);
+        await Task.WhenAll(seedAReceived.Task, seedBReceived.Task).WaitAsync(SafetyTimeout);
+
+        // Delete ONLY exchange B out-of-band while both A and B are cached in _declaredExchanges.
+        var factory = new ConnectionFactory { Uri = new Uri(uri) };
+        await using (var extConn = await factory.CreateConnectionAsync())
+        await using (var extCh = await extConn.CreateChannelAsync())
+        {
+            await extCh.ExchangeDeleteAsync(exchangeB);
+        }
+
+        // Burst 96 concurrent publishes to quorum queue A on the single channel; once >=40 enter BasicPublishAsync,
+        // publish to deleted exchange B on the SAME channel -> triggers 404 for B while A confirms are pending.
+        Volatile.Write(ref burstActive, 1);
+        var confirmedA = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
+        var unavailableA = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
+        var unexpectedErrors = new ConcurrentQueue<Exception>();
+
+        var aTasks = Enumerable.Range(0, aTotal).Select(async i =>
+        {
+            var id = $"a-{i}";
+            try
+            {
+                var res = await transport.Publisher.Publish(CreateEnvelope(contractA, id, payloadBytes: 16 * 1024)).ConfigureAwait(false);
+                if (res is { Confirmed: true, Routed: true })
+                {
+                    confirmedA.TryAdd(id, 0);
+                }
+                else
+                {
+                    unexpectedErrors.Enqueue(new InvalidOperationException($"Unexpected unconfirmed result for '{id}': {res.Reason}"));
+                }
+            }
+            catch (TransportUnavailableException ex)
+            {
+                Assert.True(transport.IsOriginatingTransientPublishFailure(ex));
+                unavailableA.TryAdd(id, 0);
+            }
+            catch (Exception ex)
+            {
+                unexpectedErrors.Enqueue(ex);
+            }
+        }).ToArray();
+
+        await readyForB.Task.WaitAsync(SafetyTimeout);
+        var bResult = await transport.Publisher.Publish(CreateEnvelope(contractB, "b-after-delete")).WaitAsync(SafetyTimeout);
+        Volatile.Write(ref burstActive, 0);
+
+        await Task.WhenAll(aTasks).WaitAsync(SafetyTimeout);
+        Assert.Empty(unexpectedErrors);
+        Assert.True(bResult is { Confirmed: true, Routed: true });
+        await bAfterDeleteReceived.Task.WaitAsync(SafetyTimeout);
+
+        // Drain both quorum queues before checking delivery counts.
+        using (var drainedA = await fixture.WaitForQueueInfoAsync(
+            vhost,
+            epAName,
+            root => root.TryGetProperty("messages_ready", out var r) && r.GetInt32() == 0
+                    && root.TryGetProperty("messages_unacknowledged", out var u) && u.GetInt32() == 0,
+            SafetyTimeout))
+        {
+            Assert.Equal(0, drainedA.RootElement.GetProperty("messages_unacknowledged").GetInt32());
+        }
+
+        using (var drainedB = await fixture.WaitForQueueInfoAsync(
+            vhost,
+            epBName,
+            root => root.TryGetProperty("messages_ready", out var r) && r.GetInt32() == 0
+                    && root.TryGetProperty("messages_unacknowledged", out var u) && u.GetInt32() == 0,
+            SafetyTimeout))
+        {
+            Assert.Equal(0, drainedB.RootElement.GetProperty("messages_unacknowledged").GetInt32());
+        }
+
+        var deadline = DateTime.UtcNow + SafetyTimeout;
+        while (confirmedA.Keys.Any(id => !receivedA.ContainsKey(id)) && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(25);
+        }
+
+        foreach (var id in confirmedA.Keys)
+        {
+            Assert.True(receivedA.ContainsKey(id), $"Confirmed A message '{id}' was missing on consumer.");
+        }
+
+        var duplicates = receivedA
+            .Where(kvp => kvp.Value != 1)
+            .OrderBy(kvp => kvp.Key, StringComparer.Ordinal)
+            .ToArray();
+        Assert.True(
+            duplicates.Length == 0,
+            $"Observed {duplicates.Length} duplicate A deliveries (confirmed={confirmedA.Count}, unavailable={unavailableA.Count}, receivedUnique={receivedA.Count}). First: "
+            + string.Join(", ", duplicates.Take(10).Select(kvp => $"{kvp.Key}={kvp.Value}")));
+
+        Assert.Equal(1, receivedB["b-after-delete"]);
+        Assert.Equal(128, transport.AvailablePublisherInFlightPermitsForTesting);
+
+        await consumerA.Stop();
+        await consumerB.Stop();
         await transport.Stop();
     }
 
