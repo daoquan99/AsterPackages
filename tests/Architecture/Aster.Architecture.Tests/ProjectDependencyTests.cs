@@ -103,6 +103,54 @@ public sealed class ProjectDependencyTests
             ["Microsoft.Extensions.Diagnostics.HealthChecks", "Microsoft.CodeAnalysis.PublicApiAnalyzers"]),
         ["Aster.Mediator.SourceGenerator"] = ([], ["Microsoft.CodeAnalysis.CSharp", "Microsoft.CodeAnalysis.Analyzers"]),
         ["Aster.Mapping.SourceGenerator"] = ([], ["Microsoft.CodeAnalysis.CSharp", "Microsoft.CodeAnalysis.Analyzers"]),
+
+        // Phase 12 Wave B2 (ADR-039): Dapper persistence adapters (zero EF Core, zero Dapper Plus).
+        ["Aster.Messaging.Persistence.Dapper"] = (
+            [
+                "Aster.Messaging.Abstractions",
+                "Aster.Messaging.Transport.Abstractions",
+                "Aster.Messaging",
+                "Aster.Messaging.Persistence.Abstractions",
+                "Aster.Messaging.Persistence",
+            ],
+            [
+                "Dapper",
+                "Microsoft.Extensions.DependencyInjection.Abstractions",
+                "Microsoft.Extensions.Hosting.Abstractions",
+                "Microsoft.Extensions.Logging.Abstractions",
+                "Microsoft.Extensions.Options",
+                "Microsoft.CodeAnalysis.PublicApiAnalyzers",
+            ]),
+        ["Aster.Messaging.Persistence.Dapper.SqlServer"] = (
+            [
+                "Aster.Messaging.Abstractions",
+                "Aster.Messaging",
+                "Aster.Messaging.Persistence.Abstractions",
+                "Aster.Messaging.Persistence",
+                "Aster.Messaging.Persistence.Dapper",
+            ],
+            [
+                "Microsoft.Data.SqlClient",
+                "Microsoft.Extensions.DependencyInjection.Abstractions",
+                "Microsoft.Extensions.Logging.Abstractions",
+                "Microsoft.Extensions.Options",
+                "Microsoft.CodeAnalysis.PublicApiAnalyzers",
+            ]),
+        ["Aster.Messaging.Persistence.Dapper.PostgreSql"] = (
+            [
+                "Aster.Messaging.Abstractions",
+                "Aster.Messaging",
+                "Aster.Messaging.Persistence.Abstractions",
+                "Aster.Messaging.Persistence",
+                "Aster.Messaging.Persistence.Dapper",
+            ],
+            [
+                "Npgsql",
+                "Microsoft.Extensions.DependencyInjection.Abstractions",
+                "Microsoft.Extensions.Logging.Abstractions",
+                "Microsoft.Extensions.Options",
+                "Microsoft.CodeAnalysis.PublicApiAnalyzers",
+            ]),
     };
 
     /// <summary>Roslyn components (IsRoslynComponent=true): netstandard2.0, consumed only as analyzers, never as libraries (§0.4, ADR-022).</summary>
@@ -148,6 +196,15 @@ public sealed class ProjectDependencyTests
         ["Aster.Messaging.Serialization.NewtonsoftJson"] = ["Newtonsoft.Json/"],
         ["Aster.Mediator.SourceGenerator"] = RoslynComponentTransitiveIds,
         ["Aster.Mapping.SourceGenerator"] = RoslynComponentTransitiveIds,
+
+        // Phase 12 Wave B2 (ADR-039): Dapper packages must NOT pull any EF Core runtime or commercial packages.
+        ["Aster.Messaging.Persistence.Dapper"] = ["Dapper/"],
+        ["Aster.Messaging.Persistence.Dapper.SqlServer"] =
+        [
+            "Dapper/", "Microsoft.Data.SqlClient", "Microsoft.SqlServer.Server",
+            "Azure.Core", "Azure.Identity", "Microsoft.Identity.Client", "Microsoft.IdentityModel.", "Microsoft.Win32.SystemEvents",
+        ],
+        ["Aster.Messaging.Persistence.Dapper.PostgreSql"] = ["Dapper/", "Npgsql"],
     };
 
     /// <summary>Transitive closure of allowed project references, computed from <see cref="Allowed"/>.</summary>
@@ -180,6 +237,9 @@ public sealed class ProjectDependencyTests
 
             // Phase 10 (§0.4 rule 1/3): only owning adapters / benchmarks may pull these.
             "Npgsql", "MongoDB.", "StackExchange.Redis", "RESPite", "Foundatio.", "Mapster",
+
+            // Phase 12 Wave B2 (ADR-039): Dapper stays isolated to Dapper* packages; Dapper.AOT stays benchmark-only; Z.Dapper.Plus is strictly forbidden.
+            "Dapper/", "Dapper.AOT", "Z.Dapper",
         ];
 
     public static TheoryData<string> LibraryProjects()

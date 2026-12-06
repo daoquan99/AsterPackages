@@ -6,6 +6,9 @@ public sealed class LoadOutboxBatchTests
     [InlineData("outbox.sqlserver.enqueue-batch")]
     [InlineData("outbox.postgresql.enqueue-batch")]
     [InlineData("outbox.mongodb.enqueue-batch")]
+    [InlineData("outbox.sqlserver.dapper.rabbitmq")]
+    [InlineData("outbox.postgresql.dapper.rabbitmq")]
+    [InlineData("inbox.sqlserver.dapper")]
     public void EnqueueBatchScenarios_AreRegisteredAndDiscovered(string scenarioId)
     {
         Assert.Contains(scenarioId, ParseResult.KnownScenarioIds);

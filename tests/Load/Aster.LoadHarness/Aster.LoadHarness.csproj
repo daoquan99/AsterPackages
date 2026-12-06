@@ -13,6 +13,9 @@
     <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.Persistence.SqlServer\Aster.Messaging.Persistence.SqlServer.csproj" />
     <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.Persistence.PostgreSql\Aster.Messaging.Persistence.PostgreSql.csproj" />
     <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.Persistence.MongoDb\Aster.Messaging.Persistence.MongoDb.csproj" />
+    <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.Persistence.Dapper\Aster.Messaging.Persistence.Dapper.csproj" />
+    <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.Persistence.Dapper.SqlServer\Aster.Messaging.Persistence.Dapper.SqlServer.csproj" />
+    <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.Persistence.Dapper.PostgreSql\Aster.Messaging.Persistence.Dapper.PostgreSql.csproj" />
     <ProjectReference Include="..\..\..\src\Mediator\Aster.Mediator\Aster.Mediator.csproj" />
     <ProjectReference Include="..\..\..\src\Mediator\Aster.Mediator.SourceGenerator\Aster.Mediator.SourceGenerator.csproj"
                       OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
@@ -27,6 +30,9 @@
     <PackageReference Include="WolverineFx.RuntimeCompilation" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" />
     <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" />
+    <PackageReference Include="Microsoft.Data.SqlClient" />
+    <PackageReference Include="Npgsql" />
+    <PackageReference Include="Dapper" />
     <PackageReference Include="MongoDB.Driver" />
     <PackageReference Include="StackExchange.Redis" />
     <PackageReference Include="Confluent.Kafka" />

@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageId>Aster.Messaging.Persistence.Dapper.SqlServer</PackageId>
+    <RootNamespace>Aster.Messaging.Persistence.Dapper.SqlServer</RootNamespace>
+    <!-- Pin transitive System.Security.Cryptography.Pkcs to 10.0.13 (mitigates NU1902/NU1903 on 9.0.11/9.0.18 from Microsoft.Data.SqlClient). -->
+    <CentralPackageTransitivePinningEnabled>true</CentralPackageTransitivePinningEnabled>
+    <Description>SQL Server Dapper store for the ASTER outbox, inbox and sagas: atomic enqueue, SqlBulkCopy batching, lease-based claim, cleanup and opt-in schema initialization.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Aster.Messaging.Abstractions\Aster.Messaging.Abstractions.csproj" />
+    <ProjectReference Include="..\Aster.Messaging\Aster.Messaging.csproj" />
+    <ProjectReference Include="..\Aster.Messaging.Persistence.Abstractions\Aster.Messaging.Persistence.Abstractions.csproj" />
+    <ProjectReference Include="..\Aster.Messaging.Persistence\Aster.Messaging.Persistence.csproj" />
+    <ProjectReference Include="..\Aster.Messaging.Persistence.Dapper\Aster.Messaging.Persistence.Dapper.csproj" />
+    <PackageReference Include="Microsoft.Data.SqlClient" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.Options" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Scripts\*.sql" />
+    <InternalsVisibleTo Include="Aster.Messaging.Persistence.Dapper.Tests" />
+    <InternalsVisibleTo Include="Aster.Messaging.Persistence.Dapper.SqlServer.IntegrationTests" />
+  </ItemGroup>
+</Project>

@@ -24,6 +24,8 @@
       href: persistence-postgresql.md
     - name: MongoDB Persistence
       href: persistence-mongodb.md
+    - name: Dapper Persistence
+      href: persistence-dapper.md
     - name: Newtonsoft.Json Serialization
       href: serialization-newtonsoft.md
     - name: Retry, Redelivery & DLQ

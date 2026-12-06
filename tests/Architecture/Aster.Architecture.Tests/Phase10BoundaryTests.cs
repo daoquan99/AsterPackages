@@ -577,8 +577,35 @@ public sealed class Phase10BoundaryTests
                     && !(name is "Aster.Messaging.Persistence.PostgreSql"
                         or "Aster.Messaging.Persistence.PostgreSql.Tests"
                         or "Aster.Messaging.Persistence.PostgreSql.IntegrationTests"
+                        or "Aster.Messaging.Persistence.Dapper.PostgreSql"
+                        or "Aster.Messaging.Persistence.Dapper.Tests"
+                        or "Aster.Messaging.Persistence.Dapper.PostgreSql.IntegrationTests"
                         or "Aster.Messaging.Migrations.Design"
                         || isLoadHarness))
+                {
+                    offenders.Add($"{name}: {id}");
+                }
+
+                if (id.Equals("Dapper", StringComparison.OrdinalIgnoreCase)
+                    && !(name is "Aster.Messaging.Persistence.Dapper"
+                        or "Aster.Messaging.Persistence.Dapper.SqlServer"
+                        or "Aster.Messaging.Persistence.Dapper.PostgreSql"
+                        or "Aster.Messaging.Persistence.Dapper.Tests"
+                        or "Aster.Messaging.Persistence.Dapper.SqlServer.IntegrationTests"
+                        or "Aster.Messaging.Persistence.Dapper.PostgreSql.IntegrationTests"
+                        or "Aster.Benchmarks.Persistence"
+                        || isLoadHarness))
+                {
+                    offenders.Add($"{name}: {id}");
+                }
+
+                if (id.StartsWith("Dapper.AOT", StringComparison.OrdinalIgnoreCase)
+                    && name is not "Aster.Benchmarks.Persistence")
+                {
+                    offenders.Add($"{name}: {id}");
+                }
+
+                if (id.StartsWith("Z.Dapper", StringComparison.OrdinalIgnoreCase))
                 {
                     offenders.Add($"{name}: {id}");
                 }
