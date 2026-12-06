@@ -20,7 +20,6 @@ namespace Aster.LoadHarness.Scenarios.PostgreSql;
 public sealed class PostgreSqlLoadDatabase : IAsyncDisposable
 {
     public const string PostgreSqlImage = "postgres:17-alpine";
-    private const string PostgreSqlPassword = "AsterLoad!Pg2026";
 
     private readonly string _adminConnectionString;
 
@@ -39,7 +38,7 @@ public sealed class PostgreSqlLoadDatabase : IAsyncDisposable
     {
         var builder = new PostgreSqlBuilder(PostgreSqlImage)
             .WithUsername("postgres")
-            .WithPassword(PostgreSqlPassword)
+            .WithPassword(LoadContainerHelpers.PostgreSqlPassword)
             .WithDatabase("postgres");
         return LoadRunContext.ApplyContainerLimits<PostgreSqlBuilder, PostgreSqlContainer, PostgreSqlConfiguration>(builder)
             .Build();

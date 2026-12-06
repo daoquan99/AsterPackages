@@ -24,6 +24,14 @@ public enum InboxCheckMode
     CheckFirst = 1,
 }
 
+public enum ChaosTarget
+{
+    Auto = 0,
+    Broker = 1,
+    Db = 2,
+    Both = 3,
+}
+
 public sealed record LoadOptions
 {
     public string Scenario { get; init; } = string.Empty;
@@ -51,6 +59,45 @@ public sealed record LoadOptions
     public long? RabbitPrefetchBudgetBytes { get; init; }
     public int? RabbitMaxMessageBytes { get; init; }
     public string? OutDirectory { get; init; }
+    public TimeSpan? SoakDuration { get; init; }
+    public TimeSpan? SoakWarmup { get; init; }
+    public TimeSpan SampleInterval { get; init; } = TimeSpan.FromMinutes(1);
+    public double? TargetRate { get; init; }
+    public double MaxRssGrowthPercentPerHour { get; init; } = 10.0;
+    public string ChaosFaults { get; init; } = "all";
+    public int ChaosPauseSeconds { get; init; } = 30;
+    public int ChaosRounds { get; init; } = 1;
+    public TimeSpan ChaosInterval { get; init; } = TimeSpan.FromSeconds(10);
+    public TimeSpan ChaosRecoveryTimeout { get; init; } = TimeSpan.FromSeconds(120);
+    public ChaosTarget ChaosTarget { get; init; } = ChaosTarget.Auto;
+    public double ChaosMaxDuplicateRatio { get; init; } = 0.50;
+    internal bool PrefetchSpecified { get; init; }
+    internal bool OutboxConcurrencySpecified { get; init; }
+    internal bool OutboxBatchSpecified { get; init; }
+
+    internal int? ResolveRabbitPrefetch(int scenarioDefault) =>
+        RabbitAutoPrefetch ? null : (PrefetchSpecified ? Prefetch : scenarioDefault);
+
+    internal string FormatEffectivePrefetch()
+    {
+        if (RabbitAutoPrefetch)
+        {
+            return "auto";
+        }
+
+        if (PrefetchSpecified)
+        {
+            return Prefetch.ToString(CultureInfo.InvariantCulture);
+        }
+
+        var effective = Scenario switch
+        {
+            "soak.rabbitmq.e2e" or "soak.outbox.sqlserver.rabbitmq" => 1024,
+            "chaos.rabbitmq.e2e" or "chaos.outbox.sqlserver.rabbitmq" or "chaos.outbox.postgresql.rabbitmq" => 256,
+            _ => Prefetch,
+        };
+        return effective.ToString(CultureInfo.InvariantCulture);
+    }
 }
 
 public enum ParseOutcome
@@ -87,7 +134,59 @@ public sealed record ParseResult(ParseOutcome Outcome, LoadOptions? Options, str
         "compare.rabbitmq.mediator.aster",
         "compare.rabbitmq.mediator.masstransit",
         "compare.rabbitmq.mediator.wolverine",
+        "soak.rabbitmq.e2e",
+        "soak.kafka.e2e",
+        "soak.outbox.sqlserver.rabbitmq",
+        "chaos.rabbitmq.e2e",
+        "chaos.kafka.e2e",
+        "chaos.redis.e2e",
+        "chaos.outbox.sqlserver.rabbitmq",
+        "chaos.outbox.postgresql.rabbitmq",
     };
+
+    private static readonly HashSet<string> ValidChaosFaultTokens = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "kill-connection",
+        "pause",
+        "restart",
+    };
+
+    public static IReadOnlyList<string> ParseChaosFaultList(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            throw new ArgumentException("Chaos faults cannot be empty.");
+        }
+
+        var trimmed = raw.Trim();
+        if (string.Equals(trimmed, "all", StringComparison.OrdinalIgnoreCase))
+        {
+            return ["kill-connection", "pause", "restart"];
+        }
+
+        var list = new List<string>();
+        foreach (var part in trimmed.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (!ValidChaosFaultTokens.Contains(part))
+            {
+                throw new ArgumentException(
+                    $"Invalid --chaos-faults token '{part}' (expected all or comma-separated kill-connection, pause, restart).");
+            }
+
+            var normalized = part.ToLowerInvariant();
+            if (!list.Contains(normalized, StringComparer.Ordinal))
+            {
+                list.Add(normalized);
+            }
+        }
+
+        if (list.Count == 0)
+        {
+            throw new ArgumentException("At least one chaos fault must be specified.");
+        }
+
+        return list;
+    }
 
     public static ParseResult Parse(string[] args)
     {
@@ -105,6 +204,7 @@ public sealed record ParseResult(ParseOutcome Outcome, LoadOptions? Options, str
         var prefetch = 64;
         var repeat = 3;
         var maxDuration = TimeSpan.FromSeconds(600);
+        var maxDurationSpecified = false;
         var publishMode = PublishMode.Individual;
         var batchSize = 100;
         var outboxConcurrency = 1;
@@ -121,6 +221,21 @@ public sealed record ParseResult(ParseOutcome Outcome, LoadOptions? Options, str
         long? rabbitPrefetchBudgetBytes = null;
         int? rabbitMaxMessageBytes = null;
         string? outDir = null;
+        TimeSpan? soakDuration = null;
+        TimeSpan? soakWarmup = null;
+        var sampleInterval = TimeSpan.FromMinutes(1);
+        double? targetRate = null;
+        var maxRssGrowthPct = 10.0;
+        var chaosFaults = "all";
+        var chaosPauseSeconds = 30;
+        var chaosRounds = 1;
+        var chaosInterval = TimeSpan.FromSeconds(10);
+        var chaosRecoveryTimeout = TimeSpan.FromSeconds(120);
+        var chaosTarget = ChaosTarget.Auto;
+        var chaosMaxDupRatio = 0.50;
+        var prefetchSpecified = false;
+        var outboxConcurrencySpecified = false;
+        var outboxBatchSpecified = false;
 
         for (var i = 0; i < args.Length; i++)
         {
@@ -160,6 +275,7 @@ public sealed record ParseResult(ParseOutcome Outcome, LoadOptions? Options, str
                         rabbitAutoPrefetch = false;
                         if (!TryParsePositiveInt(val, flag, 1, 65535, out prefetch, out err)) return Invalid(err!);
                     }
+                    prefetchSpecified = true;
                     break;
                 case "--repeat":
                     if (!TryParsePositiveInt(val, flag, 1, 100, out repeat, out err)) return Invalid(err!);
@@ -169,6 +285,7 @@ public sealed record ParseResult(ParseOutcome Outcome, LoadOptions? Options, str
                     {
                         return Invalid($"Invalid --max-duration value '{val}' (expected e.g. 600s, 10m, or 600).");
                     }
+                    maxDurationSpecified = true;
                     break;
                 case "--publish-mode":
                     publishMode = val switch
@@ -184,9 +301,11 @@ public sealed record ParseResult(ParseOutcome Outcome, LoadOptions? Options, str
                     break;
                 case "--outbox-concurrency":
                     if (!TryParsePositiveInt(val, flag, 1, 256, out outboxConcurrency, out err)) return Invalid(err!);
+                    outboxConcurrencySpecified = true;
                     break;
                 case "--outbox-batch":
                     if (!TryParsePositiveInt(val, flag, 1, 5000, out outboxBatch, out err)) return Invalid(err!);
+                    outboxBatchSpecified = true;
                     break;
                 case "--kafka-linger-ms":
                     if (!TryParsePositiveInt(val, flag, 0, 1000, out var linger, out err)) return Invalid(err!);
@@ -269,6 +388,88 @@ public sealed record ParseResult(ParseOutcome Outcome, LoadOptions? Options, str
                     if (string.IsNullOrWhiteSpace(val)) return Invalid("--out cannot be empty.");
                     outDir = val;
                     break;
+                case "--soak-duration":
+                    if (!TryParseDuration(val, out var parsedSoak) || parsedSoak > TimeSpan.FromHours(24))
+                    {
+                        return Invalid($"Invalid --soak-duration '{val}' (expected > 0 and <= 24h, e.g. 5m, 1h, 24h).");
+                    }
+                    soakDuration = parsedSoak;
+                    break;
+                case "--soak-warmup":
+                    if (!TryParseDuration(val, allowZero: true, out var parsedSoakWarmup) || parsedSoakWarmup > TimeSpan.FromHours(24))
+                    {
+                        return Invalid($"Invalid --soak-warmup '{val}' (expected >= 0 and <= 24h).");
+                    }
+                    soakWarmup = parsedSoakWarmup;
+                    break;
+                case "--sample-interval":
+                    if (!TryParseDuration(val, out sampleInterval) || sampleInterval < TimeSpan.FromSeconds(1) || sampleInterval > TimeSpan.FromHours(1))
+                    {
+                        return Invalid($"Invalid --sample-interval '{val}' (expected 1s..1h).");
+                    }
+                    break;
+                case "--target-rate":
+                    if (!double.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsedRate)
+                        || double.IsNaN(parsedRate) || double.IsInfinity(parsedRate) || parsedRate <= 0.0 || parsedRate > 1_000_000.0)
+                    {
+                        return Invalid($"Invalid --target-rate '{val}' (expected > 0 and <= 1000000).");
+                    }
+                    targetRate = parsedRate;
+                    break;
+                case "--max-rss-growth-pct":
+                    if (!double.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out maxRssGrowthPct)
+                        || double.IsNaN(maxRssGrowthPct) || double.IsInfinity(maxRssGrowthPct) || maxRssGrowthPct <= 0.0 || maxRssGrowthPct > 1000.0)
+                    {
+                        return Invalid($"Invalid --max-rss-growth-pct '{val}' (expected > 0 and <= 1000).");
+                    }
+                    break;
+                case "--chaos-faults":
+                    try
+                    {
+                        _ = ParseChaosFaultList(val);
+                        chaosFaults = val.Trim();
+                    }
+                    catch (ArgumentException ex)
+                    {
+                        return Invalid(ex.Message);
+                    }
+                    break;
+                case "--chaos-pause-seconds":
+                    if (!TryParsePositiveInt(val, flag, 1, 300, out chaosPauseSeconds, out err)) return Invalid(err!);
+                    break;
+                case "--chaos-rounds":
+                    if (!TryParsePositiveInt(val, flag, 1, 50, out chaosRounds, out err)) return Invalid(err!);
+                    break;
+                case "--chaos-interval":
+                    if (!TryParseDuration(val, out chaosInterval) || chaosInterval < TimeSpan.FromSeconds(1) || chaosInterval > TimeSpan.FromHours(1))
+                    {
+                        return Invalid($"Invalid --chaos-interval '{val}' (expected 1s..1h).");
+                    }
+                    break;
+                case "--chaos-recovery-timeout":
+                    if (!TryParseDuration(val, out chaosRecoveryTimeout) || chaosRecoveryTimeout < TimeSpan.FromSeconds(5) || chaosRecoveryTimeout > TimeSpan.FromMinutes(30))
+                    {
+                        return Invalid($"Invalid --chaos-recovery-timeout '{val}' (expected 5s..30m).");
+                    }
+                    break;
+                case "--chaos-target":
+                    chaosTarget = val.Trim().ToLowerInvariant() switch
+                    {
+                        "auto" => ChaosTarget.Auto,
+                        "broker" => ChaosTarget.Broker,
+                        "db" => ChaosTarget.Db,
+                        "both" => ChaosTarget.Both,
+                        _ => (ChaosTarget)(-1),
+                    };
+                    if (!Enum.IsDefined(chaosTarget)) return Invalid($"Invalid --chaos-target '{val}' (expected auto|broker|db|both).");
+                    break;
+                case "--chaos-max-dup-ratio":
+                    if (!double.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out chaosMaxDupRatio)
+                        || double.IsNaN(chaosMaxDupRatio) || double.IsInfinity(chaosMaxDupRatio) || chaosMaxDupRatio < 0.0 || chaosMaxDupRatio > 10.0)
+                    {
+                        return Invalid($"Invalid --chaos-max-dup-ratio '{val}' (expected 0.0..10.0).");
+                    }
+                    break;
                 default:
                     return Invalid($"Unknown option '{flag}'.");
             }
@@ -277,6 +478,30 @@ public sealed record ParseResult(ParseOutcome Outcome, LoadOptions? Options, str
         if (string.IsNullOrWhiteSpace(scenario))
         {
             return Invalid("--scenario <id> is required.");
+        }
+
+        var isSoakScenario = scenario.StartsWith("soak.", StringComparison.Ordinal);
+        var isChaosScenario = scenario.StartsWith("chaos.", StringComparison.Ordinal);
+        var effectiveSoakDuration = soakDuration ?? (isSoakScenario ? TimeSpan.FromHours(1) : (TimeSpan?)null);
+
+        if (soakWarmup is { } sw && effectiveSoakDuration is { } sd && sw >= sd)
+        {
+            return Invalid($"--soak-warmup ({sw}) must be strictly less than --soak-duration ({sd}).");
+        }
+
+        if (!maxDurationSpecified)
+        {
+            if (effectiveSoakDuration is { } effSoak)
+            {
+                maxDuration = effSoak + TimeSpan.FromMinutes(15);
+            }
+            else if (isChaosScenario)
+            {
+                var faultCount = ParseChaosFaultList(chaosFaults).Count;
+                var estimated = TimeSpan.FromSeconds(chaosRounds * faultCount * (chaosPauseSeconds + chaosInterval.TotalSeconds + chaosRecoveryTimeout.TotalSeconds))
+                    + TimeSpan.FromMinutes(5);
+                maxDuration = estimated > TimeSpan.FromMinutes(15) ? estimated : TimeSpan.FromMinutes(15);
+            }
         }
 
         return new ParseResult(
@@ -308,6 +533,21 @@ public sealed record ParseResult(ParseOutcome Outcome, LoadOptions? Options, str
                 RabbitPrefetchBudgetBytes = rabbitPrefetchBudgetBytes,
                 RabbitMaxMessageBytes = rabbitMaxMessageBytes,
                 OutDirectory = outDir,
+                SoakDuration = soakDuration,
+                SoakWarmup = soakWarmup,
+                SampleInterval = sampleInterval,
+                TargetRate = targetRate,
+                MaxRssGrowthPercentPerHour = maxRssGrowthPct,
+                ChaosFaults = chaosFaults,
+                ChaosPauseSeconds = chaosPauseSeconds,
+                ChaosRounds = chaosRounds,
+                ChaosInterval = chaosInterval,
+                ChaosRecoveryTimeout = chaosRecoveryTimeout,
+                ChaosTarget = chaosTarget,
+                ChaosMaxDuplicateRatio = chaosMaxDupRatio,
+                PrefetchSpecified = prefetchSpecified,
+                OutboxConcurrencySpecified = outboxConcurrencySpecified,
+                OutboxBatchSpecified = outboxBatchSpecified,
             },
             null);
     }
@@ -347,7 +587,10 @@ public sealed record ParseResult(ParseOutcome Outcome, LoadOptions? Options, str
         return true;
     }
 
-    private static bool TryParseDuration(string raw, out TimeSpan duration)
+    private static bool TryParseDuration(string raw, out TimeSpan duration) =>
+        TryParseDuration(raw, allowZero: false, out duration);
+
+    private static bool TryParseDuration(string raw, bool allowZero, out TimeSpan duration)
     {
         duration = TimeSpan.Zero;
         if (string.IsNullOrWhiteSpace(raw))
@@ -355,39 +598,54 @@ public sealed record ParseResult(ParseOutcome Outcome, LoadOptions? Options, str
             return false;
         }
 
+        static bool IsValidScalar(double val, bool zeroAllowed) =>
+            !double.IsNaN(val) && !double.IsInfinity(val) && (zeroAllowed ? val >= 0 : val > 0);
+
         raw = raw.Trim();
-        if (raw.EndsWith("ms", StringComparison.OrdinalIgnoreCase)
-            && double.TryParse(raw[..^2], NumberStyles.Float, CultureInfo.InvariantCulture, out var ms) && ms > 0)
+        try
         {
-            duration = TimeSpan.FromMilliseconds(ms);
-            return true;
-        }
+            if (raw.EndsWith("ms", StringComparison.OrdinalIgnoreCase)
+                && double.TryParse(raw[..^2], NumberStyles.Float, CultureInfo.InvariantCulture, out var ms)
+                && IsValidScalar(ms, allowZero))
+            {
+                duration = TimeSpan.FromMilliseconds(ms);
+                return true;
+            }
 
-        if (raw.EndsWith('s')
-            && double.TryParse(raw[..^1], NumberStyles.Float, CultureInfo.InvariantCulture, out var sec) && sec > 0)
-        {
-            duration = TimeSpan.FromSeconds(sec);
-            return true;
-        }
+            if (raw.EndsWith('s')
+                && double.TryParse(raw[..^1], NumberStyles.Float, CultureInfo.InvariantCulture, out var sec)
+                && IsValidScalar(sec, allowZero))
+            {
+                duration = TimeSpan.FromSeconds(sec);
+                return true;
+            }
 
-        if (raw.EndsWith('m')
-            && double.TryParse(raw[..^1], NumberStyles.Float, CultureInfo.InvariantCulture, out var min) && min > 0)
-        {
-            duration = TimeSpan.FromMinutes(min);
-            return true;
-        }
+            if (raw.EndsWith('m')
+                && double.TryParse(raw[..^1], NumberStyles.Float, CultureInfo.InvariantCulture, out var min)
+                && IsValidScalar(min, allowZero))
+            {
+                duration = TimeSpan.FromMinutes(min);
+                return true;
+            }
 
-        if (raw.EndsWith('h')
-            && double.TryParse(raw[..^1], NumberStyles.Float, CultureInfo.InvariantCulture, out var hr) && hr > 0)
-        {
-            duration = TimeSpan.FromHours(hr);
-            return true;
-        }
+            if (raw.EndsWith('h')
+                && double.TryParse(raw[..^1], NumberStyles.Float, CultureInfo.InvariantCulture, out var hr)
+                && IsValidScalar(hr, allowZero))
+            {
+                duration = TimeSpan.FromHours(hr);
+                return true;
+            }
 
-        if (double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var plainSec) && plainSec > 0)
+            if (double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var plainSec)
+                && IsValidScalar(plainSec, allowZero))
+            {
+                duration = TimeSpan.FromSeconds(plainSec);
+                return true;
+            }
+        }
+        catch (OverflowException)
         {
-            duration = TimeSpan.FromSeconds(plainSec);
-            return true;
+            return false;
         }
 
         return false;

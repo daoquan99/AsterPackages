@@ -85,6 +85,6 @@ internal static partial class MongoLog
     [LoggerMessage(
         EventId = 3613,
         Level = LogLevel.Warning,
-        Message = "Skipped {SkippedCount} MongoDB outbox document(s) in collection '{CollectionName}' with non-UUID _id; inspect and remediate out-of-band.")]
+        Message = "Recorded {SkippedCount} non-UUID binary _id skip event(s) in MongoDB outbox collection '{CollectionName}'; inspect and remediate out-of-band.")]
     public static partial void SkippedNonUuidOutboxDocumentsWarning(ILogger logger, string collectionName, long skippedCount);
 }

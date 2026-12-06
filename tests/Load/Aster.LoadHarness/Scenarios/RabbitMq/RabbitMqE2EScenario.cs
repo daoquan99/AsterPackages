@@ -40,22 +40,7 @@ public sealed class RabbitMqE2EScenario : ILoadScenario
                 {
                     t.ConnectionString(uri);
                     t.PublisherConfirms = true;
-                    if (options.RabbitSeparateConnections is { } separate)
-                    {
-                        t.SeparateConsumerConnection = separate;
-                    }
-                    if (options.RabbitPublisherChannels is { } pubChannels)
-                    {
-                        t.PublisherChannelCount = pubChannels;
-                    }
-                    if (options.RabbitPrefetchBudgetBytes is { } budgetBytes)
-                    {
-                        t.ConsumerPrefetchMemoryBudgetBytes = budgetBytes == 0 ? null : budgetBytes;
-                    }
-                    if (options.RabbitMaxMessageBytes is { } maxMsgBytes)
-                    {
-                        t.MaxMessageSizeBytes = maxMsgBytes;
-                    }
+                    LoadCapabilities.ApplyRabbitMqOptions(t, options);
                 });
                 m.AddConsumer<LoadTestConsumer>();
                 m.ConfigureEndpoint<LoadTestConsumer>(e =>

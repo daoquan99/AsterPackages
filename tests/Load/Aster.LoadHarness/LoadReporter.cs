@@ -92,6 +92,8 @@ public static class LoadReporter
             Gen1Collections: run.Gen1Collections,
             Gen2Collections: run.Gen2Collections,
             ContainerImage: run.ContainerImage,
+            Soak: run.Soak,
+            Chaos: run.Chaos,
             Knobs: new JsonRunKnobs(
                 PublishMode: options.PublishMode == PublishMode.Batch ? "batch" : "single",
                 BatchSize: options.BatchSize,
@@ -136,6 +138,8 @@ public static class LoadReporter
         int Gen1Collections,
         int Gen2Collections,
         string? ContainerImage,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SoakSummary? Soak,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ChaosSummary? Chaos,
         JsonRunKnobs Knobs);
 
     private sealed record JsonRunKnobs(
@@ -197,7 +201,7 @@ public static class LoadReporter
         sb.AppendLine(CultureInfo.InvariantCulture, $"- **Process affinity:** {affinityText}");
         sb.AppendLine(CultureInfo.InvariantCulture, $"- **Power source:** {power.DisplayText}");
         sb.AppendLine("- **Container limits:** 2 CPU (`NanoCPUs=2000000000`), 2 GiB RAM (`MSSQL_MEMORY_LIMIT_MB=2048` for SQL Server)");
-        var prefetchDisplay = options.RabbitAutoPrefetch ? "auto" : options.Prefetch.ToString(CultureInfo.InvariantCulture);
+        var prefetchDisplay = options.FormatEffectivePrefetch();
         var budgetDisplay = options.RabbitPrefetchBudgetBytes switch
         {
             null => "default",
@@ -238,6 +242,46 @@ public static class LoadReporter
                 sb.AppendLine(string.Create(
                     CultureInfo.InvariantCulture,
                     $"| {r.RunIndex} | {status} | {r.ExpectedMessages} | {r.UniqueReceivedMessages} | {r.DuplicateMessages} | {r.MissingMessages} | {throughput} | {r.LatencyP50Ms:F2} | {r.LatencyP90Ms:F2} | {r.LatencyP99Ms:F2} | {r.LatencyMaxMs:F2} | {r.ClientCpuPercent:F1} | {r.AllocBytesPerMessage:F0} |"));
+            }
+        }
+
+        if (runs.Any(static r => r.Soak is not null))
+        {
+            sb.AppendLine();
+            sb.AppendLine("## Soak Metrics & Leak Check");
+            sb.AppendLine();
+            sb.AppendLine("| Run | Duration (s) | Warmup (s) | Target Msg/s | Samples | RSS Base (MiB) | RSS Peak (MiB) | RSS Final (MiB) | RSS Net (%) | RSS Slope (%/h) | Gen2 Delta | Handles (Base/Peak/Final) | TCP (Base/Peak/Final) | Broker Conn (Base/Peak/Final) | Broker Ch (Base/Peak/Final) |");
+            sb.AppendLine("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---|---|");
+            foreach (var r in runs.Where(static r => r.Soak is not null))
+            {
+                var s = r.Soak!;
+                var connText = s.BaselineBrokerConnections.HasValue
+                    ? $"{s.BaselineBrokerConnections}/{s.PeakBrokerConnections}/{s.FinalBrokerConnections}"
+                    : "n/a";
+                var chText = s.BaselineBrokerChannels.HasValue
+                    ? $"{s.BaselineBrokerChannels}/{s.PeakBrokerChannels}/{s.FinalBrokerChannels}"
+                    : "n/a";
+                sb.AppendLine(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"| {r.RunIndex} | {s.DurationSeconds:F1} | {s.WarmupSeconds:F1} | {s.TargetRateMsgPerSec:F1} | {s.SampleCount} | {s.BaselineRssBytes / (1024.0 * 1024.0):F1} | {s.PeakRssBytes / (1024.0 * 1024.0):F1} | {s.FinalRssBytes / (1024.0 * 1024.0):F1} | {s.RssNetGrowthPercent:F2} | {s.RssGrowthPercentPerHour:F2} | {s.Gen2Delta} | {s.BaselineHandles}/{s.PeakHandles}/{s.FinalHandles} | {s.BaselineTcpConnections}/{s.PeakTcpConnections}/{s.FinalTcpConnections} | {connText} | {chText} |"));
+            }
+        }
+
+        if (runs.Any(static r => r.Chaos is not null))
+        {
+            sb.AppendLine();
+            sb.AppendLine("## Chaos Fault & Recovery");
+            sb.AppendLine();
+            sb.AppendLine("| Run | Round | Fault | Target | Fault (s) | Recovery (s) | Recovered | Sent Before | Recv Before | Sent After | Recv After | Notes |");
+            sb.AppendLine("|---:|---:|---|---|---:|---:|---|---:|---:|---:|---:|---|");
+            foreach (var r in runs.Where(static r => r.Chaos is not null))
+            {
+                foreach (var e in r.Chaos!.Events)
+                {
+                    sb.AppendLine(string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"| {r.RunIndex} | {e.Round} | {e.FaultType} | {e.Target} | {e.FaultDurationSeconds:F2} | {e.RecoverySeconds:F2} | {(e.Recovered ? "yes" : "NO")} | {e.SentBefore} | {e.ReceivedBefore} | {e.SentAfterRecovery} | {e.ReceivedAfterRecovery} | {e.Notes ?? "-"} |"));
+                }
             }
         }
 

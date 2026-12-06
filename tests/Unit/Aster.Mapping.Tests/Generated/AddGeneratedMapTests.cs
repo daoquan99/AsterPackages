@@ -153,4 +153,48 @@ public sealed class AddGeneratedMapTests
         var mapper = Assert.IsType<CompiledMapper>(config.BuildMapper());
         Assert.Equal(0, mapper.CompileCount);
     }
+
+    public sealed class SecondSource
+    {
+        public int Value { get; set; }
+    }
+
+    public sealed class SecondDest
+    {
+        public int Value { get; set; }
+    }
+
+    [Fact]
+    public void GeneratedOnly_MultipleMaps_SupportsTypedAndObjectMapAndMapInto_WithoutRuntimeCompile()
+    {
+        var config = new MappingConfiguration { MaxDepth = 7 };
+        config.AddGeneratedMap<ChildSource, ChildDest>(GeneratedChild, GeneratedChildInto, Fingerprint<ChildSource, ChildDest>());
+        config.AddGeneratedMap<SecondSource, SecondDest>(
+            (s, depth, maxDepth) => new SecondDest { Value = s.Value + depth + maxDepth },
+            (s, d, depth, _) =>
+            {
+                d.Value = s.Value * 10 + depth;
+                return d;
+            },
+            Fingerprint<SecondSource, SecondDest>());
+
+        var mapper = Assert.IsType<CompiledMapper>(config.BuildMapper());
+        Assert.Equal(0, mapper.CompileCount);
+
+        object boxedChild = new ChildSource { Name = "obj-child" };
+        object boxedSecond = new SecondSource { Value = 5 };
+
+        Assert.Equal("obj-child@0/7", mapper.Map<ChildDest>(boxedChild).Name);
+        Assert.Equal(12, mapper.Map<SecondDest>(boxedSecond).Value);
+
+        Assert.Equal("typed@0/7", mapper.Map<ChildSource, ChildDest>(new ChildSource { Name = "typed" }).Name);
+        Assert.Equal(10, mapper.Map<SecondSource, SecondDest>(new SecondSource { Value = 3 }).Value);
+
+        var existingSecond = new SecondDest();
+        Assert.Same(existingSecond, mapper.Map(new SecondSource { Value = 4 }, existingSecond));
+        Assert.Equal(40, existingSecond.Value);
+
+        Assert.Throws<MappingException>(() => mapper.Map<SecondDest>(new ChildSource { Name = "unmapped" }));
+        Assert.Equal(0, mapper.CompileCount);
+    }
 }

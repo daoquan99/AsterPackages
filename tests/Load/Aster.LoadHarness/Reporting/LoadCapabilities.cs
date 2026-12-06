@@ -93,7 +93,7 @@ public static class LoadCapabilities
             m.AddMessageContract<LoadTestMessage>();
         });
         services.AddAsterSqlServerOutboxStore(
-            "Server=127.0.0.1,1433;Database=aster_probe;User Id=sa;Password=Probe!Passw0rd1;Encrypt=false;TrustServerCertificate=true;");
+            $"Server=127.0.0.1,1433;Database=aster_probe;User Id=sa;Password={LoadContainerHelpers.CreateEphemeralPassword()};Encrypt=false;TrustServerCertificate=true;");
 
         using var sp = services.BuildServiceProvider();
         if (sp.GetService<IOutboxBatchStore>() is null)
@@ -189,6 +189,29 @@ public static class LoadCapabilities
                 KafkaCompressionMode.Zstd => KafkaCompression.Zstd,
                 _ => KafkaCompression.None,
             };
+        }
+    }
+
+    public static void ApplyRabbitMqOptions(RabbitMqTransport transport, LoadOptions options)
+    {
+        if (options.RabbitSeparateConnections is { } separate)
+        {
+            transport.SeparateConsumerConnection = separate;
+        }
+
+        if (options.RabbitPublisherChannels is { } pubChannels)
+        {
+            transport.PublisherChannelCount = pubChannels;
+        }
+
+        if (options.RabbitPrefetchBudgetBytes is { } budgetBytes)
+        {
+            transport.ConsumerPrefetchMemoryBudgetBytes = budgetBytes == 0 ? null : budgetBytes;
+        }
+
+        if (options.RabbitMaxMessageBytes is { } maxMsgBytes)
+        {
+            transport.MaxMessageSizeBytes = maxMsgBytes;
         }
     }
 }

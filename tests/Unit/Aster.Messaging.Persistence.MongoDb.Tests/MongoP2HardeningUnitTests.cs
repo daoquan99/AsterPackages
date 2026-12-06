@@ -19,7 +19,10 @@ public sealed class MongoP2HardeningUnitTests
     [Fact]
     public async Task Claim_NonUuidPoisonId_LogsRateLimitedWarning3613_WithoutLeakingIdOrPayload()
     {
-        const string poisonRawId = "poison-string-id-secret-token";
+        const string poisonSecretMarker = "poison-bin-id-secret-token";
+        var poisonBinaryId = new BsonBinaryData(
+            System.Text.Encoding.UTF8.GetBytes(poisonSecretMarker),
+            BsonBinarySubType.Binary);
         const string validPayloadSecret = "secret-payload-body-xyz";
 
         var validId = Guid.NewGuid();
@@ -41,7 +44,7 @@ public sealed class MongoP2HardeningUnitTests
 
         var poisonStep1 = new BsonDocument
         {
-            ["_id"] = poisonRawId,
+            ["_id"] = poisonBinaryId,
             ["nextAttemptAtUtc"] = nowUtc.AddSeconds(-5),
             ["createdAtUtc"] = nowUtc.AddSeconds(-5)
         };
@@ -77,11 +80,16 @@ public sealed class MongoP2HardeningUnitTests
                 ];
             }
 
+            BsonDocument? idDoc = null;
+            Assert.True(
+                filterDoc.TryGetValue("_id", out var idFilter)
+                && (idDoc = idFilter as BsonDocument) is not null
+                && idDoc.TryGetValue("$type", out var typeVal)
+                && typeVal == "binData",
+                "Step 1 filter must restrict _id to $type: binData.");
+
             BsonArray? excluded = null;
-            if (filterDoc.TryGetValue("_id", out var idFilter) &&
-                idFilter is BsonDocument idDoc &&
-                idDoc.TryGetValue("$nin", out var ninVal) &&
-                ninVal is BsonArray arr)
+            if (idDoc!.TryGetValue("$nin", out var ninVal) && ninVal is BsonArray arr)
             {
                 excluded = arr;
             }
@@ -118,8 +126,8 @@ public sealed class MongoP2HardeningUnitTests
         var warnings = logger.Entries.Where(e => e.Level == LogLevel.Warning && e.EventId.Id == 3613).ToList();
         Assert.Single(warnings);
         Assert.Contains("aster_outbox", warnings[0].Message, StringComparison.Ordinal);
-        Assert.Contains("1", warnings[0].Message, StringComparison.Ordinal);
-        Assert.DoesNotContain(poisonRawId, warnings[0].Message, StringComparison.Ordinal);
+        Assert.Contains("Recorded 1 non-UUID", warnings[0].Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(poisonSecretMarker, warnings[0].Message, StringComparison.Ordinal);
         Assert.DoesNotContain(validPayloadSecret, warnings[0].Message, StringComparison.Ordinal);
 
         // Within 30s cooldown -> suppressed.
@@ -128,15 +136,126 @@ public sealed class MongoP2HardeningUnitTests
         warnings = logger.Entries.Where(e => e.Level == LogLevel.Warning && e.EventId.Id == 3613).ToList();
         Assert.Single(warnings);
 
-        // Past 30s cooldown (10s + 25s = 35s) -> logs again with accumulated count (2).
+        // Past 30s cooldown (10s + 25s = 35s) -> logs again with accumulated skip-event count (2).
         fakeTime.Advance(TimeSpan.FromSeconds(25));
         await store.Claim(10, TimeSpan.FromSeconds(30), ["inmemory"], CancellationToken.None);
         warnings = logger.Entries.Where(e => e.Level == LogLevel.Warning && e.EventId.Id == 3613).ToList();
         Assert.Equal(2, warnings.Count);
         Assert.Contains("aster_outbox", warnings[1].Message, StringComparison.Ordinal);
-        Assert.Contains("2", warnings[1].Message, StringComparison.Ordinal);
-        Assert.DoesNotContain(poisonRawId, warnings[1].Message, StringComparison.Ordinal);
+        Assert.Contains("Recorded 2 non-UUID", warnings[1].Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(poisonSecretMarker, warnings[1].Message, StringComparison.Ordinal);
         Assert.DoesNotContain(validPayloadSecret, warnings[1].Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Claim_300NonBinDataPoisonDocs_FilteredByStep1_DoesNotBlockValidClaim()
+    {
+        var nowUtc = new DateTime(2026, 12, 5, 0, 0, 0, DateTimeKind.Utc);
+        var validIds = Enumerable.Range(0, 5).Select(_ => Guid.NewGuid()).ToArray();
+        var envDoc = MongoDocumentMapper.ToBsonEnvelope(new MessageEnvelope(
+            MessageId: "msg-valid-300",
+            MessageType: "orders.created.v1",
+            SchemaVersion: 1,
+            ContentType: "application/json",
+            CreatedAtUtc: nowUtc,
+            CorrelationId: null,
+            CausationId: null,
+            TraceParent: null,
+            TenantId: null,
+            PartitionKey: null,
+            Headers: new Dictionary<string, string>(StringComparer.Ordinal),
+            Body: "{}"u8.ToArray()));
+
+        var allDocs = new List<BsonDocument>(305);
+        for (var i = 0; i < 300; i++)
+        {
+            allDocs.Add(new BsonDocument
+            {
+                ["_id"] = i % 2 == 0 ? (BsonValue)$"poison-str-{i}" : ObjectId.GenerateNewId(),
+                ["nextAttemptAtUtc"] = nowUtc.AddMinutes(-10).AddMilliseconds(i),
+                ["createdAtUtc"] = nowUtc.AddMinutes(-10).AddMilliseconds(i)
+            });
+        }
+
+        for (var i = 0; i < validIds.Length; i++)
+        {
+            allDocs.Add(new BsonDocument
+            {
+                ["_id"] = MongoDocumentMapper.GuidToBson(validIds[i]),
+                ["nextAttemptAtUtc"] = nowUtc.AddSeconds(-5 + i),
+                ["createdAtUtc"] = nowUtc.AddSeconds(-5 + i)
+            });
+        }
+
+        var fakeTime = new FakeTimeProvider(new DateTimeOffset(nowUtc));
+        var logger = new CapturingLogger<MongoOutboxStore>();
+        var fakeMongo = new FakeMongoState();
+        fakeMongo.FindAsyncHandler = (filterDoc, _) =>
+        {
+            if (filterDoc.TryGetValue("leaseToken", out var leaseTokenVal))
+            {
+                return validIds.Select(id => new BsonDocument
+                {
+                    ["_id"] = MongoDocumentMapper.GuidToBson(id),
+                    ["outboxMessageId"] = MongoDocumentMapper.GuidToBson(Guid.NewGuid()),
+                    ["leaseToken"] = leaseTokenVal,
+                    ["attemptCount"] = 1,
+                    ["transportName"] = "inmemory",
+                    ["destination"] = "publish:orders.created.v1/v1",
+                    ["routingKey"] = BsonNull.Value,
+                    ["env"] = envDoc
+                }).ToList();
+            }
+
+            var requireBinData = filterDoc.TryGetValue("_id", out var idFilter)
+                && idFilter is BsonDocument idDoc
+                && idDoc.TryGetValue("$type", out var typeVal)
+                && typeVal == "binData";
+
+            BsonArray? excluded = null;
+            if (idFilter is BsonDocument d && d.TryGetValue("$nin", out var ninVal) && ninVal is BsonArray arr)
+            {
+                excluded = arr;
+            }
+
+            return allDocs
+                .Where(doc => !requireBinData || doc["_id"].BsonType == BsonType.Binary)
+                .Where(doc => excluded is null || !excluded.Contains(doc["_id"]))
+                .Take(10)
+                .ToList();
+        };
+        fakeMongo.UpdateManyAsyncHandler = _ => new UpdateResult.Acknowledged(5, 5, null);
+
+        var client = fakeMongo.CreateClient();
+        var options = Options.Create(new AsterMongoMessagingOptions
+        {
+            DatabaseName = "aster_p2b_300_unit",
+            CollectionPrefix = "aster_",
+            DefaultTransport = "inmemory"
+        });
+        var store = new MongoOutboxStore(client, options, fakeTime, logger, hooks: null);
+
+        var claimed = await store.Claim(10, TimeSpan.FromSeconds(30), ["inmemory"], CancellationToken.None);
+        Assert.Equal(5, claimed.Count);
+        Assert.Equal(validIds, claimed.Select(c => c.DeliveryId).ToArray());
+        Assert.DoesNotContain(logger.Entries, e => e.EventId.Id == 3613);
+    }
+
+    [Fact]
+    public void TryBsonToGuid_NonUuidBinarySubTypes_ReturnsFalseWithoutThrowing()
+    {
+        var generic16 = new BsonBinaryData(new byte[16], BsonBinarySubType.Binary);
+        var generic4 = new BsonBinaryData([1, 2, 3, 4], BsonBinarySubType.Binary);
+        var userDefined = new BsonBinaryData(new byte[16], BsonBinarySubType.UserDefined);
+
+        Assert.False(MongoDocumentMapper.TryBsonToGuid(generic16, out var g1));
+        Assert.Equal(Guid.Empty, g1);
+        Assert.False(MongoDocumentMapper.TryBsonToGuid(generic4, out var g2));
+        Assert.Equal(Guid.Empty, g2);
+        Assert.False(MongoDocumentMapper.TryBsonToGuid(userDefined, out var g3));
+        Assert.Equal(Guid.Empty, g3);
+        Assert.False(MongoDocumentMapper.TryBsonToGuid(BsonNull.Value, out var g4));
+        Assert.Equal(Guid.Empty, g4);
     }
 
     [Theory]

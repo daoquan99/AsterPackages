@@ -234,7 +234,7 @@ public static class LoadReportSummary
         sb.AppendLine(CultureInfo.InvariantCulture, $"- **Docker Engine / Desktop:** {env.DockerVersion}");
         sb.AppendLine(CultureInfo.InvariantCulture, $"- **WSL2 Kernel:** {env.Wsl2Kernel}");
         sb.AppendLine(CultureInfo.InvariantCulture, $"- **Container limits:** {env.ContainerLimits}");
-        var prefetchDisplay = options.RabbitAutoPrefetch ? "auto" : options.Prefetch.ToString(CultureInfo.InvariantCulture);
+        var prefetchDisplay = options.FormatEffectivePrefetch();
         var budgetDisplay = options.RabbitPrefetchBudgetBytes switch
         {
             null => "default",

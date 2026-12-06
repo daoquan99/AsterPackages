@@ -652,4 +652,152 @@ public sealed class BatchPublishTests
             host.Dispose();
         }
     }
+
+    [Fact]
+    public async Task PublishAndPublishBatch_ReservedHeader_ThrowConsistentMessage()
+    {
+        var (host, transport, _) = await StartNativeBatchHostAsync();
+        try
+        {
+            var publishEndpoint = host.Services.GetRequiredService<IPublishEndpoint>();
+            var batchEndpoint = host.Services.GetRequiredService<IBatchPublishEndpoint>();
+            var msg = new OrderCreated("res-1", 10m);
+
+            var singleEx = await Assert.ThrowsAsync<ArgumentException>(() =>
+                publishEndpoint.Publish(msg, new PublishOptions { Headers = { ["aster-custom"] = "1" } }));
+            var batchEx = await Assert.ThrowsAsync<ArgumentException>(() =>
+                batchEndpoint.PublishBatch(
+                    [msg],
+                    _ => new PublishOptions { Headers = { ["aster-custom"] = "1" } }));
+
+            Assert.Equal(batchEx.Message, singleEx.Message);
+            Assert.Contains("cannot be used in MessageOptions.Headers.", singleEx.Message, StringComparison.Ordinal);
+            Assert.Empty(transport.NativeBatches);
+            Assert.Empty(transport.SinglePublishes);
+        }
+        finally
+        {
+            await host.StopAsync();
+            host.Dispose();
+        }
+    }
+
+    private sealed class NonArrayResultList(IReadOnlyList<TransportBatchResult> inner) : IReadOnlyList<TransportBatchResult>
+    {
+        public TransportBatchResult this[int index] => inner[index];
+        public int Count => inner.Count;
+        public IEnumerator<TransportBatchResult> GetEnumerator() => inner.GetEnumerator();
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
+    [Fact]
+    public async Task BatchPublish_NativeBatchReturnsNonArrayIReadOnlyList_SyncAndAsync_HandledCorrectly()
+    {
+        BatchCapableTransport? transport = null;
+        using var host = Host.CreateDefaultBuilder()
+            .ConfigureServices(s =>
+            {
+                s.AddAsterMessaging(m =>
+                {
+                    m.Telemetry.Enabled = false;
+                    m.AddMessageContract<OrderCreated>();
+                    m.AddTransport<BatchCapableTransport>("native", t => transport = t);
+                });
+            })
+            .Build();
+
+        await host.StartAsync();
+        try
+        {
+            var endpoint = host.Services.GetRequiredService<IBatchPublishEndpoint>();
+            var messages = new[] { new OrderCreated("nl-1", 1m), new OrderCreated("nl-2", 2m) };
+
+            // 1. Sync-completed non-array IReadOnlyList (all succeeded)
+            transport!.BatchHandler = (items, _) =>
+            {
+                IReadOnlyList<TransportBatchResult> list = new NonArrayResultList(
+                    items.Select(static _ => new TransportBatchResult(new TransportPublishResult(true, true))).ToList());
+                Assert.False(list is TransportBatchResult[]);
+                return Task.FromResult(list);
+            };
+            await endpoint.PublishBatch(messages);
+
+            // 2. Async-completed non-array IReadOnlyList (all succeeded)
+            transport.BatchHandler = async (items, ct) =>
+            {
+                await Task.Yield();
+                IReadOnlyList<TransportBatchResult> list = new NonArrayResultList(
+                    items.Select(static _ => new TransportBatchResult(new TransportPublishResult(true, true))).ToList());
+                return list;
+            };
+            await endpoint.PublishBatch(messages);
+
+            // 3. Sync-completed non-array IReadOnlyList (partial failure)
+            transport.BatchHandler = (_, _) =>
+            {
+                IReadOnlyList<TransportBatchResult> list = new NonArrayResultList(
+                [
+                    new TransportBatchResult(new TransportPublishResult(true, true)),
+                    new TransportBatchResult(new TransportPublishResult(Routed: false, Confirmed: true)),
+                ]);
+                return Task.FromResult(list);
+            };
+            var syncEx = await Assert.ThrowsAsync<BatchPublishException>(() => endpoint.PublishBatch(messages));
+            Assert.Equal(1, syncEx.SucceededCount);
+            Assert.Equal(1, Assert.Single(syncEx.Failures).Index);
+
+            // 4. Async-completed non-array IReadOnlyList (partial failure)
+            transport.BatchHandler = async (_, _) =>
+            {
+                await Task.Yield();
+                return new NonArrayResultList(
+                [
+                    new TransportBatchResult(new TransportPublishResult(Routed: false, Confirmed: true)),
+                    new TransportBatchResult(new TransportPublishResult(true, true)),
+                ]);
+            };
+            var asyncEx = await Assert.ThrowsAsync<BatchPublishException>(() => endpoint.PublishBatch(messages));
+            Assert.Equal(1, asyncEx.SucceededCount);
+            Assert.Equal(0, Assert.Single(asyncEx.Failures).Index);
+
+            Assert.Equal(4, transport.NativeBatches.Count);
+        }
+        finally
+        {
+            await host.StopAsync();
+        }
+    }
+
+    [Fact]
+    public async Task BatchPublish_FastPath_OversizedBody_ThrowsArgumentExceptionWithEnvelopeParam()
+    {
+        BatchCapableTransport? transport = null;
+        using var host = Host.CreateDefaultBuilder()
+            .ConfigureServices(s =>
+            {
+                s.AddAsterMessaging(m =>
+                {
+                    m.Telemetry.Enabled = false;
+                    m.MaxMessageBodyBytes = 32;
+                    m.AddMessageContract<OrderCreated>();
+                    m.AddTransport<BatchCapableTransport>("native", t => transport = t);
+                });
+            })
+            .Build();
+
+        await host.StartAsync();
+        try
+        {
+            var endpoint = host.Services.GetRequiredService<IBatchPublishEndpoint>();
+            var ex = await Assert.ThrowsAsync<ArgumentException>(() =>
+                endpoint.PublishBatch([new OrderCreated(new string('A', 64), 1m)]));
+            Assert.Equal("envelope", ex.ParamName);
+            Assert.Contains("MaxMessageBodyBytes", ex.Message, StringComparison.Ordinal);
+            Assert.Empty(transport!.NativeBatches);
+        }
+        finally
+        {
+            await host.StopAsync();
+        }
+    }
 }

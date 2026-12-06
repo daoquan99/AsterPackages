@@ -868,4 +868,88 @@ public sealed class InMemoryPerformanceAndFlowTests
 
         await host.StopAsync();
     }
+
+    [Fact]
+    public async Task InMemory_PublishBatch_HomogeneousFanOut_SecondTargetQueueFull_CompletesWithoutDuplicates()
+    {
+        await using var transport = new InMemoryTransport { QueueCapacity = 2 };
+        await transport.Start("inmemory");
+
+        var contract = new MessageContractId("fanout.bounded", 1);
+        var ep1 = new EndpointDefinition("ep-1", "inmemory", [contract], null, 1, null);
+        var ep2 = new EndpointDefinition("ep-2", "inmemory", [contract], null, 1, null);
+        await transport.Provisioner.Provision(ep1);
+        await transport.Provisioner.Provision(ep2);
+
+        static MessageEnvelope MakeEnv(string id) => new(
+            MessageId: id,
+            MessageType: "fanout.bounded",
+            SchemaVersion: 1,
+            ContentType: "application/json",
+            CreatedAtUtc: new DateTimeOffset(2026, 12, 5, 0, 0, 0, TimeSpan.Zero),
+            CorrelationId: null,
+            CausationId: null,
+            TraceParent: null,
+            TenantId: null,
+            PartitionKey: null,
+            Headers: new Dictionary<string, string>(StringComparer.Ordinal),
+            Body: "{}"u8.ToArray());
+
+        // Pre-fill ep-2 (capacity = 2) so ep-1 has space (t = 0 succeeds) while ep-2 is full (t = 1 hits slow path).
+        Assert.True((await transport.Publisher.Send(MakeEnv("prefill-1"), "ep-2")).Routed);
+        Assert.True((await transport.Publisher.Send(MakeEnv("prefill-2"), "ep-2")).Routed);
+
+        var batchPublisher = (ITransportBatchPublisher)transport.Publisher;
+        var batchItems = new TransportBatchItem[]
+        {
+            new(MakeEnv("batch-0"), Destination: null),
+            new(MakeEnv("batch-1"), Destination: null),
+            new(MakeEnv("batch-2"), Destination: null),
+        };
+
+        var batchTask = batchPublisher.PublishBatch(batchItems);
+        Assert.False(batchTask.IsCompleted);
+
+        var ep1Seen = new ConcurrentQueue<string>();
+        var ep2Seen = new ConcurrentQueue<string>();
+        var ep1Done = TestAsync.NewTcs();
+        var ep2Done = TestAsync.NewTcs();
+
+        await using var c1 = transport.CreateConsumer(ep1, (m, _) =>
+        {
+            ep1Seen.Enqueue(m.Envelope.MessageId);
+            if (ep1Seen.Count == 3)
+            {
+                ep1Done.TrySetResult();
+            }
+
+            return Task.CompletedTask;
+        });
+
+        await using var c2 = transport.CreateConsumer(ep2, (m, _) =>
+        {
+            ep2Seen.Enqueue(m.Envelope.MessageId);
+            if (ep2Seen.Count == 5)
+            {
+                ep2Done.TrySetResult();
+            }
+
+            return Task.CompletedTask;
+        });
+
+        await c1.Start();
+        await c2.Start();
+
+        var results = await batchTask.WaitAsync(TestAsync.SafetyTimeout);
+        Assert.Equal(3, results.Count);
+        Assert.All(results, r => Assert.True(r.Result is { Confirmed: true, Routed: true }));
+
+        await ep1Done.Task.WaitAsync(TestAsync.SafetyTimeout);
+        await ep2Done.Task.WaitAsync(TestAsync.SafetyTimeout);
+
+        Assert.Equal(["batch-0", "batch-1", "batch-2"], ep1Seen.ToArray());
+        Assert.Equal(["prefill-1", "prefill-2", "batch-0", "batch-1", "batch-2"], ep2Seen.ToArray());
+
+        await transport.Stop();
+    }
 }

@@ -99,10 +99,11 @@ await session.WithTransactionAsync(async (s, txCt) =>
 
 ## Known Limitations
 
-- **Non-UUID `_id` poison documents:** If external writes insert outbox documents whose `_id` is not a BSON binary UUID (`UuidStandard`/`UuidLegacy`), `Claim` skips those documents without blocking valid deliveries and emits a rate-limited Warning (`3613`, 30-second cooldown, logging only the collection name and skipped count—never `_id` values or payloads). Inspect and remediate out-of-band without reading `env.body` using:
+- **Non-UUID `_id` poison documents:** Step 1 of `MongoOutboxStore.Claim` filters `_id: { $type: "binData" }` in MongoDB, so documents inserted externally with non-binary `_id` values (such as `ObjectId`, `string`, or `int`) are excluded at query time without blocking valid deliveries and without emitting Warning `3613`. If a document has a `binData` `_id` that is not a valid UUID (`UuidStandard`/`UuidLegacy`), `Claim` skips it (up to 3 rounds per call) and emits a rate-limited Warning (`3613`, 30-second cooldown, logging only the collection name and cumulative **skip-event count** during the cooldown window—not distinct document count—and never `_id` values or payloads). Inspect and remediate out-of-band without reading `env.body` using:
   ```js
   db.<prefix>outbox.find({ _id: { $not: { $type: "binData" } } }, { _id: 1, status: 1, transportName: 1, createdAtUtc: 1 })
   ```
+  *(If Warning `3613` continues to fire, also inspect `status < 2` documents with `binData` `_id`s whose subtype is not `3`/`4` or whose length is not `16` bytes.)*
 - **Global `AsterMongoInboxOptions.DuplicateCheck`:** `DuplicateCheck` is configured globally across all consumers registered via `AddAsterMongoInbox` rather than per consumer; multiple `AddAsterMongoInbox` calls overwrite `DuplicateCheck` with the last configured value.
 - **Replica set required:** Standalone MongoDB instances are rejected at startup (`3601`) because multi-document transactions are required.
 
@@ -123,4 +124,4 @@ Connection strings, credentials, payloads, and `MongoException.Message` are neve
 - **`3610` (Debug):** Duplicate delivery suppressed by MongoDB inbox.
 - **`3611` (Warning):** Retrying inbox `CommitTransaction` after `UnknownTransactionCommitResult`.
 - **`3612` (Warning):** Retrying `CancelScheduled` `CommitTransaction` after `UnknownTransactionCommitResult`.
-- **`3613` (Warning):** Skipped outbox document(s) with non-UUID `_id` during `Claim` (rate-limited per 30 s cooldown; reports collection name and skipped count only).
+- **`3613` (Warning):** Recorded non-UUID `binData` `_id` skip event(s) during `Claim` (rate-limited per 30 s cooldown; reports collection name and cumulative skip-event count only; non-`binData` `_id`s are excluded by Step 1 without logging).

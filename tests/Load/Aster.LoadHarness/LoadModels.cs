@@ -38,7 +38,59 @@ public sealed record LoadRunResult
     public int Gen1Collections { get; init; }
     public int Gen2Collections { get; init; }
     public string? ContainerImage { get; init; }
+    public SoakSummary? Soak { get; init; }
+    public ChaosSummary? Chaos { get; init; }
 }
+
+public sealed record SoakSummary
+{
+    public double DurationSeconds { get; init; }
+    public double WarmupSeconds { get; init; }
+    public double TargetRateMsgPerSec { get; init; }
+    public int SampleCount { get; init; }
+    public long BaselineRssBytes { get; init; }
+    public long PeakRssBytes { get; init; }
+    public long FinalRssBytes { get; init; }
+    public double RssNetGrowthPercent { get; init; }
+    public double RssGrowthPercentPerHour { get; init; }
+    public int Gen2Delta { get; init; }
+    public int BaselineHandles { get; init; }
+    public int FinalHandles { get; init; }
+    public int PeakHandles { get; init; }
+    public int BaselineTcpConnections { get; init; }
+    public int FinalTcpConnections { get; init; }
+    public int PeakTcpConnections { get; init; }
+    public int? BaselineBrokerConnections { get; init; }
+    public int? FinalBrokerConnections { get; init; }
+    public int? PeakBrokerConnections { get; init; }
+    public int? BaselineBrokerChannels { get; init; }
+    public int? FinalBrokerChannels { get; init; }
+    public int? PeakBrokerChannels { get; init; }
+    public string? SamplesFile { get; init; }
+}
+
+public sealed record ChaosSummary
+{
+    public required string Target { get; init; }
+    public int PauseSeconds { get; init; }
+    public int Rounds { get; init; }
+    public string? EventsFile { get; init; }
+    public IReadOnlyList<ChaosFaultEvent> Events { get; init; } = [];
+}
+
+public sealed record ChaosFaultEvent(
+    int Round,
+    string FaultType,
+    string Target,
+    DateTimeOffset StartedAtUtc,
+    double FaultDurationSeconds,
+    double RecoverySeconds,
+    bool Recovered,
+    long SentBefore,
+    long ReceivedBefore,
+    long SentAfterRecovery,
+    long ReceivedAfterRecovery,
+    string? Notes);
 
 public sealed class LoadRunContext : IAsyncDisposable
 {
@@ -48,8 +100,11 @@ public sealed class LoadRunContext : IAsyncDisposable
     private readonly List<IAsyncDisposable> _resources = [];
     private readonly object _gate = new();
     private Reporting.LoadCorrectnessTracker? _activeTracker;
+    private Func<(long Expected, long Unique, long Duplicates)>? _activeProgressProvider;
     private long _activeExpectedMessages;
     private string? _activeContainerImage;
+
+    public string? OutputDirectory { get; internal set; }
 
     public void SetActiveTracker(Reporting.LoadCorrectnessTracker tracker, long expectedMessages, string? containerImage = null)
     {
@@ -57,7 +112,22 @@ public sealed class LoadRunContext : IAsyncDisposable
         lock (_gate)
         {
             _activeTracker = tracker;
+            _activeProgressProvider = null;
             _activeExpectedMessages = expectedMessages;
+            _activeContainerImage = containerImage;
+        }
+    }
+
+    public void SetActiveProgressProvider(
+        Func<(long Expected, long Unique, long Duplicates)> progressProvider,
+        string? containerImage = null)
+    {
+        ArgumentNullException.ThrowIfNull(progressProvider);
+        lock (_gate)
+        {
+            _activeTracker = null;
+            _activeProgressProvider = progressProvider;
+            _activeExpectedMessages = 0;
             _activeContainerImage = containerImage;
         }
     }
@@ -67,6 +137,7 @@ public sealed class LoadRunContext : IAsyncDisposable
         lock (_gate)
         {
             _activeTracker = null;
+            _activeProgressProvider = null;
             _activeExpectedMessages = 0;
             _activeContainerImage = null;
         }
@@ -76,6 +147,12 @@ public sealed class LoadRunContext : IAsyncDisposable
     {
         lock (_gate)
         {
+            if (_activeProgressProvider is not null)
+            {
+                var (exp, uniq, dup) = _activeProgressProvider();
+                return (exp > 0 ? exp : defaultExpectedMessages, uniq, dup, _activeContainerImage);
+            }
+
             if (_activeTracker is null)
             {
                 return (defaultExpectedMessages, 0L, 0L, _activeContainerImage);
