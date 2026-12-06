@@ -93,7 +93,8 @@ public sealed class AsterDapperInboxOptions
 public sealed class AsterDapperSagaStoreOptions
 {
     /// <summary>
-    /// Gets the saga data CLR types managed by the Dapper saga store.
+    /// Gets the saga handler CLR types (<c>TSaga</c>) managed by the Dapper saga store and matched via
+    /// <see cref="Aster.Messaging.Sagas.ISagaStore.CanStore(Type)"/> during startup validation.
     /// </summary>
     public ISet<Type> Sagas { get; } = new HashSet<Type>();
 }

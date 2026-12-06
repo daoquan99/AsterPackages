@@ -109,7 +109,7 @@ internal static class DapperSchemaValidation
     {
         if (options.Sagas.Count == 0)
         {
-            errors.Add("AddAsterDapperSagaStore requires at least one saga data CLR type registered in Sagas.");
+            errors.Add("AddAsterDapperSagaStore requires at least one saga handler CLR type (TSaga) registered in Sagas.");
         }
     }
 
@@ -226,6 +226,19 @@ internal static class DapperGuidGenerator
 
         return new Guid(bytes, bigEndian: true);
     }
+
+    /// <summary>
+    /// Creates a unique per-call SQL savepoint identifier (<c>aster_</c> followed by 24 lowercase hex characters;
+    /// 30 characters total, within SQL Server's 32-character savepoint limit and PostgreSQL's 63-byte identifier limit).
+    /// </summary>
+    public static string CreateSavepointName() =>
+        string.Create(30, Guid.NewGuid(), static (span, id) =>
+        {
+            "aster_".CopyTo(span);
+            Span<char> hex = stackalloc char[32];
+            id.TryFormat(hex, out _, "N");
+            hex[..24].CopyTo(span[6..]);
+        });
 }
 
 internal static class DapperEnvelopeMapper

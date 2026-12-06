@@ -1,6 +1,7 @@
 using System.Data;
 using System.Data.Common;
 using System.Numerics;
+using System.Text.RegularExpressions;
 using Aster.Messaging.Persistence.Dapper.PostgreSql;
 using Aster.Messaging.Persistence.Dapper.SqlServer;
 using Aster.Messaging.Persistence.Dapper.Tests.Fakes;
@@ -370,6 +371,186 @@ public sealed class DapperOutboxUnitTests
         Assert.DoesNotContain(fakeInner.Commands, static c => c.CommandText.Contains("ANY(", StringComparison.OrdinalIgnoreCase));
         Assert.DoesNotContain(fakeInner.Commands, static c => c.CommandText.Contains("unnest(", StringComparison.OrdinalIgnoreCase));
         Assert.DoesNotContain(fakeInner.Commands, static c => c.CommandText.Contains("make_interval(", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task SqlServer_EnqueueSingle_UsesUniqueSavepointNames_AndDoesNotRollbackEarlierSavepointOnCancel()
+    {
+        var fakeConn = new FakeDbConnection();
+        fakeConn.Open();
+        using var tx = fakeConn.BeginTransaction();
+
+        var services = CreateServices(out _, defaultTransport: "in-memory");
+        await using var sp = services.BuildServiceProvider();
+        var publisher = sp.GetRequiredService<IDapperOutboxPublisher>();
+
+        await publisher.EnqueueAsync(fakeConn, tx, new SampleDapperEvent("sql-sp-1"), new DapperOutboxPublishOptions { MessageId = "sql-sp-1" });
+        var firstCmd = Assert.Single(fakeConn.Commands).CommandText;
+        var sp1 = Regex.Match(firstCmd, @"SAVE TRANSACTION (?<name>aster_[0-9a-f]{24});").Groups["name"].Value;
+        Assert.False(string.IsNullOrEmpty(sp1));
+        Assert.True(sp1.Length < 32);
+
+        // Pre-cancelled direct provider call must not issue a rollback at all.
+        var sqlProvider = new SqlServerDapperPersistenceProvider();
+        using var preCancelled = new CancellationTokenSource();
+        preCancelled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            sqlProvider.EnqueueSingleAsync(
+                fakeConn,
+                tx,
+                "messaging",
+                new OutboxMessageRecord(Guid.NewGuid(), "sql-sp-pre", "evt", 1, "application/json", DateTime.UtcNow, null, null, null, null, null, "{}", "{}"),
+                [new OutboxDeliveryRecord(Guid.NewGuid(), Guid.NewGuid(), "in-memory", "publish:evt/v1", null, 0, 0, null)],
+                TimeSpan.FromSeconds(5),
+                preCancelled.Token));
+        Assert.Single(fakeConn.Commands);
+
+        // Even when cancelled inside ExecuteNonQueryAsync (after passing pre-flight checks), the second call uses a distinct
+        // savepoint name and never rolls back sp1.
+        using var hookCts = new CancellationTokenSource();
+        using var hookConn = new HookedPreCancelDbConnection(fakeConn, () => hookCts.Cancel());
+        using var hookTx = hookConn.WrapExistingTransaction(tx);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            publisher.EnqueueAsync(hookConn, hookTx, new SampleDapperEvent("sql-sp-2"), new DapperOutboxPublishOptions { MessageId = "sql-sp-2" }, hookCts.Token));
+
+        var secondBatch = hookConn.AttemptedCommandTexts[0];
+        var sp2 = Regex.Match(secondBatch, @"SAVE TRANSACTION (?<name>aster_[0-9a-f]{24});").Groups["name"].Value;
+        Assert.False(string.IsNullOrEmpty(sp2));
+        Assert.NotEqual(sp1, sp2);
+
+        foreach (var cmd in fakeConn.Commands.Skip(1))
+        {
+            Assert.DoesNotContain(sp1, cmd.CommandText, StringComparison.Ordinal);
+            Assert.Contains(sp2, cmd.CommandText, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task PostgreSql_EnqueueSingle_ExecutesOneCommandOnSuccess_WithOrderByOrd_AndUniqueSavepoint()
+    {
+        var fakeConn = new FakeDbConnection();
+        fakeConn.Open();
+        using var tx = fakeConn.BeginTransaction();
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddAsterMessaging(m =>
+        {
+            m.AddTransport<Aster.Messaging.Transport.InMemory.InMemoryTransport>("in-memory");
+            m.AddMessageContract<SampleDapperEvent>();
+            m.UseDefaultTransport("in-memory");
+        });
+        services.AddAsterDapperPostgreSql("Host=localhost;Database=UnitTest;Include Error Detail=false", o =>
+        {
+            o.DefaultTransport = "in-memory";
+            o.ValidateSchemaOnStartup = false;
+        });
+
+        await using var sp = services.BuildServiceProvider();
+        var publisher = sp.GetRequiredService<IDapperOutboxPublisher>();
+        var batchPublisher = sp.GetRequiredService<IDapperOutboxBatchPublisher>();
+
+        // 1. Single enqueue must execute exactly 1 combined command on success.
+        await publisher.EnqueueAsync(fakeConn, tx, new SampleDapperEvent("pg-one-1"), new DapperOutboxPublishOptions { MessageId = "pg-one-1" });
+        var cmd1 = Assert.Single(fakeConn.Commands);
+        var sp1Match = Regex.Match(cmd1.CommandText, @"^SAVEPOINT (?<name>aster_[0-9a-f]{24});");
+        Assert.True(sp1Match.Success, $"Expected SAVEPOINT aster_<24hex>; prefix, got: {cmd1.CommandText}");
+        var sp1 = sp1Match.Groups["name"].Value;
+        Assert.EndsWith($"RELEASE SAVEPOINT {sp1};", cmd1.CommandText, StringComparison.Ordinal);
+        Assert.Contains("WITH ins_msg AS", cmd1.CommandText, StringComparison.Ordinal);
+        Assert.Contains("ORDER BY v.ord", cmd1.CommandText, StringComparison.Ordinal);
+
+        // 2. Second single enqueue uses a distinct savepoint name and also executes 1 command.
+        await publisher.EnqueueAsync(fakeConn, tx, new SampleDapperEvent("pg-one-2"), new DapperOutboxPublishOptions { MessageId = "pg-one-2" });
+        Assert.Equal(2, fakeConn.Commands.Count);
+        var sp2Match = Regex.Match(fakeConn.Commands[1].CommandText, @"^SAVEPOINT (?<name>aster_[0-9a-f]{24});");
+        Assert.True(sp2Match.Success);
+        Assert.NotEqual(sp1, sp2Match.Groups["name"].Value);
+
+        // 3. Direct zero-delivery EnqueueSingleAsync also executes 1 combined command.
+        fakeConn.Commands.Clear();
+        var pgProvider = new PostgreSqlDapperPersistenceProvider(
+            Options.Create(new AsterDapperMessagingOptions { ConnectionString = "Host=localhost;Database=UnitTest;Include Error Detail=false" }),
+            NullLogger<PostgreSqlDapperPersistenceProvider>.Instance);
+        await pgProvider.EnqueueSingleAsync(
+            fakeConn,
+            tx,
+            "messaging",
+            new OutboxMessageRecord(Guid.NewGuid(), "pg-zero-del", "evt", 1, "application/json", DateTime.UtcNow, null, null, null, null, null, "{}", "{}"),
+            [],
+            TimeSpan.FromSeconds(5),
+            CancellationToken.None);
+        Assert.Single(fakeConn.Commands);
+
+        // 4. Server failure sends ROLLBACK TO SAVEPOINT x; RELEASE SAVEPOINT x; matching the combined command's savepoint name.
+        fakeConn.Commands.Clear();
+        fakeConn.NonQueryHandlers.Enqueue(_ => throw new InvalidOperationException("Simulated server failure."));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            publisher.EnqueueAsync(fakeConn, tx, new SampleDapperEvent("pg-fail-1"), new DapperOutboxPublishOptions { MessageId = "pg-fail-1" }));
+        Assert.Equal(2, fakeConn.Commands.Count);
+        var spFail = Regex.Match(fakeConn.Commands[0].CommandText, @"^SAVEPOINT (?<name>aster_[0-9a-f]{24});").Groups["name"].Value;
+        Assert.Equal($"ROLLBACK TO SAVEPOINT {spFail}; RELEASE SAVEPOINT {spFail};", fakeConn.Commands[1].CommandText);
+
+        // 5. Multi-row batch delivery insert emits explicit ORDER BY v.ord like SQL Server.
+        fakeConn.Commands.Clear();
+        var msgs = new[] { new SampleDapperEvent("pg-mr-1"), new SampleDapperEvent("pg-mr-2") };
+        await batchPublisher.EnqueueBatchAsync(fakeConn, tx, msgs, m => new DapperOutboxPublishOptions { MessageId = m.OrderId });
+        Assert.Contains(fakeConn.Commands, static c => c.CommandText.Contains("INSERT INTO \"messaging\".\"OutboxDeliveries\"", StringComparison.Ordinal) && c.CommandText.Contains("ORDER BY v.ord", StringComparison.Ordinal));
+    }
+
+    private sealed class HookedPreCancelDbConnection(FakeDbConnection inner, Action beforeNonQuery) : DbConnection
+    {
+        public List<string> AttemptedCommandTexts { get; } = [];
+        [System.Diagnostics.CodeAnalysis.AllowNull]
+        public override string ConnectionString { get => inner.ConnectionString; set => inner.ConnectionString = value ?? string.Empty; }
+        public override string Database => inner.Database;
+        public override string DataSource => inner.DataSource;
+        public override string ServerVersion => inner.ServerVersion;
+        public override ConnectionState State => inner.State;
+        public override void ChangeDatabase(string databaseName) => inner.ChangeDatabase(databaseName);
+        public override void Close() => inner.Close();
+        public override void Open() => inner.Open();
+        public DbTransaction WrapExistingTransaction(DbTransaction tx) => new HookedTx(this, tx);
+        protected override DbTransaction BeginDbTransaction(IsolationLevel isolationLevel) => new HookedTx(this, inner.BeginTransaction(isolationLevel));
+        protected override DbCommand CreateDbCommand() => new HookedCmd(this, inner.CreateCommand(), beforeNonQuery);
+
+        private sealed class HookedTx(HookedPreCancelDbConnection conn, DbTransaction innerTx) : DbTransaction
+        {
+            internal DbTransaction Inner => innerTx;
+            public override IsolationLevel IsolationLevel => innerTx.IsolationLevel;
+            protected override DbConnection DbConnection => conn;
+            public override void Commit() => innerTx.Commit();
+            public override void Rollback() => innerTx.Rollback();
+        }
+
+        private sealed class HookedCmd(HookedPreCancelDbConnection conn, DbCommand innerCmd, Action beforeNonQuery) : DbCommand
+        {
+            private DbConnection? _conn = conn;
+            private DbTransaction? _tx;
+            [System.Diagnostics.CodeAnalysis.AllowNull]
+            public override string CommandText { get => innerCmd.CommandText; set => innerCmd.CommandText = value ?? string.Empty; }
+            public override int CommandTimeout { get => innerCmd.CommandTimeout; set => innerCmd.CommandTimeout = value; }
+            public override CommandType CommandType { get => innerCmd.CommandType; set => innerCmd.CommandType = value; }
+            public override bool DesignTimeVisible { get => innerCmd.DesignTimeVisible; set => innerCmd.DesignTimeVisible = value; }
+            public override UpdateRowSource UpdatedRowSource { get => innerCmd.UpdatedRowSource; set => innerCmd.UpdatedRowSource = value; }
+            protected override DbConnection? DbConnection { get => _conn; set => _conn = value; }
+            protected override DbParameterCollection DbParameterCollection => innerCmd.Parameters;
+            protected override DbTransaction? DbTransaction
+            {
+                get => _tx;
+                set { _tx = value; innerCmd.Transaction = value is HookedTx ht ? ht.Inner : value; }
+            }
+            public override void Cancel() => innerCmd.Cancel();
+            public override void Prepare() => innerCmd.Prepare();
+            public override int ExecuteNonQuery() { conn.AttemptedCommandTexts.Add(CommandText); beforeNonQuery(); return innerCmd.ExecuteNonQuery(); }
+            public override Task<int> ExecuteNonQueryAsync(CancellationToken cancellationToken) { conn.AttemptedCommandTexts.Add(CommandText); beforeNonQuery(); return innerCmd.ExecuteNonQueryAsync(cancellationToken); }
+            public override object? ExecuteScalar() => innerCmd.ExecuteScalar();
+            public override Task<object?> ExecuteScalarAsync(CancellationToken cancellationToken) => innerCmd.ExecuteScalarAsync(cancellationToken);
+            protected override DbDataReader ExecuteDbDataReader(CommandBehavior behavior) => innerCmd.ExecuteReader(behavior);
+            protected override Task<DbDataReader> ExecuteDbDataReaderAsync(CommandBehavior behavior, CancellationToken cancellationToken) => innerCmd.ExecuteReaderAsync(behavior, cancellationToken);
+            protected override DbParameter CreateDbParameter() => innerCmd.CreateParameter();
+        }
     }
 
     private sealed class DetachedDbTransaction : DbTransaction

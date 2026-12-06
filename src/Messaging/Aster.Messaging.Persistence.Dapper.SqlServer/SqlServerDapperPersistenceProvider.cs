@@ -298,8 +298,11 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
 
         if (deliveries.Count <= EnqueueDeliveriesChunkSize)
         {
-            var sb = new StringBuilder(deliveries.Count * 110 + 512);
-            sb.AppendLine("SAVE TRANSACTION aster_dapper_enq;")
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var savepointName = DapperGuidGenerator.CreateSavepointName();
+            var sb = new StringBuilder(deliveries.Count * 110 + 576);
+            sb.Append("SAVE TRANSACTION ").Append(savepointName).AppendLine(";")
                 .AppendLine("BEGIN TRY")
                 .Append("INSERT INTO [").Append(validated).Append("].[OutboxMessages] ")
                 .Append("([Id], [MessageId], [MessageType], [SchemaVersion], [ContentType], [Payload], [Headers], [CreatedAtUtc], [CorrelationId], [CausationId], [TraceParent], [TenantId], [PartitionKey]) ")
@@ -309,7 +312,7 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
                 .AppendLine("END TRY")
                 .AppendLine("BEGIN CATCH")
                 .AppendLine("    IF @@TRANCOUNT > 0 AND XACT_STATE() = 1")
-                .AppendLine("        ROLLBACK TRANSACTION aster_dapper_enq;")
+                .Append("        ROLLBACK TRANSACTION ").Append(savepointName).AppendLine(";")
                 .AppendLine("    THROW;")
                 .Append("END CATCH;");
 
@@ -320,9 +323,11 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
             }
             catch
             {
-                // A TDS attention signal (CommandTimeout or CancellationToken) aborts the SQL batch without
-                // entering T-SQL BEGIN CATCH; explicitly roll back the savepoint using CancellationToken.None.
-                await TryRollbackSavepointAsync(connection, transaction, timeoutSec).ConfigureAwait(false);
+                // A TDS attention signal (CommandTimeout or mid-batch CancellationToken) aborts the SQL batch without
+                // entering T-SQL BEGIN CATCH; roll back this call's unique savepoint with CancellationToken.None.
+                // If cancellation occurred before SqlClient sent the batch, SQL Server reports 6401 ("no such savepoint")
+                // harmlessly without touching any earlier savepoint in the caller transaction.
+                await TryRollbackSavepointAsync(connection, transaction, savepointName, timeoutSec).ConfigureAwait(false);
                 throw;
             }
             return;
@@ -1440,13 +1445,16 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         Func<Task> action,
         CancellationToken cancellationToken)
     {
-        const string saveSql = "SAVE TRANSACTION aster_dapper_enq;";
+        var savepointName = DapperGuidGenerator.CreateSavepointName();
+        var savepointCreated = false;
+        var saveSql = $"SAVE TRANSACTION {savepointName};";
 
         await connection.ExecuteAsync(new CommandDefinition(
             saveSql,
             transaction: transaction,
             commandTimeout: timeoutSec,
             cancellationToken: cancellationToken)).ConfigureAwait(false);
+        savepointCreated = true;
 
         try
         {
@@ -1454,7 +1462,10 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         }
         catch
         {
-            await TryRollbackSavepointAsync(connection, transaction, timeoutSec).ConfigureAwait(false);
+            if (savepointCreated)
+            {
+                await TryRollbackSavepointAsync(connection, transaction, savepointName, timeoutSec).ConfigureAwait(false);
+            }
             throw;
         }
     }
@@ -1462,11 +1473,12 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
     private static async Task TryRollbackSavepointAsync(
         DbConnection connection,
         DbTransaction transaction,
+        string savepointName,
         int timeoutSec)
     {
-        const string rollbackSql = """
+        var rollbackSql = $"""
             IF @@TRANCOUNT > 0 AND XACT_STATE() = 1
-                ROLLBACK TRANSACTION aster_dapper_enq;
+                ROLLBACK TRANSACTION {savepointName};
             """;
 
         try
@@ -1477,10 +1489,14 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
                 commandTimeout: timeoutSec,
                 cancellationToken: CancellationToken.None)).ConfigureAwait(false);
         }
+        catch (SqlException ex) when (ex.Number is 6401 or 3708)
+        {
+            // Savepoint was not created on SQL Server (e.g., pre-send cancellation before SAVE TRANSACTION executed);
+            // let the original enqueue exception propagate without masking it.
+        }
         catch
         {
-            // Best-effort savepoint rollback (for example if cancelled before SAVE TRANSACTION ran);
-            // let the original enqueue exception propagate.
+            // Best-effort savepoint rollback; let the original enqueue exception propagate.
         }
     }
 

@@ -84,10 +84,10 @@ public static class AsterDapperPersistenceServiceCollectionExtensions
     }
 
     /// <summary>
-    /// Registers a Dapper-backed <see cref="ISagaStore"/> for the specified saga data types.
+    /// Registers a Dapper-backed <see cref="ISagaStore"/> for the specified saga handler types (<c>TSaga</c>).
     /// </summary>
     /// <param name="services">The target service collection.</param>
-    /// <param name="configure">Callback registering the saga data CLR types persisted by Dapper.</param>
+    /// <param name="configure">Callback registering the saga handler CLR types (<c>TSaga</c>) checked by <see cref="ISagaStore.CanStore(Type)"/> and persisted by Dapper.</param>
     /// <returns>The <paramref name="services"/> collection for chaining.</returns>
     public static IServiceCollection AddAsterDapperSagaStore(
         this IServiceCollection services,

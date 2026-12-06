@@ -187,4 +187,50 @@ public sealed class DapperSagaAndCleanupUnitTests
 
         Assert.Empty(fakeConn.Commands);
     }
+
+    [Fact]
+    public async Task AddAsterDapperSagaStore_RegistersHandlerType_MatchingStartupSagaValidator()
+    {
+        var fakeConn = new FakeDbConnection();
+        using var host = Host.CreateDefaultBuilder()
+            .ConfigureServices(services =>
+            {
+                services.AddAsterMessaging(m =>
+                {
+                    m.AddTransport<Aster.Messaging.Transport.InMemory.InMemoryTransport>("in-memory");
+                    m.AddSaga<SampleDapperHandlerSaga, SampleDapperSagaData>(s =>
+                    {
+                        s.Name = "sample-dapper-handler-saga";
+                        s.Event<SampleDapperSagaStart>(e => e.CorrelationId).StartsSaga().InStates(SagaStates.Initial);
+                    });
+                });
+                services.AddAsterDapperSqlServer(o =>
+                {
+                    o.ConnectionFactory = _ => fakeConn;
+                    o.ValidateSchemaOnStartup = false;
+                });
+                services.AddAsterDapperSagaStore(o => o.Sagas.Add(typeof(SampleDapperHandlerSaga)));
+            })
+            .Build();
+
+        await host.StartAsync();
+        try
+        {
+            var store = host.Services.GetRequiredService<ISagaStore>();
+            Assert.True(store.CanStore(typeof(SampleDapperHandlerSaga)));
+            Assert.False(store.CanStore(typeof(SampleDapperSagaData)));
+        }
+        finally
+        {
+            await host.StopAsync();
+        }
+    }
+
+    [AsterMessage("test.dapper.saga-start", 1)]
+    public sealed record SampleDapperSagaStart(string CorrelationId);
+
+    public sealed class SampleDapperHandlerSaga : ISagaHandler<SampleDapperSagaData, SampleDapperSagaStart>
+    {
+        public Task Handle(SagaContext<SampleDapperSagaData, SampleDapperSagaStart> context) => Task.CompletedTask;
+    }
 }

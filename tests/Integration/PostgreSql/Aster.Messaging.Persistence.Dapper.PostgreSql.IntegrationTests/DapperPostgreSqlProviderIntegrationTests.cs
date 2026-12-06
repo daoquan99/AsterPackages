@@ -799,6 +799,103 @@ public sealed class DapperPostgreSqlProviderIntegrationTests(DapperPostgreSqlCon
         Assert.Equal(0, await sagaCleanup.DeleteCompletedSagasOlderThan(TimeSpan.MaxValue, 10));
     }
 
+    [Fact]
+    public async Task Enqueue_TwoEnqueuesInSameTransaction_SecondCancelledBeforeExecute_CaughtAndCommitted_PreservesFirstEnqueueAndBusinessWrites()
+    {
+        await using var db = await fixture.CreateDatabaseAsync(initializeDapperSchema: true);
+        await db.EnsureBusinessTablesAsync();
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddAsterMessaging(m =>
+        {
+            m.AddTransport<InMemoryTransport>("mem");
+            m.AddMessageContract<DapperPgOrderCreated>();
+        });
+        services.AddAsterDapperPostgreSql(db.ConnectionString, o => o.DefaultTransport = "mem");
+        await using var sp = services.BuildServiceProvider();
+
+        var publisher = sp.GetRequiredService<IDapperOutboxPublisher>();
+
+        await using (var conn = new NpgsqlConnection(db.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var tx = await conn.BeginTransactionAsync();
+
+            await conn.ExecuteAsync(
+                "INSERT INTO \"orders\".\"OrderRecords\" (\"Id\", \"OrderNumber\", \"Amount\") VALUES (@Id, @OrderNumber, @Amount);",
+                new { Id = Guid.NewGuid(), OrderNumber = "PG-BIZ-P2A-A", Amount = 10m },
+                tx);
+
+            await publisher.EnqueueAsync(
+                conn,
+                tx,
+                new DapperPgOrderCreated(Guid.NewGuid(), "PG-P2A-1", 10m),
+                new DapperOutboxPublishOptions { MessageId = "pg-p2a-msg-1" });
+
+            await conn.ExecuteAsync(
+                "INSERT INTO \"orders\".\"OrderRecords\" (\"Id\", \"OrderNumber\", \"Amount\") VALUES (@Id, @OrderNumber, @Amount);",
+                new { Id = Guid.NewGuid(), OrderNumber = "PG-BIZ-P2A-B", Amount = 20m },
+                tx);
+
+            using var cts2 = new CancellationTokenSource();
+            await using var hookConn = new PassThroughDbConnection(conn, ownsInner: false, beforeNonQuery: () => cts2.Cancel());
+            await using var hookTx = hookConn.WrapExistingTransaction(tx);
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                publisher.EnqueueAsync(
+                    hookConn,
+                    hookTx,
+                    new DapperPgOrderCreated(Guid.NewGuid(), "PG-P2A-2", 20m),
+                    new DapperOutboxPublishOptions { MessageId = "pg-p2a-msg-2" },
+                    cts2.Token));
+
+            await tx.CommitAsync();
+        }
+
+        Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM \"orders\".\"OrderRecords\" WHERE \"OrderNumber\" = 'PG-BIZ-P2A-A';"));
+        Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM \"orders\".\"OrderRecords\" WHERE \"OrderNumber\" = 'PG-BIZ-P2A-B';"));
+        Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM \"messaging\".\"OutboxMessages\" WHERE \"MessageId\" = 'pg-p2a-msg-1';"));
+        Assert.Equal(0, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM \"messaging\".\"OutboxMessages\" WHERE \"MessageId\" = 'pg-p2a-msg-2';"));
+    }
+
+    [Fact]
+    public async Task EnqueueBatchMultiRow_PreservesFifoSequenceOrder()
+    {
+        await using var db = await fixture.CreateDatabaseAsync(initializeDapperSchema: true);
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddAsterMessaging(m =>
+        {
+            m.AddTransport<InMemoryTransport>("mem");
+            m.AddMessageContract<DapperPgOrderCreated>();
+        });
+        services.AddAsterDapperPostgreSql(db.ConnectionString, o =>
+        {
+            o.DefaultTransport = "mem";
+            o.BulkInsertThreshold = 100;
+        });
+        await using var sp = services.BuildServiceProvider();
+
+        var batchPublisher = sp.GetRequiredService<IDapperOutboxBatchPublisher>();
+        var store = sp.GetRequiredService<IOutboxStore>();
+
+        var events = Enumerable.Range(0, 25)
+            .Select(i => new DapperPgOrderCreated(Guid.NewGuid(), $"PG-MR-{i:D2}", 10m + i))
+            .ToArray();
+        await using (var conn = new NpgsqlConnection(db.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var tx = await conn.BeginTransactionAsync();
+            await batchPublisher.EnqueueBatchAsync(conn, tx, events, e => new DapperOutboxPublishOptions { MessageId = e.OrderNumber });
+            await tx.CommitAsync();
+        }
+
+        var claimed = await store.Claim(50, TimeSpan.FromMinutes(1), ["mem"]);
+        Assert.Equal(events.Select(e => e.OrderNumber).ToArray(), claimed.Select(c => c.Envelope.MessageId).ToArray());
+    }
+
     private sealed class CapturingLoggerProvider : ILoggerProvider
     {
         public List<(int EventId, LogLevel Level, string Message)> Logs { get; } = [];
@@ -816,7 +913,7 @@ public sealed class DapperPostgreSqlProviderIntegrationTests(DapperPostgreSqlCon
         }
     }
 
-    private sealed class PassThroughDbConnection(DbConnection inner) : DbConnection
+    private sealed class PassThroughDbConnection(DbConnection inner, bool ownsInner = true, Action? beforeNonQuery = null) : DbConnection
     {
         [AllowNull]
         public override string ConnectionString { get => inner.ConnectionString; set => inner.ConnectionString = value ?? string.Empty; }
@@ -828,23 +925,25 @@ public sealed class DapperPostgreSqlProviderIntegrationTests(DapperPostgreSqlCon
         public override void Close() => inner.Close();
         public override void Open() => inner.Open();
         public override Task OpenAsync(CancellationToken cancellationToken) => inner.OpenAsync(cancellationToken);
+        public PassThroughDbTransaction WrapExistingTransaction(DbTransaction tx) =>
+            new(this, tx, ownsInner: false);
         protected override DbTransaction BeginDbTransaction(IsolationLevel isolationLevel) =>
-            new PassThroughDbTransaction(this, inner.BeginTransaction(isolationLevel));
+            new PassThroughDbTransaction(this, inner.BeginTransaction(isolationLevel), ownsInner: true);
         protected override DbCommand CreateDbCommand() =>
-            new PassThroughDbCommand(this, inner.CreateCommand());
+            new PassThroughDbCommand(this, inner.CreateCommand(), beforeNonQuery);
         protected override void Dispose(bool disposing)
         {
-            if (disposing) inner.Dispose();
+            if (disposing && ownsInner) inner.Dispose();
             base.Dispose(disposing);
         }
         public override async ValueTask DisposeAsync()
         {
-            await inner.DisposeAsync().ConfigureAwait(false);
+            if (ownsInner) await inner.DisposeAsync().ConfigureAwait(false);
             await base.DisposeAsync().ConfigureAwait(false);
         }
     }
 
-    private sealed class PassThroughDbTransaction(PassThroughDbConnection conn, DbTransaction inner) : DbTransaction
+    private sealed class PassThroughDbTransaction(PassThroughDbConnection conn, DbTransaction inner, bool ownsInner = true) : DbTransaction
     {
         internal DbTransaction Inner => inner;
         public override IsolationLevel IsolationLevel => inner.IsolationLevel;
@@ -855,17 +954,17 @@ public sealed class DapperPostgreSqlProviderIntegrationTests(DapperPostgreSqlCon
         public override Task RollbackAsync(CancellationToken cancellationToken = default) => inner.RollbackAsync(cancellationToken);
         protected override void Dispose(bool disposing)
         {
-            if (disposing) inner.Dispose();
+            if (disposing && ownsInner) inner.Dispose();
             base.Dispose(disposing);
         }
         public override async ValueTask DisposeAsync()
         {
-            await inner.DisposeAsync().ConfigureAwait(false);
+            if (ownsInner) await inner.DisposeAsync().ConfigureAwait(false);
             await base.DisposeAsync().ConfigureAwait(false);
         }
     }
 
-    private sealed class PassThroughDbCommand(PassThroughDbConnection conn, DbCommand inner) : DbCommand
+    private sealed class PassThroughDbCommand(PassThroughDbConnection conn, DbCommand inner, Action? beforeNonQuery = null) : DbCommand
     {
         private DbConnection? _conn = conn;
         private DbTransaction? _tx;
@@ -890,8 +989,8 @@ public sealed class DapperPostgreSqlProviderIntegrationTests(DapperPostgreSqlCon
         }
         public override void Cancel() => inner.Cancel();
         public override void Prepare() => inner.Prepare();
-        public override int ExecuteNonQuery() => inner.ExecuteNonQuery();
-        public override Task<int> ExecuteNonQueryAsync(CancellationToken cancellationToken) => inner.ExecuteNonQueryAsync(cancellationToken);
+        public override int ExecuteNonQuery() { beforeNonQuery?.Invoke(); return inner.ExecuteNonQuery(); }
+        public override Task<int> ExecuteNonQueryAsync(CancellationToken cancellationToken) { beforeNonQuery?.Invoke(); return inner.ExecuteNonQueryAsync(cancellationToken); }
         public override object? ExecuteScalar() => inner.ExecuteScalar();
         public override Task<object?> ExecuteScalarAsync(CancellationToken cancellationToken) => inner.ExecuteScalarAsync(cancellationToken);
         protected override DbDataReader ExecuteDbDataReader(CommandBehavior behavior) => inner.ExecuteReader(behavior);

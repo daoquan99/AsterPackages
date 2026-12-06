@@ -1018,9 +1018,10 @@ public sealed class DapperSqlServerProviderIntegrationTests(DapperSqlServerConta
             // Wait deterministically until OutboxMessages INSERT executes inside the single T-SQL batch and blocks on OutboxDeliveries.
             await using var probeConn = new SqlConnection(db.ConnectionString);
             await probeConn.OpenAsync();
-            for (var i = 0; i < 100; i++)
+            var seen = 0;
+            for (var i = 0; i < 200; i++)
             {
-                var seen = await probeConn.ExecuteScalarAsync<int>(
+                seen = await probeConn.ExecuteScalarAsync<int>(
                     "SELECT COUNT(*) FROM [messaging].[OutboxMessages] WITH (READUNCOMMITTED) WHERE MessageId = N'cancel-single-1';");
                 if (seen > 0)
                 {
@@ -1030,6 +1031,7 @@ public sealed class DapperSqlServerProviderIntegrationTests(DapperSqlServerConta
                 await Task.Delay(15);
             }
 
+            Assert.True(seen > 0, "Expected OutboxMessages row to be visible under READUNCOMMITTED before cancelling mid-batch.");
             cts.Cancel();
             await Assert.ThrowsAnyAsync<Exception>(() => enqueueTask);
 
@@ -1039,6 +1041,107 @@ public sealed class DapperSqlServerProviderIntegrationTests(DapperSqlServerConta
 
         Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [orders].[OrderRecords] WHERE OrderNumber = N'BIZ-CANCEL-1';"));
         Assert.Equal(0, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[OutboxMessages];"));
+    }
+
+    [Fact]
+    public async Task Enqueue_TwoEnqueuesInSameTransaction_SecondCancelledBeforeExecute_CaughtAndCommitted_PreservesFirstEnqueueAndBusinessWrites()
+    {
+        await using var db = await fixture.CreateDatabaseAsync(initializeDapperSchema: true);
+        await db.EnsureBusinessTablesAsync();
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddAsterMessaging(m =>
+        {
+            m.AddTransport<InMemoryTransport>("mem");
+            m.AddMessageContract<DapperSqlOrderCreated>();
+        });
+        services.AddAsterDapperSqlServer(db.ConnectionString, o =>
+        {
+            o.DefaultTransport = "mem";
+            o.BulkInsertThreshold = 10;
+        });
+        await using var sp = services.BuildServiceProvider();
+
+        var publisher = sp.GetRequiredService<IDapperOutboxPublisher>();
+        var batchPublisher = sp.GetRequiredService<IDapperOutboxBatchPublisher>();
+
+        // Case 1: Single enqueue #1 -> business write B -> single enqueue #2 cancelled right before ExecuteAsync (SqlClient never sends batch).
+        await using (var conn = new SqlConnection(db.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var tx = (SqlTransaction)await conn.BeginTransactionAsync();
+
+            await conn.ExecuteAsync(
+                "INSERT INTO [orders].[OrderRecords] ([Id], [OrderNumber], [Amount]) VALUES (@Id, @OrderNumber, @Amount);",
+                new { Id = Guid.NewGuid(), OrderNumber = "BIZ-P2A-A", Amount = 10m },
+                tx);
+
+            await publisher.EnqueueAsync(
+                conn,
+                tx,
+                new DapperSqlOrderCreated(Guid.NewGuid(), "P2A-1", 10m),
+                new DapperOutboxPublishOptions { MessageId = "p2a-msg-1" });
+
+            await conn.ExecuteAsync(
+                "INSERT INTO [orders].[OrderRecords] ([Id], [OrderNumber], [Amount]) VALUES (@Id, @OrderNumber, @Amount);",
+                new { Id = Guid.NewGuid(), OrderNumber = "BIZ-P2A-B", Amount = 20m },
+                tx);
+
+            using var cts2 = new CancellationTokenSource();
+            await using var hookConn = new PassThroughDbConnection(conn, ownsInner: false, beforeNonQuery: () => cts2.Cancel());
+            await using var hookTx = hookConn.WrapExistingTransaction(tx);
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                publisher.EnqueueAsync(
+                    hookConn,
+                    hookTx,
+                    new DapperSqlOrderCreated(Guid.NewGuid(), "P2A-2", 20m),
+                    new DapperOutboxPublishOptions { MessageId = "p2a-msg-2" },
+                    cts2.Token));
+
+            await tx.CommitAsync();
+        }
+
+        Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [orders].[OrderRecords] WHERE OrderNumber = N'BIZ-P2A-A';"));
+        Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [orders].[OrderRecords] WHERE OrderNumber = N'BIZ-P2A-B';"));
+        Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[OutboxMessages] WHERE MessageId = N'p2a-msg-1';"));
+        Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[OutboxDeliveries] d INNER JOIN [messaging].[OutboxMessages] m ON m.Id = d.OutboxMessageId WHERE m.MessageId = N'p2a-msg-1';"));
+        Assert.Equal(0, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[OutboxMessages] WHERE MessageId = N'p2a-msg-2';"));
+
+        // Case 2: Bulk batch enqueue #1 (ExecuteInSavepointAsync) -> business write C -> multi-row batch enqueue #2 cancelled before SAVE TRANSACTION.
+        var batch1 = Enumerable.Range(0, 12)
+            .Select(i => new DapperSqlOrderCreated(Guid.NewGuid(), $"p2a-b1-{i:D2}", 30m + i))
+            .ToArray();
+        var batch2 = Enumerable.Range(0, 3)
+            .Select(i => new DapperSqlOrderCreated(Guid.NewGuid(), $"p2a-b2-{i:D2}", 50m + i))
+            .ToArray();
+
+        await using (var conn = new SqlConnection(db.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var tx = (SqlTransaction)await conn.BeginTransactionAsync();
+
+            await batchPublisher.EnqueueBatchAsync(conn, tx, batch1, e => new DapperOutboxPublishOptions { MessageId = e.OrderNumber });
+
+            await conn.ExecuteAsync(
+                "INSERT INTO [orders].[OrderRecords] ([Id], [OrderNumber], [Amount]) VALUES (@Id, @OrderNumber, @Amount);",
+                new { Id = Guid.NewGuid(), OrderNumber = "BIZ-P2A-C", Amount = 40m },
+                tx);
+
+            using var cts2 = new CancellationTokenSource();
+            await using var hookConn = new PassThroughDbConnection(conn, ownsInner: false, beforeNonQuery: () => cts2.Cancel());
+            await using var hookTx = hookConn.WrapExistingTransaction(tx);
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                batchPublisher.EnqueueBatchAsync(hookConn, hookTx, batch2, e => new DapperOutboxPublishOptions { MessageId = e.OrderNumber }, cts2.Token));
+
+            await tx.CommitAsync();
+        }
+
+        Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [orders].[OrderRecords] WHERE OrderNumber = N'BIZ-P2A-C';"));
+        Assert.Equal(12, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[OutboxMessages] WHERE MessageId LIKE N'p2a-b1-%';"));
+        Assert.Equal(0, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[OutboxMessages] WHERE MessageId LIKE N'p2a-b2-%';"));
     }
 
     [Fact]
@@ -1095,7 +1198,7 @@ public sealed class DapperSqlServerProviderIntegrationTests(DapperSqlServerConta
         }
     }
 
-    private sealed class PassThroughDbConnection(DbConnection inner) : DbConnection
+    private sealed class PassThroughDbConnection(DbConnection inner, bool ownsInner = true, Action? beforeNonQuery = null) : DbConnection
     {
         [AllowNull]
         public override string ConnectionString { get => inner.ConnectionString; set => inner.ConnectionString = value ?? string.Empty; }
@@ -1107,23 +1210,25 @@ public sealed class DapperSqlServerProviderIntegrationTests(DapperSqlServerConta
         public override void Close() => inner.Close();
         public override void Open() => inner.Open();
         public override Task OpenAsync(CancellationToken cancellationToken) => inner.OpenAsync(cancellationToken);
+        public PassThroughDbTransaction WrapExistingTransaction(DbTransaction tx) =>
+            new(this, tx, ownsInner: false);
         protected override DbTransaction BeginDbTransaction(IsolationLevel isolationLevel) =>
-            new PassThroughDbTransaction(this, inner.BeginTransaction(isolationLevel));
+            new PassThroughDbTransaction(this, inner.BeginTransaction(isolationLevel), ownsInner: true);
         protected override DbCommand CreateDbCommand() =>
-            new PassThroughDbCommand(this, inner.CreateCommand());
+            new PassThroughDbCommand(this, inner.CreateCommand(), beforeNonQuery);
         protected override void Dispose(bool disposing)
         {
-            if (disposing) inner.Dispose();
+            if (disposing && ownsInner) inner.Dispose();
             base.Dispose(disposing);
         }
         public override async ValueTask DisposeAsync()
         {
-            await inner.DisposeAsync().ConfigureAwait(false);
+            if (ownsInner) await inner.DisposeAsync().ConfigureAwait(false);
             await base.DisposeAsync().ConfigureAwait(false);
         }
     }
 
-    private sealed class PassThroughDbTransaction(PassThroughDbConnection conn, DbTransaction inner) : DbTransaction
+    private sealed class PassThroughDbTransaction(PassThroughDbConnection conn, DbTransaction inner, bool ownsInner = true) : DbTransaction
     {
         internal DbTransaction Inner => inner;
         public override IsolationLevel IsolationLevel => inner.IsolationLevel;
@@ -1134,17 +1239,17 @@ public sealed class DapperSqlServerProviderIntegrationTests(DapperSqlServerConta
         public override Task RollbackAsync(CancellationToken cancellationToken = default) => inner.RollbackAsync(cancellationToken);
         protected override void Dispose(bool disposing)
         {
-            if (disposing) inner.Dispose();
+            if (disposing && ownsInner) inner.Dispose();
             base.Dispose(disposing);
         }
         public override async ValueTask DisposeAsync()
         {
-            await inner.DisposeAsync().ConfigureAwait(false);
+            if (ownsInner) await inner.DisposeAsync().ConfigureAwait(false);
             await base.DisposeAsync().ConfigureAwait(false);
         }
     }
 
-    private sealed class PassThroughDbCommand(PassThroughDbConnection conn, DbCommand inner) : DbCommand
+    private sealed class PassThroughDbCommand(PassThroughDbConnection conn, DbCommand inner, Action? beforeNonQuery = null) : DbCommand
     {
         private DbConnection? _conn = conn;
         private DbTransaction? _tx;
@@ -1169,8 +1274,8 @@ public sealed class DapperSqlServerProviderIntegrationTests(DapperSqlServerConta
         }
         public override void Cancel() => inner.Cancel();
         public override void Prepare() => inner.Prepare();
-        public override int ExecuteNonQuery() => inner.ExecuteNonQuery();
-        public override Task<int> ExecuteNonQueryAsync(CancellationToken cancellationToken) => inner.ExecuteNonQueryAsync(cancellationToken);
+        public override int ExecuteNonQuery() { beforeNonQuery?.Invoke(); return inner.ExecuteNonQuery(); }
+        public override Task<int> ExecuteNonQueryAsync(CancellationToken cancellationToken) { beforeNonQuery?.Invoke(); return inner.ExecuteNonQueryAsync(cancellationToken); }
         public override object? ExecuteScalar() => inner.ExecuteScalar();
         public override Task<object?> ExecuteScalarAsync(CancellationToken cancellationToken) => inner.ExecuteScalarAsync(cancellationToken);
         protected override DbDataReader ExecuteDbDataReader(CommandBehavior behavior) => inner.ExecuteReader(behavior);
