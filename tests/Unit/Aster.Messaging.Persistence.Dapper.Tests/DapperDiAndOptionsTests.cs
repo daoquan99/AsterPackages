@@ -85,12 +85,20 @@ public sealed class DapperDiAndOptionsTests
         var pgTooLongUtf8 = new string('\u00e9', 32); // 64 UTF-8 bytes (> 63 PostgreSQL NAMEDATALEN limit)
 
         var s1 = new ServiceCollection();
-        s1.AddAsterMessaging(m => m.AddMessageContract<SampleDapperEvent>());
+        s1.AddAsterMessaging(m =>
+        {
+            m.AddTransport<Aster.Messaging.Transport.InMemory.InMemoryTransport>("in-memory");
+            m.AddMessageContract<SampleDapperEvent>();
+        });
         Assert.Throws<MessagingConfigurationException>(() =>
             s1.AddAsterDapperSqlServer("Server=localhost;Database=A", o => o.Schema = sqlTooLong));
 
         var s2 = new ServiceCollection();
-        s2.AddAsterMessaging(m => m.AddMessageContract<SampleDapperEvent>());
+        s2.AddAsterMessaging(m =>
+        {
+            m.AddTransport<Aster.Messaging.Transport.InMemory.InMemoryTransport>("in-memory");
+            m.AddMessageContract<SampleDapperEvent>();
+        });
         Assert.Throws<MessagingConfigurationException>(() =>
             s2.AddAsterDapperPostgreSql("Host=localhost;Database=A", o => o.Schema = pgTooLongUtf8));
     }

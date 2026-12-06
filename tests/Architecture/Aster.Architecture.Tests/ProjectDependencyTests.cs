@@ -108,6 +108,7 @@ public sealed class ProjectDependencyTests
         ["Aster.Messaging.Persistence.Dapper"] = (
             [
                 "Aster.Messaging.Abstractions",
+                "Aster.Messaging.Transport.Abstractions",
                 "Aster.Messaging",
                 "Aster.Messaging.Persistence.Abstractions",
                 "Aster.Messaging.Persistence",

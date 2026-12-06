@@ -8,7 +8,7 @@ internal interface IDapperPersistenceProvider
 {
     string ProviderName { get; }
 
-    void ValidateSchemaName(string schema, List<string> errors);
+    void ValidateSchemaName(string? schema, List<string> errors);
 
     DbConnection CreateConnection(IServiceProvider serviceProvider, AsterDapperMessagingOptions options, ILogger logger);
 
@@ -55,7 +55,7 @@ internal interface IDapperPersistenceProvider
         int batchSize,
         TimeSpan leaseDuration,
         IReadOnlyCollection<string> transportNames,
-        DateTime utcNow,
+        DateTime? utcNowOverride,
         TimeSpan commandTimeout,
         CancellationToken cancellationToken);
 
@@ -64,7 +64,7 @@ internal interface IDapperPersistenceProvider
         string schema,
         Guid deliveryId,
         Guid leaseToken,
-        DateTime utcNow,
+        DateTime? utcNowOverride,
         TimeSpan commandTimeout,
         CancellationToken cancellationToken);
 
@@ -72,7 +72,7 @@ internal interface IDapperPersistenceProvider
         DbConnection connection,
         string schema,
         IReadOnlyList<OutboxLeaseRef> deliveries,
-        DateTime utcNow,
+        DateTime? utcNowOverride,
         TimeSpan commandTimeout,
         CancellationToken cancellationToken);
 
@@ -81,7 +81,8 @@ internal interface IDapperPersistenceProvider
         string schema,
         Guid deliveryId,
         Guid leaseToken,
-        DateTime nextAttemptAtUtc,
+        TimeSpan delay,
+        DateTime? nextAttemptAtUtcOverride,
         string error,
         TimeSpan commandTimeout,
         CancellationToken cancellationToken);
@@ -91,7 +92,7 @@ internal interface IDapperPersistenceProvider
         string schema,
         Guid deliveryId,
         Guid leaseToken,
-        DateTime utcNow,
+        DateTime? utcNowOverride,
         string error,
         TimeSpan commandTimeout,
         CancellationToken cancellationToken);
@@ -121,7 +122,7 @@ internal interface IDapperPersistenceProvider
         DbConnection connection,
         string schema,
         IReadOnlyCollection<Guid> deliveryIds,
-        DateTime utcNow,
+        DateTime? utcNowOverride,
         TimeSpan commandTimeout,
         CancellationToken cancellationToken);
 
@@ -135,7 +136,8 @@ internal interface IDapperPersistenceProvider
     Task<int> DeletePublishedOutboxOlderThanAsync(
         DbConnection connection,
         string schema,
-        DateTime cutoffUtc,
+        TimeSpan age,
+        DateTime? cutoffUtcOverride,
         int batchSize,
         TimeSpan commandTimeout,
         CancellationToken cancellationToken);
@@ -143,7 +145,8 @@ internal interface IDapperPersistenceProvider
     Task<int> DeleteProcessedInboxOlderThanAsync(
         DbConnection connection,
         string schema,
-        DateTime cutoffUtc,
+        TimeSpan age,
+        DateTime? cutoffUtcOverride,
         int batchSize,
         TimeSpan commandTimeout,
         CancellationToken cancellationToken);
@@ -151,7 +154,8 @@ internal interface IDapperPersistenceProvider
     Task<int> DeleteCompletedSagasOlderThanAsync(
         DbConnection connection,
         string schema,
-        DateTime cutoffUtc,
+        TimeSpan age,
+        DateTime? cutoffUtcOverride,
         int batchSize,
         TimeSpan commandTimeout,
         CancellationToken cancellationToken);
@@ -166,7 +170,7 @@ internal interface IDapperPersistenceProvider
 
     Task<bool> ExistsInboxAsync(
         DbConnection connection,
-        DbTransaction transaction,
+        DbTransaction? transaction,
         string schema,
         string consumerName,
         string transportName,
@@ -228,9 +232,7 @@ internal sealed record OutboxDeliveryRecord(
     string? RoutingKey,
     byte Status,
     int AttemptCount,
-    DateTime NextAttemptAtUtc,
-    DateTime CreatedAtUtc,
-    DateTimeOffset? NotBefore);
+    DateTime? ScheduledNextAttemptAtUtc);
 
 internal sealed record InboxInsertRecord(
     string ConsumerName,

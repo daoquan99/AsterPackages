@@ -168,9 +168,12 @@ internal sealed class DapperSagaStore(
             return await action(ambient.Connection, ambient.Transaction, cancellationToken).ConfigureAwait(false);
         }
 
-        await using var connection = provider.CreateConnection(serviceProvider, _messagingOptions, logger);
-        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-        return await action(connection, null, cancellationToken).ConfigureAwait(false);
+        var connection = provider.CreateConnection(serviceProvider, _messagingOptions, logger);
+        await using (connection.ConfigureAwait(false))
+        {
+            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+            return await action(connection, null, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     private static string SerializeAndValidateSize<TData>(TData data)

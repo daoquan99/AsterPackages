@@ -1,5 +1,6 @@
 using System.Collections.Frozen;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 
 namespace Aster.Messaging.Persistence.Dapper;
@@ -21,8 +22,8 @@ internal sealed class DapperInboxConsumeMiddleware : IConsumeMiddleware
         IOptions<AsterDapperMessagingOptions> messagingOptions,
         IOptions<AsterDapperInboxOptions> inboxOptions,
         IDapperConsumeSession consumeSession,
-        TimeProvider timeProvider,
-        ILogger<DapperInboxConsumeMiddleware> logger)
+        TimeProvider? timeProvider = null,
+        ILogger<DapperInboxConsumeMiddleware>? logger = null)
     {
         _serviceProvider = serviceProvider;
         _provider = provider;
@@ -31,8 +32,8 @@ internal sealed class DapperInboxConsumeMiddleware : IConsumeMiddleware
         _consumers = _inboxOptions.Consumers.ToFrozenSet();
         _scopedSession = consumeSession as DapperConsumeSession
             ?? throw new InvalidOperationException("IDapperConsumeSession must be the Dapper internal session implementation.");
-        _timeProvider = timeProvider;
-        _logger = logger;
+        _timeProvider = timeProvider ?? TimeProvider.System;
+        _logger = logger ?? NullLogger<DapperInboxConsumeMiddleware>.Instance;
     }
 
     public async Task Invoke(ConsumeMiddlewareContext context, Func<Task> next)
@@ -50,7 +51,7 @@ internal sealed class DapperInboxConsumeMiddleware : IConsumeMiddleware
         ct.ThrowIfCancellationRequested();
 
         var envelope = context.ConsumeContext.Envelope;
-        var consumerName = ResolveConsumerName(context.ConsumerType);
+        var consumerName = ResolveConsumerName(context.EndpointName);
         var record = new InboxInsertRecord(
             consumerName,
             context.TransportName,
@@ -58,22 +59,16 @@ internal sealed class DapperInboxConsumeMiddleware : IConsumeMiddleware
             envelope.MessageType,
             _timeProvider.GetUtcNow().UtcDateTime);
 
-        await using var connection = _provider.CreateConnection(_serviceProvider, _messagingOptions, _logger);
-        await connection.OpenAsync(ct).ConfigureAwait(false);
-        await using var transaction = await connection.BeginTransactionAsync(ct).ConfigureAwait(false);
-
-        using var sessionScope = DapperConsumeSessionAmbient.Push(
-            new DapperConsumeSessionState(connection, transaction),
-            _scopedSession);
-
-        var nextInvoked = false;
-        try
+        var connection = _provider.CreateConnection(_serviceProvider, _messagingOptions, _logger);
+        await using (connection.ConfigureAwait(false))
         {
+            await connection.OpenAsync(ct).ConfigureAwait(false);
+
             if (_inboxOptions.DuplicateCheck == InboxDuplicateCheck.CheckFirst)
             {
                 var exists = await _provider.ExistsInboxAsync(
                     connection,
-                    transaction,
+                    transaction: null,
                     _messagingOptions.Schema,
                     record.ConsumerName,
                     record.TransportName,
@@ -83,64 +78,54 @@ internal sealed class DapperInboxConsumeMiddleware : IConsumeMiddleware
 
                 if (exists)
                 {
-                    await RollbackQuietlyAsync(transaction).ConfigureAwait(false);
-                    DapperLog.InboxDuplicateSkipped(_logger, record.MessageId, record.TransportName, record.ConsumerName);
-                    return;
-                }
-
-                nextInvoked = true;
-                await next().ConfigureAwait(false);
-
-                var inserted = await _provider.TryInsertInboxFirstAsync(
-                    connection,
-                    transaction,
-                    _messagingOptions.Schema,
-                    record,
-                    _messagingOptions.CommandTimeout,
-                    ct).ConfigureAwait(false);
-
-                if (!inserted)
-                {
-                    await RollbackQuietlyAsync(transaction).ConfigureAwait(false);
                     DapperLog.InboxDuplicateSkipped(_logger, record.MessageId, record.TransportName, record.ConsumerName);
                     return;
                 }
             }
-            else
+
+            var transaction = await connection.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using (transaction.ConfigureAwait(false))
             {
-                var inserted = await _provider.TryInsertInboxFirstAsync(
-                    connection,
-                    transaction,
-                    _messagingOptions.Schema,
-                    record,
-                    _messagingOptions.CommandTimeout,
-                    ct).ConfigureAwait(false);
+                using var sessionScope = DapperConsumeSessionAmbient.Push(
+                    new DapperConsumeSessionState(connection, transaction),
+                    _scopedSession);
 
-                if (!inserted)
+                var nextInvoked = false;
+                try
                 {
-                    await RollbackQuietlyAsync(transaction).ConfigureAwait(false);
-                    DapperLog.InboxDuplicateSkipped(_logger, record.MessageId, record.TransportName, record.ConsumerName);
-                    return;
+                    var inserted = await _provider.TryInsertInboxFirstAsync(
+                        connection,
+                        transaction,
+                        _messagingOptions.Schema,
+                        record,
+                        _messagingOptions.CommandTimeout,
+                        ct).ConfigureAwait(false);
+
+                    if (!inserted)
+                    {
+                        await RollbackQuietlyAsync(transaction).ConfigureAwait(false);
+                        DapperLog.InboxDuplicateSkipped(_logger, record.MessageId, record.TransportName, record.ConsumerName);
+                        return;
+                    }
+
+                    nextInvoked = true;
+                    await next().ConfigureAwait(false);
+
+                    await transaction.CommitAsync(CancellationToken.None).ConfigureAwait(false);
                 }
-
-                nextInvoked = true;
-                await next().ConfigureAwait(false);
+                catch
+                {
+                    _ = nextInvoked;
+                    await RollbackQuietlyAsync(transaction).ConfigureAwait(false);
+                    throw;
+                }
             }
-
-            await transaction.CommitAsync(CancellationToken.None).ConfigureAwait(false);
-        }
-        catch
-        {
-            _ = nextInvoked;
-            await RollbackQuietlyAsync(transaction).ConfigureAwait(false);
-            throw;
         }
     }
 
-    private static string ResolveConsumerName(Type consumerType)
+    private static string ResolveConsumerName(string endpointName)
     {
-        var name = consumerType.FullName ?? consumerType.Name;
-        return name.Length <= 200 ? name : name[..200];
+        return endpointName.Length <= 200 ? endpointName : endpointName[..200];
     }
 
     private static async Task RollbackQuietlyAsync(System.Data.Common.DbTransaction transaction)

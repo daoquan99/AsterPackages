@@ -27,6 +27,7 @@ Bộ tài liệu hướng dẫn thực hành từng bước bằng tiếng Việ
 | 15 | [Serializer `Newtonsoft.Json` cho Legacy](15-newtonsoft-json.md) | `Aster.Messaging.Serialization.NewtonsoftJson`, `UseNewtonsoftJson`, `AllowListSerializationBinder`, `MaxDepth`, UTF-8 & trailing content |
 | 16 | [Hướng dẫn nâng cấp `1.0.0-rc.1` → `1.0.0-rc.2`](16-nang-cap-rc1-rc2.md) | Tách `Aster.Messaging.Persistence`, Kafka `ClientProperties` deny-list & `PartitionQueueCapacity`, Mongo `ix_claim_v2`, các package mới rc.2 |
 | 17 | [Hướng dẫn nâng cấp `1.0.0-rc.2` → `1.0.0-rc.3`](17-nang-cap-rc2-rc3.md) | RabbitMQ `SeparateConsumerConnection` & prefetch `R11-01`, `ChannelAckBatcher` recovery, Outbox batch enqueue, `Sequence` IDENTITY, Inbox `OUTPUT 1`/`RETURNING 1`, Mongo `3609`/`3613` |
+| 18 | [Outbox, Inbox & Saga với Dapper (SQL Server & PostgreSQL)](18-dapper.md) | `Aster.Messaging.Persistence.Dapper*`, không EF Core, `IDapperConsumeSession`, `SqlBulkCopy` / `COPY BINARY`, tương thích EF Core, EventId `3701`–`3717` |
 
 ---
 
@@ -56,6 +57,8 @@ Bạn cần giải quyết bài toán nào?
            │     ├── Chạy OutboxDispatcher (provider-neutral, không EF Core) ──▶ Aster.Messaging.Persistence
            │     ├── SQL Server (EF Core) ──▶ Aster.Messaging.Persistence.EFCore + Aster.Messaging.Persistence.SqlServer
            │     ├── PostgreSQL (EF Core) ──▶ Aster.Messaging.Persistence.EFCore + Aster.Messaging.Persistence.PostgreSql
+           │     ├── SQL Server (Dapper, không EF Core) ──▶ Aster.Messaging.Persistence.Dapper.SqlServer + Aster.Messaging.Persistence
+           │     ├── PostgreSQL (Dapper, không EF Core) ──▶ Aster.Messaging.Persistence.Dapper.PostgreSql + Aster.Messaging.Persistence
            │     └── MongoDB (Replica Set, không EF Core) ──▶ Aster.Messaging.Persistence.MongoDb + Aster.Messaging.Persistence
            │
            ├── Tương thích JSON legacy (PascalCase, [JsonProperty], custom JsonConverter)?
@@ -66,7 +69,7 @@ Bạn cần giải quyết bài toán nào?
                  └── Readiness Health Checks (ASP.NET Core) ──▶ Aster.Messaging.HealthChecks
 ```
 
-### Danh mục 20 package trong ASTER
+### Danh mục 23 package trong ASTER
 
 | Package | Target Framework | Vai trò |
 |---|---|---|
@@ -86,6 +89,9 @@ Bạn cần giải quyết bài toán nào?
 | `Aster.Messaging.Persistence.EFCore` | `net8.0;net10.0;net11.0` | Outbox/Inbox/Saga store cho EF Core (`AsterStoreDialect`), `MessagingCleanupService` (kéo theo `Aster.Messaging.Persistence`) |
 | `Aster.Messaging.Persistence.SqlServer` | `net8.0;net10.0;net11.0` | SQL Server lease claim, batch mark, deadlock 1205 retry, cleanup, EF migrations schema `messaging` |
 | `Aster.Messaging.Persistence.PostgreSql` | `net8.0;net10.0;net11.0` | PostgreSQL `FOR UPDATE SKIP LOCKED`, `unnest` batch mark, `bytea` saga version, `40P01`/`40001` retry, migrations |
+| `Aster.Messaging.Persistence.Dapper` | `net8.0;net10.0;net11.0` | Core Dapper persistence (`Dapper` 2.1.100, không EF Core): `IDapperOutboxPublisher`, `IDapperOutboxBatchPublisher`, `IDapperConsumeSession`, `DapperSagaStore`, `IDapperMessagingSchemaInitializer` |
+| `Aster.Messaging.Persistence.Dapper.SqlServer` | `net8.0;net10.0;net11.0` | Provider SQL Server cho Dapper (`SqlBulkCopy`, `UPDLOCK/READPAST`, `OUTPUT 1`, `rowversion`, script DDL opt-in) |
+| `Aster.Messaging.Persistence.Dapper.PostgreSql` | `net8.0;net10.0;net11.0` | Provider PostgreSQL cho Dapper (`COPY BINARY`, `FOR UPDATE SKIP LOCKED`, `unnest`, `ON CONFLICT RETURNING 1`, `bytea`, script DDL opt-in) |
 | `Aster.Messaging.Persistence.MongoDb` | `net8.0;net10.0;net11.0` | MongoDB (`MongoDB.Driver` 3.14.1, không EF Core) Outbox/Inbox/Saga trên multi-document transaction, TTL index |
 | `Aster.Messaging.Serialization.NewtonsoftJson` | `net8.0;net10.0;net11.0` | Serializer tùy chọn cho hệ legacy (`Newtonsoft.Json` 13.0.4), `UseNewtonsoftJson`, `AllowListSerializationBinder` |
 | `Aster.Messaging.OpenTelemetry` | `net8.0;net10.0;net11.0` | Extension `AddAsterMessagingInstrumentation()` cho `TracerProviderBuilder` và `MeterProviderBuilder` |

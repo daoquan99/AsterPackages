@@ -78,7 +78,8 @@ internal sealed class DapperOutboxPublisher(
         ValidateConnectionAndTransaction(connection, transaction);
 
         var utcNow = timeProvider.GetUtcNow().UtcDateTime;
-        var built = BuildValidatedEntry(message, options, utcNow);
+        var deliveryOrdinal = 0;
+        var built = BuildValidatedEntry(message, options, utcNow, batchTimestampMs: null, ref deliveryOrdinal);
 
         await provider.EnqueueSingleAsync(
             connection,
@@ -157,13 +158,17 @@ internal sealed class DapperOutboxPublisher(
 
         ValidateConnectionAndTransaction(connection, transaction);
 
-        var utcNow = timeProvider.GetUtcNow().UtcDateTime;
+        var nowOffset = timeProvider.GetUtcNow();
+        var utcNow = nowOffset.UtcDateTime;
+        var batchTimestampMs = nowOffset.ToUnixTimeMilliseconds();
+        var deliveryOrdinal = 0;
         var builtMessages = new List<OutboxMessageRecord>(messages.Count);
         var builtDeliveries = new List<OutboxDeliveryRecord>(messages.Count);
         var seenMessageIds = new HashSet<string>(StringComparer.Ordinal);
 
         for (var i = 0; i < messages.Count; i++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var msg = messages[i];
             if (msg is null)
             {
@@ -171,7 +176,7 @@ internal sealed class DapperOutboxPublisher(
             }
 
             var itemOptions = options?.Invoke(msg);
-            var entry = BuildValidatedEntry(msg, itemOptions, utcNow);
+            var entry = BuildValidatedEntry(msg, itemOptions, utcNow, batchTimestampMs, ref deliveryOrdinal);
 
             if (!seenMessageIds.Add(entry.Message.MessageId))
             {
@@ -216,28 +221,52 @@ internal sealed class DapperOutboxPublisher(
     private (OutboxMessageRecord Message, IReadOnlyList<OutboxDeliveryRecord> Deliveries) BuildValidatedEntry<TMessage>(
         TMessage message,
         DapperOutboxPublishOptions? publishOptions,
-        DateTime utcNow) where TMessage : notnull
+        DateTime utcNow,
+        long? batchTimestampMs,
+        ref int deliveryOrdinal) where TMessage : notnull
     {
-        var maxNotBefore = new DateTimeOffset(utcNow, TimeSpan.Zero).AddDays(MaxNotBeforeDays);
-        if (publishOptions?.NotBefore is { } notBefore && notBefore > maxNotBefore)
+        DateTime? scheduledNextAttemptAtUtc = null;
+        if (publishOptions?.NotBefore is { } notBefore)
         {
-            throw new ArgumentOutOfRangeException(
-                nameof(publishOptions),
-                notBefore,
-                $"NotBefore cannot exceed {MaxNotBeforeDays} days from now.");
+            var notBeforeUtc = notBefore.ToUniversalTime();
+            var maxNotBefore = new DateTimeOffset(utcNow, TimeSpan.Zero).AddDays(MaxNotBeforeDays);
+            if (notBeforeUtc > maxNotBefore)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(publishOptions),
+                    notBefore,
+                    $"NotBefore cannot exceed {MaxNotBeforeDays} days from now.");
+            }
+
+            if (notBeforeUtc.UtcDateTime > utcNow)
+            {
+                scheduledNextAttemptAtUtc = notBeforeUtc.UtcDateTime;
+            }
+        }
+
+        string? validatedSendTo = null;
+        if (publishOptions?.SendTo is { } sendTo)
+        {
+            if (string.IsNullOrWhiteSpace(sendTo))
+            {
+                throw new ArgumentException("DapperOutboxPublishOptions.SendTo cannot be empty or whitespace.", nameof(publishOptions));
+            }
+
+            validatedSendTo = new EndpointAddress(sendTo).Name;
         }
 
         var envelope = envelopeFactory.Create(message, publishOptions);
+        if (!DapperSchemaValidation.IsJsonContentType(envelope.ContentType))
+        {
+            throw new NotSupportedException(
+                $"Dapper outbox persistence requires a JSON content type; serializer produced '{envelope.ContentType}'.");
+        }
+
         var transports = ResolveTransports(publishOptions);
-        var (destination, routingKey) = ResolveDestination(envelope, publishOptions);
+        var destination = ResolveDestination(envelope, validatedSendTo, publishOptions);
 
         var messageEntityId = DapperGuidGenerator.NewSequentialId(timeProvider);
         var messageCreatedUtc = envelope.CreatedAtUtc.UtcDateTime;
-        var nextAttemptUtc = publishOptions?.NotBefore?.UtcDateTime ?? utcNow;
-        if (nextAttemptUtc < utcNow)
-        {
-            nextAttemptUtc = utcNow;
-        }
 
         var msgRecord = new OutboxMessageRecord(
             messageEntityId,
@@ -257,23 +286,25 @@ internal sealed class DapperOutboxPublisher(
         var deliveries = new OutboxDeliveryRecord[transports.Count];
         for (var i = 0; i < transports.Count; i++)
         {
+            var deliveryId = batchTimestampMs.HasValue
+                ? DapperGuidGenerator.NewBatchSequentialGuid(batchTimestampMs.Value, deliveryOrdinal++)
+                : DapperGuidGenerator.NewSequentialId(timeProvider);
+
             deliveries[i] = new OutboxDeliveryRecord(
-                DapperGuidGenerator.NewSequentialId(timeProvider),
+                deliveryId,
                 messageEntityId,
                 transports[i],
                 destination,
-                routingKey,
+                null,
                 (byte)OutboxDeliveryStatus.Pending,
                 0,
-                nextAttemptUtc,
-                utcNow,
-                publishOptions?.NotBefore);
+                scheduledNextAttemptAtUtc);
         }
 
         return (msgRecord, deliveries);
     }
 
-    private IReadOnlyList<string> ResolveTransports(DapperOutboxPublishOptions? publishOptions)
+    private List<string> ResolveTransports(DapperOutboxPublishOptions? publishOptions)
     {
         if (publishOptions is not null && publishOptions.Transports.Count > 0)
         {
@@ -286,10 +317,10 @@ internal sealed class DapperOutboxPublisher(
                     throw new ArgumentException("Transport name must be 1 to 128 non-whitespace characters.", nameof(publishOptions));
                 }
 
-                ValidateKnownTransport(raw);
-                if (seen.Add(raw))
+                var canonical = ValidateAndNormalizeTransport(raw);
+                if (seen.Add(canonical))
                 {
-                    list.Add(raw);
+                    list.Add(canonical);
                 }
             }
 
@@ -308,53 +339,48 @@ internal sealed class DapperOutboxPublisher(
                 "No target transport was specified in DapperOutboxPublishOptions.Transports, AsterDapperMessagingOptions.DefaultTransport, or IMessagingTopology.DefaultTransport.");
         }
 
-        ValidateKnownTransport(fallback);
-        return [fallback];
+        var canonicalFallback = ValidateAndNormalizeTransport(fallback);
+        return [canonicalFallback];
     }
 
-    private void ValidateKnownTransport(string transportName)
+    private string ValidateAndNormalizeTransport(string transportName)
     {
         if (topology is null)
         {
-            return;
+            return transportName;
         }
 
         for (var i = 0; i < topology.Transports.Count; i++)
         {
             if (string.Equals(topology.Transports[i], transportName, StringComparison.OrdinalIgnoreCase))
             {
-                return;
+                return topology.Transports[i];
             }
         }
 
         throw new UnroutableMessageException($"Transport '{transportName}' is not registered in the messaging topology.");
     }
 
-    private static (string Destination, string? RoutingKey) ResolveDestination(MessageEnvelope envelope, DapperOutboxPublishOptions? publishOptions)
+    private static string ResolveDestination(MessageEnvelope envelope, string? validatedSendTo, DapperOutboxPublishOptions? publishOptions)
     {
-        if (publishOptions?.SendTo is { } sendTo)
+        if (validatedSendTo is not null)
         {
-            if (string.IsNullOrWhiteSpace(sendTo))
-            {
-                throw new ArgumentException("DapperOutboxPublishOptions.SendTo cannot be empty or whitespace.", nameof(publishOptions));
-            }
-
-            var destination = OutboxDestinations.SendPrefix + sendTo;
+            var destination = OutboxDestinations.SendPrefix + validatedSendTo;
             if (destination.Length > MaxDestinationLength)
             {
                 throw new ArgumentException($"SendTo destination exceeds maximum length of {MaxDestinationLength}.", nameof(publishOptions));
             }
 
-            return (destination, null);
+            return destination;
         }
 
-        var pubDest = OutboxDestinations.PublishPrefix + envelope.MessageType;
+        var pubDest = $"{OutboxDestinations.PublishPrefix}{envelope.MessageType}/v{envelope.SchemaVersion}";
         if (pubDest.Length > MaxDestinationLength)
         {
             throw new ArgumentException($"Publish destination exceeds maximum length of {MaxDestinationLength}.", nameof(publishOptions));
         }
 
-        return (pubDest, envelope.PartitionKey);
+        return pubDest;
     }
 
     private static DapperConsumeSessionState RequireAmbientSession()
@@ -384,10 +410,10 @@ internal sealed class DapperOutboxPublisher(
             return true;
         }
 
-        var first = deliveries[0].NotBefore;
+        var firstScheduled = deliveries[0].ScheduledNextAttemptAtUtc.HasValue;
         for (var i = 1; i < deliveries.Count; i++)
         {
-            if (deliveries[i].NotBefore != first)
+            if (deliveries[i].ScheduledNextAttemptAtUtc.HasValue != firstScheduled)
             {
                 return false;
             }

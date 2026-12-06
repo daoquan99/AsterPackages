@@ -53,7 +53,7 @@ internal sealed class DapperOutboxStore(
             }
         }
 
-        var utcNow = timeProvider.GetUtcNow().UtcDateTime;
+        var utcNowOverride = GetUtcNowOverride();
         return await ExecuteWithRetryAsync(
             "Claim",
             async (conn, ct) => await provider.ClaimAsync(
@@ -62,7 +62,7 @@ internal sealed class DapperOutboxStore(
                 batchSize,
                 leaseDuration,
                 deduplicated,
-                utcNow,
+                utcNowOverride,
                 _options.CommandTimeout,
                 ct).ConfigureAwait(false),
             cancellationToken).ConfigureAwait(false);
@@ -73,10 +73,10 @@ internal sealed class DapperOutboxStore(
         Guid leaseToken,
         CancellationToken cancellationToken = default)
     {
-        var utcNow = timeProvider.GetUtcNow().UtcDateTime;
+        var utcNowOverride = GetUtcNowOverride();
         return ExecuteWithRetryAsync(
             "MarkPublished",
-            (conn, ct) => provider.MarkPublishedAsync(conn, _options.Schema, deliveryId, leaseToken, utcNow, _options.CommandTimeout, ct),
+            (conn, ct) => provider.MarkPublishedAsync(conn, _options.Schema, deliveryId, leaseToken, utcNowOverride, _options.CommandTimeout, ct),
             cancellationToken);
     }
 
@@ -99,14 +99,14 @@ internal sealed class DapperOutboxStore(
             return [];
         }
 
-        var utcNow = timeProvider.GetUtcNow().UtcDateTime;
+        var utcNowOverride = GetUtcNowOverride();
         return await ExecuteWithRetryAsync(
             "MarkPublishedBatch",
             async (conn, ct) =>
             {
                 if (deliveries.Count <= BatchMarkChunkSize)
                 {
-                    return await provider.MarkPublishedBatchAsync(conn, _options.Schema, deliveries, utcNow, _options.CommandTimeout, ct)
+                    return await provider.MarkPublishedBatchAsync(conn, _options.Schema, deliveries, utcNowOverride, _options.CommandTimeout, ct)
                         .ConfigureAwait(false);
                 }
 
@@ -117,7 +117,7 @@ internal sealed class DapperOutboxStore(
                     var chunk = deliveries is OutboxLeaseRef[] arr
                         ? new ArraySegment<OutboxLeaseRef>(arr, offset, len)
                         : deliveries.Skip(offset).Take(len).ToArray();
-                    var chunkLost = await provider.MarkPublishedBatchAsync(conn, _options.Schema, chunk, utcNow, _options.CommandTimeout, ct)
+                    var chunkLost = await provider.MarkPublishedBatchAsync(conn, _options.Schema, chunk, utcNowOverride, _options.CommandTimeout, ct)
                         .ConfigureAwait(false);
                     lost.AddRange(chunkLost);
                 }
@@ -137,7 +137,7 @@ internal sealed class DapperOutboxStore(
         ArgumentOutOfRangeException.ThrowIfLessThan(delay, TimeSpan.Zero);
         ArgumentException.ThrowIfNullOrEmpty(error);
 
-        var nextAttemptUtc = SafeAdd(_options, timeProvider.GetUtcNow().UtcDateTime, delay);
+        var nextAttemptOverride = GetNextAttemptOverride(delay);
         var sanitizedError = DapperEnvelopeMapper.TruncateError(error);
         return ExecuteWithRetryAsync(
             "Reschedule",
@@ -146,7 +146,8 @@ internal sealed class DapperOutboxStore(
                 _options.Schema,
                 deliveryId,
                 leaseToken,
-                nextAttemptUtc,
+                delay,
+                nextAttemptOverride,
                 sanitizedError,
                 _options.CommandTimeout,
                 ct),
@@ -161,7 +162,7 @@ internal sealed class DapperOutboxStore(
     {
         ArgumentException.ThrowIfNullOrEmpty(error);
 
-        var utcNow = timeProvider.GetUtcNow().UtcDateTime;
+        var utcNowOverride = GetUtcNowOverride();
         var sanitizedError = DapperEnvelopeMapper.TruncateError(error);
         return ExecuteWithRetryAsync(
             "MarkDeadLettered",
@@ -170,7 +171,7 @@ internal sealed class DapperOutboxStore(
                 _options.Schema,
                 deliveryId,
                 leaseToken,
-                utcNow,
+                utcNowOverride,
                 sanitizedError,
                 _options.CommandTimeout,
                 ct),
@@ -230,10 +231,10 @@ internal sealed class DapperOutboxStore(
         }
 
         var uniqueIds = deliveryIds.Distinct().ToArray();
-        var utcNow = timeProvider.GetUtcNow().UtcDateTime;
+        var utcNowOverride = GetUtcNowOverride();
         return ExecuteWithRetryAsync(
             "Replay",
-            (conn, ct) => provider.ReplayAsync(conn, _options.Schema, uniqueIds, utcNow, _options.CommandTimeout, ct),
+            (conn, ct) => provider.ReplayAsync(conn, _options.Schema, uniqueIds, utcNowOverride, _options.CommandTimeout, ct),
             cancellationToken);
     }
 
@@ -254,10 +255,10 @@ internal sealed class DapperOutboxStore(
         ArgumentOutOfRangeException.ThrowIfLessThan(age, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
 
-        var cutoffUtc = SafeSubtract(timeProvider.GetUtcNow().UtcDateTime, age);
+        var cutoffOverride = GetCutoffOverride(age);
         return ExecuteWithRetryAsync(
             "DeletePublishedOlderThan",
-            (conn, ct) => provider.DeletePublishedOutboxOlderThanAsync(conn, _options.Schema, cutoffUtc, batchSize, _options.CommandTimeout, ct),
+            (conn, ct) => provider.DeletePublishedOutboxOlderThanAsync(conn, _options.Schema, age, cutoffOverride, batchSize, _options.CommandTimeout, ct),
             cancellationToken);
     }
 
@@ -269,10 +270,10 @@ internal sealed class DapperOutboxStore(
         ArgumentOutOfRangeException.ThrowIfLessThan(age, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
 
-        var cutoffUtc = SafeSubtract(timeProvider.GetUtcNow().UtcDateTime, age);
+        var cutoffOverride = GetCutoffOverride(age);
         return ExecuteWithRetryAsync(
             "DeleteProcessedInboxOlderThan",
-            (conn, ct) => provider.DeleteProcessedInboxOlderThanAsync(conn, _options.Schema, cutoffUtc, batchSize, _options.CommandTimeout, ct),
+            (conn, ct) => provider.DeleteProcessedInboxOlderThanAsync(conn, _options.Schema, age, cutoffOverride, batchSize, _options.CommandTimeout, ct),
             cancellationToken);
     }
 
@@ -284,10 +285,10 @@ internal sealed class DapperOutboxStore(
         ArgumentOutOfRangeException.ThrowIfLessThan(age, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
 
-        var cutoffUtc = SafeSubtract(timeProvider.GetUtcNow().UtcDateTime, age);
+        var cutoffOverride = GetCutoffOverride(age);
         return ExecuteWithRetryAsync(
             "DeleteCompletedSagasOlderThan",
-            (conn, ct) => provider.DeleteCompletedSagasOlderThanAsync(conn, _options.Schema, cutoffUtc, batchSize, _options.CommandTimeout, ct),
+            (conn, ct) => provider.DeleteCompletedSagasOlderThanAsync(conn, _options.Schema, age, cutoffOverride, batchSize, _options.CommandTimeout, ct),
             cancellationToken);
     }
 
@@ -303,14 +304,26 @@ internal sealed class DapperOutboxStore(
             logger,
             async ct =>
             {
-                await using var connection = provider.CreateConnection(serviceProvider, _options, logger);
-                await connection.OpenAsync(ct).ConfigureAwait(false);
-                return await work(connection, ct).ConfigureAwait(false);
+                var connection = provider.CreateConnection(serviceProvider, _options, logger);
+                await using (connection.ConfigureAwait(false))
+                {
+                    await connection.OpenAsync(ct).ConfigureAwait(false);
+                    return await work(connection, ct).ConfigureAwait(false);
+                }
             },
             cancellationToken);
     }
 
-    private static DateTime SafeAdd(AsterDapperMessagingOptions _, DateTime utcNow, TimeSpan delay)
+    private DateTime? GetUtcNowOverride() =>
+        ReferenceEquals(timeProvider, TimeProvider.System) ? null : timeProvider.GetUtcNow().UtcDateTime;
+
+    private DateTime? GetCutoffOverride(TimeSpan age) =>
+        ReferenceEquals(timeProvider, TimeProvider.System) ? null : SafeSubtract(timeProvider.GetUtcNow().UtcDateTime, age);
+
+    private DateTime? GetNextAttemptOverride(TimeSpan delay) =>
+        ReferenceEquals(timeProvider, TimeProvider.System) ? null : SafeAdd(timeProvider.GetUtcNow().UtcDateTime, delay);
+
+    private static DateTime SafeAdd(DateTime utcNow, TimeSpan delay)
     {
         var max = DateTime.MaxValue - utcNow;
         return delay >= max ? DateTime.MaxValue : utcNow.Add(delay);

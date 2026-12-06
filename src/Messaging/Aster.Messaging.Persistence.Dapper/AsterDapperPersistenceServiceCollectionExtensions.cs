@@ -61,13 +61,20 @@ public static class AsterDapperPersistenceServiceCollectionExtensions
         services.Configure(configure);
         RegisterSharedDapperCore(services);
 
-        var alreadyRegistered = services.Any(static sd =>
-            sd.ImplementationInstance is ConsumeMiddlewareRegistration reg &&
-            reg.MiddlewareType == typeof(DapperInboxConsumeMiddleware));
-
-        if (!alreadyRegistered)
+        if (!services.Any(static sd => sd.ServiceType == typeof(DapperInboxMiddlewareMarker)))
         {
+            services.AddSingleton<DapperInboxMiddlewareMarker>();
+            services.TryAddScoped(static sp => new DapperInboxConsumeMiddleware(
+                sp,
+                RequireProvider(sp),
+                sp.GetRequiredService<IOptions<AsterDapperMessagingOptions>>(),
+                sp.GetRequiredService<IOptions<AsterDapperInboxOptions>>(),
+                sp.GetRequiredService<IDapperConsumeSession>(),
+                sp.GetService<TimeProvider>() ?? TimeProvider.System,
+                sp.GetService<ILogger<DapperInboxConsumeMiddleware>>() ?? NullLogger<DapperInboxConsumeMiddleware>.Instance));
             services.AddAsterConsumeMiddleware<DapperInboxConsumeMiddleware>(ConsumeMiddlewarePosition.Innermost);
+            services.TryAddEnumerable(ServiceDescriptor.Scoped<IConsumeMiddleware, DapperInboxConsumeMiddleware>(
+                static sp => sp.GetRequiredService<DapperInboxConsumeMiddleware>()));
         }
 
         return services;
@@ -136,7 +143,8 @@ public static class AsterDapperPersistenceServiceCollectionExtensions
                 sp.GetRequiredService<IOptions<AsterDapperCleanupOptions>>(),
                 sp.GetService<TimeProvider>() ?? TimeProvider.System,
                 sp.GetService<ILogger<DapperMessagingCleanupService>>() ?? NullLogger<DapperMessagingCleanupService>.Instance,
-                sp.GetServices<ISagaCleanupStore>())));
+                sp.GetServices<ISagaCleanupStore>(),
+                sp.GetService<IMessagingTopology>())));
 
         return services;
     }
@@ -144,6 +152,7 @@ public static class AsterDapperPersistenceServiceCollectionExtensions
     internal static void RegisterProviderCore(
         IServiceCollection services,
         string providerName,
+        Action<string?, List<string>> validateSchemaName,
         Func<IServiceProvider, IDapperPersistenceProvider> providerFactory,
         Action<AsterDapperMessagingOptions> configureOptions)
     {
@@ -156,18 +165,15 @@ public static class AsterDapperPersistenceServiceCollectionExtensions
                 [$"Cannot register Dapper provider '{providerName}' because Dapper provider '{existing.ProviderName}' is already registered."]);
         }
 
-        services.TryAddSingleton(new DapperProviderMarker(providerName));
-        services.TryAddSingleton(providerFactory);
-        services.AddOptions<AsterDapperMessagingOptions>().Configure(configureOptions);
-
-        // Validate immediately against a temporary provider/options snapshot.
-        using var validationProvider = services.BuildServiceProvider();
-        var resolvedProvider = providerFactory(validationProvider);
         var snapshot = new AsterDapperMessagingOptions();
         configureOptions(snapshot);
         var errors = new List<string>();
-        DapperSchemaValidation.ValidateMessagingOptions(snapshot, resolvedProvider, errors);
+        DapperSchemaValidation.ValidateMessagingOptions(snapshot, providerName, validateSchemaName, errors);
         DapperSchemaValidation.ThrowIfErrors(errors);
+
+        services.TryAddSingleton(new DapperProviderMarker(providerName));
+        services.TryAddSingleton(providerFactory);
+        services.AddOptions<AsterDapperMessagingOptions>().Configure(configureOptions);
 
         RegisterSharedDapperCore(services);
     }
@@ -220,4 +226,6 @@ public static class AsterDapperPersistenceServiceCollectionExtensions
             ?? throw new MessagingConfigurationException(
                 ["No Dapper persistence provider is registered. Call AddAsterDapperSqlServer or AddAsterDapperPostgreSql."]);
     }
+
+    private sealed class DapperInboxMiddlewareMarker;
 }

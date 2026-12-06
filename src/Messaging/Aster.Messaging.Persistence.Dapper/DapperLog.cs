@@ -93,4 +93,16 @@ internal static partial class DapperLog
         Level = LogLevel.Debug,
         Message = "Dapper {ProviderName} startup schema validation skipped (ValidateSchemaOnStartup=false).")]
     public static partial void StartupValidationSkipped(ILogger logger, string providerName);
+
+    [LoggerMessage(
+        EventId = 3716,
+        Level = LogLevel.Warning,
+        Message = "ProcessedInboxRetention ({InboxRetentionSeconds}s) is shorter than the effective replay horizon ({EffectiveHorizonSeconds}s). Duplicate messages redelivered after inbox cleanup may re-execute consumers.")]
+    public static partial void InboxRetentionBelowHorizon(ILogger logger, long inboxRetentionSeconds, long effectiveHorizonSeconds);
+
+    [LoggerMessage(
+        EventId = 3717,
+        Level = LogLevel.Warning,
+        Message = "AddAsterDapperSagaStore is registered without AddAsterDapperInbox. Register the Dapper transactional inbox for at-least-once consumer idempotency with sagas.")]
+    public static partial void SagaStoreWithoutInbox(ILogger logger);
 }

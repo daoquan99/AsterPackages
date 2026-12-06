@@ -1,3 +1,4 @@
+using Aster.Messaging.Transport;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -9,10 +10,17 @@ internal sealed class DapperMessagingCleanupService(
     IOptions<AsterDapperCleanupOptions> optionsAccessor,
     TimeProvider timeProvider,
     ILogger<DapperMessagingCleanupService> logger,
-    IEnumerable<ISagaCleanupStore>? sagaCleanupStores = null) : BackgroundService
+    IEnumerable<ISagaCleanupStore>? sagaCleanupStores = null,
+    IMessagingTopology? topology = null) : BackgroundService
 {
     private readonly AsterDapperCleanupOptions _options = optionsAccessor.Value;
     private readonly ISagaCleanupStore[] _sagaStores = sagaCleanupStores?.ToArray() ?? [];
+
+    public override Task StartAsync(CancellationToken cancellationToken)
+    {
+        WarnIfInboxRetentionBelowHorizon();
+        return base.StartAsync(cancellationToken);
+    }
 
     internal async Task RunSweepAsync(CancellationToken cancellationToken)
     {
@@ -100,5 +108,44 @@ internal sealed class DapperMessagingCleanupService(
         }
 
         return deletedTotal;
+    }
+
+    private void WarnIfInboxRetentionBelowHorizon()
+    {
+        var maxRedeliverySum = TimeSpan.Zero;
+        if (topology is not null)
+        {
+            foreach (var endpoint in topology.Endpoints)
+            {
+                if (endpoint.RedeliveryIntervals.Count == 0)
+                {
+                    continue;
+                }
+
+                var sum = TimeSpan.Zero;
+                foreach (var interval in endpoint.RedeliveryIntervals)
+                {
+                    sum += interval;
+                }
+
+                if (sum > maxRedeliverySum)
+                {
+                    maxRedeliverySum = sum;
+                }
+            }
+        }
+
+        var doubleRedeliveryHorizon = TimeSpan.FromTicks(maxRedeliverySum.Ticks * 2);
+        var effectiveHorizon = doubleRedeliveryHorizon > _options.ReplayHorizon
+            ? doubleRedeliveryHorizon
+            : _options.ReplayHorizon;
+
+        if (_options.ProcessedInboxRetention < effectiveHorizon)
+        {
+            DapperLog.InboxRetentionBelowHorizon(
+                logger,
+                (long)_options.ProcessedInboxRetention.TotalSeconds,
+                (long)effectiveHorizon.TotalSeconds);
+        }
     }
 }

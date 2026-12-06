@@ -1,4 +1,8 @@
 using Aster.Messaging.Persistence.Dapper;
+using Aster.Messaging.Persistence.Dapper.PostgreSql;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 
 namespace Microsoft.Extensions.DependencyInjection;
 
@@ -21,7 +25,12 @@ public static class AsterPostgreSqlDapperServiceCollectionExtensions
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
-        throw new NotImplementedException();
+
+        return AddAsterDapperPostgreSql(services, options =>
+        {
+            options.ConnectionString = connectionString;
+            configure?.Invoke(options);
+        });
     }
 
     /// <summary>
@@ -36,6 +45,17 @@ public static class AsterPostgreSqlDapperServiceCollectionExtensions
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(configure);
-        throw new NotImplementedException();
+
+        AsterDapperPersistenceServiceCollectionExtensions.RegisterProviderCore(
+            services,
+            PostgreSqlDapperPersistenceProvider.ProviderNameValue,
+            PostgreSqlDapperPersistenceProvider.ValidateSchemaNameStatic,
+            static sp => new PostgreSqlDapperPersistenceProvider(
+                sp.GetRequiredService<IOptions<AsterDapperMessagingOptions>>(),
+                sp.GetService<ILogger<PostgreSqlDapperPersistenceProvider>>()
+                    ?? NullLogger<PostgreSqlDapperPersistenceProvider>.Instance),
+            configure);
+
+        return services;
     }
 }

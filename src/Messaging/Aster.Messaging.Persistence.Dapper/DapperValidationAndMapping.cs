@@ -3,6 +3,7 @@ using System.Collections.Frozen;
 using System.Data;
 using System.Data.Common;
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
@@ -39,14 +40,15 @@ internal static class DapperSchemaValidation
 
     public static void ValidateMessagingOptions(
         AsterDapperMessagingOptions options,
-        IDapperPersistenceProvider provider,
+        string providerName,
+        Action<string?, List<string>> validateSchemaName,
         List<string> errors)
     {
-        provider.ValidateSchemaName(options.Schema, errors);
+        validateSchemaName(options.Schema, errors);
 
         if (string.IsNullOrWhiteSpace(options.ConnectionString) && options.ConnectionFactory is null)
         {
-            errors.Add($"Dapper {provider.ProviderName} requires either ConnectionString or ConnectionFactory.");
+            errors.Add($"Dapper {providerName} requires either ConnectionString or ConnectionFactory.");
         }
 
         if (options.BulkInsertThreshold < 1)
@@ -131,6 +133,20 @@ internal static class DapperSchemaValidation
             throw new MessagingConfigurationException(errors);
         }
     }
+
+    public static bool IsJsonContentType(string contentType)
+    {
+        if (string.IsNullOrWhiteSpace(contentType))
+        {
+            return false;
+        }
+
+        var semi = contentType.IndexOf(';', StringComparison.Ordinal);
+        var mediaType = (semi >= 0 ? contentType[..semi] : contentType).Trim();
+        return mediaType.Equals("application/json", StringComparison.OrdinalIgnoreCase)
+            || (mediaType.StartsWith("application/", StringComparison.OrdinalIgnoreCase)
+                && mediaType.EndsWith("+json", StringComparison.OrdinalIgnoreCase));
+    }
 }
 
 internal static class DapperGuidGenerator
@@ -142,6 +158,42 @@ internal static class DapperGuidGenerator
 #else
         return Guid.NewGuid();
 #endif
+    }
+
+    /// <summary>
+    /// Generates a valid RFC 9562 UUIDv7 whose big-endian (<see cref="Guid.CompareTo(Guid)"/>)
+    /// and SQL Server (<c>uniqueidentifier</c>) sort orderings both strictly increase with
+    /// <paramref name="ordinal"/> for a given batch.
+    /// </summary>
+    public static Guid NewBatchSequentialGuid(long unixMs, int ordinal)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(ordinal);
+
+        Span<byte> bytes = stackalloc byte[16];
+        RandomNumberGenerator.Fill(bytes[14..]);
+        RandomNumberGenerator.Fill(bytes[9..10]);
+
+        var effectiveMs = unixMs + ((long)ordinal >> 18);
+        var subOrdinal = ordinal & 0x3FFFF;
+
+        bytes[0] = (byte)(effectiveMs >> 40);
+        bytes[1] = (byte)(effectiveMs >> 32);
+        bytes[2] = (byte)(effectiveMs >> 24);
+        bytes[3] = (byte)(effectiveMs >> 16);
+        bytes[4] = (byte)(effectiveMs >> 8);
+        bytes[5] = (byte)effectiveMs;
+        bytes[6] = (byte)(0x70 | ((subOrdinal >> 14) & 0x0F));
+        bytes[7] = (byte)((subOrdinal >> 6) & 0xFF);
+        bytes[8] = (byte)(0x80 | (subOrdinal & 0x3F));
+
+        // Encode monotonic ordinal into bytes[10..13] (SQL Server SqlGuid high sort key bytes)
+        // so SqlBulkCopy with ColumnOrderHints("Id", Ascending) streams directly into PK_OutboxDeliveries without re-sorting.
+        bytes[10] = (byte)(ordinal >> 24);
+        bytes[11] = (byte)(ordinal >> 16);
+        bytes[12] = (byte)(ordinal >> 8);
+        bytes[13] = (byte)ordinal;
+
+        return new Guid(bytes, bigEndian: true);
     }
 }
 
@@ -246,14 +298,15 @@ internal static class DapperConflictRetry
                     throw CreateDeadlockRetryExhaustedException(provider.ProviderName, operation, ex);
                 }
 
-                var delayMs = attempt switch
+                var baseMs = attempt switch
                 {
-                    1 => 5,
-                    2 => 15,
-                    _ => 35,
+                    1 => 50,
+                    2 => 100,
+                    _ => 200,
                 };
-                DapperLog.TransientConflictRetried(logger, provider.ProviderName, operation, attempt, delayMs);
-                await Task.Delay(TimeSpan.FromMilliseconds(delayMs), timeProvider, cancellationToken).ConfigureAwait(false);
+                var jitteredMs = (int)Math.Max(1, Math.Round(baseMs * (0.5 + Random.Shared.NextDouble()), MidpointRounding.AwayFromZero));
+                DapperLog.TransientConflictRetried(logger, provider.ProviderName, operation, attempt, jitteredMs);
+                await Task.Delay(TimeSpan.FromMilliseconds(jitteredMs), timeProvider, cancellationToken).ConfigureAwait(false);
             }
         }
     }

@@ -2,6 +2,7 @@
   <PropertyGroup>
     <PackageId>Aster.Messaging.Persistence.Dapper.PostgreSql</PackageId>
     <RootNamespace>Aster.Messaging.Persistence.Dapper.PostgreSql</RootNamespace>
+    <CentralPackageTransitivePinningEnabled>true</CentralPackageTransitivePinningEnabled>
     <Description>PostgreSQL Dapper store for the ASTER outbox, inbox and sagas: atomic enqueue, COPY BINARY batching, SKIP LOCKED claim, cleanup and opt-in schema initialization.</Description>
   </PropertyGroup>
   <ItemGroup>
@@ -14,6 +15,9 @@
     <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" />
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
     <PackageReference Include="Microsoft.Extensions.Options" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Scripts\*.sql" />
     <InternalsVisibleTo Include="Aster.Messaging.Persistence.Dapper.Tests" />
     <InternalsVisibleTo Include="Aster.Messaging.Persistence.Dapper.PostgreSql.IntegrationTests" />
   </ItemGroup>

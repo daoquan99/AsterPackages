@@ -1,4 +1,5 @@
 using Aster.Messaging.Persistence.Dapper;
+using Aster.Messaging.Persistence.Dapper.SqlServer;
 
 namespace Microsoft.Extensions.DependencyInjection;
 
@@ -21,7 +22,12 @@ public static class AsterSqlServerDapperServiceCollectionExtensions
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
-        throw new NotImplementedException();
+
+        return AddAsterDapperSqlServer(services, options =>
+        {
+            options.ConnectionString = connectionString;
+            configure?.Invoke(options);
+        });
     }
 
     /// <summary>
@@ -36,6 +42,14 @@ public static class AsterSqlServerDapperServiceCollectionExtensions
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(configure);
-        throw new NotImplementedException();
+
+        AsterDapperPersistenceServiceCollectionExtensions.RegisterProviderCore(
+            services,
+            SqlServerDapperPersistenceProvider.ProviderNameValue,
+            SqlServerDapperPersistenceProvider.ValidateSchemaNameStatic,
+            static _ => new SqlServerDapperPersistenceProvider(),
+            configure);
+
+        return services;
     }
 }

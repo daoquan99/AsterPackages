@@ -1,3 +1,4 @@
+using Aster.Messaging.Sagas;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -16,10 +17,13 @@ internal sealed class DapperMessagingSchemaInitializer(
     public async Task EnsureSchemaAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        await using var connection = provider.CreateConnection(serviceProvider, _options, logger);
-        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-        await provider.EnsureSchemaAsync(connection, _options.Schema, _options.CommandTimeout, cancellationToken)
-            .ConfigureAwait(false);
+        var connection = provider.CreateConnection(serviceProvider, _options, logger);
+        await using (connection.ConfigureAwait(false))
+        {
+            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+            await provider.EnsureSchemaAsync(connection, _options.Schema, _options.CommandTimeout, cancellationToken)
+                .ConfigureAwait(false);
+        }
         DapperLog.SchemaInitialized(logger, provider.ProviderName, _options.Schema);
     }
 }
@@ -38,8 +42,17 @@ internal sealed class DapperStartupValidator(
                 ["Dapper persistence was configured, but no Dapper database provider (AddAsterDapperSqlServer or AddAsterDapperPostgreSql) is registered."]);
 
         var errors = new List<string>();
-        DapperSchemaValidation.ValidateMessagingOptions(_options, provider, errors);
+        DapperSchemaValidation.ValidateMessagingOptions(_options, provider.ProviderName, provider.ValidateSchemaName, errors);
         DapperSchemaValidation.ThrowIfErrors(errors);
+
+        if (serviceProvider.GetService<ISagaStore>() is DapperSagaStore)
+        {
+            var inboxConsumers = serviceProvider.GetService<IOptions<AsterDapperInboxOptions>>()?.Value.Consumers;
+            if (inboxConsumers is null || inboxConsumers.Count == 0)
+            {
+                DapperLog.SagaStoreWithoutInbox(logger);
+            }
+        }
 
         if (!_options.ValidateSchemaOnStartup)
         {
@@ -47,21 +60,24 @@ internal sealed class DapperStartupValidator(
             return;
         }
 
-        await using var connection = provider.CreateConnection(serviceProvider, _options, logger);
-        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-
-        var issues = await provider.ValidateStartupSchemaAsync(
-            connection,
-            _options.Schema,
-            _options.CommandTimeout,
-            cancellationToken).ConfigureAwait(false);
-
-        if (issues.Count > 0)
+        var connection = provider.CreateConnection(serviceProvider, _options, logger);
+        await using (connection.ConfigureAwait(false))
         {
-            var summary = string.Join("; ", issues);
-            DapperLog.StartupValidationFailed(logger, provider.ProviderName, _options.Schema, issues.Count, summary);
-            throw new InvalidOperationException(
-                $"Dapper {provider.ProviderName} schema validation failed for schema '{_options.Schema}': {summary}. Run EF migrations or IDapperMessagingSchemaInitializer.EnsureSchemaAsync first.");
+            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+
+            var issues = await provider.ValidateStartupSchemaAsync(
+                connection,
+                _options.Schema,
+                _options.CommandTimeout,
+                cancellationToken).ConfigureAwait(false);
+
+            if (issues.Count > 0)
+            {
+                var summary = string.Join("; ", issues);
+                DapperLog.StartupValidationFailed(logger, provider.ProviderName, _options.Schema, issues.Count, summary);
+                throw new InvalidOperationException(
+                    $"Dapper {provider.ProviderName} schema validation failed for schema '{_options.Schema}': {summary}. Run EF migrations or IDapperMessagingSchemaInitializer.EnsureSchemaAsync first.");
+            }
         }
 
         DapperLog.StartupValidationSucceeded(logger, provider.ProviderName, _options.Schema);

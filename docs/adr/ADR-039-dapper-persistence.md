@@ -39,18 +39,22 @@ Split the implementation into three packable NuGet libraries targeting `net8.0;n
 
 **Decision:** Ship `src/Messaging/Aster.Messaging.Persistence.Dapper*` on `Dapper` `2.1.100` alone (`CommandDefinition` + explicit SQL Server `DbString`/fixed-size `DynamicParameters` + streaming `SqlBulkCopy` / `NpgsqlBinaryImporter` on bulk paths), and compare `Dapper` vs `Dapper.AOT` side by side in `tests/Benchmarks/Aster.Benchmarks.Persistence` rather than adding `Dapper.AOT` as a runtime dependency of the NuGet packages. Re-evaluate only if `Dapper.AOT` adds `CommandDefinition` / `SqlMapper` `CancellationToken` interception in a future release.
 
-### 3. Explicit `(DbConnection, DbTransaction)` Enqueue Contract & Scoped Consume Session
+### 3. Explicit Transactional Enqueue Contract & Scoped Consume Session
 
-- `IDapperOutboxPublisher` and `IDapperOutboxBatchPublisher` require **non-null** `DbConnection` and **non-null** `DbTransaction`:
-  - `tx.Connection` must match `connection`, `connection.State == ConnectionState.Open`, and both must match the registered provider (`SqlConnection`/`SqlTransaction` or `NpgsqlConnection`/`NpgsqlTransaction`); mismatches fail fast with `ArgumentException` / `InvalidOperationException`.
-  - No nullable `DbTransaction?` autocommit overload is offered because atomic outbox guarantees require sharing an open transaction with business writes.
-- When `DapperInboxConsumeMiddleware` wraps a consumer, it opens a `DbConnection`, begins a `DbTransaction` (`ReadCommitted` by default), attempts idempotent inbox insert, exposes `(IsActive, Connection, Transaction)` via scoped `IDapperConsumeSession` (`Connection`/`Transaction` throw `InvalidOperationException` when `IsActive == false`), executes `next()` **at most once** (no blind hidden retry wrapper around `next()`, rolling back cleanly on failure), and commits cleanly. Callers inside the handler inject `IDapperConsumeSession` (checking `session?.IsActive == true` outside inbox scopes) to pass `session.Connection` and `session.Transaction` into `IDapperOutboxPublisher` / `IDapperOutboxBatchPublisher`, while `DapperSagaStore` automatically binds to `IDapperConsumeSession` when active and opens a standalone store connection otherwise.
+- `IDapperOutboxPublisher` and `IDapperOutboxBatchPublisher` enforce atomic transaction participation across all overloads:
+  - `(DbConnection, DbTransaction)`: explicit non-null connection and transaction (`tx.Connection` must match `connection`).
+  - `(DbTransaction)`: derives the open connection from `tx.Connection`.
+  - Transactionless / ambient overloads: bind automatically to the active scoped `IDapperConsumeSession` (failing fast with `InvalidOperationException` when no transaction session is active).
+  - In every path, `connection.State` must be `ConnectionState.Open` and both connection/transaction must match the registered provider (`SqlConnection`/`SqlTransaction` or `NpgsqlConnection`/`NpgsqlTransaction`); mismatches fail fast with `ArgumentException` / `InvalidOperationException`. No autocommit fallback is offered.
+  - Outbox normalization mirrors EF Core: `SendTo` is validated via `new EndpointAddress(sendTo)`, `Destination` for broadcast publishes uses `publish:{MessageType}/v{SchemaVersion}` with `RoutingKey = null`, and non-JSON `ContentType` payloads fail fast with `NotSupportedException`.
+- When `DapperInboxConsumeMiddleware` wraps a consumer, it truncates `context.EndpointName` to 200 characters for `ConsumerName`, opens a `DbConnection`, runs any `CheckFirst` `ExistsInboxAsync` probe **non-transactionally** (`transaction: null`), begins a `DbTransaction` (`ReadCommitted` by default), exposes `(IsActive, Connection, Transaction)` via scoped `IDapperConsumeSession` (`Connection` and `Transaction` return `null` when `IsActive == false` — callers inspect `session.IsActive` or `null`), inserts the inbox record **before** invoking `next()` **at most once** (rolling back on failure), and commits on success. `DapperInboxConsumeMiddleware` accepts optional `TimeProvider` and `ILogger<DapperInboxConsumeMiddleware>` (`NullLogger` fallback) so minimal DI containers without `AddLogging()` resolve cleanly, while `DapperSagaStore` automatically binds to `IDapperConsumeSession` when active and opens a standalone store connection otherwise.
 
 ### 4. Enqueue Batch Strategy (`< BulkInsertThreshold` vs `>= BulkInsertThreshold`)
 
 - `EnqueueBatchAsync` enforces `1..1000` messages, rejects duplicate `MessageId` values, validates all addresses/`NotBefore <= 365d`/JSON envelopes/`CancellationToken` **before** issuing any SQL (`all-or-nothing` parity with ADR-036).
-- `OutboxDeliveries` preserve strict `0..N-1` intra-batch `Sequence` ordering and server-clock defaults (`SYSUTCDATETIME()` / `now()`) when `NotBefore` is `null`:
-  - **Single enqueue** or **`< BulkInsertThreshold` (`16` default)** or **mixed `NotBefore`** (`null` + non-null in the same batch): parameterized multi-row `INSERT` chunks (chunked below SQL Server's 2,100-parameter ceiling and PostgreSQL's 65,535-parameter ceiling), emitting `SYSUTCDATETIME()`/`now()` inline for immediate rows and preserving exact `0..D-1` `Sequence` order.
+- `OutboxDeliveries` preserve strict `0..D-1` intra-batch ordering and server-clock defaults (`SYSUTCDATETIME()` / `now()`) when `NotBefore` is `null`:
+  - `DapperGuidGenerator.NewBatchSequentialGuid` encodes the big-endian ordinal index into `bytes[10..13]` inside the sequential UUIDv7 bytes so both RFC 9562 byte ordering (PostgreSQL) and SQL Server `SqlGuid` comparison ordering (`PK_OutboxDeliveries`) remain strictly monotonic within a batch, paired with `SqlBulkCopy.ColumnOrderHints.Add("Id", SortOrder.Ascending)` so SQL Server assigns clustered `IDENTITY` `Sequence` values in exact enqueue order.
+  - **Single enqueue** or **`< BulkInsertThreshold` (`32` default)** or **mixed `NotBefore`** (`null` + non-null in the same batch): parameterized multi-row `INSERT` chunks (chunked below SQL Server's 2,100-parameter ceiling and PostgreSQL's 65,535-parameter ceiling), emitting `SYSUTCDATETIME()`/`now()` inline for immediate rows and preserving exact `0..D-1` `Sequence` order.
   - **Homogeneous `NotBefore` batch `>= BulkInsertThreshold`:**
     - SQL Server uses two zero-`DataTable` streaming `SqlBulkCopy` passes (`OutboxMessagesBulkDataReader` + `OutboxDeliveriesBulkDataReader`) on the caller's `SqlTransaction` (`KeepNulls`, omitting `Sequence` identity and `CreatedAtUtc`, and omitting `NextAttemptAtUtc` when all rows are immediate so `DEFAULT (SYSUTCDATETIME())` governs).
     - PostgreSQL uses two `NpgsqlBinaryImporter` streams (`COPY ... FROM STDIN (FORMAT BINARY)`) on the caller's open connection/transaction, omitting `Sequence` (`GENERATED ALWAYS AS IDENTITY`), `CreatedAtUtc`, and (when all immediate) `NextAttemptAtUtc` (`DEFAULT now()`).
@@ -64,15 +68,32 @@ Split the implementation into three packable NuGet libraries targeting `net8.0;n
 ### 6. Schema Script Versioning & Interoperability
 
 - Each provider embeds idempotent versioned DDL SQL resources (`0001_InitialSchema.sql`) matching the exact EF Core schema (`OutboxMessages`, `OutboxDeliveries` with `Sequence`, `InboxMessages`, `SagaStates`, plus all PKs, FKs, unique indexes, and filtered indexes).
-- `IDapperMessagingSchemaInitializer` is **strictly opt-in** (never runs implicitly during `Host.StartAsync`), creates `{schema}.__AsterDapperSchemaVersions` when executed, applies unapplied scripts idempotently (`IF OBJECT_ID(...) IS NULL` / `CREATE TABLE IF NOT EXISTS`), and validates schemas via ADR-027 rules (`[A-Za-z_][A-Za-z0-9_]{0,127}` for SQL Server, `<= 63` UTF-8 bytes `[A-Za-z_][A-Za-z0-9_]{0,62}` for PostgreSQL).
+- `IDapperMessagingSchemaInitializer.EnsureSchemaAsync(CancellationToken)` is **strictly opt-in** (never runs implicitly during `Host.StartAsync`), creates `{schema}.__AsterDapperSchemaVersions` when executed, applies unapplied scripts idempotently (`IF OBJECT_ID(...) IS NULL` / `CREATE TABLE IF NOT EXISTS`), and validates schemas via ADR-027 rules (`[A-Za-z_][A-Za-z0-9_]{0,127}` for SQL Server, `<= 63` UTF-8 bytes `[A-Za-z_][A-Za-z0-9_]{0,62}` for PostgreSQL).
 - Runtime startup/store validation checks table + `OutboxDeliveries.Sequence` column existence **without** requiring `__AsterDapperSchemaVersions` (EventId `3701`), ensuring databases provisioned by EF Core migrations work seamlessly with Dapper stores and vice versa.
 
-### 7. Logging, Privacy & EventId Allocation (`3701–3715`)
+### 7. Logging, Privacy & EventId Allocation (`3701–3717`)
 
-- All store operations log zero message payloads, headers, tenant IDs, connection strings, or raw database error details (`DapperLog`, EventIds `3701–3715`).
-- Store/dispatcher/cleanup connections force `Enlist=false` on both providers and `Include Error Detail=false` on PostgreSQL (logging Warning `3704` when user-supplied PG connection strings omit explicit `Include Error Detail=false`).
-- Deadlock/serialization retries (`1205` on SQL Server; `40P01` and `40001` on PostgreSQL) retry up to 3 times with jittered 50/100/200 ms ±50% backoff (EventId `3703`).
-- `AddAsterDapperMessagingCleanup` emits `EventId 3710` (disabled), `3711` (`ProcessedInboxRetention < horizon`), `3712` (deadlock exhausted), and `3713` (sweep failure). `DapperStartupValidator` emits `3701` (missing schema/table/`Sequence`), `3702` (missing provider registration), `3705` (saga store without inbox), and `DapperInboxConsumeMiddleware` emits `3706` (duplicate suppressed).
+- All store operations log zero message payloads, headers, tenant IDs, connection strings, or raw database error details (`DapperLog`, EventIds `3701–3717`).
+- Store/dispatcher/cleanup connections force `Enlist=false` on both providers and `Include Error Detail=false` on PostgreSQL (logging Warning `3704` when user-supplied PostgreSQL connection strings omit explicit `Include Error Detail=false`).
+- Deadlock/serialization retries (`1205` on SQL Server; `40P01` and `40001` on PostgreSQL) retry up to 3 times with jittered `50/100/200 ms ±50%` backoff (`3706` retried, `3707` exhausted).
+- Full EventId table implemented in `DapperLog`:
+  - `3701` (`Critical`): `StartupValidationFailed` (missing tables or `OutboxDeliveries.Sequence` column).
+  - `3702` (`Information`): `StartupValidationSucceeded`.
+  - `3703` (`Information`): `SchemaInitialized` (opt-in initializer applied scripts).
+  - `3704` (`Warning`): `PostgreSqlErrorDetailForcedOff`.
+  - `3705` (`Information`): `InboxDuplicateSkipped`.
+  - `3706` (`Warning`): `TransientConflictRetried`.
+  - `3707` (`Error`): `TransientConflictExhausted`.
+  - `3708` (`Warning`): `BulkInsertFallback`.
+  - `3709` (`Debug`): `BulkInsertCompleted`.
+  - `3710` (`Information`): `CleanupStarted`.
+  - `3711` (`Debug`): `CleanupSweepCompleted`.
+  - `3712` (`Warning`): `CleanupDeferredDeadlock`.
+  - `3713` (`Error`): `CleanupFailed`.
+  - `3714` (`Information`): `CleanupDisabled`.
+  - `3715` (`Debug`): `StartupValidationSkipped`.
+  - `3716` (`Warning`): `InboxRetentionBelowHorizon` (`ProcessedInboxRetention < ReplayHorizon`).
+  - `3717` (`Warning`): `SagaStoreWithoutInbox` (saga registered without Dapper inbox protection).
 
 ## Consequences
 
