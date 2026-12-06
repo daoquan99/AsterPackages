@@ -427,3 +427,40 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
   - **Fix:** Updated `RabbitMqTransportConsumer.AttachConsumerAsync` (`src/Messaging/Aster.Messaging.Transport.RabbitMQ/RabbitMqTransportConsumer.cs`) to return `Task<bool>` (`true` only when a fresh `IChannel` + `ChannelAckBatcher` are newly attached and registered; `false` on early exit/stopping/already-open channel) and moved `_transport.RecordConsumerRecovery()` from `TriggerRecovery` into `RecoverConsumerLoopAsync` inside `if (await AttachConsumerAsync(_recoveryToken).ConfigureAwait(false))` alongside `RabbitMqTransportLog.ConsumerRecovered`.
   - **Verification & Review:** Added RED→GREEN reproduction test `Recovery_ConsumerRecoveryCount_RemainsZeroUntilNewChannelAndBatcherAttached` in `tests/Unit/Aster.Messaging.Transport.RabbitMQ.Tests/RabbitMqSeparateConnectionTests.cs` (`41 ms` RED on `552767c` → GREEN), followed by `5/5` `net8.0` `KillConsumerConnection` runs and `3/3 × 3` TFM `RabbitMqSeparateConnectionIntegrationTests`. Independent cold-start review (`.factory/tasks/p11-w6-repair1-review/review.md`) **APPROVED** (`0 P0 / 0 P1 / 0 P2 / 1 NIT`).
   - **Gate sequencing:** The final `1.0.0-rc.3` release QA gate (`orchestrator_gen7/GATE_RESULT.md`) is executed sequentially on this final `integration/aster-p6` commit before local `main` fast-forward.
+
+## Phase 12 (rc.4 → GA) — Claude điều phối, agy thi công
+
+### 2026-12-06 — Phase 12 — Wave A merged (`p12-core-nits`, `p12-soak-chaos`, `p12-rabbit-hardening`)
+- **p12-core-nits (96d167d):** core/Mongo NITs. The Mongo outbox claim now always applies `_id {$type: binData}`, and `TryBsonToGuid` requires exactly 16 bytes. Independent review APPROVED. `explain('executionStats')` on mongo:7 with 30k docs: IXSCAN `ix_claim_v2`, 100 keys and 100 docs examined per claim of 100, for both the old and new filter shapes. No COLLSCAN.
+- **p12-soak-chaos (d2ec562 → fix1 5b57fcb):** soak and chaos harness (`tests/Load/**` and `eng/scripts/load.ps1` only).
+  - Review 1 BLOCKED (P1): an unapproved change to `SqlServerMessagingCleanupStore.cs` with no RED test. fix1 reverted it byte-for-byte to 362a6a8 and deleted `CleanupConcurrencyTests.cs`. The investigation was moved to backlog `.factory/tasks/p12-cleanup-investigation/README.md` (needs a RED test plus PostgreSQL parity).
+  - fix1 also tightened the leak thresholds: memory growth limit scaled to run length, handles checked for every run length, broker channels/connections allowed baseline + 4. Fixed container passwords were replaced with passwords generated per process.
+  - Re-review APPROVED: 0 P0/P1/P2, 6 NIT.
+- **p12-rabbit-hardening (f31ed0c → fix1 211cca5 → fix2 d404429 → merge b71bcf5):** handling of publish-connection blocked/unavailable states, a memory budget for prefetch, and health reporting `Degraded "durable-consumer-paused"`.
+  - Review 1 BLOCKED with 2 P1. First, consumers stayed paused forever after recovery when `SeparateConsumerConnection=false`. Second, the default prefetch dropped from 1024 to 16.
+  - fix1 closed both P1. The prefetch default is now `Max(Min(R11-01 default, memCap), concurrency)`.
+  - Re-review 1 raised 3 P2, and fix2 closed all three:
+    - P2-A: the nack-requeue branch only fires for exceptions that carry this transport instance's origin token. A foreign `TransportUnavailableException` follows the rc.3 DLQ path.
+    - P2-B: only broker confirm timeouts recorded after a slot is acquired pause consumers, and a batch records at most once.
+    - P2-C: the blocked flag is cleared or reconciled during the `Starting` state.
+  - Re-review 2 APPROVED: 0 P0/P1, 3 NIT (2 timing-sensitive slot-gate tests, `System.Object` marker rendering, exception type when a batch stops midway).
+  - The harness conflict on `--prefetch` was resolved by agy. Both `auto` and a number set `PrefetchSpecified`.
+- **QA on b71bcf5 (by Claude agents):**
+  - Clean build `--no-incremental`: 0 warnings / 0 errors.
+  - Frozen tests: 23/23 SHA256 match.
+  - `PublicAPI.Shipped.txt`: unchanged vs 362a6a8.
+  - Unit tests: all projects on net8/net10/net11 with 0 failures. RabbitMQ unit 126, Messaging 441/440, Kafka 238, Architecture 286, LoadHarness 118, Contract 65.
+  - Docker integration tests, per TFM:
+
+    | Suite | Passed | Skipped | Failed | Disruptive |
+    |---|---|---|---|---|
+    | RabbitMQ | 156 | 2 | 0 | 7/7 |
+    | Kafka | 51 | 5 | 0 | 5/5 |
+    | SqlServer | 164 (net8) / 170 | — | 0 | — |
+    | PostgreSql | 58 | — | 0 | — |
+    | Redis | 49 | 4 | 0 | — |
+    | MongoDb | 68 | — | 0 | — |
+- **Deferred:**
+  - Performance P2-D: at low concurrency the default prefetch is below rc.3's (budget 256 MiB / max message 16 MiB, so prefetch is 16 when concurrency ≤ 16). To be decided in the Phase 12 measurement window (rabbitmq.e2e 5x).
+  - Soak/chaos NITs: no latency-drift gate; `ChaosMaxDuplicateRatio` default 0.50 should be ≤ 0.05; chaos runner failure paths lack tests; chaos event notes are not masked.
+  - The 1h soak and full chaos matrix have not been run yet (measurement window).
