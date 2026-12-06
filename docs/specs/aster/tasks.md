@@ -483,3 +483,24 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
   - fix1 (65f9ba3): re-review APPROVED, but raised P2s: a bind error exited 1 and could promote the baseline; a threshold of `5,5` was parsed as 55.
   - fix2 (ce7ebb8): Coordinator verified that `abc`, `5000`, `5,5` and `-Action Foo` all exit 3. LoadHarness.Tests: 173/173.
 - **Deferred NIT:** a scheduled run with no baseline only emits a warning and stays green.
+
+### 2026-12-06 — Phase 12 — P1 fix merged (`p12-cleanup-fix`): SQL Server outbox cleanup phantom delete
+- **Root cause.** Found by an independent Claude root-cause investigation and reproduced 3/3 on SQL Server 2022 CU20 with the raw production SQL. Repro scripts are in `.factory/tasks/p12-cleanup-fix/repro/`.
+  - Conditions: READ COMMITTED with RCSI OFF, and `@batch=5000` (the allowed maximum).
+  - The optimizer builds the `NOT EXISTS` side as an Eager Index Spool, or as a Hash Right Anti Semi Join, before it scans `OutboxMessages`.
+  - If a message and its Status=0 delivery commit after the spool is built, the message qualifies and is deleted. The delivery is then deleted by cascade, so the unpublished message is lost silently.
+  - Not affected: RCSI ON, PostgreSQL (MVCC + SKIP LOCKED), MongoDB.
+- **Fix (agy, c6f3c39).** No table hints.
+  1. First statement: `SET NOCOUNT ON`, then `INSERT @candidates` using the unchanged predicates.
+  2. Second statement: `DELETE ... JOIN @candidates WHERE NOT EXISTS(...)`, which rechecks every candidate.
+  - Why the recheck is correct for any plan: message and deliveries are inserted atomically, no delivery is ever added to an existing message, and Status 2 is terminal.
+  - Guard (A) `CreatedAtUtc < @cutoff` was deliberately omitted. Reasons: the app clock and the DB clock can differ, and `age = 0` is allowed.
+- **Tests.**
+  - RED race IT with a lock-wait sync and a plan precondition: 2/4 failed on the old store and pass with the fix.
+  - fix1 (8778650) added a deterministic recheck-only IT, `Step2RecheckAlone`. It covers the review P2-1 finding that removing (B) was not caught by the race tests.
+  - `CleanupSqlInvariantUnitTests` moved to `EFCore.Tests`, so the CI unit job now runs it. This required a new `InternalsVisibleTo` entry for that test project.
+- **Review.** Independent review APPROVED: 0 P0, 0 P1.
+  - Mutation without `SET NOCOUNT ON`: 6 tests fail.
+  - SqlServer IT on net10.0: 175/175. PostgreSql IT on net10.0: 58/58.
+  - The Coordinator re-ran the recheck mutation: `Step2RecheckAlone` FAILED. With the code restored, the `~Cleanup` tests pass 30/30 on net10.0.
+  - Integration build after merge: 0 warnings.
