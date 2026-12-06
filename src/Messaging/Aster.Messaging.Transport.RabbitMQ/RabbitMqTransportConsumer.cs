@@ -1378,7 +1378,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         string? consumerTag;
         lock (_gate)
         {
-            if (!_pausedForPublishUnavailable && _state == ConsumerState.Started)
+            if (_state != ConsumerState.Started)
             {
                 return;
             }
@@ -1394,12 +1394,15 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         }
     }
 
-    private async Task WaitForInFlightDrainForPauseAsync()
+    private async Task WaitForInFlightDrainForPauseAsync() =>
+        await WaitForInFlightDrainWhileStartedAsync(CancellationToken.None).ConfigureAwait(false);
+
+    private async Task WaitForInFlightDrainWhileStartedAsync(CancellationToken cancellationToken)
     {
         Task? drainTask;
         lock (_gate)
         {
-            if (!_pausedForPublishUnavailable || _state != ConsumerState.Started || _inFlightCount <= 0)
+            if (_state != ConsumerState.Started || _inFlightCount <= 0)
             {
                 return;
             }
@@ -1414,7 +1417,9 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
 
         if (!drainTask.IsCompleted)
         {
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(_recoveryToken);
+            using var timeoutCts = cancellationToken.CanBeCanceled
+                ? CancellationTokenSource.CreateLinkedTokenSource(_recoveryToken, cancellationToken)
+                : CancellationTokenSource.CreateLinkedTokenSource(_recoveryToken);
             timeoutCts.CancelAfter(ChannelCloseTimeout);
             try
             {
@@ -1696,6 +1701,13 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             {
                 consumer.ReceivedAsync -= OnMessageReceivedAsync;
                 consumer.UnregisteredAsync -= OnConsumerUnregisteredAsync;
+            }
+
+            // Wait for any already-dispatched handlers on this still-open channel before stopping/flushing
+            // _ackBatcher (an OnPublishConnectionAvailable race during pause recovery would otherwise drop tail acks).
+            if (channel is { IsOpen: true } && !cancellationToken.IsCancellationRequested)
+            {
+                await WaitForInFlightDrainWhileStartedAsync(cancellationToken).ConfigureAwait(false);
             }
 
             if (batcher is not null)

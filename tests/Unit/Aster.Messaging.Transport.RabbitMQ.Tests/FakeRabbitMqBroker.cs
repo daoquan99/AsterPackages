@@ -250,12 +250,112 @@ internal sealed class FakeRabbitMqBroker
     private readonly Dictionary<string, Queue<BrokerQueuedMessage>> _queues = new(StringComparer.Ordinal);
     private readonly List<DeadLetterPublishRecord> _deadLetters = [];
     private readonly List<PublishedRecord> _published = [];
-    private FakeRabbitMqChannel? _activeConsumerChannel;
+    private readonly List<FakeRabbitMqChannel> _activeConsumerChannels = [];
+    private readonly HashSet<string> _declaredExchanges = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _deletedExchanges = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, HashSet<string>> _exchangeBindings = new(StringComparer.Ordinal);
 
+    public string VirtualHost { get; set; } = "/";
     public bool AutoRouteDefaultExchangeSends { get; set; }
+    public bool AutoRouteBoundExchanges { get; set; }
     public Exception? DeadLetterPublishException { get; set; }
     public Func<Task>? BeforeDeadLetterPublishAsync { get; set; }
     public Func<string, string, CancellationToken, Task>? BeforeBasicPublishAsync { get; set; }
+    public Func<string, string, IReadOnlyBasicProperties, ulong, CancellationToken, Task>? BasicPublishConfirmAsync { get; set; }
+    public Func<string, CancellationToken, Task>? BeforeExchangeDeclareAsync { get; set; }
+    public Func<string, CancellationToken, Task>? BeforeBasicCancelAsync { get; set; }
+
+    public void DeclareExchange(string exchange)
+    {
+        if (string.IsNullOrEmpty(exchange))
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            _declaredExchanges.Add(exchange);
+            _deletedExchanges.Remove(exchange);
+        }
+    }
+
+    public void DeleteExchange(string exchange)
+    {
+        if (string.IsNullOrEmpty(exchange))
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            _declaredExchanges.Remove(exchange);
+            _deletedExchanges.Add(exchange);
+            _exchangeBindings.Remove(exchange);
+        }
+    }
+
+    public bool IsExchangeDeleted(string exchange)
+    {
+        if (string.IsNullOrEmpty(exchange))
+        {
+            return false;
+        }
+
+        lock (_gate)
+        {
+            return _deletedExchanges.Contains(exchange);
+        }
+    }
+
+    public void BindQueue(string exchange, string queue)
+    {
+        if (string.IsNullOrEmpty(exchange) || string.IsNullOrEmpty(queue))
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            if (!_exchangeBindings.TryGetValue(exchange, out var queues))
+            {
+                queues = new HashSet<string>(StringComparer.Ordinal);
+                _exchangeBindings[exchange] = queues;
+            }
+
+            queues.Add(queue);
+        }
+    }
+
+    public void UnbindQueue(string exchange, string queue)
+    {
+        if (string.IsNullOrEmpty(exchange) || string.IsNullOrEmpty(queue))
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            if (_exchangeBindings.TryGetValue(exchange, out var queues))
+            {
+                queues.Remove(queue);
+            }
+        }
+    }
+
+    public string[] GetBoundQueues(string exchange)
+    {
+        if (string.IsNullOrEmpty(exchange))
+        {
+            return [];
+        }
+
+        lock (_gate)
+        {
+            return _exchangeBindings.TryGetValue(exchange, out var queues)
+                ? queues.ToArray()
+                : [];
+        }
+    }
 
     public IReadOnlyList<DeadLetterPublishRecord> DeadLetters
     {
@@ -296,7 +396,7 @@ internal sealed class FakeRabbitMqBroker
 
     public void Enqueue(string queue, BrokerQueuedMessage msg)
     {
-        FakeRabbitMqChannel? consumerChannel;
+        FakeRabbitMqChannel[] consumerChannels;
         lock (_gate)
         {
             if (!_queues.TryGetValue(queue, out var q))
@@ -306,10 +406,12 @@ internal sealed class FakeRabbitMqBroker
             }
 
             q.Enqueue(msg);
-            consumerChannel = _activeConsumerChannel;
+            consumerChannels = _activeConsumerChannels
+                .Where(c => c.IsOpen && c.ConsumedQueue == queue)
+                .ToArray();
         }
 
-        if (consumerChannel is { IsOpen: true } && consumerChannel.ConsumedQueue == queue)
+        foreach (var consumerChannel in consumerChannels)
         {
             consumerChannel.PumpDeliveries();
         }
@@ -317,7 +419,7 @@ internal sealed class FakeRabbitMqBroker
 
     public void EnqueueFrontRequeue(string queue, BrokerQueuedMessage msg)
     {
-        FakeRabbitMqChannel? consumerChannel;
+        FakeRabbitMqChannel[] consumerChannels;
         lock (_gate)
         {
             if (!_queues.TryGetValue(queue, out var q))
@@ -334,10 +436,12 @@ internal sealed class FakeRabbitMqBroker
                 q.Enqueue(item);
             }
 
-            consumerChannel = _activeConsumerChannel;
+            consumerChannels = _activeConsumerChannels
+                .Where(c => c.IsOpen && c.ConsumedQueue == queue)
+                .ToArray();
         }
 
-        if (consumerChannel is { IsOpen: true } && consumerChannel.ConsumedQueue == queue)
+        foreach (var consumerChannel in consumerChannels)
         {
             consumerChannel.PumpDeliveries();
         }
@@ -362,7 +466,10 @@ internal sealed class FakeRabbitMqBroker
     {
         lock (_gate)
         {
-            _activeConsumerChannel = channel;
+            if (!_activeConsumerChannels.Contains(channel))
+            {
+                _activeConsumerChannels.Add(channel);
+            }
         }
 
         channel.PumpDeliveries();
@@ -372,10 +479,7 @@ internal sealed class FakeRabbitMqBroker
     {
         lock (_gate)
         {
-            if (ReferenceEquals(_activeConsumerChannel, channel))
-            {
-                _activeConsumerChannel = null;
-            }
+            _activeConsumerChannels.Remove(channel);
         }
     }
 
@@ -397,14 +501,17 @@ internal sealed class FakeRabbitMqChannel : IChannel
     private readonly List<NackRecord> _nacks = [];
     private readonly List<RejectRecord> _rejects = [];
     private readonly List<string> _opsOrder = [];
+    private readonly Dictionary<ulong, TaskCompletionSource> _pendingPublishConfirms = new();
     private IAsyncBasicConsumer? _consumer;
     private string? _consumerTag;
     private bool _cancelled;
     private int _isOpen = 1;
     private ulong _nextDeliveryTag;
+    private ulong _nextPublishSeqNo;
     private int _activeDispatches;
     private ushort _prefetchCount;
     private ushort _dispatchConcurrency;
+    private int _exchangeDeclareCount;
 
     public FakeRabbitMqChannel(int channelNumber, CreateChannelOptions? options, FakeRabbitMqBroker broker, FakeRabbitMqConnection? ownerConnection = null)
     {
@@ -414,10 +521,25 @@ internal sealed class FakeRabbitMqChannel : IChannel
         _dispatchConcurrency = options?.ConsumerDispatchConcurrency ?? 1;
     }
 
+    private ShutdownEventArgs? _closeReason;
+    private int _disposed;
+
     public FakeRabbitMqConnection? OwnerConnection { get; }
-    public bool WasExplicitlyClosedByApplication => CloseReason?.Initiator == ShutdownInitiator.Application;
+    public bool WasExplicitlyClosedByApplication => _closeReason?.Initiator == ShutdownInitiator.Application;
     public int ChannelNumber { get; }
-    public ShutdownEventArgs? CloseReason { get; private set; }
+    public bool ThrowObjectDisposedOnCloseReasonAfterDispose { get; set; }
+    public ShutdownEventArgs? CloseReason
+    {
+        get
+        {
+            ObjectDisposedException.ThrowIf(
+                ThrowObjectDisposedOnCloseReasonAfterDispose && Volatile.Read(ref _disposed) != 0,
+                "RabbitMQ.Client.Impl.AutorecoveringChannel");
+
+            return _closeReason;
+        }
+        private set => _closeReason = value;
+    }
     public IAsyncBasicConsumer? DefaultConsumer { get; set; }
     public bool IsClosed => !IsOpen;
     public bool IsOpen
@@ -443,6 +565,7 @@ internal sealed class FakeRabbitMqChannel : IChannel
     public Task? AckWaitTask { get; set; }
     public Action? OnBasicAckEntered { get; set; }
     public Action? OnIsOpenChecked { get; set; }
+    public Func<Task>? BeforeDisposeAsync { get; set; }
     private int _ackThrowCount;
     private int _nackThrowCount;
 
@@ -451,6 +574,9 @@ internal sealed class FakeRabbitMqChannel : IChannel
     public IReadOnlyList<RejectRecord> Rejects { get { lock (_gate) return _rejects.ToArray(); } }
     public IReadOnlyList<string> OpsOrder { get { lock (_gate) return _opsOrder.ToArray(); } }
     public int UnackedCount { get { lock (_gate) return _unacked.Count; } }
+    public int ExchangeDeclareCount => Volatile.Read(ref _exchangeDeclareCount);
+    public int PendingPublishConfirmCount { get { lock (_gate) return _pendingPublishConfirms.Count; } }
+    public bool SimulateOrphanedConfirmOnClose { get; set; }
 
     public bool IsTagUnacked(ulong deliveryTag)
     {
@@ -480,7 +606,13 @@ internal sealed class FakeRabbitMqChannel : IChannel
     public event AsyncEventHandler<FlowControlEventArgs>? FlowControlAsync { add { } remove { } }
     public event AsyncEventHandler<ShutdownEventArgs>? ChannelShutdownAsync;
 
-    public ValueTask<ulong> GetNextPublishSequenceNumberAsync(CancellationToken cancellationToken = default) => ValueTask.FromResult(1UL);
+    public ValueTask<ulong> GetNextPublishSequenceNumberAsync(CancellationToken cancellationToken = default)
+    {
+        lock (_gate)
+        {
+            return ValueTask.FromResult(_nextPublishSeqNo + 1UL);
+        }
+    }
 
     public Task BasicQosAsync(uint prefetchSize, ushort prefetchCount, bool global, CancellationToken cancellationToken = default)
     {
@@ -519,8 +651,13 @@ internal sealed class FakeRabbitMqChannel : IChannel
         return Task.FromResult(tag);
     }
 
-    public Task BasicCancelAsync(string consumerTag, bool noWait = false, CancellationToken cancellationToken = default)
+    public async Task BasicCancelAsync(string consumerTag, bool noWait = false, CancellationToken cancellationToken = default)
     {
+        if (_broker.BeforeBasicCancelAsync is { } hook)
+        {
+            await hook(consumerTag, cancellationToken).ConfigureAwait(false);
+        }
+
         lock (_gate)
         {
             _cancelled = true;
@@ -528,7 +665,6 @@ internal sealed class FakeRabbitMqChannel : IChannel
         }
 
         _broker.UnregisterConsumerChannel(this);
-        return Task.CompletedTask;
     }
 
     public ValueTask BasicAckAsync(ulong deliveryTag, bool multiple, CancellationToken cancellationToken = default)
@@ -700,18 +836,106 @@ internal sealed class FakeRabbitMqChannel : IChannel
     {
         cancellationToken.ThrowIfCancellationRequested();
 
+        if (_broker.BeforeBasicPublishAsync is null
+            && _broker.BasicPublishConfirmAsync is null
+            && !_broker.IsExchangeDeleted(exchange))
+        {
+            lock (_gate)
+            {
+                EnsureOpenLocked();
+                _nextPublishSeqNo++;
+            }
+
+            await DispatchFrameOnBrokerAsync(exchange, routingKey, basicProperties, body).ConfigureAwait(false);
+            return;
+        }
+
+        ulong seqNo;
+        TaskCompletionSource confirmTcs;
         lock (_gate)
         {
             EnsureOpenLocked();
+            seqNo = ++_nextPublishSeqNo;
+            confirmTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _pendingPublishConfirms[seqNo] = confirmTcs;
         }
 
-        if (_broker.BeforeBasicPublishAsync is { } beforePub)
+        using var ctr = cancellationToken.Register(static state =>
         {
-            await beforePub(exchange, routingKey, cancellationToken).ConfigureAwait(false);
+            var (ch, id, tcs, ct) = ((FakeRabbitMqChannel, ulong, TaskCompletionSource, CancellationToken))state!;
+            ch.RemovePendingPublishConfirm(id);
+            tcs.TrySetCanceled(ct);
+        }, (this, seqNo, confirmTcs, cancellationToken));
+
+        _ = RunConfirmFlowAsync(seqNo, confirmTcs, exchange, routingKey, basicProperties, body, cancellationToken);
+        await confirmTcs.Task.ConfigureAwait(false);
+    }
+
+    private async Task RunConfirmFlowAsync<TProperties>(
+        ulong seqNo,
+        TaskCompletionSource confirmTcs,
+        string exchange,
+        string routingKey,
+        TProperties basicProperties,
+        ReadOnlyMemory<byte> body,
+        CancellationToken cancellationToken) where TProperties : IReadOnlyBasicProperties, IAmqpHeader
+    {
+        try
+        {
+            if (_broker.BeforeBasicPublishAsync is { } beforePub)
+            {
+                await beforePub(exchange, routingKey, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (!string.IsNullOrEmpty(exchange) && _broker.IsExchangeDeleted(exchange))
+            {
+                var notFound = new ShutdownEventArgs(
+                    ShutdownInitiator.Peer,
+                    Constants.NotFound,
+                    $"NOT_FOUND - no exchange '{exchange}' in vhost '{_broker.VirtualHost}'");
+                await CloseCoreAsync(notFound).ConfigureAwait(false);
+                RemovePendingPublishConfirm(seqNo);
+                confirmTcs.TrySetException(new AlreadyClosedException(CloseReason ?? notFound));
+                return;
+            }
+
+            // Realistic broker ordering: route/enqueue immediately when the publish frame arrives on the broker
+            // (before awaiting confirm / Raft commit), so retry-after-dispatch duplicates are visible.
+            await DispatchFrameOnBrokerAsync(exchange, routingKey, basicProperties, body).ConfigureAwait(false);
+
+            if (_broker.BasicPublishConfirmAsync is { } confirmHook)
+            {
+                await confirmHook(exchange, routingKey, basicProperties, seqNo, cancellationToken).ConfigureAwait(false);
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            lock (_gate)
+            {
+                EnsureOpenLocked();
+                _pendingPublishConfirms.Remove(seqNo);
+            }
+
+            confirmTcs.TrySetResult();
         }
+        catch (OperationCanceledException oce)
+        {
+            RemovePendingPublishConfirm(seqNo);
+            confirmTcs.TrySetCanceled(oce.CancellationToken.CanBeCanceled ? oce.CancellationToken : cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            RemovePendingPublishConfirm(seqNo);
+            confirmTcs.TrySetException(ex);
+        }
+    }
 
-        cancellationToken.ThrowIfCancellationRequested();
-
+    private async ValueTask DispatchFrameOnBrokerAsync<TProperties>(
+        string exchange,
+        string routingKey,
+        TProperties basicProperties,
+        ReadOnlyMemory<byte> body) where TProperties : IReadOnlyBasicProperties, IAmqpHeader
+    {
         var bodyBytes = body.ToArray();
         _broker.RecordPublished(OwnerConnection?.ClientProvidedName, exchange, routingKey, basicProperties, bodyBytes);
 
@@ -731,22 +955,43 @@ internal sealed class FakeRabbitMqChannel : IChannel
         }
         else if (_broker.AutoRouteDefaultExchangeSends && string.IsNullOrEmpty(exchange) && !string.IsNullOrEmpty(routingKey))
         {
-            var propsCopy = new BasicProperties
+            _broker.Enqueue(routingKey, CreateBrokerQueuedMessage(basicProperties, bodyBytes));
+        }
+        else if (_broker.AutoRouteBoundExchanges && !string.IsNullOrEmpty(exchange))
+        {
+            foreach (var boundQueue in _broker.GetBoundQueues(exchange))
             {
-                MessageId = basicProperties.MessageId,
-                Type = basicProperties.Type,
-                ContentType = basicProperties.ContentType,
-                CorrelationId = basicProperties.CorrelationId,
-                Headers = basicProperties.Headers is null
-                    ? new Dictionary<string, object?>(StringComparer.Ordinal)
-                    : new Dictionary<string, object?>(basicProperties.Headers, StringComparer.Ordinal),
-            };
-            _broker.Enqueue(routingKey, new BrokerQueuedMessage(
-                basicProperties.MessageId ?? Guid.NewGuid().ToString("N"),
-                basicProperties.Type ?? "orders.created",
-                1,
-                bodyBytes,
-                propsCopy));
+                _broker.Enqueue(boundQueue, CreateBrokerQueuedMessage(basicProperties, bodyBytes));
+            }
+        }
+    }
+
+    private static BrokerQueuedMessage CreateBrokerQueuedMessage<TProperties>(TProperties basicProperties, byte[] bodyBytes)
+        where TProperties : IReadOnlyBasicProperties, IAmqpHeader
+    {
+        var propsCopy = new BasicProperties
+        {
+            MessageId = basicProperties.MessageId,
+            Type = basicProperties.Type,
+            ContentType = basicProperties.ContentType,
+            CorrelationId = basicProperties.CorrelationId,
+            Headers = basicProperties.Headers is null
+                ? new Dictionary<string, object?>(StringComparer.Ordinal)
+                : new Dictionary<string, object?>(basicProperties.Headers, StringComparer.Ordinal),
+        };
+        return new BrokerQueuedMessage(
+            basicProperties.MessageId ?? Guid.NewGuid().ToString("N"),
+            basicProperties.Type ?? "orders.created",
+            1,
+            bodyBytes,
+            propsCopy);
+    }
+
+    private void RemovePendingPublishConfirm(ulong seqNo)
+    {
+        lock (_gate)
+        {
+            _pendingPublishConfirms.Remove(seqNo);
         }
     }
 
@@ -768,11 +1013,23 @@ internal sealed class FakeRabbitMqChannel : IChannel
     public Task<BasicGetResult?> BasicGetAsync(string queue, bool autoAck, CancellationToken cancellationToken = default)
         => Task.FromResult<BasicGetResult?>(null);
 
-    public Task ExchangeDeclareAsync(string exchange, string type, bool durable, bool autoDelete, IDictionary<string, object?>? arguments = null, bool passive = false, bool noWait = false, CancellationToken cancellationToken = default)
-        => Task.CompletedTask;
+    public async Task ExchangeDeclareAsync(string exchange, string type, bool durable, bool autoDelete, IDictionary<string, object?>? arguments = null, bool passive = false, bool noWait = false, CancellationToken cancellationToken = default)
+    {
+        Interlocked.Increment(ref _exchangeDeclareCount);
+        if (_broker.BeforeExchangeDeclareAsync is { } hook)
+        {
+            await hook(exchange, cancellationToken).ConfigureAwait(false);
+        }
+
+        _broker.DeclareExchange(exchange);
+    }
 
     public Task ExchangeDeclarePassiveAsync(string exchange, CancellationToken cancellationToken = default) => Task.CompletedTask;
-    public Task ExchangeDeleteAsync(string exchange, bool ifUnused = false, bool noWait = false, CancellationToken cancellationToken = default) => Task.CompletedTask;
+    public Task ExchangeDeleteAsync(string exchange, bool ifUnused = false, bool noWait = false, CancellationToken cancellationToken = default)
+    {
+        _broker.DeleteExchange(exchange);
+        return Task.CompletedTask;
+    }
     public Task ExchangeBindAsync(string destination, string source, string routingKey, IDictionary<string, object?>? arguments = null, bool noWait = false, CancellationToken cancellationToken = default) => Task.CompletedTask;
     public Task ExchangeUnbindAsync(string destination, string source, string routingKey, IDictionary<string, object?>? arguments = null, bool noWait = false, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
@@ -787,8 +1044,17 @@ internal sealed class FakeRabbitMqChannel : IChannel
 
     public Task<uint> QueueDeleteAsync(string queue, bool ifUnused = false, bool ifEmpty = false, bool noWait = false, CancellationToken cancellationToken = default) => Task.FromResult(0u);
     public Task<uint> QueuePurgeAsync(string queue, CancellationToken cancellationToken = default) => Task.FromResult(0u);
-    public Task QueueBindAsync(string queue, string exchange, string routingKey, IDictionary<string, object?>? arguments = null, bool noWait = false, CancellationToken cancellationToken = default) => Task.CompletedTask;
-    public Task QueueUnbindAsync(string queue, string exchange, string routingKey, IDictionary<string, object?>? arguments = null, CancellationToken cancellationToken = default) => Task.CompletedTask;
+    public Task QueueBindAsync(string queue, string exchange, string routingKey, IDictionary<string, object?>? arguments = null, bool noWait = false, CancellationToken cancellationToken = default)
+    {
+        _broker.BindQueue(exchange, queue);
+        return Task.CompletedTask;
+    }
+
+    public Task QueueUnbindAsync(string queue, string exchange, string routingKey, IDictionary<string, object?>? arguments = null, CancellationToken cancellationToken = default)
+    {
+        _broker.UnbindQueue(exchange, queue);
+        return Task.CompletedTask;
+    }
     public Task<uint> MessageCountAsync(string queue, CancellationToken cancellationToken = default) => Task.FromResult((uint)_broker.QueueDepth(queue));
     public Task<uint> ConsumerCountAsync(string queue, CancellationToken cancellationToken = default) => Task.FromResult(ConsumedQueue == queue && IsOpen ? 1u : 0u);
     public Task TxCommitAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
@@ -799,6 +1065,12 @@ internal sealed class FakeRabbitMqChannel : IChannel
     {
         var args = new ShutdownEventArgs(ShutdownInitiator.Peer, replyCode, replyText);
         await CloseCoreAsync(args).ConfigureAwait(false);
+    }
+
+    public async Task SimulatePeerShutdownBeforeEventDispatchedAsync(ushort replyCode = 504, string replyText = "simulated pre-event peer shutdown")
+    {
+        var args = new ShutdownEventArgs(ShutdownInitiator.Peer, replyCode, replyText);
+        await CloseCoreAsync(args, suppressShutdownEvent: true).ConfigureAwait(false);
     }
 
     internal void SimulateAutoRecoverForTest()
@@ -826,9 +1098,12 @@ internal sealed class FakeRabbitMqChannel : IChannel
     public Task CloseAsync(ShutdownEventArgs reason, bool abort, CancellationToken cancellationToken)
         => CloseCoreAsync(reason);
 
-    private async Task CloseCoreAsync(ShutdownEventArgs args)
+    private Task CloseCoreAsync(ShutdownEventArgs args) => CloseCoreAsync(args, suppressShutdownEvent: false);
+
+    private async Task CloseCoreAsync(ShutdownEventArgs args, bool suppressShutdownEvent)
     {
         List<BrokerQueuedMessage> toRequeue;
+        List<TaskCompletionSource> pendingConfirms;
         string? queue;
         AsyncEventHandler<ShutdownEventArgs>? shutdownHandler;
         lock (_gate)
@@ -844,7 +1119,18 @@ internal sealed class FakeRabbitMqChannel : IChannel
             queue = ConsumedQueue;
             toRequeue = _unacked.OrderByDescending(kv => kv.Key).Select(kv => kv.Value).ToList();
             _unacked.Clear();
-            shutdownHandler = ChannelShutdownAsync;
+            pendingConfirms = _pendingPublishConfirms.Values.ToList();
+            _pendingPublishConfirms.Clear();
+            shutdownHandler = suppressShutdownEvent ? null : ChannelShutdownAsync;
+        }
+
+        if (!SimulateOrphanedConfirmOnClose && pendingConfirms.Count > 0)
+        {
+            var closedEx = new AlreadyClosedException(args);
+            foreach (var pending in pendingConfirms)
+            {
+                pending.TrySetException(closedEx);
+            }
         }
 
         _broker.UnregisterConsumerChannel(this);
@@ -863,9 +1149,22 @@ internal sealed class FakeRabbitMqChannel : IChannel
         }
     }
 
-    public ValueTask DisposeAsync() => new(CloseAsync());
+    public async ValueTask DisposeAsync()
+    {
+        if (BeforeDisposeAsync is { } beforeDispose)
+        {
+            await beforeDispose().ConfigureAwait(false);
+        }
 
-    public void Dispose() => CloseAsync().GetAwaiter().GetResult();
+        await CloseAsync().ConfigureAwait(false);
+        Volatile.Write(ref _disposed, 1);
+    }
+
+    public void Dispose()
+    {
+        CloseAsync().GetAwaiter().GetResult();
+        Volatile.Write(ref _disposed, 1);
+    }
 
     public void PumpDeliveries()
     {

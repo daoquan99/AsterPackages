@@ -483,3 +483,47 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
   - fix1 (65f9ba3): re-review APPROVED, but raised P2s: a bind error exited 1 and could promote the baseline; a threshold of `5,5` was parsed as 55.
   - fix2 (ce7ebb8): Coordinator verified that `abc`, `5000`, `5,5` and `-Action Foo` all exit 3. LoadHarness.Tests: 173/173.
 - **Deferred NIT:** a scheduled run with no baseline only emits a warning and stays green.
+
+### 2026-12-06 — Phase 12 — P1 fix merged (`p12-cleanup-fix`): SQL Server outbox cleanup phantom delete
+- **Root cause.** Found by an independent Claude root-cause investigation and reproduced 3/3 on SQL Server 2022 CU20 with the raw production SQL. Repro scripts are in `.factory/tasks/p12-cleanup-fix/repro/`.
+  - Conditions: READ COMMITTED with RCSI OFF, and `@batch=5000` (the allowed maximum).
+  - The optimizer builds the `NOT EXISTS` side as an Eager Index Spool, or as a Hash Right Anti Semi Join, before it scans `OutboxMessages`.
+  - If a message and its Status=0 delivery commit after the spool is built, the message qualifies and is deleted. The delivery is then deleted by cascade, so the unpublished message is lost silently.
+  - Not affected: RCSI ON, PostgreSQL (MVCC + SKIP LOCKED), MongoDB.
+- **Fix (agy, c6f3c39).** No table hints.
+  1. First statement: `SET NOCOUNT ON`, then `INSERT @candidates` using the unchanged predicates.
+  2. Second statement: `DELETE ... JOIN @candidates WHERE NOT EXISTS(...)`, which rechecks every candidate.
+  - Why the recheck is correct for any plan: message and deliveries are inserted atomically, no delivery is ever added to an existing message, and Status 2 is terminal.
+  - Guard (A) `CreatedAtUtc < @cutoff` was deliberately omitted. Reasons: the app clock and the DB clock can differ, and `age = 0` is allowed.
+- **Tests.**
+  - RED race IT with a lock-wait sync and a plan precondition: 2/4 failed on the old store and pass with the fix.
+  - fix1 (8778650) added a deterministic recheck-only IT, `Step2RecheckAlone`. It covers the review P2-1 finding that removing (B) was not caught by the race tests.
+  - `CleanupSqlInvariantUnitTests` moved to `EFCore.Tests`, so the CI unit job now runs it. This required a new `InternalsVisibleTo` entry for that test project.
+- **Review.** Independent review APPROVED: 0 P0, 0 P1.
+  - Mutation without `SET NOCOUNT ON`: 6 tests fail.
+  - SqlServer IT on net10.0: 175/175. PostgreSql IT on net10.0: 58/58.
+  - The Coordinator re-ran the recheck mutation: `Step2RecheckAlone` FAILED. With the code restored, the `~Cleanup` tests pass 30/30 on net10.0.
+  - Integration build after merge: 0 warnings.
+
+### 2026-12-07 — Phase 12 Wave B1 merged: RabbitMQ publisher-confirm pipelining (ADR-040)
+- **Scope.** Lane `ai/p12-rabbit-pipelining` (agy; base, cont, cont2, cont3, fix1 bb028c0, fix2 c52b5a7), merged `--no-ff` at 80956dc via `candidate/p12-b1`.
+  - Per-channel `InFlightGate` (`MaxInFlightPublishesPerChannel`, default 128, range 1..4096) plus a `WriteGate` released before awaiting the confirm.
+  - `ChannelSessionState` with a per-channel shutdown CTS; CAS `ResetChannelIfCurrentAsync`.
+- **Review round 1: BLOCKED, P1.** A channel-level refusal after wire dispatch retried siblings that had already been routed, so the library itself created duplicates.
+  - fix1: after `basicPublishInvoked`, retry only when the refusal is attributable to this publish (exchange + vhost match via `IsChannelLevelRefusalForPublish`). Otherwise throw `TransportUnavailableException` with the origin marker.
+  - fix1: the fake broker now routes on frame receipt; the batch records a confirm timeout at most once.
+  - fix1: the ITs count deliveries per message id; the kill ITs are marked Disruptive.
+- **Review round 2: APPROVED,** 0 P0 / 0 P1.
+  - RED on dc0dc40: 8/11 new tests fail.
+  - fix2: Harvest now prefers the timeout classification when the batch timed out (flaky test from 5/40 failures to 0/40, Coordinator stress run); the two-exchange IT now asserts the refusal actually happened.
+  - Accepted residual risk (P2-B): an out-of-band exchange delete inside a ~confirm-RTT window can duplicate an already routed same-exchange publish. Documented in ADR-040 and known-limitations.
+- **QA on candidate (80956dc).**
+  - Build: 0 warnings. Frozen tests 23/23. `PublicAPI.Shipped` unchanged since 362a6a8.
+  - Unit tests all pass on 3 TFMs (RabbitMQ 168, Messaging 441/440, Kafka 238, Architecture 286, ...).
+  - Docker × 3 TFMs:
+    - RabbitMQ: 160 passed / 2 skipped, plus Disruptive 9/9.
+    - Kafka: 51 passed / 5 skipped, plus Disruptive 5/5.
+    - SqlServer: 169 (net8.0) / 175.
+    - PostgreSql: 58.
+    - Redis: 49 passed / 4 skipped.
+    - Mongo: 68.

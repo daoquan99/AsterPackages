@@ -11,6 +11,8 @@ internal sealed partial class SqlServerMessagingCleanupStore : IMessagingCleanup
     private readonly string _deleteInboxSql;
     private readonly string _deleteCompletedSagasSql;
 
+    internal string DeletePublishedSql => _deletePublishedSql;
+
     public SqlServerMessagingCleanupStore(string connectionString, string schema, TimeProvider? timeProvider = null)
     {
         _connectionString = SqlServerSchemaValidation.ValidateAndBuildStoreConnectionString(connectionString, disableEnlist: true);
@@ -21,28 +23,45 @@ internal sealed partial class SqlServerMessagingCleanupStore : IMessagingCleanup
 
         // Deletes messages only when they have at least one delivery and ALL deliveries are Published
         // with PublishedAtUtc strictly older than cutoff. Cascading FK removes child deliveries.
+        // Under READ COMMITTED with RCSI OFF, Step 1's NOT EXISTS may probe an OutboxDeliveries
+        // Index Spool / Hash Anti Semi Join built before a concurrent writer commits a pending message.
+        // Step 2's NOT EXISTS recheck on @candidates runs after Step 1 completes and is alone sufficient
+        // for correctness (deliveries insert atomically with the message; Status=2/PublishedAtUtc are
+        // terminal). We intentionally omit m.CreatedAtUtc < @cutoff: CreatedAtUtc uses app TimeProvider
+        // while PublishedAtUtc uses SYSUTCDATETIME(), and age=0 is allowed, so CreatedAtUtc >= @cutoff
+        // can still be eligible (and CreatedAtUtc < @cutoff would not protect clock-behind rows).
+        // SET NOCOUNT ON/OFF prevents ExecuteNonQueryAsync from summing the @candidates insert count.
         _deletePublishedSql = $"""
             DECLARE @cutoff datetime2(7) = DATEADD(second, -@ageSec, DATEADD(millisecond, -@ageMs, {nowExpr}));
 
-            ;WITH targets AS (
-                SELECT TOP (@batch) m.Id
-                FROM [{validatedSchema}].[OutboxMessages] m
-                WHERE EXISTS (
-                    SELECT 1
-                    FROM [{validatedSchema}].[OutboxDeliveries] d
-                    WHERE d.OutboxMessageId = m.Id
-                )
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM [{validatedSchema}].[OutboxDeliveries] d
-                    WHERE d.OutboxMessageId = m.Id
-                      AND (d.Status <> 2 OR d.PublishedAtUtc IS NULL OR d.PublishedAtUtc >= @cutoff)
-                )
-                ORDER BY m.CreatedAtUtc
+            SET NOCOUNT ON;
+            DECLARE @candidates TABLE (Id uniqueidentifier NOT NULL PRIMARY KEY);
+            INSERT @candidates (Id)
+            SELECT TOP (@batch) m.Id
+            FROM [{validatedSchema}].[OutboxMessages] m
+            WHERE EXISTS (
+                SELECT 1
+                FROM [{validatedSchema}].[OutboxDeliveries] d
+                WHERE d.OutboxMessageId = m.Id
             )
+            AND NOT EXISTS (
+                SELECT 1
+                FROM [{validatedSchema}].[OutboxDeliveries] d
+                WHERE d.OutboxMessageId = m.Id
+                  AND (d.Status <> 2 OR d.PublishedAtUtc IS NULL OR d.PublishedAtUtc >= @cutoff)
+            )
+            ORDER BY m.CreatedAtUtc;
+            SET NOCOUNT OFF;
+
             DELETE m
             FROM [{validatedSchema}].[OutboxMessages] m
-            INNER JOIN targets t ON t.Id = m.Id;
+            INNER JOIN @candidates c ON c.Id = m.Id
+            WHERE NOT EXISTS (
+                SELECT 1
+                FROM [{validatedSchema}].[OutboxDeliveries] d
+                WHERE d.OutboxMessageId = m.Id
+                  AND (d.Status <> 2 OR d.PublishedAtUtc IS NULL OR d.PublishedAtUtc >= @cutoff)
+            );
             """;
 
         _deleteInboxSql = $"""

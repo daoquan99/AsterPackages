@@ -1,3 +1,5 @@
 #nullable enable
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ConsumerPrefetchMemoryBudgetBytes.get -> long?
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ConsumerPrefetchMemoryBudgetBytes.set -> void
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.MaxInFlightPublishesPerChannel.get -> int
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.MaxInFlightPublishesPerChannel.set -> void
