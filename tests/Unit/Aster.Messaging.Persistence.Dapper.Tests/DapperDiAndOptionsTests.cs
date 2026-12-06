@@ -1,7 +1,10 @@
 using Aster.Messaging.Persistence.Dapper.Tests.Fakes;
+using Aster.Messaging.Sagas;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using Npgsql;
 using Xunit;
 
 namespace Aster.Messaging.Persistence.Dapper.Tests;
@@ -17,6 +20,11 @@ public sealed class SampleDapperConsumer : IConsumer<SampleDapperEvent>
 public sealed class SampleDapperSagaData
 {
     public string Status { get; set; } = string.Empty;
+}
+
+public sealed class SampleDapperSagaData2
+{
+    public int Step { get; set; }
 }
 
 public sealed class DapperDiAndOptionsTests
@@ -153,6 +161,52 @@ public sealed class DapperDiAndOptionsTests
 
         Assert.Contains(loggerProvider.Entries, static e => e.EventId.Id == 3704 && e.Level == LogLevel.Warning);
         Assert.DoesNotContain(loggerProvider.Entries, static e => e.Message.Contains("SuperSecretValue!", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task PostgreSql_ConnectionFactory_Preserves_DataSourceConnection_And_DoesNotLog3704()
+    {
+        var loggerProvider = new CapturingLoggerProvider();
+        await using var dataSource = NpgsqlDataSource.Create("Host=localhost;Database=ds;Username=u;Password=SecretFromDataSource");
+
+        var services = new ServiceCollection();
+        services.AddLogging(b => b.AddProvider(loggerProvider));
+        services.AddAsterMessaging(m =>
+        {
+            m.AddTransport<Aster.Messaging.Transport.InMemory.InMemoryTransport>("in-memory");
+            m.AddMessageContract<SampleDapperEvent>();
+        });
+        services.AddAsterDapperPostgreSql(o => o.ConnectionFactory = _ => dataSource.CreateConnection());
+
+        await using var sp = services.BuildServiceProvider();
+        var provider = sp.GetRequiredService<IDapperPersistenceProvider>();
+        var opts = sp.GetRequiredService<IOptions<AsterDapperMessagingOptions>>().Value;
+        var logger = sp.GetRequiredService<ILogger<DapperDiAndOptionsTests>>();
+
+        await using var created = provider.CreateConnection(sp, opts, logger);
+        await using var reference = dataSource.CreateConnection();
+        Assert.Equal(reference.ConnectionString, created.ConnectionString);
+        Assert.DoesNotContain(loggerProvider.Entries, static e => e.EventId.Id == 3704);
+    }
+
+    [Fact]
+    public async Task AddAsterDapperSagaStore_CalledTwice_ComposesSingleSagaStore_SupportingAllSagas()
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddAsterMessaging(m =>
+        {
+            m.AddTransport<Aster.Messaging.Transport.InMemory.InMemoryTransport>("in-memory");
+            m.AddMessageContract<SampleDapperEvent>();
+        });
+        services.AddAsterDapperSqlServer("Server=localhost;Database=A;Encrypt=True", o => o.ValidateSchemaOnStartup = false);
+        services.AddAsterDapperSagaStore(o => o.Sagas.Add(typeof(SampleDapperSagaData)));
+        services.AddAsterDapperSagaStore(o => o.Sagas.Add(typeof(SampleDapperSagaData2)));
+
+        await using var sp = services.BuildServiceProvider();
+        var store = Assert.Single(sp.GetServices<ISagaStore>());
+        Assert.True(store.CanStore(typeof(SampleDapperSagaData)));
+        Assert.True(store.CanStore(typeof(SampleDapperSagaData2)));
     }
 }
 

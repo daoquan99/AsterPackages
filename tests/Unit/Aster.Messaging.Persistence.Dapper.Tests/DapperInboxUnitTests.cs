@@ -1,4 +1,5 @@
 using System.Data;
+using Aster.Messaging.Persistence.Dapper.SqlServer;
 using Aster.Messaging.Persistence.Dapper.Tests.Fakes;
 using Aster.Messaging.Transport;
 using Microsoft.Extensions.DependencyInjection;
@@ -135,6 +136,29 @@ public sealed class DapperInboxUnitTests
         var ctx = CreateMiddlewareContext(scope.ServiceProvider, typeof(SampleDapperConsumer), "msg-orders-pk");
 
         await Assert.ThrowsAsync<PostgresException>(() => middleware.Invoke(ctx, () => Task.CompletedTask));
+    }
+
+    [Fact]
+    public async Task SqlServer_TryInsertInboxFirst_DoesNotEmitSerializableRangeLockHints()
+    {
+        var fakeConn = new FakeDbConnection();
+        fakeConn.Open();
+        using var tx = fakeConn.BeginTransaction();
+        fakeConn.ScalarHandlers.Enqueue(_ => 1);
+
+        var provider = new SqlServerDapperPersistenceProvider();
+        var inserted = await provider.TryInsertInboxFirstAsync(
+            fakeConn,
+            tx,
+            "messaging",
+            new InboxInsertRecord("ep", "mem", "msg-1", "test.evt", DateTime.UtcNow),
+            TimeSpan.FromSeconds(5),
+            CancellationToken.None);
+
+        Assert.True(inserted);
+        var cmd = Assert.Single(fakeConn.Commands);
+        Assert.DoesNotContain("UPDLOCK", cmd.CommandText, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("HOLDLOCK", cmd.CommandText, StringComparison.OrdinalIgnoreCase);
     }
 
     private static ServiceCollection CreateInboxServices(

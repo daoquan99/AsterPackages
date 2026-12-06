@@ -100,31 +100,29 @@ internal sealed class DapperOutboxStore(
         }
 
         var utcNowOverride = GetUtcNowOverride();
-        return await ExecuteWithRetryAsync(
-            "MarkPublishedBatch",
-            async (conn, ct) =>
-            {
-                if (deliveries.Count <= BatchMarkChunkSize)
-                {
-                    return await provider.MarkPublishedBatchAsync(conn, _options.Schema, deliveries, utcNowOverride, _options.CommandTimeout, ct)
-                        .ConfigureAwait(false);
-                }
+        if (deliveries.Count <= BatchMarkChunkSize)
+        {
+            return await ExecuteWithRetryAsync(
+                "MarkPublishedBatch",
+                (conn, ct) => provider.MarkPublishedBatchAsync(conn, _options.Schema, deliveries, utcNowOverride, _options.CommandTimeout, ct),
+                cancellationToken).ConfigureAwait(false);
+        }
 
-                var lost = new List<Guid>();
-                for (var offset = 0; offset < deliveries.Count; offset += BatchMarkChunkSize)
-                {
-                    var len = Math.Min(BatchMarkChunkSize, deliveries.Count - offset);
-                    var chunk = deliveries is OutboxLeaseRef[] arr
-                        ? new ArraySegment<OutboxLeaseRef>(arr, offset, len)
-                        : deliveries.Skip(offset).Take(len).ToArray();
-                    var chunkLost = await provider.MarkPublishedBatchAsync(conn, _options.Schema, chunk, utcNowOverride, _options.CommandTimeout, ct)
-                        .ConfigureAwait(false);
-                    lost.AddRange(chunkLost);
-                }
+        var lost = new List<Guid>();
+        for (var offset = 0; offset < deliveries.Count; offset += BatchMarkChunkSize)
+        {
+            var len = Math.Min(BatchMarkChunkSize, deliveries.Count - offset);
+            var chunk = deliveries is OutboxLeaseRef[] arr
+                ? new ArraySegment<OutboxLeaseRef>(arr, offset, len)
+                : deliveries.Skip(offset).Take(len).ToArray();
+            var chunkLost = await ExecuteWithRetryAsync(
+                "MarkPublishedBatch",
+                (conn, ct) => provider.MarkPublishedBatchAsync(conn, _options.Schema, chunk, utcNowOverride, _options.CommandTimeout, ct),
+                cancellationToken).ConfigureAwait(false);
+            lost.AddRange(chunkLost);
+        }
 
-                return (IReadOnlyList<Guid>)lost;
-            },
-            cancellationToken).ConfigureAwait(false);
+        return lost;
     }
 
     public Task<bool> Reschedule(

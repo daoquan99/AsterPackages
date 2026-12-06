@@ -31,10 +31,34 @@ public sealed class DapperSqlServerProviderIntegrationTests(DapperSqlServerConta
     public sealed class AmbientSessionTestState
     {
         private int _consumerCalls;
+        private int _outerSettled;
         public bool ShouldFail { get; set; }
         public int ConsumerCalls => Volatile.Read(ref _consumerCalls);
         public void IncrementCalls() => Interlocked.Increment(ref _consumerCalls);
+        public void OnOuterSettled()
+        {
+            if (Interlocked.Increment(ref _outerSettled) >= 2)
+            {
+                SecondSettled.TrySetResult();
+            }
+        }
         public TaskCompletionSource Done { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource SecondSettled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    public sealed class AmbientOuterObserverMiddleware(AmbientSessionTestState state) : IConsumeMiddleware
+    {
+        public async Task Invoke(ConsumeMiddlewareContext context, Func<Task> next)
+        {
+            try
+            {
+                await next();
+            }
+            finally
+            {
+                state.OnOuterSettled();
+            }
+        }
     }
 
     public sealed class AmbientNocountConsumer(
@@ -82,10 +106,44 @@ public sealed class DapperSqlServerProviderIntegrationTests(DapperSqlServerConta
     public sealed class RcsiConcurrentState
     {
         private int _runs;
+        private int _outerStarted;
+        private int _outerSettled;
         public int Runs => Volatile.Read(ref _runs);
         public int IncrementRuns() => Interlocked.Increment(ref _runs);
+        public void OnOuterStarted()
+        {
+            if (Interlocked.Increment(ref _outerStarted) >= 2)
+            {
+                BothStarted.TrySetResult();
+            }
+        }
+        public void OnOuterSettled()
+        {
+            if (Interlocked.Increment(ref _outerSettled) >= 2)
+            {
+                BothSettled.TrySetResult();
+            }
+        }
         public TaskCompletionSource FirstEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource ReleaseFirst { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource BothStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource BothSettled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    public sealed class RcsiOuterObserverMiddleware(RcsiConcurrentState state) : IConsumeMiddleware
+    {
+        public async Task Invoke(ConsumeMiddlewareContext context, Func<Task> next)
+        {
+            state.OnOuterStarted();
+            try
+            {
+                await next();
+            }
+            finally
+            {
+                state.OnOuterSettled();
+            }
+        }
     }
 
     public sealed class RcsiConcurrentConsumer(RcsiConcurrentState state) : IConsumer<DapperSqlOrderCreated>
@@ -357,6 +415,7 @@ public sealed class DapperSqlServerProviderIntegrationTests(DapperSqlServerConta
                     m.AddMessageContract<DapperSqlOrderConfirmed>();
                     m.AddConsumer<AmbientNocountConsumer>();
                     m.ConfigureEndpoint<AmbientNocountConsumer>(e => e.Name = "orders-inbox");
+                    m.UseConsumeMiddleware<AmbientOuterObserverMiddleware>(ConsumeMiddlewarePosition.Outer);
                 });
                 services.AddAsterDapperSqlServer(db.ConnectionString, o => o.DefaultTransport = "mem");
                 services.AddAsterDapperInbox(o =>
@@ -387,7 +446,7 @@ public sealed class DapperSqlServerProviderIntegrationTests(DapperSqlServerConta
             await publisher.Publish(
                 new DapperSqlOrderCreated(Guid.NewGuid(), "AMB-OK-1", 88m),
                 new PublishOptions { MessageId = "amb-msg-1", TenantId = "tenant-a" });
-            await Task.Delay(300);
+            await state.SecondSettled.Task.WaitAsync(TimeSpan.FromSeconds(10));
             Assert.Equal(1, state.ConsumerCalls);
 
             // Now force exception inside handler -> business row + saga + outbox + inbox ALL roll back!
@@ -434,6 +493,7 @@ public sealed class DapperSqlServerProviderIntegrationTests(DapperSqlServerConta
                         e.Name = "rcsi-ep";
                         e.ConcurrentMessageLimit = 2;
                     });
+                    m.UseConsumeMiddleware<RcsiOuterObserverMiddleware>(ConsumeMiddlewarePosition.Outer);
                 });
                 services.AddAsterDapperSqlServer(db.ConnectionString, o => o.DefaultTransport = "mem");
                 services.AddAsterDapperInbox(o => o.Consumers.Add(typeof(RcsiConcurrentConsumer)));
@@ -448,10 +508,9 @@ public sealed class DapperSqlServerProviderIntegrationTests(DapperSqlServerConta
                 publisher.Publish(new DapperSqlOrderCreated(Guid.NewGuid(), "RCSI-1", 10m), new PublishOptions { MessageId = "rcsi-dup" }),
                 publisher.Publish(new DapperSqlOrderCreated(Guid.NewGuid(), "RCSI-1", 10m), new PublishOptions { MessageId = "rcsi-dup" }));
 
-            await state.FirstEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            await Task.Delay(250);
+            await Task.WhenAll(state.FirstEntered.Task, state.BothStarted.Task).WaitAsync(TimeSpan.FromSeconds(10));
             state.ReleaseFirst.TrySetResult();
-            await Task.Delay(250);
+            await state.BothSettled.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
             Assert.Equal(1, state.Runs);
             Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[InboxMessages] WHERE MessageId = N'rcsi-dup';"));
@@ -574,5 +633,124 @@ public sealed class DapperSqlServerProviderIntegrationTests(DapperSqlServerConta
         }
 
         Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[OutboxDeliveries] WHERE Status = 2;"));
+    }
+
+    [Fact]
+    public async Task DeletePublishedOutboxSql_Step2RecheckAlone_DeletesOnlyFullyEligibleCandidate()
+    {
+        await using var db = await fixture.CreateDatabaseAsync(initializeDapperSchema: true, enableRcsi: false);
+
+        var cutoff = new DateTime(2026, 6, 15, 11, 0, 0, DateTimeKind.Utc);
+        var createdOld = cutoff.AddHours(-1);
+        var publishedOld = cutoff.AddMinutes(-10);
+
+        var idPending = Guid.NewGuid();
+        var idInFlight = Guid.NewGuid();
+        var idRecentPublished = Guid.NewGuid();
+        var idEligible = Guid.NewGuid();
+
+        await using (var conn = new SqlConnection(db.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SET NOCOUNT ON;
+                INSERT [messaging].[OutboxMessages] (Id, MessageId, MessageType, SchemaVersion, ContentType, Payload, Headers, CreatedAtUtc)
+                VALUES
+                    (@idA, N'dapper-step2-status0', N'T', 1, N'application/json', N'{}', N'{}', @createdOld),
+                    (@idB, N'dapper-step2-status1', N'T', 1, N'application/json', N'{}', N'{}', @createdOld),
+                    (@idC, N'dapper-step2-status2-recent', N'T', 1, N'application/json', N'{}', N'{}', @createdOld),
+                    (@idD, N'dapper-step2-status2-eligible', N'T', 1, N'application/json', N'{}', N'{}', @createdOld);
+
+                INSERT [messaging].[OutboxDeliveries] (Id, OutboxMessageId, TransportName, Destination, Status, AttemptCount, PublishedAtUtc, CreatedAtUtc, NextAttemptAtUtc)
+                VALUES
+                    (NEWID(), @idA, N'mem', N'publish:T/v1', 0, 0, NULL, @createdOld, @createdOld),
+                    (NEWID(), @idB, N'mem', N'publish:T/v1', 1, 1, NULL, @createdOld, @createdOld),
+                    (NEWID(), @idC, N'mem', N'publish:T/v1', 2, 1, @cutoff, @createdOld, @createdOld),
+                    (NEWID(), @idD, N'mem', N'publish:T/v1', 2, 1, @publishedOld, @createdOld, @createdOld);
+                """;
+            cmd.Parameters.Add("@idA", SqlDbType.UniqueIdentifier).Value = idPending;
+            cmd.Parameters.Add("@idB", SqlDbType.UniqueIdentifier).Value = idInFlight;
+            cmd.Parameters.Add("@idC", SqlDbType.UniqueIdentifier).Value = idRecentPublished;
+            cmd.Parameters.Add("@idD", SqlDbType.UniqueIdentifier).Value = idEligible;
+            cmd.Parameters.Add("@createdOld", SqlDbType.DateTime2).Value = createdOld;
+            cmd.Parameters.Add("@cutoff", SqlDbType.DateTime2).Value = cutoff;
+            cmd.Parameters.Add("@publishedOld", SqlDbType.DateTime2).Value = publishedOld;
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        var fullSql = SqlServerDapperPersistenceProvider.BuildDeletePublishedOutboxSql("messaging");
+        const string marker = "SET NOCOUNT OFF;";
+        var markerIndex = fullSql.IndexOf(marker, StringComparison.Ordinal);
+        Assert.True(markerIndex >= 0, "Expected two-step @candidates with SET NOCOUNT OFF; marker in BuildDeletePublishedOutboxSql.");
+        var step2Sql = fullSql[(markerIndex + marker.Length)..];
+
+        int deleted;
+        await using (var conn = new SqlConnection(db.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"""
+                SET NOCOUNT ON;
+                DECLARE @candidates TABLE (Id uniqueidentifier NOT NULL PRIMARY KEY);
+                INSERT @candidates (Id) VALUES (@idA), (@idB), (@idC), (@idD);
+                SET NOCOUNT OFF;
+                {step2Sql}
+                """;
+            cmd.Parameters.Add("@cutoff", SqlDbType.DateTime2).Value = cutoff;
+            cmd.Parameters.Add("@idA", SqlDbType.UniqueIdentifier).Value = idPending;
+            cmd.Parameters.Add("@idB", SqlDbType.UniqueIdentifier).Value = idInFlight;
+            cmd.Parameters.Add("@idC", SqlDbType.UniqueIdentifier).Value = idRecentPublished;
+            cmd.Parameters.Add("@idD", SqlDbType.UniqueIdentifier).Value = idEligible;
+            deleted = await cmd.ExecuteNonQueryAsync();
+        }
+
+        Assert.Equal(1, deleted);
+
+        foreach (var survivingId in new[] { idPending, idInFlight, idRecentPublished })
+        {
+            Assert.Equal(1, await db.QueryScalarAsync<int>($"SELECT COUNT(*) FROM [messaging].[OutboxMessages] WHERE Id = '{survivingId}';"));
+            Assert.Equal(1, await db.QueryScalarAsync<int>($"SELECT COUNT(*) FROM [messaging].[OutboxDeliveries] WHERE OutboxMessageId = '{survivingId}';"));
+        }
+
+        Assert.Equal(0, await db.QueryScalarAsync<int>($"SELECT COUNT(*) FROM [messaging].[OutboxMessages] WHERE Id = '{idEligible}';"));
+        Assert.Equal(0, await db.QueryScalarAsync<int>($"SELECT COUNT(*) FROM [messaging].[OutboxDeliveries] WHERE OutboxMessageId = '{idEligible}';"));
+    }
+
+    [Fact]
+    public async Task Inbox_ConcurrentDistinctMessageIds_DoNotSerializeOrTimeout_UnderOpenTransaction()
+    {
+        await using var db = await fixture.CreateDatabaseAsync(initializeDapperSchema: true, enableRcsi: true);
+
+        var provider = new SqlServerDapperPersistenceProvider();
+        await using var conn1 = new SqlConnection(db.ConnectionString);
+        await conn1.OpenAsync();
+        await using var tx1 = (SqlTransaction)await conn1.BeginTransactionAsync(IsolationLevel.ReadCommitted);
+
+        var inserted1 = await provider.TryInsertInboxFirstAsync(
+            conn1,
+            tx1,
+            "messaging",
+            new InboxInsertRecord("conc-ep", "mem", "inbox-conc-A", "test.evt", DateTime.UtcNow),
+            TimeSpan.FromSeconds(5),
+            CancellationToken.None);
+        Assert.True(inserted1);
+
+        // With WITH (UPDLOCK, HOLDLOCK), Tx1 holds a RangeS-U gap lock on PK_InboxMessages and blocks distinct inbox-conc-B until timeout.
+        await using var conn2 = new SqlConnection(db.ConnectionString);
+        await conn2.OpenAsync();
+        await using var tx2 = (SqlTransaction)await conn2.BeginTransactionAsync(IsolationLevel.ReadCommitted);
+
+        var inserted2 = await provider.TryInsertInboxFirstAsync(
+            conn2,
+            tx2,
+            "messaging",
+            new InboxInsertRecord("conc-ep", "mem", "inbox-conc-B", "test.evt", DateTime.UtcNow),
+            TimeSpan.FromSeconds(2),
+            CancellationToken.None);
+        Assert.True(inserted2);
+
+        await tx2.CommitAsync();
+        await tx1.CommitAsync();
     }
 }

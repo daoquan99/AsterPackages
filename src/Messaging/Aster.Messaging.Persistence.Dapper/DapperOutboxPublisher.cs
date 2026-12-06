@@ -397,7 +397,12 @@ internal sealed class DapperOutboxPublisher(
             throw new InvalidOperationException("The supplied DbConnection must be open before enqueuing to the outbox.");
         }
 
-        if (transaction.Connection is not null && !ReferenceEquals(transaction.Connection, connection))
+        if (transaction.Connection is null)
+        {
+            throw new InvalidOperationException("The supplied DbTransaction is no longer attached to an open DbConnection.");
+        }
+
+        if (!ReferenceEquals(transaction.Connection, connection))
         {
             throw new ArgumentException("The supplied DbTransaction does not belong to the supplied DbConnection.", nameof(transaction));
         }

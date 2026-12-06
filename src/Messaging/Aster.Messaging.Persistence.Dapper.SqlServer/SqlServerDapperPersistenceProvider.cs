@@ -145,7 +145,14 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
             var lockParams = new DynamicParameters();
             lockParams.Add("@resource", $"AsterDapperSchema:{validated}", DbType.String, size: 255);
             await connection.ExecuteAsync(new CommandDefinition(
-                "EXEC sp_getapplock @Resource = @resource, @LockMode = N'Exclusive', @LockOwner = N'Transaction', @LockTimeout = 30000;",
+                """
+                DECLARE @rc int;
+                EXEC @rc = sp_getapplock @Resource = @resource, @LockMode = N'Exclusive', @LockOwner = N'Transaction', @LockTimeout = 30000;
+                IF @rc < 0
+                BEGIN
+                    THROW 50000, 'Failed to acquire Dapper schema initialization lock.', 1;
+                END;
+                """,
                 lockParams,
                 tx,
                 timeoutSec,
@@ -982,32 +989,47 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
     {
         var validated = RequireValidSchema(schema);
         SplitDuration(age, out var ageSec, out var ageMs);
-        var sql = $"""
-            DECLARE @cutoff datetime2(7) = COALESCE(@cutoffOverride, DATEADD(second, -@ageSec, DATEADD(millisecond, -@ageMs, SYSUTCDATETIME())));
-
-            ;WITH targets AS (
-                SELECT TOP (@batch) m.Id
-                FROM [{validated}].[OutboxMessages] m
-                WHERE EXISTS (
-                    SELECT 1
-                    FROM [{validated}].[OutboxDeliveries] d
-                    WHERE d.OutboxMessageId = m.Id
-                )
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM [{validated}].[OutboxDeliveries] d
-                    WHERE d.OutboxMessageId = m.Id
-                      AND (d.Status <> 2 OR d.PublishedAtUtc IS NULL OR d.PublishedAtUtc >= @cutoff)
-                )
-                ORDER BY m.CreatedAtUtc
-            )
-            DELETE m
-            FROM [{validated}].[OutboxMessages] m
-            INNER JOIN targets t ON t.Id = m.Id;
-            """;
+        var sql = BuildDeletePublishedOutboxSql(validated);
 
         return await ExecuteCleanupDeleteAsync(connection, sql, batchSize, ageSec, ageMs, cutoffUtcOverride, commandTimeout, cancellationToken)
             .ConfigureAwait(false);
+    }
+
+    internal static string BuildDeletePublishedOutboxSql(string validatedSchema)
+    {
+        var validated = RequireValidSchema(validatedSchema);
+        return $"""
+            DECLARE @cutoff datetime2(7) = COALESCE(@cutoffOverride, DATEADD(second, -@ageSec, DATEADD(millisecond, -@ageMs, SYSUTCDATETIME())));
+
+            SET NOCOUNT ON;
+            DECLARE @candidates TABLE (Id uniqueidentifier NOT NULL PRIMARY KEY);
+            INSERT @candidates (Id)
+            SELECT TOP (@batch) m.Id
+            FROM [{validated}].[OutboxMessages] m
+            WHERE EXISTS (
+                SELECT 1
+                FROM [{validated}].[OutboxDeliveries] d
+                WHERE d.OutboxMessageId = m.Id
+            )
+            AND NOT EXISTS (
+                SELECT 1
+                FROM [{validated}].[OutboxDeliveries] d
+                WHERE d.OutboxMessageId = m.Id
+                  AND (d.Status <> 2 OR d.PublishedAtUtc IS NULL OR d.PublishedAtUtc >= @cutoff)
+            )
+            ORDER BY m.CreatedAtUtc;
+            SET NOCOUNT OFF;
+
+            DELETE m
+            FROM [{validated}].[OutboxMessages] m
+            INNER JOIN @candidates c ON c.Id = m.Id
+            WHERE NOT EXISTS (
+                SELECT 1
+                FROM [{validated}].[OutboxDeliveries] d
+                WHERE d.OutboxMessageId = m.Id
+                  AND (d.Status <> 2 OR d.PublishedAtUtc IS NULL OR d.PublishedAtUtc >= @cutoff)
+            );
+            """;
     }
 
     public async Task<int> DeleteProcessedInboxOlderThanAsync(
@@ -1122,7 +1144,7 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
             SELECT @consumerName, @transportName, @messageId, @messageType, @processedAtUtc
             WHERE NOT EXISTS (
                 SELECT 1
-                FROM [{validated}].[InboxMessages] WITH (UPDLOCK, HOLDLOCK)
+                FROM [{validated}].[InboxMessages]
                 WHERE [ConsumerName] = @consumerName
                   AND [TransportName] = @transportName
                   AND [MessageId] = @messageId
@@ -1251,13 +1273,11 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
                 RETURN;
             END;
 
-            DECLARE @out TABLE ([Version] varbinary(8) NOT NULL);
             UPDATE [{validated}].[SagaStates]
             SET [CurrentState] = @currentState,
                 [Data] = @data,
                 [CompletedAtUtc] = @completedAtUtc,
                 [UpdatedAtUtc] = @utcNow
-            OUTPUT INSERTED.[Version] INTO @out ([Version])
             WHERE [SagaName] = @sagaName
               AND [CorrelationId] = @correlationId
               AND DATALENGTH(@expectedVersion) = 8
@@ -1280,7 +1300,7 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         dp.Add("@data", record.DataJson, DbType.String, size: -1);
         dp.Add("@completedAtUtc", record.CompletedAtUtc, DbType.DateTime2);
         dp.Add("@utcNow", record.UtcNow, DbType.DateTime2);
-        dp.Add("@expectedVersion", record.ExpectedVersion, DbType.Binary, size: Math.Max(8, record.ExpectedVersion.Length));
+        dp.Add("@expectedVersion", record.ExpectedVersion, DbType.Binary, size: record.ExpectedVersion.Length > 8000 ? -1 : Math.Max(8, record.ExpectedVersion.Length));
 
         var code = await connection.ExecuteScalarAsync<int>(new CommandDefinition(
             sql,

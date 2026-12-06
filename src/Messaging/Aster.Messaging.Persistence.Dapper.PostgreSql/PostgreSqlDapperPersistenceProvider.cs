@@ -97,18 +97,6 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
         {
             var conn = options.ConnectionFactory(serviceProvider)
                 ?? throw new InvalidOperationException("AsterDapperMessagingOptions.ConnectionFactory returned null.");
-
-            if (conn is NpgsqlConnection npgsqlConn && !string.IsNullOrWhiteSpace(npgsqlConn.ConnectionString))
-            {
-                if (!IsIncludeErrorDetailExplicitlyFalse(npgsqlConn.ConnectionString)
-                    && Interlocked.Exchange(ref _loggedUnsafeConnectionString, 1) == 0)
-                {
-                    DapperLog.PostgreSqlErrorDetailForcedOff(logger);
-                }
-
-                npgsqlConn.ConnectionString = ValidateAndBuildConnectionString(npgsqlConn.ConnectionString);
-            }
-
             return conn;
         }
 
@@ -558,7 +546,6 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
             throw new InvalidOperationException("PostgreSQL Dapper bulk insert requires an active NpgsqlConnection and NpgsqlTransaction.");
         }
 
-        _ = commandTimeout;
         var qSchema = QuoteIdentifier(RequireValidSchema(schema));
 
         var msgCopySql = $"""
@@ -570,6 +557,7 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
         var msgWriter = await npgsqlConn.BeginBinaryImportAsync(msgCopySql, cancellationToken).ConfigureAwait(false);
         await using (msgWriter.ConfigureAwait(false))
         {
+            msgWriter.Timeout = commandTimeout;
             for (var i = 0; i < messages.Count; i++)
             {
                 var m = messages[i];
@@ -608,6 +596,7 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
         var delWriter = await npgsqlConn.BeginBinaryImportAsync(delCopySql, cancellationToken).ConfigureAwait(false);
         await using (delWriter.ConfigureAwait(false))
         {
+            delWriter.Timeout = commandTimeout;
             for (var i = 0; i < deliveries.Count; i++)
             {
                 var d = deliveries[i];

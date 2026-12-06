@@ -103,13 +103,17 @@ public static class AsterDapperPersistenceServiceCollectionExtensions
         services.Configure(configure);
         RegisterSharedDapperCore(services);
 
-        services.AddSingleton<ISagaStore>(sp => new DapperSagaStore(
-            sp,
-            RequireProvider(sp),
-            sp.GetRequiredService<IOptions<AsterDapperMessagingOptions>>(),
-            sp.GetRequiredService<IOptions<AsterDapperSagaStoreOptions>>(),
-            sp.GetService<TimeProvider>() ?? TimeProvider.System,
-            sp.GetService<ILogger<DapperSagaStore>>() ?? NullLogger<DapperSagaStore>.Instance));
+        if (!services.Any(static sd => sd.ServiceType == typeof(DapperSagaStoreMarker)))
+        {
+            services.AddSingleton<DapperSagaStoreMarker>();
+            services.AddSingleton<ISagaStore>(sp => new DapperSagaStore(
+                sp,
+                RequireProvider(sp),
+                sp.GetRequiredService<IOptions<AsterDapperMessagingOptions>>(),
+                sp.GetRequiredService<IOptions<AsterDapperSagaStoreOptions>>(),
+                sp.GetService<TimeProvider>() ?? TimeProvider.System,
+                sp.GetService<ILogger<DapperSagaStore>>() ?? NullLogger<DapperSagaStore>.Instance));
+        }
 
         return services;
     }
@@ -228,4 +232,6 @@ public static class AsterDapperPersistenceServiceCollectionExtensions
     }
 
     private sealed class DapperInboxMiddlewareMarker;
+
+    private sealed class DapperSagaStoreMarker;
 }

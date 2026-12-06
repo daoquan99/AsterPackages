@@ -90,7 +90,6 @@ internal sealed class DapperInboxConsumeMiddleware : IConsumeMiddleware
                     new DapperConsumeSessionState(connection, transaction),
                     _scopedSession);
 
-                var nextInvoked = false;
                 try
                 {
                     var inserted = await _provider.TryInsertInboxFirstAsync(
@@ -108,14 +107,12 @@ internal sealed class DapperInboxConsumeMiddleware : IConsumeMiddleware
                         return;
                     }
 
-                    nextInvoked = true;
                     await next().ConfigureAwait(false);
 
                     await transaction.CommitAsync(CancellationToken.None).ConfigureAwait(false);
                 }
                 catch
                 {
-                    _ = nextInvoked;
                     await RollbackQuietlyAsync(transaction).ConfigureAwait(false);
                     throw;
                 }

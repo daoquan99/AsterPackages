@@ -281,41 +281,6 @@ internal sealed class BenchScalarRowReader(int scalar) : DbDataReader
     public override IEnumerator GetEnumerator() => new DbEnumerator(this, false);
 }
 
-internal sealed class BenchZeroRowsReader : DbDataReader
-{
-    public override int FieldCount => 5;
-    public override int Depth => 0;
-    public override bool HasRows => false;
-    public override bool IsClosed => false;
-    public override int RecordsAffected => 0;
-    public override object this[int ordinal] => DBNull.Value;
-    public override object this[string name] => DBNull.Value;
-    public override bool Read() => false;
-    public override bool NextResult() => false;
-    public override string GetName(int ordinal) => "Col";
-    public override int GetOrdinal(string name) => 0;
-    public override object GetValue(int ordinal) => DBNull.Value;
-    public override bool IsDBNull(int ordinal) => true;
-    public override bool GetBoolean(int ordinal) => false;
-    public override Type GetFieldType(int ordinal) => typeof(string);
-    public override string GetDataTypeName(int ordinal) => "nvarchar";
-    public override byte GetByte(int ordinal) => 0;
-    public override long GetBytes(int ordinal, long dataOffset, byte[]? buffer, int bufferOffset, int length) => 0;
-    public override char GetChar(int ordinal) => '\0';
-    public override long GetChars(int ordinal, long dataOffset, char[]? buffer, int bufferOffset, int length) => 0;
-    public override DateTime GetDateTime(int ordinal) => DateTime.UnixEpoch;
-    public override decimal GetDecimal(int ordinal) => 0m;
-    public override double GetDouble(int ordinal) => 0d;
-    public override float GetFloat(int ordinal) => 0f;
-    public override Guid GetGuid(int ordinal) => Guid.Empty;
-    public override short GetInt16(int ordinal) => 0;
-    public override int GetInt32(int ordinal) => 0;
-    public override long GetInt64(int ordinal) => 0;
-    public override string GetString(int ordinal) => string.Empty;
-    public override int GetValues(object[] values) => 0;
-    public override IEnumerator GetEnumerator() => new DbEnumerator(this, false);
-}
-
 internal sealed class BenchClaimDataReader : DbDataReader
 {
     private static readonly string[] DtoColumns =
@@ -469,40 +434,5 @@ internal sealed class BenchClaimDataReader : DbDataReader
         return len;
     }
 
-    public override IEnumerator GetEnumerator() => new DbEnumerator(this, false);
-}
-
-internal sealed class BenchZeroRowsReader : DbDataReader
-{
-    public override int FieldCount => 5;
-    public override int Depth => 0;
-    public override bool HasRows => false;
-    public override bool IsClosed => false;
-    public override int RecordsAffected => 0;
-    public override object this[int ordinal] => DBNull.Value;
-    public override object this[string name] => DBNull.Value;
-    public override bool Read() => false;
-    public override bool NextResult() => false;
-    public override string GetName(int ordinal) => "Col";
-    public override int GetOrdinal(string name) => 0;
-    public override object GetValue(int ordinal) => DBNull.Value;
-    public override bool IsDBNull(int ordinal) => true;
-    public override bool GetBoolean(int ordinal) => false;
-    public override Type GetFieldType(int ordinal) => typeof(string);
-    public override string GetDataTypeName(int ordinal) => "nvarchar";
-    public override byte GetByte(int ordinal) => 0;
-    public override long GetBytes(int ordinal, long dataOffset, byte[]? buffer, int bufferOffset, int length) => 0;
-    public override char GetChar(int ordinal) => '\0';
-    public override long GetChars(int ordinal, long dataOffset, char[]? buffer, int bufferOffset, int length) => 0;
-    public override DateTime GetDateTime(int ordinal) => DateTime.UnixEpoch;
-    public override decimal GetDecimal(int ordinal) => 0m;
-    public override double GetDouble(int ordinal) => 0d;
-    public override float GetFloat(int ordinal) => 0f;
-    public override Guid GetGuid(int ordinal) => Guid.Empty;
-    public override short GetInt16(int ordinal) => 0;
-    public override int GetInt32(int ordinal) => 0;
-    public override long GetInt64(int ordinal) => 0;
-    public override string GetString(int ordinal) => string.Empty;
-    public override int GetValues(object[] values) => 0;
     public override IEnumerator GetEnumerator() => new DbEnumerator(this, false);
 }

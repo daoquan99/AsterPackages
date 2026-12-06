@@ -31,10 +31,34 @@ public sealed class DapperPostgreSqlProviderIntegrationTests(DapperPostgreSqlCon
     public sealed class AmbientPgState
     {
         private int _consumerCalls;
+        private int _outerSettled;
         public bool ShouldFail { get; set; }
         public int ConsumerCalls => Volatile.Read(ref _consumerCalls);
         public void IncrementCalls() => Interlocked.Increment(ref _consumerCalls);
+        public void OnOuterSettled()
+        {
+            if (Interlocked.Increment(ref _outerSettled) >= 2)
+            {
+                SecondSettled.TrySetResult();
+            }
+        }
         public TaskCompletionSource Done { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource SecondSettled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    public sealed class AmbientPgOuterObserverMiddleware(AmbientPgState state) : IConsumeMiddleware
+    {
+        public async Task Invoke(ConsumeMiddlewareContext context, Func<Task> next)
+        {
+            try
+            {
+                await next();
+            }
+            finally
+            {
+                state.OnOuterSettled();
+            }
+        }
     }
 
     public sealed class AmbientPgConsumer(
@@ -334,6 +358,7 @@ public sealed class DapperPostgreSqlProviderIntegrationTests(DapperPostgreSqlCon
                     m.AddMessageContract<DapperPgOrderConfirmed>();
                     m.AddConsumer<AmbientPgConsumer>();
                     m.ConfigureEndpoint<AmbientPgConsumer>(e => e.Name = "pg-orders-inbox");
+                    m.UseConsumeMiddleware<AmbientPgOuterObserverMiddleware>(ConsumeMiddlewarePosition.Outer);
                 });
                 services.AddAsterDapperPostgreSql(db.ConnectionString, o => o.DefaultTransport = "mem");
                 services.AddAsterDapperInbox(o =>
@@ -363,7 +388,7 @@ public sealed class DapperPostgreSqlProviderIntegrationTests(DapperPostgreSqlCon
             await publisher.Publish(
                 new DapperPgOrderCreated(Guid.NewGuid(), "PG-AMB-1", 88m),
                 new PublishOptions { MessageId = "pg-amb-1", TenantId = "tenant-pg" });
-            await Task.Delay(300);
+            await state.SecondSettled.Task.WaitAsync(TimeSpan.FromSeconds(10));
             Assert.Equal(1, state.ConsumerCalls);
 
             // Failure rolls back everything.
