@@ -504,3 +504,26 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
   - SqlServer IT on net10.0: 175/175. PostgreSql IT on net10.0: 58/58.
   - The Coordinator re-ran the recheck mutation: `Step2RecheckAlone` FAILED. With the code restored, the `~Cleanup` tests pass 30/30 on net10.0.
   - Integration build after merge: 0 warnings.
+
+### 2026-12-07 — Phase 12 Wave B1 merged: RabbitMQ publisher-confirm pipelining (ADR-040)
+- **Scope.** Lane `ai/p12-rabbit-pipelining` (agy; base, cont, cont2, cont3, fix1 bb028c0, fix2 c52b5a7), merged `--no-ff` at 80956dc via `candidate/p12-b1`.
+  - Per-channel `InFlightGate` (`MaxInFlightPublishesPerChannel`, default 128, range 1..4096) plus a `WriteGate` released before awaiting the confirm.
+  - `ChannelSessionState` with a per-channel shutdown CTS; CAS `ResetChannelIfCurrentAsync`.
+- **Review round 1: BLOCKED, P1.** A channel-level refusal after wire dispatch retried siblings that had already been routed, so the library itself created duplicates.
+  - fix1: after `basicPublishInvoked`, retry only when the refusal is attributable to this publish (exchange + vhost match via `IsChannelLevelRefusalForPublish`). Otherwise throw `TransportUnavailableException` with the origin marker.
+  - fix1: the fake broker now routes on frame receipt; the batch records a confirm timeout at most once.
+  - fix1: the ITs count deliveries per message id; the kill ITs are marked Disruptive.
+- **Review round 2: APPROVED,** 0 P0 / 0 P1.
+  - RED on dc0dc40: 8/11 new tests fail.
+  - fix2: Harvest now prefers the timeout classification when the batch timed out (flaky test from 5/40 failures to 0/40, Coordinator stress run); the two-exchange IT now asserts the refusal actually happened.
+  - Accepted residual risk (P2-B): an out-of-band exchange delete inside a ~confirm-RTT window can duplicate an already routed same-exchange publish. Documented in ADR-040 and known-limitations.
+- **QA on candidate (80956dc).**
+  - Build: 0 warnings. Frozen tests 23/23. `PublicAPI.Shipped` unchanged since 362a6a8.
+  - Unit tests all pass on 3 TFMs (RabbitMQ 168, Messaging 441/440, Kafka 238, Architecture 286, ...).
+  - Docker × 3 TFMs:
+    - RabbitMQ: 160 passed / 2 skipped, plus Disruptive 9/9.
+    - Kafka: 51 passed / 5 skipped, plus Disruptive 5/5.
+    - SqlServer: 169 (net8.0) / 175.
+    - PostgreSql: 58.
+    - Redis: 49 passed / 4 skipped.
+    - Mongo: 68.
