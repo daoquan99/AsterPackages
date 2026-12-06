@@ -9,6 +9,7 @@
     <ProjectReference Include="..\Aster.Messaging.Persistence.Abstractions\Aster.Messaging.Persistence.Abstractions.csproj" />
     <ProjectReference Include="..\Aster.Messaging.Persistence.EFCore\Aster.Messaging.Persistence.EFCore.csproj" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" />
+    <InternalsVisibleTo Include="Aster.Messaging.Persistence.EFCore.Tests" />
     <InternalsVisibleTo Include="Aster.Messaging.Persistence.SqlServer.IntegrationTests" />
   </ItemGroup>
 </Project>
