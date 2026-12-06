@@ -37,6 +37,7 @@ This page summarizes verified architectural boundaries, transport constraints, a
 - **`DeliveryCount` across restarts:** `DeliveryCount` reflects in-process `Seek` retries while running; after a rebalance or process restart, `DeliveryCount` resets to `1`.
 - **Reduced DLQ representation:** Kafka DLQ messages drop the original payload body and carry only allow-listed headers truncated to `256` characters. Consequently, `Requeue` skips reduced Kafka DLQ entries.
 - **Fixed `auto.offset.reset=earliest`:** New consumer groups start from `earliest`; configuring custom offset reset policies via ASTER options is not exposed in v1.
+- **Unclean leader election replay:** When a broker unclean leader election truncates a partition log below an active rewind target, `PartitionWorker` clears the stale target once the seek is confirmed (`seekConfirmed`) and resumes from the new leader's offset, which can replay up to the entire retained partition (at-least-once).
 - **Contract test exclusions (R3-K1):** Kafka shares the transport contract suite with an explicit whitelist of features inapplicable to Kafka's log/offset model (delayed redelivery, temporary request/reply endpoints, arbitrary `Requeue`, full-body DLQ inspect).
 
 ## Persistence (`EFCore`, `SqlServer`, `PostgreSQL`, and `MongoDB`)
@@ -46,7 +47,7 @@ This page summarizes verified architectural boundaries, transport constraints, a
 - **ADR-037 Inbox `SaveChangesAsync` skip for read-only consumers:** `InboxConsumeMiddleware<TDbContext>` skips post-`next()` `SaveChangesAsync()` when `ChangeTracker.HasChanges()` is `false`, so `ISaveChangesInterceptor` hooks do not fire for no-change messages unless the consumer calls `SaveChangesAsync()` explicitly.
 - **`PublisherConfirms` fail-closed:** Requiring confirms without broker confirmation fails dispatch rather than assuming success.
 - **Trimming caveat (`TrimMode=full`):** `RuntimeConfigurationInspector` in `Aster.Messaging.Persistence.EFCore` uses reflection to inspect retry execution strategies; publishing with `TrimMode=full` can fail open and suppress **Warning `3005`**.
-- **MongoDB Replica Set, TTL validation (`3609`), and non-UUID `_id` poison docs (`3613`):** MongoDB persistence requires a Replica Set or `mongos` (`3601`), fails fast if an existing TTL index definition mismatches (`3609`), skips non-UUID `_id` outbox documents with a rate-limited Warning (`3613`), and applies `DuplicateCheck` globally across `AddAsterMongoInbox` consumers.
+- **MongoDB Replica Set, TTL validation (`3609`), and non-UUID `_id` poison docs (`3613`):** MongoDB persistence requires a Replica Set or `mongos` (`3601`), fails fast if an existing TTL index definition mismatches (`3609`), excludes non-`binData` `_id` outbox documents directly in Step 1 (`_id: { $type: "binData" }`) and skips non-UUID `binData` `_id` documents with a rate-limited Warning (`3613`, counting skip events per 30 s cooldown), and applies `DuplicateCheck` globally across `AddAsterMongoInbox` consumers.
 - **`NotBefore` clock skew (EF Core):** Delayed outbox visibility on SQL Server/PostgreSQL relies on synchronized host/database clocks via `TimeProvider` (MongoDB evaluates `$$NOW` server-side).
 
 ## Source Generators & Mapping

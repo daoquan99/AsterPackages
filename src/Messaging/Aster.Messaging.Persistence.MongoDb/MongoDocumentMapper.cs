@@ -31,7 +31,7 @@ internal static class MongoDocumentMapper
 
     public static bool TryBsonToGuid(BsonValue? value, out Guid guid)
     {
-        if (value is BsonBinaryData bin)
+        if (value is BsonBinaryData bin && bin.Bytes.Length == 16)
         {
             if (bin.SubType == BsonBinarySubType.UuidStandard)
             {

@@ -111,6 +111,7 @@ await mongoOutboxBatch.EnqueueBatchAsync(session, events, cancellationToken: txC
 Để bảo đảm thứ tự claim FIFO tất định khi nhiều bản ghi trùng `NextAttemptAtUtc` và `CreatedAtUtc` (khắc phục hoàn toàn lỗi `R10-26` do độ phân giải đồng hồ ~4 ms trong container SQL Server), `OutboxDelivery` bổ sung thuộc tính `Sequence` (`long`) kèm migration **`AddOutboxDeliverySequence`** trong cả `Aster.Messaging.Persistence.SqlServer` và `Aster.Messaging.Persistence.PostgreSql`:
 
 - Nếu bạn dùng `AsterMessagingSchemaMigrator.MigrateAsync(...)` hoặc `AsterPostgreSqlMessagingSchemaMigrator.MigrateAsync(...)`, migration mới sẽ áp dụng khi chạy bước nâng cấp schema.
+- **Nếu ứng dụng tự map outbox trong `DbContext` riêng** (tức gọi `modelBuilder.ConfigureAsterOutboxEntities(..., excludeFromMigrations: false)` để EF Core của `DbContext` nghiệp vụ tự quản lý schema thay vì dùng `AsterMessagingSchemaMigrator`): bạn **bắt buộc phải tự sinh và áp dụng EF Core migration** cho `DbContext` đó (`dotnet ef migrations add ...`) để bổ sung cột `Sequence` và tạo lại index `IX_OutboxDeliveries_Claim`.
 - Khóa index lọc `IX_OutboxDeliveries_Claim` đổi từ `(NextAttemptAtUtc, CreatedAtUtc)` sang **`(NextAttemptAtUtc, CreatedAtUtc, Sequence)`** (`INCLUDE (TransportName)` trên SQL Server; `WHERE "Status" < 2` trên PostgreSQL).
 
 ### Lưu ý khóa bảng khi bảng `OutboxDeliveries` đã có dữ liệu lớn
@@ -158,7 +159,7 @@ db.<prefix>outbox.dropIndex("ix_ttl_published")
 
 ### B. Cảnh báo `EventId 3613` — Document outbox có `_id` không phải UUID
 
-Nếu có dữ liệu ngoài chèn vào `{p}outbox` với `_id` không phải BSON binary UUID (`UuidStandard`/`UuidLegacy`), `MongoOutboxStore.Claim` sẽ **bỏ qua** các document độc hại này để không làm nghẽn batch hợp lệ và ghi Warning **`3613`** (giới hạn tần suất **1 lần / 30 giây**, chỉ ghi tên collection và số lượng bỏ qua — tuyệt đối không ghi `_id` hay payload).
+Bước 1 của `MongoOutboxStore.Claim` lọc trực tiếp `_id: { $type: "binData" }` trên MongoDB nên các bản ghi chèn ngoài luồng có `_id` không phải `binData` (`ObjectId`, `string`, `int`, ...) được loại bỏ ngay ở tầng truy vấn mà **không** làm nghẽn batch hợp lệ và **không** phát Warning `3613`. Chỉ những document có `_id` kiểu `binData` nhưng không phải UUID hợp lệ (`UuidStandard`/`UuidLegacy`) mới bị bỏ qua ở bước đọc và ghi Warning **`3613`** (giới hạn tần suất **1 lần / 30 giây**, chỉ ghi tên collection và số **lượt bỏ qua** (`skip events`) tích lũy trong cửa sổ cooldown — không phải số document duy nhất, tuyệt đối không ghi `_id` hay payload).
 
 - **Truy vấn kiểm tra ngoài luồng (chỉ đọc metadata, không đọc `env.body`):**
 
@@ -169,13 +170,15 @@ db.<prefix>outbox.find(
 )
 ```
 
+*(Nếu Warning `3613` vẫn tiếp tục xuất hiện, kiểm tra thêm các bản ghi `status < 2` có `_id` kiểu `binData` nhưng subtype khác `3`/`4` hoặc không đủ `16` byte.)*
+
 Chi tiết đầy đủ xem tại [14 — Outbox, Inbox & Saga với MongoDB](14-mongodb.md).
 
 ---
 
 ## 8. Các sửa lỗi & cải tiến khác trong `1.0.0-rc.3`
 
-- **Kafka (`Aster.Messaging.Transport.Kafka`):** Khắc phục nhánh `seekConfirmed` trong `PartitionWorker` khi log bị cắt ngắn sau unclean leader election (`offset < _rewindTarget`) để xóa mục tiêu seek cũ thay vì lặp lại tới khi rebalance.
+- **Kafka (`Aster.Messaging.Transport.Kafka`):** Khắc phục nhánh `seekConfirmed` trong `PartitionWorker` khi log bị cắt ngắn sau unclean leader election (`offset < _rewindTarget`) để xóa mục tiêu seek cũ thay vì lặp lại tới khi rebalance; lưu ý kịch bản unclean leader election có thể khiến consumer **replay lại từ offset bị cắt cụt (thậm chí toàn bộ partition còn lưu trên leader mới)**, do đó consumer vẫn phải idempotent hoặc bật Transactional Inbox.
 - **Redis (`Aster.Messaging.Transport.Redis`):** `GetHealth()` ưu tiên báo `Unhealthy("auth-failed")` ngay sau `LifecycleState.Stopping`; giới hạn tần suất cảnh báo `ConsumerGroupMissing` (30 giây); ẩn thông tin nhạy cảm trong `ResolvedRedisSecurity.ToString()`.
 - **RabbitMQ (`PublishBatchCore`):** Khi `attempt == 0` gặp refusal trì hoãn nhưng không thể retry do timeout hoặc đang stop (`!canRetryRefusal`), evict cache exchange và trả về timeout/`TransportUnavailableException` thay vì `MessagingException` (tránh phạt oan `AttemptCount` trong `OutboxDispatcher`); bỏ `Debug.Fail` khỏi `FinalizeBatchResults`.
 - **SQL Server Validator & `Newtonsoft.Json`:** `SqlServerStoreSchemaValidator` kiểm tra thêm annotation `"Aster:StoreDialect"`; `NewtonsoftJsonMessageSerializer` map thêm `ArgumentException`/`InvalidOperationException` sang `MessageRejectedException` không rò rỉ dữ liệu.

@@ -221,7 +221,7 @@ internal sealed partial class MessagingRuntime
                         lastContractId = contractId;
                     }
 
-                    var envelope = BuildFastBatchOutgoingEnvelope(
+                    var envelope = BuildFastOutgoingEnvelope(
                         msg,
                         runtimeType,
                         contractId,
@@ -281,7 +281,7 @@ internal sealed partial class MessagingRuntime
                     }
 
                     var currentActivity = options is null ? outerActivity : Activity.Current;
-                    var envelope = BuildBatchOutgoingEnvelope(
+                    var envelope = BuildOutgoingEnvelopeCore(
                         msg,
                         runtimeType,
                         contractId,
@@ -421,16 +421,11 @@ internal sealed partial class MessagingRuntime
         return contractId.Value;
     }
 
-    private static ArgumentException CreateBodyTooLargeException(int bodyLength, int maxBodyBytes, MessageEnvelope? envelope = null)
-    {
-        _ = envelope;
-        return new ArgumentException(
-            $"Message body size ({bodyLength} bytes) exceeds MaxMessageBodyBytes ({maxBodyBytes}).",
-            nameof(envelope));
-    }
+    private static ArgumentException CreateBodyTooLargeException(int bodyLength, int maxBodyBytes, string paramName) =>
+        new($"Message body size ({bodyLength} bytes) exceeds MaxMessageBodyBytes ({maxBodyBytes}).", paramName);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private MessageEnvelope BuildFastBatchOutgoingEnvelope(
+    private MessageEnvelope BuildFastOutgoingEnvelope(
         object message,
         Type runtimeType,
         MessageContractId contractId,
@@ -443,7 +438,7 @@ internal sealed partial class MessagingRuntime
         var body = serializer.Serialize(message, runtimeType);
         if (body.Length > maxBodyBytes)
         {
-            throw CreateBodyTooLargeException(body.Length, maxBodyBytes);
+            throw CreateBodyTooLargeException(body.Length, maxBodyBytes, "envelope");
         }
 
         if (!contentTypeValidated)
@@ -472,22 +467,23 @@ internal sealed partial class MessagingRuntime
             Body: body);
     }
 
-    private MessageEnvelope BuildBatchOutgoingEnvelope(
+    private MessageEnvelope BuildOutgoingEnvelopeCore(
         object message,
         Type runtimeType,
         MessageContractId contractId,
-        PublishOptions? options,
+        MessageOptions? options,
         int? transportMaxHeaders,
         IMessageSerializer serializer,
         string contentType,
         ref bool contentTypeValidated,
         int maxBodyBytes,
         TimeProvider timeProvider,
-        Activity? activity)
+        Activity? activity,
+        bool forceGeneratedMessageId = false)
     {
         if (options is null && activity is null)
         {
-            return BuildFastBatchOutgoingEnvelope(
+            return BuildFastOutgoingEnvelope(
                 message,
                 runtimeType,
                 contractId,
@@ -500,7 +496,7 @@ internal sealed partial class MessagingRuntime
 
         var body = serializer.Serialize(message, runtimeType);
         var nowUtc = timeProvider.GetUtcNow();
-        var userMessageId = options?.MessageId;
+        var userMessageId = forceGeneratedMessageId ? null : options?.MessageId;
         var messageId = userMessageId ?? GenerateMessageId(nowUtc);
 
         string? traceParent = null;
@@ -508,6 +504,7 @@ internal sealed partial class MessagingRuntime
         if (activity is { IdFormat: ActivityIdFormat.W3C })
         {
             traceParent = activity.Id;
+            // NIT9: tracestate longer than 512 characters is not propagated; baggage is never read or written.
             if (!string.IsNullOrEmpty(activity.TraceStateString) && activity.TraceStateString.Length <= MessagingTelemetry.MaxTraceStateLength)
             {
                 traceState = activity.TraceStateString;

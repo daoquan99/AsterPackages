@@ -1819,14 +1819,17 @@ public sealed class MongoIntegrationTests(MongoTestFixture fixture)
             configureMessaging: m => m.AddMessageContract<ItOrderCreated>());
         await MongoTestFixture.StartHostedServicesAsync(sp, CancellationToken.None);
 
-        const string poisonRawId = "poison-non-uuid-secret-id";
+        const string poisonSecretMarker = "poison-non-uuid-secret-id";
+        var poisonBinaryId = new BsonBinaryData(
+            System.Text.Encoding.UTF8.GetBytes(poisonSecretMarker),
+            BsonBinarySubType.Binary);
         var outboxColl = client.GetDatabase(dbName)
             .GetCollection<RawBsonDocument>("aster_outbox")
             .WithWriteConcern(WriteConcern.WMajority);
         var now = DateTime.UtcNow.AddSeconds(-30);
         var poisonDoc = new BsonDocument
         {
-            ["_id"] = poisonRawId,
+            ["_id"] = poisonBinaryId,
             ["outboxMessageId"] = new BsonBinaryData(Guid.NewGuid(), GuidRepresentation.Standard),
             ["status"] = 0,
             ["transportName"] = "inmemory",
@@ -1856,8 +1859,74 @@ public sealed class MongoIntegrationTests(MongoTestFixture fixture)
 
         var warn = Assert.Single(logs.Entries, e => e.Level == LogLevel.Warning && e.EventId.Id == 3613);
         Assert.Contains("aster_outbox", warn.Message, StringComparison.Ordinal);
-        Assert.Contains("1", warn.Message, StringComparison.Ordinal);
-        Assert.DoesNotContain(poisonRawId, warn.Message, StringComparison.Ordinal);
+        Assert.Contains("Recorded 1 non-UUID", warn.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(poisonSecretMarker, warn.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Claim_300NonBinDataPoisonDocs_DoesNotBlockValidClaim()
+    {
+        var dbName = fixture.CreateDatabaseName();
+        var logs = new CapturingLoggerProvider();
+        using var client = fixture.CreateClient();
+
+        using var sp = fixture.BuildServiceProvider(
+            dbName,
+            client: client,
+            loggerProvider: logs,
+            configureMessaging: m => m.AddMessageContract<ItOrderCreated>());
+        await MongoTestFixture.StartHostedServicesAsync(sp, CancellationToken.None);
+
+        var outboxColl = client.GetDatabase(dbName)
+            .GetCollection<RawBsonDocument>("aster_outbox")
+            .WithWriteConcern(WriteConcern.WMajority);
+        var earlier = DateTime.UtcNow.AddMinutes(-10);
+        var poisonBatch = new List<RawBsonDocument>(300);
+        try
+        {
+            for (var i = 0; i < 300; i++)
+            {
+                var doc = new BsonDocument
+                {
+                    ["_id"] = i % 2 == 0 ? (BsonValue)$"poison-str-{i}" : ObjectId.GenerateNewId(),
+                    ["outboxMessageId"] = new BsonBinaryData(Guid.NewGuid(), GuidRepresentation.Standard),
+                    ["status"] = 0,
+                    ["transportName"] = "inmemory",
+                    ["destination"] = "publish:it.order.created.v1/v1",
+                    ["attemptCount"] = 0,
+                    ["nextAttemptAtUtc"] = new BsonDateTime(earlier.AddMilliseconds(i)),
+                    ["createdAtUtc"] = new BsonDateTime(earlier.AddMilliseconds(i))
+                };
+                poisonBatch.Add(new RawBsonDocument(doc.ToBson()));
+            }
+
+            await outboxColl.InsertManyAsync(poisonBatch, cancellationToken: CancellationToken.None);
+        }
+        finally
+        {
+            foreach (var raw in poisonBatch)
+            {
+                raw.Dispose();
+            }
+        }
+
+        using (var scope = sp.CreateScope())
+        {
+            var publisher = scope.ServiceProvider.GetRequiredService<IMongoOutboxPublisher>();
+            using var session = await client.StartSessionAsync(cancellationToken: CancellationToken.None);
+            session.StartTransaction();
+            for (var i = 0; i < 5; i++)
+            {
+                await publisher.EnqueueAsync(session, new ItOrderCreated($"valid-300-{i}"), cancellationToken: CancellationToken.None);
+            }
+
+            await session.CommitTransactionAsync(CancellationToken.None);
+        }
+
+        var store = sp.GetRequiredService<IOutboxStore>();
+        var claimed = await store.Claim(10, TimeSpan.FromSeconds(30), ["inmemory"], CancellationToken.None);
+        Assert.Equal(5, claimed.Count);
+        Assert.DoesNotContain(logs.Entries, e => e.EventId.Id == 3613);
     }
 
     [Fact]

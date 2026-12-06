@@ -98,4 +98,89 @@ public sealed partial class FingerprintTests
         // The unrelated pair (no Kind reachable) is unaffected.
         Assert.Equal(before.Generated[1], after.Runtime[1]);
     }
+
+    [Fact]
+    public void Fingerprint_GeneratorEqualsRuntime_WideModelCatalog()
+    {
+        const string wideSource = """
+            using System;
+            using System.Collections.Generic;
+            using System.Diagnostics.CodeAnalysis;
+            using Aster.Mapping;
+
+            namespace FpWide
+            {
+                public enum AliasMode { First = 1, Alias = 1, Second = 2 }
+                [Flags] public enum Perms : uint { None = 0, Read = 1, Write = 2 }
+
+                public interface IBaseA { int Id { get; } string Shared { get; } }
+                public interface IBaseB { string Shared { get; } DateTime Created { get; } }
+                public interface IDerived : IBaseA, IBaseB
+                {
+                    new string Shared { get; set; }
+                    AliasMode Mode { get; }
+                }
+
+                public class BaseModel
+                {
+                    public int Id { get; set; }
+                    public string Shadowed { get; set; } = "";
+                    public string this[int i] => i.ToString();
+                }
+
+                public sealed class DerivedSource : BaseModel
+                {
+                    public new int Shadowed { get; set; }
+                    public Perms? Flags { get; set; }
+                    public AliasMode[] Modes { get; set; } = Array.Empty<AliasMode>();
+                    public (AliasMode Mode, Perms Perm) Pair { get; set; }
+                    public DerivedSource() { }
+                    public DerivedSource(int id, AliasMode mode = AliasMode.First) { Id = id; }
+                }
+
+                public sealed class InterfaceDest
+                {
+                    public required string Shared { get; init; }
+                    public int Id { get; init; }
+                    public DateTime Created { get; set; }
+                    public string Mode { get; set; } = "";
+                }
+
+                public sealed class DerivedDest
+                {
+                    public int Id { get; init; }
+                    public int Shadowed { get; set; }
+                    public Perms? Flags { get; set; }
+                    public IReadOnlyList<string> Modes { get; set; } = Array.Empty<string>();
+                    public (AliasMode Mode, Perms Perm) Pair { get; set; }
+                    public DerivedDest() { }
+                    [SetsRequiredMembers]
+                    public DerivedDest(int id) { Id = id; }
+                }
+
+                [GenerateMappings]
+                public static partial class M
+                {
+                    public static partial InterfaceDest FromInterface(IDerived source);
+                    public static partial DerivedDest FromDerived(DerivedSource source);
+                }
+            }
+            """;
+
+        var result = GeneratorHarness.Run(wideSource);
+        Assert.Empty(result.GeneratorDiagnostics);
+        Assert.Empty(result.CompilationProblems());
+        var generated = FingerprintLiteral().Matches(result.GeneratedSource()).Select(m => m.Groups[1].Value).ToList();
+        Assert.Equal(2, generated.Count);
+
+        var assembly = result.Emit();
+        var runtime = new List<string>
+        {
+            GeneratedMappingSupport.ComputeFingerprint(assembly.GetType("FpWide.IDerived")!, assembly.GetType("FpWide.InterfaceDest")!),
+            GeneratedMappingSupport.ComputeFingerprint(assembly.GetType("FpWide.DerivedSource")!, assembly.GetType("FpWide.DerivedDest")!),
+        };
+
+        Assert.Equal(runtime, generated);
+        Assert.NotNull(DifferentialHarness.BuildGenerated(assembly.GetType("FpWide.M")!));
+    }
 }
