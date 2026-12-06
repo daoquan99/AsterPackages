@@ -24,7 +24,7 @@ Every benchmark and load run records an `environment.md` (and/or JSON `environme
    - **High performance power plan** (`Power plan` recorded via `powercfg /getactivescheme` on Windows; avoid `Balanced` / `Power saver` when comparing runs).
    - **Laptop lid open / no Modern Standby:** Do not measure right after waking from sleep/Modern Standby (observed in Phase 10/11 to inflate `Baseline_StjDirect` from ~225–237 ns to 350–384 ns).
 3. **CPU topology & P-core affinity (`-Affinity auto`):**
-   - On hybrid CPUs (e.g., Intel P-cores + E-cores), `eng/Aster.BenchTools` resolves `-Affinity auto` to the P-core logical mask (`0xFFF` on 6P/12T) and passes `--affinity <decimal>` to BenchmarkDotNet or sets `ProcessAffinity` in `Aster.LoadHarness`.
+   - On hybrid CPUs (e.g., Intel P-cores + E-cores), `eng/Aster.BenchTools` resolves `-Affinity auto` to the P-core logical mask (`0xFFF` on 6P/12T) and passes `--affinity <decimal>` to BenchmarkDotNet or sets `Process.ProcessorAffinity` in `Aster.LoadHarness`.
    - Use `-Affinity auto` (default) for all comparable runs; use `-Affinity none` or an explicit non-zero hex mask (e.g., `0xFFF`) only for diagnostic experiments.
    - Note: On systems with >64 logical CPUs, affinity/topology covers processor group 0; in `Aster.LoadHarness`, Docker container CPUs are pinned to `2 CPU` (`2 GiB` RAM) and are not affinity-pinned to host P-cores.
 4. **SDK & runtime pinning:**
@@ -145,6 +145,7 @@ pwsh eng/scripts/perf-compare.ps1 `
      - `IMPROVED`: non-overlapping speedup above threshold.
      - `OVERLAPPING`: min–max intervals overlap — statistically inconclusive, not a regression.
      - `PASS`: disjoint but within threshold (or no regression).
+     - `INVALID`: overall run comparison was invalidated (noisy `Baseline_StjDirect` control, machine mismatch, or invalid metrics/baseline).
      - `CONTROL_PASS` / `CONTROL_INVALID`: control benchmark (`Baseline_StjDirect`) row status.
    - For single-run (`-Repeat 1`) BDN reports where `min == median == max`, also verify that `Mean ± Error` (99.9% CI) intervals do not overlap before drawing conclusions.
 
@@ -156,5 +157,5 @@ pwsh eng/scripts/perf-compare.ps1 `
 - **Runner:** Fixed self-hosted Linux runner label `[self-hosted, linux, x64, aster-perf]` with non-canceling serial `concurrency` (`perf-self-hosted-linux`) so runs never overlap on the same host.
 - **Reduced Suite:**
   1. `eng/scripts/bench.ps1 -Project Aster.Benchmarks.Messaging -Job short -Filter '*.A?Aster*' -Affinity auto -Repeat 3` (`A1`–`A4`, including `Baseline_StjDirect`).
-  2. `eng/scripts/load.ps1 -Scenario rabbitmq.e2e -Messages 20000 -Warmup 2000 -Repeat 3 -Affinity auto` (when `run_load` is enabled / nightly).
-- **Artifacts & Baseline:** Uploads `perf-run-<run_number>` and `perf-compare-<run_number>`, downloads `perf-baseline-linux-x64` from the latest successful `perf.yml` run on `main`, runs `perf-compare.ps1 -RequireControl`, posts the Markdown table to `$GITHUB_STEP_SUMMARY`, and updates `perf-baseline-linux-x64` on manual promotion (`update_baseline=true`) or initial bootstrap.
+  2. `eng/scripts/load.ps1 -Scenario rabbitmq.e2e -Messages 20000 -Warmup 2000 -Producers 8 -ConsumerConcurrency 8 -Prefetch 256 -Repeat 3 -MaxDuration 300s -Affinity auto` (when `run_load` is enabled / nightly).
+- **Artifacts & Baseline:** Uploads `perf-run-<run_number>` and `perf-compare-<run_number>`, locates `perf-baseline-linux-x64` from the latest non-expired successful `main` workflow run, runs `perf-compare.ps1 -RequireControl`, posts the Markdown table to `$GITHUB_STEP_SUMMARY`, and updates `perf-baseline-linux-x64` on `main` upon manual promotion (`update_baseline=true` with `run_load=true`) or initial bootstrap.

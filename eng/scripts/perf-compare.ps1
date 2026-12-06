@@ -95,6 +95,68 @@ function Get-OptionalProp {
     return $prop.Value
 }
 
+function Test-ValidCommitKey {
+    param([string] $Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+    if ($Value -in @('.', '..') -or $Value.Contains('..')) { return $false }
+    return ($Value -match '^[A-Za-z0-9][A-Za-z0-9._-]*$')
+}
+
+function Test-PathWithinRoot {
+    param(
+        [string] $CandidatePath,
+        [string] $RootPath
+    )
+    if ([string]::IsNullOrWhiteSpace($CandidatePath) -or [string]::IsNullOrWhiteSpace($RootPath)) {
+        return $false
+    }
+    $rootFull = [IO.Path]::GetFullPath($RootPath).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    $candFull = [IO.Path]::GetFullPath($CandidatePath)
+    $cmp = if ([System.OperatingSystem]::IsWindows()) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+    return $candFull.StartsWith($rootFull, $cmp)
+}
+
+function TryGet-FiniteDouble {
+    param(
+        [object] $Obj,
+        [string] $Name
+    )
+    $raw = Get-OptionalProp $Obj $Name $null
+    if ($null -eq $raw) { return $null }
+    if ($raw -is [bool]) { return $null }
+    $parsed = 0.0
+    if ($raw -is [double] -or $raw -is [float] -or $raw -is [decimal] -or $raw -is [int] -or $raw -is [long]) {
+        $parsed = [double]$raw
+    }
+    elseif (-not [double]::TryParse([string]$raw, [System.Globalization.NumberStyles]::Float, $inv, [ref]$parsed)) {
+        return $null
+    }
+    if ([double]::IsNaN($parsed) -or [double]::IsInfinity($parsed)) {
+        return $null
+    }
+    return $parsed
+}
+
+function Format-MarkdownCell {
+    param([string] $Value)
+    if ([string]::IsNullOrEmpty($Value)) { return '' }
+    return ($Value -replace '[\r\n]+', ' ').Replace('|', '\|')
+}
+
+function Scrub-LocalPath {
+    param([string] $Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $Value }
+    $scrubbed = $Value
+    $scrubbed = [regex]::Replace($scrubbed, [regex]::Escape($repoRoot), '.', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    if ($HOME) {
+        $scrubbed = [regex]::Replace($scrubbed, [regex]::Escape($HOME), '~', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    }
+    if ($env:USERPROFILE -and $env:USERPROFILE -ne $HOME) {
+        $scrubbed = [regex]::Replace($scrubbed, [regex]::Escape($env:USERPROFILE), '~', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    }
+    return $scrubbed
+}
+
 function Get-BaseMethodName {
     param([string] $MethodName)
     if ([string]::IsNullOrWhiteSpace($MethodName)) { return '' }
@@ -135,11 +197,14 @@ function Parse-EnvironmentMd {
         powerPlan   = $null
         powerSource = $null
     }
-    if (-not (Test-Path $Path -PathType Leaf)) {
+    if (-not [string]::IsNullOrWhiteSpace($Path) -and -not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return $meta
+    }
+    if ([string]::IsNullOrWhiteSpace($Path)) {
         return $meta
     }
 
-    foreach ($line in (Get-Content -Path $Path)) {
+    foreach ($line in (Get-Content -LiteralPath $Path)) {
         if ($line -match '^\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|$') {
             $key = $Matches[1].Trim()
             $val = $Matches[2].Trim()
@@ -186,9 +251,9 @@ function Get-MachineInfoFromSummary {
     $commit = $null
     $label = $null
 
-    if ($MetaJsonPath -and (Test-Path $MetaJsonPath -PathType Leaf)) {
+    if ($MetaJsonPath -and (Test-Path -LiteralPath $MetaJsonPath -PathType Leaf)) {
         try {
-            $metaObj = Get-Content -Path $MetaJsonPath -Raw | ConvertFrom-Json
+            $metaObj = Get-Content -LiteralPath $MetaJsonPath -Raw | ConvertFrom-Json
             $commit = Get-OptionalProp $metaObj 'commit' $commit
             $label = Get-OptionalProp $metaObj 'label' $label
             $m = Get-OptionalProp $metaObj 'machine' $null
@@ -220,7 +285,7 @@ function Get-MachineInfoFromSummary {
         }
     }
 
-    if ($EnvMdPath -and (Test-Path $EnvMdPath -PathType Leaf)) {
+    if ($EnvMdPath -and (Test-Path -LiteralPath $EnvMdPath -PathType Leaf)) {
         $envParsed = Parse-EnvironmentMd -Path $EnvMdPath
         if (-not [string]::IsNullOrWhiteSpace([string]$envParsed.commit) -and [string]::IsNullOrWhiteSpace([string]$commit)) {
             $commit = [string]$envParsed.commit
@@ -249,35 +314,39 @@ function Resolve-TargetLocation {
         return $null
     }
 
-    if (Test-Path $Spec) {
-        return (Resolve-Path $Spec).Path
+    if (Test-Path -LiteralPath $Spec) {
+        return (Resolve-Path -LiteralPath $Spec).Path
     }
 
     $repoRelative = Join-Path $repoRoot $Spec
-    if (Test-Path $repoRelative) {
-        return (Resolve-Path $repoRelative).Path
+    if (Test-Path -LiteralPath $repoRelative) {
+        return (Resolve-Path -LiteralPath $repoRelative).Path
     }
 
-    if (Test-Path $StoreRoot -PathType Container) {
+    if ((Test-Path -LiteralPath $StoreRoot -PathType Container) -and (Test-ValidCommitKey $Spec)) {
         $exact = Join-Path $StoreRoot $Spec
-        if (Test-Path $exact) {
-            return (Resolve-Path $exact).Path
+        if ((Test-PathWithinRoot $exact $StoreRoot) -and (Test-Path -LiteralPath $exact)) {
+            return (Resolve-Path -LiteralPath $exact).Path
         }
 
         if ($Spec.Length -gt 7 -and $Spec -match '^[0-9a-fA-F]{8,40}$') {
             $short = $Spec.Substring(0, 7)
             $shortPath = Join-Path $StoreRoot $short
-            if (Test-Path $shortPath) {
-                return (Resolve-Path $shortPath).Path
+            if ((Test-PathWithinRoot $shortPath $StoreRoot) -and (Test-Path -LiteralPath $shortPath)) {
+                return (Resolve-Path -LiteralPath $shortPath).Path
             }
         }
 
-        $prefixMatches = @(Get-ChildItem -Path $StoreRoot -Directory | Where-Object {
-                $_.Name.StartsWith($Spec, [StringComparison]::OrdinalIgnoreCase) -or
-                $Spec.StartsWith($_.Name, [StringComparison]::OrdinalIgnoreCase)
-            })
-        if ($prefixMatches.Count -eq 1) {
-            return $prefixMatches[0].FullName
+        if ($Spec -match '^[0-9a-fA-F]{4,40}$') {
+            $prefixMatches = @(Get-ChildItem -LiteralPath $StoreRoot -Directory | Where-Object {
+                    ($_.Name -match '^[0-9a-fA-F]{4,40}$') -and (
+                        $_.Name.StartsWith($Spec, [StringComparison]::OrdinalIgnoreCase) -or
+                        $Spec.StartsWith($_.Name, [StringComparison]::OrdinalIgnoreCase)
+                    )
+                })
+            if ($prefixMatches.Count -eq 1) {
+                return $prefixMatches[0].FullName
+            }
         }
     }
 
@@ -286,6 +355,7 @@ function Resolve-TargetLocation {
 
 function Detect-SummaryKind {
     param([object] $JsonObj)
+    if ($null -eq $JsonObj) { return 'unknown' }
     $hasRows = $null -ne $JsonObj.PSObject.Properties['rows']
     $hasSummaries = $null -ne $JsonObj.PSObject.Properties['summaries']
     if ($hasRows -and -not $hasSummaries) { return 'micro' }
@@ -330,15 +400,15 @@ function Read-PerfBundle {
         }
         $bundle.source = $resolved
 
-        if (Test-Path $resolved -PathType Leaf) {
+        if (Test-Path -LiteralPath $resolved -PathType Leaf) {
             try {
-                $parsed = Get-Content -Path $resolved -Raw | ConvertFrom-Json
+                $parsed = Get-Content -LiteralPath $resolved -Raw | ConvertFrom-Json
                 $kind = Detect-SummaryKind $parsed
                 $parentDir = Split-Path -Parent $resolved
                 $siblingEnv = Join-Path $parentDir 'environment.md'
                 if ($kind -eq 'micro') {
                     $bundle.microPath = $resolved
-                    if (Test-Path $siblingEnv -PathType Leaf) { $bundle.microEnvMd = $siblingEnv }
+                    if (Test-Path -LiteralPath $siblingEnv -PathType Leaf) { $bundle.microEnvMd = $siblingEnv }
                 }
                 elseif ($kind -eq 'load') {
                     $bundle.loadPath = $resolved
@@ -352,9 +422,9 @@ function Read-PerfBundle {
                 return $bundle
             }
         }
-        elseif (Test-Path $resolved -PathType Container) {
+        elseif (Test-Path -LiteralPath $resolved -PathType Container) {
             $candMeta = Join-Path $resolved 'metadata.json'
-            if (Test-Path $candMeta -PathType Leaf) { $metaPath = $candMeta }
+            if (Test-Path -LiteralPath $candMeta -PathType Leaf) { $metaPath = $candMeta }
 
             $microSub = Join-Path $resolved (Join-Path 'micro' 'summary.json')
             $microSubEnv = Join-Path $resolved (Join-Path 'micro' 'environment.md')
@@ -362,21 +432,21 @@ function Read-PerfBundle {
             $rootSummary = Join-Path $resolved 'summary.json'
             $rootEnv = Join-Path $resolved 'environment.md'
 
-            if (Test-Path $microSub -PathType Leaf) {
+            if (Test-Path -LiteralPath $microSub -PathType Leaf) {
                 $bundle.microPath = $microSub
-                if (Test-Path $microSubEnv -PathType Leaf) { $bundle.microEnvMd = $microSubEnv }
-                elseif (Test-Path $rootEnv -PathType Leaf) { $bundle.microEnvMd = $rootEnv }
+                if (Test-Path -LiteralPath $microSubEnv -PathType Leaf) { $bundle.microEnvMd = $microSubEnv }
+                elseif (Test-Path -LiteralPath $rootEnv -PathType Leaf) { $bundle.microEnvMd = $rootEnv }
             }
-            if (Test-Path $loadSub -PathType Leaf) {
+            if (Test-Path -LiteralPath $loadSub -PathType Leaf) {
                 $bundle.loadPath = $loadSub
             }
-            if ((Test-Path $rootSummary -PathType Leaf) -and (-not $bundle.microPath -or -not $bundle.loadPath)) {
+            if ((Test-Path -LiteralPath $rootSummary -PathType Leaf) -and (-not $bundle.microPath -or -not $bundle.loadPath)) {
                 try {
-                    $rootObj = Get-Content -Path $rootSummary -Raw | ConvertFrom-Json
+                    $rootObj = Get-Content -LiteralPath $rootSummary -Raw | ConvertFrom-Json
                     $kind = Detect-SummaryKind $rootObj
                     if ($kind -eq 'micro' -and -not $bundle.microPath) {
                         $bundle.microPath = $rootSummary
-                        if (Test-Path $rootEnv -PathType Leaf) { $bundle.microEnvMd = $rootEnv }
+                        if (Test-Path -LiteralPath $rootEnv -PathType Leaf) { $bundle.microEnvMd = $rootEnv }
                     }
                     elseif ($kind -eq 'load' -and -not $bundle.loadPath) {
                         $bundle.loadPath = $rootSummary
@@ -392,14 +462,14 @@ function Read-PerfBundle {
     if (-not [string]::IsNullOrWhiteSpace($ExplicitMicro)) {
         try {
             $mResolved = Resolve-TargetLocation -Spec $ExplicitMicro -StoreRoot $StoreRoot
-            if (Test-Path $mResolved -PathType Container) {
+            if (Test-Path -LiteralPath $mResolved -PathType Container) {
                 $mSub = Join-Path $mResolved (Join-Path 'micro' 'summary.json')
                 $mRoot = Join-Path $mResolved 'summary.json'
-                $mResolved = if (Test-Path $mSub -PathType Leaf) { $mSub } else { $mRoot }
+                $mResolved = if (Test-Path -LiteralPath $mSub -PathType Leaf) { $mSub } else { $mRoot }
             }
             $bundle.microPath = $mResolved
             $mEnv = Join-Path (Split-Path -Parent $mResolved) 'environment.md'
-            if (Test-Path $mEnv -PathType Leaf) { $bundle.microEnvMd = $mEnv }
+            if (Test-Path -LiteralPath $mEnv -PathType Leaf) { $bundle.microEnvMd = $mEnv }
         }
         catch {
             $bundle.errors.Add("$RoleName micro path '$ExplicitMicro' failed: $($_.Exception.Message)")
@@ -409,10 +479,10 @@ function Read-PerfBundle {
     if (-not [string]::IsNullOrWhiteSpace($ExplicitLoad)) {
         try {
             $lResolved = Resolve-TargetLocation -Spec $ExplicitLoad -StoreRoot $StoreRoot
-            if (Test-Path $lResolved -PathType Container) {
+            if (Test-Path -LiteralPath $lResolved -PathType Container) {
                 $lSub = Join-Path $lResolved (Join-Path 'load' 'summary.json')
                 $lRoot = Join-Path $lResolved 'summary.json'
-                $lResolved = if (Test-Path $lSub -PathType Leaf) { $lSub } else { $lRoot }
+                $lResolved = if (Test-Path -LiteralPath $lSub -PathType Leaf) { $lSub } else { $lRoot }
             }
             $bundle.loadPath = $lResolved
         }
@@ -423,19 +493,19 @@ function Read-PerfBundle {
 
     $microObj = $null
     if ($bundle.microPath) {
-        if (-not (Test-Path $bundle.microPath -PathType Leaf)) {
+        if (-not (Test-Path -LiteralPath $bundle.microPath -PathType Leaf)) {
             $bundle.errors.Add("$RoleName micro summary not found at '$($bundle.microPath)'.")
         }
         else {
             try {
-                $microObj = Get-Content -Path $bundle.microPath -Raw | ConvertFrom-Json
+                $microObj = Get-Content -LiteralPath $bundle.microPath -Raw | ConvertFrom-Json
                 if ((Detect-SummaryKind $microObj) -ne 'micro') {
                     $bundle.errors.Add("$RoleName micro file '$($bundle.microPath)' does not have BDN 'rows'.")
                 }
                 else {
-                    $bundle.microRows = @($microObj.rows)
+                    $bundle.microRows = @($microObj.rows | Where-Object { $null -ne $_ })
                     $w = Get-OptionalProp $microObj 'warnings' @()
-                    $bundle.microWarnings = @($w)
+                    $bundle.microWarnings = @($w | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
                 }
             }
             catch {
@@ -446,17 +516,17 @@ function Read-PerfBundle {
 
     $loadObj = $null
     if ($bundle.loadPath) {
-        if (-not (Test-Path $bundle.loadPath -PathType Leaf)) {
+        if (-not (Test-Path -LiteralPath $bundle.loadPath -PathType Leaf)) {
             $bundle.errors.Add("$RoleName load summary not found at '$($bundle.loadPath)'.")
         }
         else {
             try {
-                $loadObj = Get-Content -Path $bundle.loadPath -Raw | ConvertFrom-Json
+                $loadObj = Get-Content -LiteralPath $bundle.loadPath -Raw | ConvertFrom-Json
                 if ((Detect-SummaryKind $loadObj) -ne 'load') {
                     $bundle.errors.Add("$RoleName load file '$($bundle.loadPath)' does not have LoadHarness 'summaries'.")
                 }
                 else {
-                    $bundle.loadSummaries = @($loadObj.summaries)
+                    $bundle.loadSummaries = @($loadObj.summaries | Where-Object { $null -ne $_ })
                 }
             }
             catch {
@@ -523,7 +593,7 @@ function Invoke-StoreBaseline {
         throw "Store action requires -InputPath, -MicroPath, or -LoadPath pointing to valid summary.json artifacts."
     }
 
-    $loadObj = if ($discoveredLoad) { Get-Content -Path $discoveredLoad -Raw | ConvertFrom-Json } else { $null }
+    $loadObj = if ($discoveredLoad) { Get-Content -LiteralPath $discoveredLoad -Raw | ConvertFrom-Json } else { $null }
     $envInfo = Get-MachineInfoFromSummary -JsonObj $loadObj -Kind $(if ($loadObj) { 'load' } else { 'micro' }) -EnvMdPath $discoveredMicroEnv -MetaJsonPath $null
 
     $resolvedCommit = $Commit
@@ -540,7 +610,7 @@ function Invoke-StoreBaseline {
         throw "Could not determine commit SHA; pass -Commit explicitly."
     }
     $resolvedCommit = $resolvedCommit.Trim()
-    if ($resolvedCommit -notmatch '^[A-Za-z0-9._-]+$') {
+    if (-not (Test-ValidCommitKey $resolvedCommit)) {
         throw "Invalid commit identifier '$resolvedCommit'."
     }
     $folderCommit = if (-not $Commit -and $resolvedCommit -match '^[0-9a-fA-F]{40}$') {
@@ -549,13 +619,19 @@ function Invoke-StoreBaseline {
     else {
         $resolvedCommit
     }
+    if (-not (Test-ValidCommitKey $folderCommit)) {
+        throw "Invalid commit folder key '$folderCommit'."
+    }
 
     $destRoot = Join-Path $BaselineDir $folderCommit
+    if (-not (Test-PathWithinRoot $destRoot $BaselineDir)) {
+        throw "Resolved baseline directory '$destRoot' escapes '$BaselineDir'."
+    }
     New-Item -ItemType Directory -Force -Path $destRoot | Out-Null
 
     $existingMetaPath = Join-Path $destRoot 'metadata.json'
-    $existingMeta = if (Test-Path $existingMetaPath -PathType Leaf) {
-        Get-Content -Path $existingMetaPath -Raw | ConvertFrom-Json
+    $existingMeta = if (Test-Path -LiteralPath $existingMetaPath -PathType Leaf) {
+        Get-Content -LiteralPath $existingMetaPath -Raw | ConvertFrom-Json
     }
     else {
         $null
@@ -567,9 +643,9 @@ function Invoke-StoreBaseline {
     if ($discoveredMicro) {
         $microDestDir = Join-Path $destRoot 'micro'
         New-Item -ItemType Directory -Force -Path $microDestDir | Out-Null
-        Copy-Item -Path $discoveredMicro -Destination (Join-Path $microDestDir 'summary.json') -Force
-        if ($discoveredMicroEnv -and (Test-Path $discoveredMicroEnv -PathType Leaf)) {
-            Copy-Item -Path $discoveredMicroEnv -Destination (Join-Path $microDestDir 'environment.md') -Force
+        Copy-Item -LiteralPath $discoveredMicro -Destination (Join-Path $microDestDir 'summary.json') -Force
+        if ($discoveredMicroEnv -and (Test-Path -LiteralPath $discoveredMicroEnv -PathType Leaf)) {
+            Copy-Item -LiteralPath $discoveredMicroEnv -Destination (Join-Path $microDestDir 'environment.md') -Force
         }
         $hasMicro = $true
     }
@@ -577,11 +653,11 @@ function Invoke-StoreBaseline {
     if ($discoveredLoad) {
         $loadDestDir = Join-Path $destRoot 'load'
         New-Item -ItemType Directory -Force -Path $loadDestDir | Out-Null
-        Copy-Item -Path $discoveredLoad -Destination (Join-Path $loadDestDir 'summary.json') -Force
+        Copy-Item -LiteralPath $discoveredLoad -Destination (Join-Path $loadDestDir 'summary.json') -Force
         $loadParent = Split-Path -Parent $discoveredLoad
-        $mdFiles = @(Get-ChildItem -Path $loadParent -Filter 'load-*.md' -File -ErrorAction SilentlyContinue)
+        $mdFiles = @(Get-ChildItem -LiteralPath $loadParent -Filter 'load-*.md' -File -ErrorAction SilentlyContinue)
         if ($mdFiles.Count -gt 0) {
-            Copy-Item -Path $mdFiles[0].FullName -Destination (Join-Path $loadDestDir $mdFiles[0].Name) -Force
+            Copy-Item -LiteralPath $mdFiles[0].FullName -Destination (Join-Path $loadDestDir $mdFiles[0].Name) -Force
             $discoveredLoadMd = $mdFiles[0].Name
         }
         $hasLoad = $true
@@ -620,12 +696,12 @@ function Invoke-StoreBaseline {
         loadReport    = $discoveredLoadMd
         machine       = $mergedMachine
     }
-    Set-Content -Path $existingMetaPath -Value ($metaPayload | ConvertTo-Json -Depth 6) -Encoding utf8NoBOM
+    Set-Content -LiteralPath $existingMetaPath -Value ($metaPayload | ConvertTo-Json -Depth 6) -Encoding utf8NoBOM
 
     $storeResult = [ordered]@{
         action      = 'Store'
         commit      = $resolvedCommit
-        baselineDir = $destRoot
+        baselineDir = Scrub-LocalPath $destRoot
         hasMicro    = $hasMicro
         hasLoad     = $hasLoad
         machine     = $mergedMachine
@@ -638,6 +714,15 @@ function Invoke-StoreBaseline {
         Write-Host "Stored performance baseline for commit '$folderCommit' at $destRoot (micro=$hasMicro, load=$hasLoad)"
     }
     return 0
+}
+
+function Format-NonEmptyOrDefault {
+    param(
+        [string] $Value,
+        [string] $Default = 'unknown'
+    )
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $Default }
+    return $Value.Trim()
 }
 
 function Normalize-MachineField {
@@ -693,7 +778,7 @@ function Build-CompareMarkdown {
     [void]$sb.AppendLine("## Thresholds & Control Check")
     [void]$sb.AppendLine()
     [void]$sb.AppendLine([string]::Format($inv, "- **Thresholds:** Micro > ``{0:F1}%`` (non-overlapping min-max), Load > ``{1:F1}%`` (non-overlapping min-max), Control (``{2}``) within ``+/-{3:F1}%``", $Report.thresholds.microPercent, $Report.thresholds.loadPercent, $Report.controlCheck.benchmarkName, $Report.thresholds.controlPercent))
-    if ($Report.controlCheck.status -eq 'NOT_PRESENT') {
+    if ($Report.controlCheck.status -eq 'NOT_PRESENT' -or $Report.controlCheck.baselineMedianNs -le 0 -or $Report.controlCheck.candidateMedianNs -le 0) {
         [void]$sb.AppendLine("- **Control (``$($Report.controlCheck.benchmarkName)``):** $($Report.controlCheck.status) — $($Report.controlCheck.details)")
     }
     else {
@@ -705,11 +790,11 @@ function Build-CompareMarkdown {
     [void]$sb.AppendLine()
     [void]$sb.AppendLine("| Field | Baseline | Candidate |")
     [void]$sb.AppendLine("|---|---|---|")
-    [void]$sb.AppendLine("| Commit | ``$($Report.baseline.commit ?? 'unknown')`` | ``$($Report.candidate.commit ?? 'unknown')`` |")
-    [void]$sb.AppendLine("| CPU | $($Report.baseline.machine.cpu ?? 'unknown') | $($Report.candidate.machine.cpu ?? 'unknown') |")
-    [void]$sb.AppendLine("| OS | $($Report.baseline.machine.os ?? 'unknown') | $($Report.candidate.machine.os ?? 'unknown') |")
-    [void]$sb.AppendLine("| Affinity | $($Report.baseline.machine.affinity ?? 'unknown') | $($Report.candidate.machine.affinity ?? 'unknown') |")
-    [void]$sb.AppendLine("| Power | $($Report.baseline.machine.powerSource ?? 'unknown') | $($Report.candidate.machine.powerSource ?? 'unknown') |")
+    [void]$sb.AppendLine("| Commit | ``$(Format-MarkdownCell (Format-NonEmptyOrDefault $Report.baseline.commit))`` | ``$(Format-MarkdownCell (Format-NonEmptyOrDefault $Report.candidate.commit))`` |")
+    [void]$sb.AppendLine("| CPU | $(Format-MarkdownCell (Format-NonEmptyOrDefault $Report.baseline.machine.cpu)) | $(Format-MarkdownCell (Format-NonEmptyOrDefault $Report.candidate.machine.cpu)) |")
+    [void]$sb.AppendLine("| OS | $(Format-MarkdownCell (Format-NonEmptyOrDefault $Report.baseline.machine.os)) | $(Format-MarkdownCell (Format-NonEmptyOrDefault $Report.candidate.machine.os)) |")
+    [void]$sb.AppendLine("| Affinity | $(Format-MarkdownCell (Format-NonEmptyOrDefault $Report.baseline.machine.affinity)) | $(Format-MarkdownCell (Format-NonEmptyOrDefault $Report.candidate.machine.affinity)) |")
+    [void]$sb.AppendLine("| Power | $(Format-MarkdownCell (Format-NonEmptyOrDefault $Report.baseline.machine.powerSource)) | $(Format-MarkdownCell (Format-NonEmptyOrDefault $Report.candidate.machine.powerSource)) |")
     [void]$sb.AppendLine()
 
     if (@($Report.micro).Count -gt 0) {
@@ -722,7 +807,7 @@ function Build-CompareMarkdown {
             $cCell = "$(Format-DurationNs $m.candidateMedianNs) ($(Format-DurationNs $m.candidateMinNs) - $(Format-DurationNs $m.candidateMaxNs))"
             $overlapText = if ($m.rangesOverlap) { 'Yes' } else { 'No' }
             $allocCell = [string]::Format($inv, "{0:F0} B -> {1:F0} B", $m.baselineAllocBytes, $m.candidateAllocBytes)
-            [void]$sb.AppendLine("| ``$($m.methodName)`` | $bCell | $cCell | $(Format-SignedPercent $m.medianDeltaPercent) | $overlapText | $allocCell | **$($m.verdict)** |")
+            [void]$sb.AppendLine("| ``$(Format-MarkdownCell $m.methodName)`` | $bCell | $cCell | $(Format-SignedPercent $m.medianDeltaPercent) | $overlapText | $allocCell | **$($m.verdict)** |")
         }
         [void]$sb.AppendLine()
     }
@@ -738,7 +823,7 @@ function Build-CompareMarkdown {
             $overlapText = if ($l.rangesOverlap) { 'Yes' } else { 'No' }
             $p50Cell = [string]::Format($inv, "{0:F2} -> {1:F2}", $l.baselineMedianP50Ms, $l.candidateMedianP50Ms)
             $p99Cell = [string]::Format($inv, "{0:F2} -> {1:F2}", $l.baselineMedianP99Ms, $l.candidateMedianP99Ms)
-            [void]$sb.AppendLine("| ``$($l.scenario)`` | $bCell | $cCell | $(Format-SignedPercent $l.medianDeltaPercent) | $overlapText | $p50Cell | $p99Cell | **$($l.verdict)** |")
+            [void]$sb.AppendLine("| ``$(Format-MarkdownCell $l.scenario)`` | $bCell | $cCell | $(Format-SignedPercent $l.medianDeltaPercent) | $overlapText | $p50Cell | $p99Cell | **$($l.verdict)** |")
         }
         [void]$sb.AppendLine()
     }
@@ -833,17 +918,34 @@ function Invoke-ComparePerf {
         details           = "Control benchmark '$ControlBenchmark' was not present in either run."
     }
 
+    $bothHaveMicro = ($baseBundle.microRows.Count -gt 0) -and ($candBundle.microRows.Count -gt 0)
+    $bothHaveLoad = ($baseBundle.loadSummaries.Count -gt 0) -and ($candBundle.loadSummaries.Count -gt 0)
+
     if ($baseControls.Count -gt 0 -and $candControls.Count -eq 0) {
-        $controlCheck.status = 'INVALID'
-        $controlCheck.withinThreshold = $false
-        $controlCheck.details = "Control '$ControlBenchmark' was present in baseline but missing in candidate."
-        $invalidReasons.Add($controlCheck.details)
+        if (-not $RequireControl -and -not $bothHaveMicro -and $bothHaveLoad) {
+            $controlCheck.status = 'NOT_PRESENT'
+            $controlCheck.details = "Microbenchmarks present only in baseline; control check skipped for load-only comparison."
+            $warnings.Add($controlCheck.details)
+        }
+        else {
+            $controlCheck.status = 'INVALID'
+            $controlCheck.withinThreshold = $false
+            $controlCheck.details = "Control '$ControlBenchmark' was present in baseline but missing in candidate."
+            $invalidReasons.Add($controlCheck.details)
+        }
     }
     elseif ($baseControls.Count -eq 0 -and $candControls.Count -gt 0) {
-        $controlCheck.status = 'INVALID'
-        $controlCheck.withinThreshold = $false
-        $controlCheck.details = "Control '$ControlBenchmark' was present in candidate but missing in baseline."
-        $invalidReasons.Add($controlCheck.details)
+        if (-not $RequireControl -and -not $bothHaveMicro -and $bothHaveLoad) {
+            $controlCheck.status = 'NOT_PRESENT'
+            $controlCheck.details = "Microbenchmarks present only in candidate; control check skipped for load-only comparison."
+            $warnings.Add($controlCheck.details)
+        }
+        else {
+            $controlCheck.status = 'INVALID'
+            $controlCheck.withinThreshold = $false
+            $controlCheck.details = "Control '$ControlBenchmark' was present in candidate but missing in baseline."
+            $invalidReasons.Add($controlCheck.details)
+        }
     }
     elseif ($baseControls.Count -eq 0 -and $candControls.Count -eq 0) {
         if ($RequireControl) {
@@ -870,8 +972,12 @@ function Invoke-ComparePerf {
             if ($null -eq $cc) { continue }
             $matchedControlPairs++
 
-            $bCtrlMed = [double]$bc.medianMeanNs
-            $cCtrlMed = [double]$cc.medianMeanNs
+            $bCtrlMed = TryGet-FiniteDouble $bc 'medianMeanNs'
+            $cCtrlMed = TryGet-FiniteDouble $cc 'medianMeanNs'
+            if ($null -eq $bCtrlMed -or $null -eq $cCtrlMed) {
+                $invalidReasons.Add("Control '$ControlBenchmark' has missing or non-finite medianMeanNs.")
+                continue
+            }
             $ctrlDelta = if ($bCtrlMed -gt 0.0) { (($cCtrlMed - $bCtrlMed) / $bCtrlMed) * 100.0 } else { 0.0 }
             $absDelta = [Math]::Abs($ctrlDelta)
 
@@ -897,7 +1003,7 @@ function Invoke-ComparePerf {
             $controlCheck.candidateMedianNs = $worstControlInfo.cMed
             $controlCheck.deltaPercent = [Math]::Round($worstControlInfo.delta, 4)
 
-            if ($worstControlInfo.bMed -le 0.0 -or $worstControlInfo.absDelta -gt $ControlThresholdPct) {
+            if ($worstControlInfo.bMed -le 0.0 -or $worstControlInfo.cMed -le 0.0 -or $worstControlInfo.absDelta -gt $ControlThresholdPct) {
                 $controlCheck.status = 'INVALID'
                 $controlCheck.withinThreshold = $false
                 $controlCheck.details = [string]::Format(
@@ -935,24 +1041,56 @@ function Invoke-ComparePerf {
         $b = $baseMicroByKey[$k]
         $c = $candMicroByKey[$k]
 
-        $bMed = [double]$b.medianMeanNs
-        $bMin = [double]$b.minMeanNs
-        $bMax = [double]$b.maxMeanNs
-        $cMed = [double]$c.medianMeanNs
-        $cMin = [double]$c.minMeanNs
-        $cMax = [double]$c.maxMeanNs
+        $bMed = TryGet-FiniteDouble $b 'medianMeanNs'
+        $bMin = TryGet-FiniteDouble $b 'minMeanNs'
+        $bMax = TryGet-FiniteDouble $b 'maxMeanNs'
+        $cMed = TryGet-FiniteDouble $c 'medianMeanNs'
+        $cMin = TryGet-FiniteDouble $c 'minMeanNs'
+        $cMax = TryGet-FiniteDouble $c 'maxMeanNs'
+        $bAlloc = TryGet-FiniteDouble $b 'medianAllocatedBytes'
+        if ($null -eq $bAlloc) { $bAlloc = 0.0 }
+        $cAlloc = TryGet-FiniteDouble $c 'medianAllocatedBytes'
+        if ($null -eq $cAlloc) { $cAlloc = 0.0 }
+
+        $methodDisplay = [string](Get-OptionalProp $b 'methodName' $k)
+        $isControl = (Get-BaseMethodName $methodDisplay) -eq $ControlBenchmark
+
+        $metricsValid = ($null -ne $bMed) -and ($null -ne $bMin) -and ($null -ne $bMax) -and
+            ($null -ne $cMed) -and ($null -ne $cMin) -and ($null -ne $cMax) -and
+            ($bMin -le $bMax) -and ($cMin -le $cMax) -and ($bMed -ge 0.0) -and ($cMed -ge 0.0)
+
+        if (-not $metricsValid) {
+            $invalidReasons.Add("Microbenchmark '$k' has missing, non-finite, or inverted (min > max) timing metrics.")
+            $microResults.Add([ordered]@{
+                fullName            = $k
+                className           = [string](Get-OptionalProp $b 'className' '')
+                methodName          = $methodDisplay
+                isControl           = $isControl
+                baselineMedianNs    = if ($null -ne $bMed) { $bMed } else { 0.0 }
+                baselineMinNs       = if ($null -ne $bMin) { $bMin } else { 0.0 }
+                baselineMaxNs       = if ($null -ne $bMax) { $bMax } else { 0.0 }
+                baselineAllocBytes  = $bAlloc
+                candidateMedianNs   = if ($null -ne $cMed) { $cMed } else { 0.0 }
+                candidateMinNs      = if ($null -ne $cMin) { $cMin } else { 0.0 }
+                candidateMaxNs      = if ($null -ne $cMax) { $cMax } else { 0.0 }
+                candidateAllocBytes = $cAlloc
+                medianDeltaNs       = 0.0
+                medianDeltaPercent  = 0.0
+                rangesOverlap       = $false
+                verdict             = if ($isControl) { 'CONTROL_INVALID' } else { 'INVALID' }
+            })
+            continue
+        }
 
         $rangesOverlap = ($bMin -le $cMax) -and ($cMin -le $bMax)
         $deltaNs = $cMed - $bMed
         $deltaPct = if ($bMed -gt 0.0) { ($deltaNs / $bMed) * 100.0 } else { 0.0 }
-        $methodDisplay = [string](Get-OptionalProp $b 'methodName' $k)
-        $isControl = (Get-BaseMethodName $methodDisplay) -eq $ControlBenchmark
 
         $verdict = 'PASS'
         if ($isControl) {
             $verdict = if ($controlCheck.status -eq 'INVALID') { 'CONTROL_INVALID' } else { 'CONTROL_PASS' }
         }
-        elseif ($invalidReasons.Count -gt 0 -and $controlCheck.status -eq 'INVALID') {
+        elseif ($invalidReasons.Count -gt 0) {
             $verdict = 'INVALID'
         }
         elseif ((-not $rangesOverlap) -and ($cMin -gt $bMax) -and ($deltaPct -gt $MicroThresholdPct)) {
@@ -980,11 +1118,11 @@ function Invoke-ComparePerf {
             baselineMedianNs    = $bMed
             baselineMinNs       = $bMin
             baselineMaxNs       = $bMax
-            baselineAllocBytes  = [double](Get-OptionalProp $b 'medianAllocatedBytes' 0.0)
+            baselineAllocBytes  = $bAlloc
             candidateMedianNs   = $cMed
             candidateMinNs      = $cMin
             candidateMaxNs      = $cMax
-            candidateAllocBytes = [double](Get-OptionalProp $c 'medianAllocatedBytes' 0.0)
+            candidateAllocBytes = $cAlloc
             medianDeltaNs       = [Math]::Round($deltaNs, 4)
             medianDeltaPercent  = [Math]::Round($deltaPct, 4)
             rangesOverlap       = $rangesOverlap
@@ -1027,14 +1165,61 @@ function Invoke-ComparePerf {
 
         $bStatus = [string](Get-OptionalProp $b 'status' 'UNKNOWN')
         $cStatus = [string](Get-OptionalProp $c 'status' 'UNKNOWN')
+        $bMissing = [int64](Get-OptionalProp $b 'totalMissing' 0)
         $cMissing = [int64](Get-OptionalProp $c 'totalMissing' 0)
 
-        $bMed = [double]$b.medianMsgPerSec
-        $bMin = [double]$b.minMsgPerSec
-        $bMax = [double]$b.maxMsgPerSec
-        $cMed = [double]$c.medianMsgPerSec
-        $cMin = [double]$c.minMsgPerSec
-        $cMax = [double]$c.maxMsgPerSec
+        $bMed = TryGet-FiniteDouble $b 'medianMsgPerSec'
+        $bMin = TryGet-FiniteDouble $b 'minMsgPerSec'
+        $bMax = TryGet-FiniteDouble $b 'maxMsgPerSec'
+        $cMed = TryGet-FiniteDouble $c 'medianMsgPerSec'
+        $cMin = TryGet-FiniteDouble $c 'minMsgPerSec'
+        $cMax = TryGet-FiniteDouble $c 'maxMsgPerSec'
+        $bP50 = TryGet-FiniteDouble $b 'medianP50Ms'
+        if ($null -eq $bP50) { $bP50 = 0.0 }
+        $cP50 = TryGet-FiniteDouble $c 'medianP50Ms'
+        if ($null -eq $cP50) { $cP50 = 0.0 }
+        $bP99 = TryGet-FiniteDouble $b 'medianP99Ms'
+        if ($null -eq $bP99) { $bP99 = 0.0 }
+        $cP99 = TryGet-FiniteDouble $c 'medianP99Ms'
+        if ($null -eq $cP99) { $cP99 = 0.0 }
+
+        $metricsValid = ($null -ne $bMed) -and ($null -ne $bMin) -and ($null -ne $bMax) -and
+            ($null -ne $cMed) -and ($null -ne $cMin) -and ($null -ne $cMax) -and
+            ($bMin -le $bMax) -and ($cMin -le $cMax)
+
+        $baselineInvalid = ($bStatus -eq 'FAILED') -or ($bMissing -gt 0) -or (-not $metricsValid) -or ($bMed -le 0.0)
+        if ($bStatus -eq 'FAILED' -or $bMissing -gt 0 -or ($null -ne $bMed -and $bMed -le 0.0)) {
+            $invalidReasons.Add("Baseline load scenario '$sc' is not valid for comparison (status='$bStatus', totalMissing=$bMissing, medianMsgPerSec=$(if ($null -ne $bMed) { $bMed } else { 'null' })).")
+        }
+        elseif (-not $metricsValid) {
+            $invalidReasons.Add("Load scenario '$sc' has missing, non-finite, or inverted (min > max) throughput metrics.")
+        }
+
+        if (-not $metricsValid) {
+            $verdict = if ($cStatus -eq 'FAILED' -or $cMissing -gt 0) { 'FAILED' } else { 'INVALID' }
+            if ($verdict -eq 'FAILED') { $loadFailures++ }
+            $loadResults.Add([ordered]@{
+                scenario                  = $sc
+                baselineStatus            = $bStatus
+                candidateStatus           = $cStatus
+                baselineMedianMsgPerSec   = if ($null -ne $bMed) { $bMed } else { 0.0 }
+                baselineMinMsgPerSec      = if ($null -ne $bMin) { $bMin } else { 0.0 }
+                baselineMaxMsgPerSec      = if ($null -ne $bMax) { $bMax } else { 0.0 }
+                candidateMedianMsgPerSec  = if ($null -ne $cMed) { $cMed } else { 0.0 }
+                candidateMinMsgPerSec     = if ($null -ne $cMin) { $cMin } else { 0.0 }
+                candidateMaxMsgPerSec     = if ($null -ne $cMax) { $cMax } else { 0.0 }
+                medianDeltaMsgPerSec      = 0.0
+                medianDeltaPercent        = 0.0
+                slowdownPercent           = 0.0
+                rangesOverlap             = $false
+                baselineMedianP50Ms       = $bP50
+                candidateMedianP50Ms      = $cP50
+                baselineMedianP99Ms       = $bP99
+                candidateMedianP99Ms      = $cP99
+                verdict                   = $verdict
+            })
+            continue
+        }
 
         $rangesOverlap = ($bMin -le $cMax) -and ($cMin -le $bMax)
         $deltaTps = $cMed - $bMed
@@ -1046,7 +1231,7 @@ function Invoke-ComparePerf {
             $verdict = 'FAILED'
             $loadFailures++
         }
-        elseif ($invalidReasons.Count -gt 0 -and $controlCheck.status -eq 'INVALID') {
+        elseif ($baselineInvalid -or $invalidReasons.Count -gt 0) {
             $verdict = 'INVALID'
         }
         elseif ((-not $rangesOverlap) -and ($cMax -lt $bMin) -and ($slowdownPct -gt $LoadThresholdPct)) {
@@ -1080,10 +1265,10 @@ function Invoke-ComparePerf {
             medianDeltaPercent        = [Math]::Round($deltaPct, 4)
             slowdownPercent           = [Math]::Round($slowdownPct, 4)
             rangesOverlap             = $rangesOverlap
-            baselineMedianP50Ms       = [double](Get-OptionalProp $b 'medianP50Ms' 0.0)
-            candidateMedianP50Ms      = [double](Get-OptionalProp $c 'medianP50Ms' 0.0)
-            baselineMedianP99Ms       = [double](Get-OptionalProp $b 'medianP99Ms' 0.0)
-            candidateMedianP99Ms      = [double](Get-OptionalProp $c 'medianP99Ms' 0.0)
+            baselineMedianP50Ms       = $bP50
+            candidateMedianP50Ms      = $cP50
+            baselineMedianP99Ms       = $bP99
+            candidateMedianP99Ms      = $cP99
             verdict                   = $verdict
         })
     }
@@ -1106,6 +1291,22 @@ function Invoke-ComparePerf {
         $overallStatus = 'INVALID'
         $isValid = $false
         $exitCode = 2
+        $microRegressions = 0
+        $microImprovements = 0
+        $microUnchanged = 0
+        foreach ($mr in $microResults) {
+            if (-not $mr.isControl) {
+                $mr.verdict = 'INVALID'
+            }
+        }
+        $loadRegressions = 0
+        $loadImprovements = 0
+        $loadUnchanged = 0
+        foreach ($lr in $loadResults) {
+            if ($lr.verdict -ne 'FAILED') {
+                $lr.verdict = 'INVALID'
+            }
+        }
     }
     elseif (($microRegressions + $loadRegressions + $loadFailures) -gt 0) {
         $overallStatus = 'REGRESSION'
@@ -1122,13 +1323,13 @@ function Invoke-ComparePerf {
         baseline       = [ordered]@{
             commit  = $baseBundle.commit
             label   = $baseBundle.label
-            source  = $baseBundle.source
+            source  = Scrub-LocalPath $baseBundle.source
             machine = $baseBundle.machine
         }
         candidate      = [ordered]@{
             commit  = $candBundle.commit
             label   = $candBundle.label
-            source  = $candBundle.source
+            source  = Scrub-LocalPath $candBundle.source
             machine = $candBundle.machine
         }
         thresholds     = [ordered]@{
@@ -1172,13 +1373,13 @@ function Invoke-ComparePerf {
     if (-not [string]::IsNullOrWhiteSpace($MarkdownPath)) {
         $mdParent = Split-Path -Parent $MarkdownPath
         if ($mdParent) { New-Item -ItemType Directory -Force -Path $mdParent | Out-Null }
-        Set-Content -Path $MarkdownPath -Value $markdownText -Encoding utf8NoBOM
+        Set-Content -LiteralPath $MarkdownPath -Value $markdownText -Encoding utf8NoBOM
     }
 
     if (-not [string]::IsNullOrWhiteSpace($JsonPath)) {
         $jsonParent = Split-Path -Parent $JsonPath
         if ($jsonParent) { New-Item -ItemType Directory -Force -Path $jsonParent | Out-Null }
-        Set-Content -Path $JsonPath -Value $jsonText -Encoding utf8NoBOM
+        Set-Content -LiteralPath $JsonPath -Value $jsonText -Encoding utf8NoBOM
     }
 
     switch ($OutputFormat) {

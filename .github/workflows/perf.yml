@@ -61,6 +61,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
@@ -89,6 +91,9 @@ jobs:
             -Label perf `
             -Affinity auto `
             -Repeat $repeatInt
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
 
       - name: Run reduced LoadHarness suite (rabbitmq.e2e)
         if: ${{ github.event_name == 'schedule' || inputs.run_load }}
@@ -112,6 +117,9 @@ jobs:
             -Affinity auto `
             -ArtifactsDir artifacts/load/perf-current `
             -OutputPath artifacts/load/perf-current/load-perf.md
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
 
       - name: Stage current run baseline bundle
         shell: pwsh
@@ -124,6 +132,7 @@ jobs:
             '-Action', 'Store',
             '-MicroPath', $microDir,
             '-Commit', $sha,
+            '-Label', 'perf',
             '-BaselineDir', 'artifacts/perf-current'
           )
           if (Test-Path 'artifacts/load/perf-current/summary.json') {
@@ -135,6 +144,7 @@ jobs:
           }
 
       - name: Upload current run artifact
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: perf-run-${{ github.run_number }}
@@ -144,9 +154,10 @@ jobs:
             artifacts/bench/perf-*/summary.*
             artifacts/load/perf-current/load-perf.md
             artifacts/load/perf-current/summary.json
+          if-no-files-found: ignore
           retention-days: 30
 
-      - name: Locate latest stored baseline workflow run
+      - name: Locate latest stored baseline artifact
         id: find_baseline
         shell: pwsh
         env:
@@ -154,23 +165,40 @@ jobs:
           GITHUB_REPO: ${{ github.repository }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $runsJson = & gh api "repos/$($env:GITHUB_REPO)/actions/workflows/perf.yml/runs?branch=main&status=success&per_page=20"
+          $artifactLines = & gh api --paginate "repos/$($env:GITHUB_REPO)/actions/artifacts?name=perf-baseline-linux-x64&per_page=100" --jq '.artifacts[] | @json'
           if ($LASTEXITCODE -ne 0) {
-            Write-Warning "Failed to query previous perf workflow runs."
-            Add-Content -Path $env:GITHUB_OUTPUT -Value "run_id="
-            exit 0
+            Write-Error "Failed to query stored perf-baseline-linux-x64 artifacts." -ErrorAction Continue
+            exit 1
           }
-          $runs = ($runsJson | ConvertFrom-Json).workflow_runs
+          $candidates = @(
+            $artifactLines |
+              Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+              ForEach-Object { $_ | ConvertFrom-Json } |
+              Where-Object {
+                -not $_.expired -and
+                $null -ne $_.workflow_run -and
+                $_.workflow_run.head_branch -eq 'main'
+              } |
+              Sort-Object -Property created_at -Descending
+          )
           $foundRunId = ''
-          foreach ($r in $runs) {
-            $artsJson = & gh api "repos/$($env:GITHUB_REPO)/actions/runs/$($r.id)/artifacts"
-            if ($LASTEXITCODE -ne 0) { continue }
-            $arts = ($artsJson | ConvertFrom-Json).artifacts
-            $hasBaseline = @($arts | Where-Object { $_.name -eq 'perf-baseline-linux-x64' -and -not $_.expired }).Count -gt 0
-            if ($hasBaseline) {
-              $foundRunId = [string]$r.id
+          $sawRunQueryError = $false
+          foreach ($art in $candidates) {
+            $runJson = & gh api "repos/$($env:GITHUB_REPO)/actions/runs/$($art.workflow_run.id)"
+            if ($LASTEXITCODE -ne 0) {
+              $sawRunQueryError = $true
+              Write-Warning "Skipping baseline artifact $($art.id): failed to query workflow run $($art.workflow_run.id)."
+              continue
+            }
+            $runObj = $runJson | ConvertFrom-Json
+            if ($runObj.status -eq 'completed' -and $runObj.conclusion -eq 'success' -and $runObj.path -eq '.github/workflows/perf.yml') {
+              $foundRunId = [string]$art.workflow_run.id
               break
             }
+          }
+          if ([string]::IsNullOrEmpty($foundRunId) -and $sawRunQueryError) {
+            Write-Error "Failed to verify candidate baseline workflow run(s); aborting to avoid overwriting baseline." -ErrorAction Continue
+            exit 1
           }
           Add-Content -Path $env:GITHUB_OUTPUT -Value "run_id=$foundRunId"
 
@@ -191,13 +219,30 @@ jobs:
           MICRO_THRESHOLD_PCT: ${{ inputs.micro_threshold_pct || '5' }}
           LOAD_THRESHOLD_PCT: ${{ inputs.load_threshold_pct || '10' }}
           UPDATE_BASELINE: ${{ inputs.update_baseline }}
+          RUN_LOAD: ${{ github.event_name == 'schedule' || inputs.run_load }}
+          GITHUB_REF: ${{ github.ref }}
         run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:UPDATE_BASELINE -eq 'true' -and $env:GITHUB_REF -ne 'refs/heads/main') {
+            Write-Error "Cannot promote perf-baseline-linux-x64 from ref '$($env:GITHUB_REF)'; baseline promotion is restricted to 'refs/heads/main'." -ErrorAction Continue
+            exit 1
+          }
+          if ($env:UPDATE_BASELINE -eq 'true' -and $env:RUN_LOAD -ne 'true') {
+            Write-Error "Cannot promote perf-baseline-linux-x64 with run_load=false because it would overwrite the combined baseline without LoadHarness data." -ErrorAction Continue
+            exit 1
+          }
           $sha = (git rev-parse --short=7 HEAD).Trim()
           $candDir = "artifacts/perf-current/$sha"
           if ($env:HAS_BASELINE -ne 'true') {
             Write-Host "::notice::No stored baseline artifact (perf-baseline-linux-x64) found; skipping comparison."
             if ($env:GITHUB_STEP_SUMMARY) {
-              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "## Performance Comparison`n`nNo stored ``perf-baseline-linux-x64`` baseline artifact found. Trigger with ``update_baseline=true`` (or this initial run will seed the baseline)."
+              $seedNote = if ($env:GITHUB_REF -eq 'refs/heads/main' -and $env:RUN_LOAD -eq 'true') {
+                'This initial run on `main` will seed the baseline.'
+              }
+              else {
+                'Bootstrap upload skipped (requires `main` with `run_load=true`).'
+              }
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "## Performance Comparison`n`nNo stored ``perf-baseline-linux-x64`` baseline artifact found. $seedNote"
             }
             Add-Content -Path $env:GITHUB_OUTPUT -Value "status=NO_BASELINE"
             exit 0
@@ -231,13 +276,13 @@ jobs:
             exit 2
           }
           if ($exitCode -ne 0) {
-            if ($env:UPDATE_BASELINE -eq 'true') {
+            if ($env:UPDATE_BASELINE -eq 'true' -and $env:GITHUB_REF -eq 'refs/heads/main') {
               Add-Content -Path $env:GITHUB_OUTPUT -Value "status=REGRESSION_PROMOTED"
               Write-Warning "Performance regression detected (exit code $exitCode), continuing because update_baseline=true."
               exit 0
             }
             Add-Content -Path $env:GITHUB_OUTPUT -Value "status=REGRESSION"
-            Write-Error "Performance regression detected (exit code $exitCode)."
+            Write-Error "Performance regression detected (exit code $exitCode)." -ErrorAction Continue
             exit $exitCode
           }
           Add-Content -Path $env:GITHUB_OUTPUT -Value "status=PASS"
@@ -251,7 +296,7 @@ jobs:
           retention-days: 30
 
       - name: Update stored baseline artifact (manual promotion or initial bootstrap)
-        if: ${{ success() && (inputs.update_baseline || steps.find_baseline.outputs.run_id == '') }}
+        if: ${{ success() && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.run_load) && (inputs.update_baseline || steps.find_baseline.outputs.run_id == '') }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: perf-baseline-linux-x64
