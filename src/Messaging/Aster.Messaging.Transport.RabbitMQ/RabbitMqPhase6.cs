@@ -463,9 +463,12 @@ public sealed partial class RabbitMqTransport
             Read(AsterHeaders.ExceptionType), created, properties.CorrelationId);
     }
 
-    internal static bool IsChannelLevelRefusal(OperationInterruptedException exception, IConnection? connection) =>
-        connection is { IsOpen: true } && exception.ShutdownReason is
+    internal static bool IsChannelLevelRefusal(ShutdownEventArgs? reason, IConnection? connection) =>
+        connection is { IsOpen: true } && reason is
         { Initiator: ShutdownInitiator.Peer, ReplyCode: 403 or 404 or 406 };
+
+    internal static bool IsChannelLevelRefusal(OperationInterruptedException exception, IConnection? connection) =>
+        IsChannelLevelRefusal(exception.ShutdownReason, connection);
 
     /// <summary>
     /// Mandatory + confirmed publish on the bounded dead-letter channel pool (<see cref="DeadLetterChannelCount"/> slots)
@@ -508,6 +511,8 @@ public sealed partial class RabbitMqTransport
             {
                 enteredBrokerSection = false;
                 channel = null;
+                ChannelSessionState? channelState = null;
+                CancellationTokenSource? attemptCts = null;
                 var basicPublishInvoked = false;
                 try
                 {
@@ -522,13 +527,17 @@ public sealed partial class RabbitMqTransport
                         enteredBrokerSection = true;
                         using var guard = slot.Guard.Enter();
                         channel = await slot.GetOrCreateChannelLockedAsync(this, token).ConfigureAwait(false);
-                        if (!channel.IsOpen)
+                        channelState = slot.TryAcquireChannelState(channel);
+                        if (channelState is null || !channel.IsOpen || channelState.IsShutdownRequested)
                         {
-                            throw new AlreadyClosedException(new ShutdownEventArgs(ShutdownInitiator.Peer, 200, "RabbitMQ channel closed before dead-letter dispatch."));
+                            throw new AlreadyClosedException(channel.CloseReason ?? new ShutdownEventArgs(ShutdownInitiator.Peer, 200, "RabbitMQ channel closed before dead-letter dispatch."));
                         }
 
+                        attemptCts = CancellationTokenSource.CreateLinkedTokenSource(token, channelState.ShutdownCts.Token);
+                        var attemptToken = attemptCts.Token;
+
                         basicPublishInvoked = true;
-                        publishTask = channel.BasicPublishAsync(exchange, destination, mandatory: true, properties, body, token).AsTask();
+                        publishTask = channel.BasicPublishAsync(exchange, destination, mandatory: true, properties, body, attemptToken).AsTask();
                     }
                     catch (Exception ex) when (ex is not PublishException)
                     {
@@ -542,6 +551,26 @@ public sealed partial class RabbitMqTransport
 
                     await publishTask.ConfigureAwait(false);
                     return;
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested
+                    && !IsDisposeRequested()
+                    && !blockedToken.IsCancellationRequested
+                    && !timeout.IsCancellationRequested
+                    && channelState is { IsShutdownRequested: true })
+                {
+                    var (shouldRetry, mappedEx) = await HandleChannelShutdownCancellationAsync(
+                        slot,
+                        channel,
+                        channelState,
+                        attempt,
+                        isSend: true,
+                        exchangeName: null).ConfigureAwait(false);
+                    if (shouldRetry)
+                    {
+                        continue;
+                    }
+
+                    throw mappedEx!;
                 }
                 catch (OperationInterruptedException ex)
                 {
@@ -564,6 +593,11 @@ public sealed partial class RabbitMqTransport
                     }
 
                     throw CreatePublishUnavailableException("RabbitMQ channel or connection is closed.");
+                }
+                finally
+                {
+                    attemptCts?.Dispose();
+                    channelState?.ReleaseRef();
                 }
             }
         }

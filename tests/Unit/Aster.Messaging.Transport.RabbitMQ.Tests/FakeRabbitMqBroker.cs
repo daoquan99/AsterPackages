@@ -459,6 +459,7 @@ internal sealed class FakeRabbitMqChannel : IChannel
     public int UnackedCount { get { lock (_gate) return _unacked.Count; } }
     public int ExchangeDeclareCount => Volatile.Read(ref _exchangeDeclareCount);
     public int PendingPublishConfirmCount { get { lock (_gate) return _pendingPublishConfirms.Count; } }
+    public bool SimulateOrphanedConfirmOnClose { get; set; }
 
     public bool IsTagUnacked(ulong deliveryTag)
     {
@@ -953,7 +954,7 @@ internal sealed class FakeRabbitMqChannel : IChannel
             shutdownHandler = ChannelShutdownAsync;
         }
 
-        if (pendingConfirms.Count > 0)
+        if (!SimulateOrphanedConfirmOnClose && pendingConfirms.Count > 0)
         {
             var closedEx = new AlreadyClosedException(args);
             foreach (var pending in pendingConfirms)

@@ -1768,4 +1768,221 @@ public sealed class RabbitMqPublishPipeliningTests
             await transport.Stop();
         }
     }
+
+    [Fact]
+    public async Task Stop_WithInFlightPipelinedPublishesAndDlqCopiesDuringStopping_DrainsCleanlyWithoutPrematureAbort()
+    {
+        const int publishCount = 4;
+        var (broker, _, hooks) = CreateHarness();
+        var enteredPublishes = 0;
+        var allPublishesEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseConfirms = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var dlqHandlerStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseDlqHandler = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        broker.BasicPublishConfirmAsync = async (exchange, _, _, _, ct) =>
+        {
+            if (exchange != RabbitMqEnvelopeMapper.DeadLetterExchangeName
+                && Interlocked.Increment(ref enteredPublishes) == publishCount)
+            {
+                allPublishesEntered.TrySetResult();
+            }
+
+            await releaseConfirms.Task.WaitAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+        };
+
+        await using var transport = new RabbitMqTransport
+        {
+            PublisherChannelCount = 1,
+            MaxInFlightPublishesPerChannel = 8,
+            SeparateConsumerConnection = false,
+            ConsumerAckBatchSize = 1,
+            ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(5),
+            PublishTimeout = TimeSpan.FromSeconds(5),
+            TestHooks = hooks,
+        }.ConnectionString("amqp://guest:guest@localhost:5672/");
+
+        await transport.Start("rmq");
+        var ep = new EndpointDefinition("orders-stop", "rmq", [new MessageContractId("orders.pipelined", 1)], PrefetchCount: 8, ConcurrentMessageLimit: 2, Durable: true);
+        await transport.Provisioner.Provision(ep);
+
+        await using var consumer = transport.CreateConsumer(ep, async (_, _) =>
+        {
+            dlqHandlerStarted.TrySetResult();
+            await releaseDlqHandler.Task.WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None).ConfigureAwait(false);
+            throw new InvalidOperationException("poison-during-stop");
+        });
+
+        try
+        {
+            await consumer.Start();
+            var poisonEnv = CreateEnvelope("dlq-during-stop");
+            broker.Enqueue("orders-stop", new BrokerQueuedMessage(
+                poisonEnv.MessageId,
+                poisonEnv.MessageType,
+                poisonEnv.SchemaVersion,
+                poisonEnv.Body.ToArray(),
+                RabbitMqEnvelopeMapper.ToBasicProperties(poisonEnv)));
+
+            var publishTasks = Enumerable.Range(0, publishCount)
+                .Select(i => transport.Publisher.Publish(CreateEnvelope($"stop-drain-{i}")))
+                .ToArray();
+
+            await Task.WhenAll(allPublishesEntered.Task, dlqHandlerStarted.Task).WaitAsync(SafetyTimeout);
+
+            var stopTask = transport.Stop();
+            await Task.Delay(50);
+            Assert.False(stopTask.IsCompleted);
+
+            // Release both handler failure (invoking PublishConfirmedCopyAsync with allowWhenStopping: true)
+            // and pending confirms DURING Stop() draining.
+            releaseDlqHandler.TrySetResult();
+            releaseConfirms.TrySetResult();
+
+            await stopTask.WaitAsync(SafetyTimeout);
+            var publishResults = await Task.WhenAll(publishTasks).WaitAsync(SafetyTimeout);
+            Assert.All(publishResults, r => Assert.True(r is { Confirmed: true, Routed: true }));
+            Assert.Single(broker.DeadLetters);
+            Assert.Equal("dlq-during-stop", broker.DeadLetters[0].Properties.MessageId);
+        }
+        finally
+        {
+            releaseDlqHandler.TrySetResult();
+            releaseConfirms.TrySetResult();
+        }
+    }
+
+    [Fact]
+    public async Task Publish_WhenChannelShutdownOrphansBrokerConfirmTcs_UnblocksViaChannelShutdownTokenWithoutConfirmTimeout()
+    {
+        const int total = 4;
+        var (broker, created, hooks) = CreateHarness();
+        var entered = 0;
+        var allEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var holdConfirm = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var phase = 0;
+
+        broker.BasicPublishConfirmAsync = async (_, _, _, _, ct) =>
+        {
+            if (Volatile.Read(ref phase) == 0)
+            {
+                if (Interlocked.Increment(ref entered) == total)
+                {
+                    allEntered.TrySetResult();
+                }
+
+                await holdConfirm.Task.WaitAsync(TimeSpan.FromSeconds(15), ct).ConfigureAwait(false);
+            }
+        };
+
+        await using var transport = new RabbitMqTransport
+        {
+            PublisherChannelCount = 1,
+            MaxInFlightPublishesPerChannel = total,
+            SeparateConsumerConnection = false,
+            PublishTimeout = TimeSpan.FromSeconds(10),
+            TestHooks = hooks,
+        }.ConnectionString("amqp://guest:guest@localhost:5672/");
+
+        await transport.Start("rmq");
+        var pubConn = created[0].Connection;
+
+        try
+        {
+            var tasks504 = Enumerable.Range(0, total)
+                .Select(i => transport.Publisher.Publish(CreateEnvelope($"orphan-504-{i}")))
+                .ToArray();
+            await allEntered.Task.WaitAsync(SafetyTimeout);
+
+            var ch1 = Assert.Single(pubConn.Channels);
+            ch1.SimulateOrphanedConfirmOnClose = true;
+
+            var sw = Stopwatch.StartNew();
+            await ch1.SimulateChannelShutdownAsync(504, "simulated-orphaned-tcs-504");
+
+            for (var i = 0; i < total; i++)
+            {
+                await Assert.ThrowsAsync<TransportUnavailableException>(() => tasks504[i]).WaitAsync(TimeSpan.FromSeconds(3));
+            }
+
+            sw.Stop();
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(3), $"Expected fast fail on channel shutdown, took {sw.Elapsed}.");
+            Assert.Equal(0, transport.PublishConfirmTimeoutRecordedCount);
+            Assert.Equal(total, transport.AvailablePublisherInFlightPermitsForTesting);
+
+            // Also verify 404 out-of-band orphaned-TCS recovery retries cleanly on a fresh channel.
+            Volatile.Write(ref entered, 0);
+            allEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var tasks404 = Enumerable.Range(0, total)
+                .Select(i => transport.Publisher.Publish(CreateEnvelope($"orphan-404-{i}")))
+                .ToArray();
+            await allEntered.Task.WaitAsync(SafetyTimeout);
+
+            var ch2 = pubConn.Channels[^1];
+            ch2.SimulateOrphanedConfirmOnClose = true;
+            Volatile.Write(ref phase, 1);
+            await ch2.SimulateChannelShutdownAsync(Constants.NotFound, "NOT_FOUND - orphaned 404");
+
+            var results404 = await Task.WhenAll(tasks404).WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.All(results404, r => Assert.True(r is { Confirmed: true, Routed: true }));
+            Assert.Equal(0, transport.PublishConfirmTimeoutRecordedCount);
+            Assert.Equal(total, transport.AvailablePublisherInFlightPermitsForTesting);
+        }
+        finally
+        {
+            holdConfirm.TrySetResult();
+            await transport.Stop();
+        }
+    }
+
+    [Fact]
+    public async Task PublishBatch_WhenDisposedDuringExchangeDeclare_FailsWithStoppingUnavailableNotTimeout()
+    {
+        var (broker, _, hooks) = CreateHarness();
+        var declareEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        broker.BeforeExchangeDeclareAsync = async (_, ct) =>
+        {
+            declareEntered.TrySetResult();
+            await Task.Delay(TimeSpan.FromSeconds(15), ct).ConfigureAwait(false);
+        };
+
+        await using var transport = new RabbitMqTransport
+        {
+            PublisherChannelCount = 1,
+            MaxInFlightPublishesPerChannel = 4,
+            SeparateConsumerConnection = false,
+            PublishTimeout = TimeSpan.FromSeconds(10),
+            TestHooks = hooks,
+        }.ConnectionString("amqp://guest:guest@localhost:5672/");
+
+        await transport.Start("rmq");
+        var batchPublisher = Assert.IsAssignableFrom<ITransportBatchPublisher>(transport.Publisher);
+
+        var batchTask = batchPublisher.PublishBatch(
+            [new TransportBatchItem(CreateEnvelope("dispose-during-declare"), Destination: null)]);
+
+        await declareEntered.Task.WaitAsync(SafetyTimeout);
+        var disposeSw = Stopwatch.StartNew();
+        await transport.DisposeAsync();
+        disposeSw.Stop();
+        Assert.True(disposeSw.Elapsed < TimeSpan.FromMilliseconds(1500), $"Expected DisposeAsync to acquire WriteGate fast without ChannelCloseTimeout stall, took {disposeSw.Elapsed}.");
+
+        Exception? capturedError;
+        try
+        {
+            var results = await batchTask.WaitAsync(SafetyTimeout);
+            var single = Assert.Single(results);
+            Assert.Null(single.Result);
+            capturedError = single.Error;
+        }
+        catch (TransportUnavailableException unavailable)
+        {
+            capturedError = unavailable;
+        }
+
+        var ex = Assert.IsType<TransportUnavailableException>(capturedError);
+        Assert.IsNotType<TimeoutException>(ex.InnerException);
+        Assert.Contains("stopping or stopped", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, transport.PublishConfirmTimeoutRecordedCount);
+    }
 }
