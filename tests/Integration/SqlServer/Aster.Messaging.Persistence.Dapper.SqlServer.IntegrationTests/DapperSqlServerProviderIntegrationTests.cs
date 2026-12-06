@@ -1,4 +1,7 @@
+using System.Collections;
 using System.Data;
+using System.Data.Common;
+using System.Diagnostics.CodeAnalysis;
 using Aster.Messaging;
 using Aster.Messaging.Persistence;
 using Aster.Messaging.Persistence.EntityFrameworkCore;
@@ -10,6 +13,7 @@ using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 
 namespace Aster.Messaging.Persistence.Dapper.SqlServer.IntegrationTests;
 
@@ -752,5 +756,471 @@ public sealed class DapperSqlServerProviderIntegrationTests(DapperSqlServerConta
 
         await tx2.CommitAsync();
         await tx1.CommitAsync();
+    }
+
+    [Fact]
+    public async Task BulkInsert_WithCheckConstraints_KeepsForeignKeyTrusted()
+    {
+        await using var db = await fixture.CreateDatabaseAsync(initializeDapperSchema: true);
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddAsterMessaging(m =>
+        {
+            m.AddTransport<InMemoryTransport>("mem");
+            m.AddMessageContract<DapperSqlOrderCreated>();
+        });
+        services.AddAsterDapperSqlServer(db.ConnectionString, o => o.DefaultTransport = "mem");
+        await using var sp = services.BuildServiceProvider();
+
+        var batchPublisher = sp.GetRequiredService<IDapperOutboxBatchPublisher>();
+        var events = Enumerable.Range(0, 40)
+            .Select(i => new DapperSqlOrderCreated(Guid.NewGuid(), $"FK-{i:D3}", 10m + i))
+            .ToArray();
+
+        await using (var conn = new SqlConnection(db.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var tx = await conn.BeginTransactionAsync();
+            await batchPublisher.EnqueueBatchAsync(conn, tx, events);
+            await tx.CommitAsync();
+        }
+
+        var isNotTrusted = await db.QueryScalarAsync<int>(
+            "SELECT CAST(is_not_trusted AS int) FROM sys.foreign_keys WHERE name = N'FK_OutboxDeliveries_OutboxMessages_OutboxMessageId';");
+        Assert.Equal(0, isNotTrusted);
+    }
+
+    [Fact]
+    public async Task WrappedConnection_SupportsSmallAndLargeBatch_AndAllStoreOperations()
+    {
+        await using var db = await fixture.CreateDatabaseAsync(initializeDapperSchema: true);
+        var loggerProvider = new CapturingLoggerProvider();
+
+        var services = new ServiceCollection();
+        services.AddLogging(b => b.AddProvider(loggerProvider));
+        services.AddAsterMessaging(m =>
+        {
+            m.AddTransport<InMemoryTransport>("mem");
+            m.AddMessageContract<DapperSqlOrderCreated>();
+        });
+        services.AddAsterDapperSqlServer(o =>
+        {
+            o.DefaultTransport = "mem";
+            o.ConnectionFactory = _ => new PassThroughDbConnection(new SqlConnection(db.ConnectionString));
+        });
+        services.AddAsterDapperSagaStore(o => o.Sagas.Add(typeof(TestSagaState)));
+        await using var sp = services.BuildServiceProvider();
+
+        var publisher = sp.GetRequiredService<IDapperOutboxPublisher>();
+        var batchPublisher = sp.GetRequiredService<IDapperOutboxBatchPublisher>();
+        var store = sp.GetRequiredService<IOutboxStore>();
+        var batchStore = sp.GetRequiredService<IOutboxBatchStore>();
+        var admin = sp.GetRequiredService<IOutboxAdmin>();
+        var cleanup = sp.GetRequiredService<IMessagingCleanupStore>();
+        var sagaStore = sp.GetServices<ISagaStore>().Single();
+
+        // Single + small batch (< 32) + large batch (>= 32) via wrapped connection/transaction.
+        await using (var wrappedConn = new PassThroughDbConnection(new SqlConnection(db.ConnectionString)))
+        {
+            await wrappedConn.OpenAsync();
+            await using var wrappedTx = await wrappedConn.BeginTransactionAsync();
+
+            await publisher.EnqueueAsync(
+                wrappedConn,
+                wrappedTx,
+                new DapperSqlOrderCreated(Guid.NewGuid(), "WRAP-SINGLE", 1m),
+                new DapperOutboxPublishOptions { MessageId = "wrap-single" });
+
+            var smallBatch = Enumerable.Range(0, 5)
+                .Select(i => new DapperSqlOrderCreated(Guid.NewGuid(), $"WRAP-SM-{i:D2}", 10m + i))
+                .ToArray();
+            await batchPublisher.EnqueueBatchAsync(
+                wrappedConn,
+                wrappedTx,
+                smallBatch,
+                e => new DapperOutboxPublishOptions { MessageId = e.OrderNumber });
+
+            var largeBatch = Enumerable.Range(0, 40)
+                .Select(i => new DapperSqlOrderCreated(Guid.NewGuid(), $"WRAP-LG-{i:D2}", 100m + i))
+                .ToArray();
+            await batchPublisher.EnqueueBatchAsync(
+                wrappedConn,
+                wrappedTx,
+                largeBatch,
+                e => new DapperOutboxPublishOptions { MessageId = e.OrderNumber });
+
+            await wrappedTx.CommitAsync();
+        }
+
+        Assert.Contains(loggerProvider.Logs, static l => l.EventId == 3708 && l.Level == LogLevel.Warning);
+
+        var claimed = await store.Claim(100, TimeSpan.FromMinutes(1), ["mem"]);
+        Assert.Equal(46, claimed.Count);
+        Assert.Equal("wrap-single", claimed[0].Envelope.MessageId);
+        Assert.Equal("WRAP-SM-00", claimed[1].Envelope.MessageId);
+        Assert.Equal("WRAP-LG-39", claimed[45].Envelope.MessageId);
+
+        Assert.True(await store.ReleaseLease(claimed[0].DeliveryId, claimed[0].LeaseToken));
+        var reclaimedSingle = Assert.Single(await store.Claim(1, TimeSpan.FromMinutes(1), ["mem"]));
+        Assert.True(await store.MarkDeadLettered(reclaimedSingle.DeliveryId, reclaimedSingle.LeaseToken, "wrap-dlq"));
+        var dlq = await admin.GetDeadLettered(10);
+        Assert.Single(dlq);
+        Assert.Equal(1, await admin.Replay([dlq[0].DeliveryId]));
+
+        var lost = await batchStore.MarkPublishedBatch(
+            claimed.Skip(1).Select(c => new OutboxLeaseRef(c.DeliveryId, c.LeaseToken)).ToArray());
+        Assert.Empty(lost);
+
+        _ = await cleanup.DeletePublishedOlderThan(TimeSpan.FromDays(1), 100);
+
+        await sagaStore.Insert(
+            new SagaInstance<TestSagaState>("wrap-saga", "wrap-corr-1", "active", new TestSagaState { OrderNumber = "W1" }, null, null),
+            CancellationToken.None);
+        var loaded = await sagaStore.Load<TestSagaState>("wrap-saga", "wrap-corr-1", CancellationToken.None);
+        Assert.NotNull(loaded);
+        loaded.Data.Confirmed = true;
+        await sagaStore.Update(loaded, CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task Enqueue_WhenDeliveryInsertFails_CaughtAndCommitted_LeavesNoOrphanOutboxMessage()
+    {
+        await using var db = await fixture.CreateDatabaseAsync(initializeDapperSchema: true);
+        await db.EnsureBusinessTablesAsync();
+        await db.ExecuteSqlAsync("""
+            ALTER TABLE [messaging].[OutboxDeliveries]
+            ADD CONSTRAINT [CK_TestFailDelivery] CHECK ([Destination] NOT LIKE N'%fail-delivery%');
+            """);
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddAsterMessaging(m =>
+        {
+            m.AddTransport<InMemoryTransport>("mem");
+            m.AddMessageContract<DapperSqlOrderCreated>();
+        });
+        services.AddAsterDapperSqlServer(db.ConnectionString, o => o.DefaultTransport = "mem");
+        await using var sp = services.BuildServiceProvider();
+
+        var publisher = sp.GetRequiredService<IDapperOutboxPublisher>();
+        var batchPublisher = sp.GetRequiredService<IDapperOutboxBatchPublisher>();
+
+        // 1. Single enqueue failure caught and committed
+        await using (var conn = new SqlConnection(db.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var tx = await conn.BeginTransactionAsync();
+            await conn.ExecuteAsync(
+                "INSERT INTO [orders].[OrderRecords] ([Id], [OrderNumber], [Amount]) VALUES (@Id, @OrderNumber, @Amount);",
+                new { Id = Guid.NewGuid(), OrderNumber = "BIZ-SINGLE-1", Amount = 5m },
+                tx);
+
+            await Assert.ThrowsAsync<SqlException>(() =>
+                publisher.EnqueueAsync(
+                    conn,
+                    tx,
+                    new DapperSqlOrderCreated(Guid.NewGuid(), "FAIL-1", 5m),
+                    new DapperOutboxPublishOptions { MessageId = "fail-single-1", SendTo = "fail-delivery" }));
+
+            await tx.CommitAsync();
+        }
+
+        Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [orders].[OrderRecords] WHERE OrderNumber = N'BIZ-SINGLE-1';"));
+        Assert.Equal(0, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[OutboxMessages];"));
+        Assert.Equal(0, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[OutboxDeliveries];"));
+
+        // 2. Multi-row batch (< 32) failure caught and committed
+        var smallBatch = Enumerable.Range(0, 5)
+            .Select(i => new DapperSqlOrderCreated(Guid.NewGuid(), $"FAIL-SM-{i}", 10m))
+            .ToArray();
+        await using (var conn = new SqlConnection(db.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var tx = await conn.BeginTransactionAsync();
+            await conn.ExecuteAsync(
+                "INSERT INTO [orders].[OrderRecords] ([Id], [OrderNumber], [Amount]) VALUES (@Id, @OrderNumber, @Amount);",
+                new { Id = Guid.NewGuid(), OrderNumber = "BIZ-MULTI-1", Amount = 6m },
+                tx);
+
+            await Assert.ThrowsAsync<SqlException>(() =>
+                batchPublisher.EnqueueBatchAsync(
+                    conn,
+                    tx,
+                    smallBatch,
+                    e => new DapperOutboxPublishOptions
+                    {
+                        MessageId = e.OrderNumber,
+                        SendTo = e.OrderNumber == "FAIL-SM-4" ? "fail-delivery" : "ok-queue",
+                    }));
+
+            await tx.CommitAsync();
+        }
+
+        Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [orders].[OrderRecords] WHERE OrderNumber = N'BIZ-MULTI-1';"));
+        Assert.Equal(0, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[OutboxMessages];"));
+
+        // 3. Bulk batch (>= 32) failure caught and committed
+        var bulkBatch = Enumerable.Range(0, 35)
+            .Select(i => new DapperSqlOrderCreated(Guid.NewGuid(), $"FAIL-LG-{i}", 20m))
+            .ToArray();
+        await using (var conn = new SqlConnection(db.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var tx = await conn.BeginTransactionAsync();
+            await conn.ExecuteAsync(
+                "INSERT INTO [orders].[OrderRecords] ([Id], [OrderNumber], [Amount]) VALUES (@Id, @OrderNumber, @Amount);",
+                new { Id = Guid.NewGuid(), OrderNumber = "BIZ-BULK-1", Amount = 7m },
+                tx);
+
+            await Assert.ThrowsAsync<SqlException>(() =>
+                batchPublisher.EnqueueBatchAsync(
+                    conn,
+                    tx,
+                    bulkBatch,
+                    e => new DapperOutboxPublishOptions
+                    {
+                        MessageId = e.OrderNumber,
+                        SendTo = e.OrderNumber == "FAIL-LG-34" ? "fail-delivery" : "ok-queue",
+                    }));
+
+            await tx.CommitAsync();
+        }
+
+        Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [orders].[OrderRecords] WHERE OrderNumber = N'BIZ-BULK-1';"));
+        Assert.Equal(0, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[OutboxMessages];"));
+
+        // 4. Mid-batch cancellation on single enqueue (blocked on OutboxDeliveries after OutboxMessages inserted)
+        await using (var blockerConn = new SqlConnection(db.ConnectionString))
+        {
+            await blockerConn.OpenAsync();
+            await using var blockerTx = await blockerConn.BeginTransactionAsync();
+            await blockerConn.ExecuteAsync(
+                "SELECT TOP (1) 1 FROM [messaging].[OutboxDeliveries] WITH (TABLOCKX, HOLDLOCK);",
+                transaction: blockerTx);
+
+            await using var conn = new SqlConnection(db.ConnectionString);
+            await conn.OpenAsync();
+            await using var tx = await conn.BeginTransactionAsync();
+            await conn.ExecuteAsync(
+                "INSERT INTO [orders].[OrderRecords] ([Id], [OrderNumber], [Amount]) VALUES (@Id, @OrderNumber, @Amount);",
+                new { Id = Guid.NewGuid(), OrderNumber = "BIZ-CANCEL-1", Amount = 8m },
+                tx);
+
+            using var cts = new CancellationTokenSource();
+            var enqueueTask = publisher.EnqueueAsync(
+                conn,
+                tx,
+                new DapperSqlOrderCreated(Guid.NewGuid(), "CANCEL-1", 8m),
+                new DapperOutboxPublishOptions { MessageId = "cancel-single-1", SendTo = "ok-queue" },
+                cts.Token);
+
+            // Wait deterministically until OutboxMessages INSERT executes inside the single T-SQL batch and blocks on OutboxDeliveries.
+            await using var probeConn = new SqlConnection(db.ConnectionString);
+            await probeConn.OpenAsync();
+            for (var i = 0; i < 100; i++)
+            {
+                var seen = await probeConn.ExecuteScalarAsync<int>(
+                    "SELECT COUNT(*) FROM [messaging].[OutboxMessages] WITH (READUNCOMMITTED) WHERE MessageId = N'cancel-single-1';");
+                if (seen > 0)
+                {
+                    break;
+                }
+
+                await Task.Delay(15);
+            }
+
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<Exception>(() => enqueueTask);
+
+            await blockerTx.RollbackAsync();
+            await tx.CommitAsync();
+        }
+
+        Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [orders].[OrderRecords] WHERE OrderNumber = N'BIZ-CANCEL-1';"));
+        Assert.Equal(0, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[OutboxMessages];"));
+    }
+
+    [Fact]
+    public async Task EnqueueBatchMultiRow_PreservesFifoSequenceOrder()
+    {
+        await using var db = await fixture.CreateDatabaseAsync(initializeDapperSchema: true);
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddAsterMessaging(m =>
+        {
+            m.AddTransport<InMemoryTransport>("mem");
+            m.AddMessageContract<DapperSqlOrderCreated>();
+        });
+        services.AddAsterDapperSqlServer(db.ConnectionString, o =>
+        {
+            o.DefaultTransport = "mem";
+            o.BulkInsertThreshold = 100;
+        });
+        await using var sp = services.BuildServiceProvider();
+
+        var batchPublisher = sp.GetRequiredService<IDapperOutboxBatchPublisher>();
+        var store = sp.GetRequiredService<IOutboxStore>();
+
+        var events = Enumerable.Range(0, 25)
+            .Select(i => new DapperSqlOrderCreated(Guid.NewGuid(), $"MR-{i:D2}", 10m + i))
+            .ToArray();
+        await using (var conn = new SqlConnection(db.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var tx = await conn.BeginTransactionAsync();
+            await batchPublisher.EnqueueBatchAsync(conn, tx, events, e => new DapperOutboxPublishOptions { MessageId = e.OrderNumber });
+            await tx.CommitAsync();
+        }
+
+        var claimed = await store.Claim(50, TimeSpan.FromMinutes(1), ["mem"]);
+        Assert.Equal(events.Select(e => e.OrderNumber).ToArray(), claimed.Select(c => c.Envelope.MessageId).ToArray());
+    }
+
+    private sealed class CapturingLoggerProvider : ILoggerProvider
+    {
+        public List<(int EventId, LogLevel Level, string Message)> Logs { get; } = [];
+        public ILogger CreateLogger(string categoryName) => new CapturingLogger(Logs);
+        public void Dispose() { }
+
+        private sealed class CapturingLogger(List<(int EventId, LogLevel Level, string Message)> logs) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+            public bool IsEnabled(LogLevel logLevel) => true;
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            {
+                logs.Add((eventId.Id, logLevel, formatter(state, exception)));
+            }
+        }
+    }
+
+    private sealed class PassThroughDbConnection(DbConnection inner) : DbConnection
+    {
+        [AllowNull]
+        public override string ConnectionString { get => inner.ConnectionString; set => inner.ConnectionString = value ?? string.Empty; }
+        public override string Database => inner.Database;
+        public override string DataSource => inner.DataSource;
+        public override string ServerVersion => inner.ServerVersion;
+        public override ConnectionState State => inner.State;
+        public override void ChangeDatabase(string databaseName) => inner.ChangeDatabase(databaseName);
+        public override void Close() => inner.Close();
+        public override void Open() => inner.Open();
+        public override Task OpenAsync(CancellationToken cancellationToken) => inner.OpenAsync(cancellationToken);
+        protected override DbTransaction BeginDbTransaction(IsolationLevel isolationLevel) =>
+            new PassThroughDbTransaction(this, inner.BeginTransaction(isolationLevel));
+        protected override DbCommand CreateDbCommand() =>
+            new PassThroughDbCommand(this, inner.CreateCommand());
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) inner.Dispose();
+            base.Dispose(disposing);
+        }
+        public override async ValueTask DisposeAsync()
+        {
+            await inner.DisposeAsync().ConfigureAwait(false);
+            await base.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private sealed class PassThroughDbTransaction(PassThroughDbConnection conn, DbTransaction inner) : DbTransaction
+    {
+        internal DbTransaction Inner => inner;
+        public override IsolationLevel IsolationLevel => inner.IsolationLevel;
+        protected override DbConnection DbConnection => conn;
+        public override void Commit() => inner.Commit();
+        public override Task CommitAsync(CancellationToken cancellationToken = default) => inner.CommitAsync(cancellationToken);
+        public override void Rollback() => inner.Rollback();
+        public override Task RollbackAsync(CancellationToken cancellationToken = default) => inner.RollbackAsync(cancellationToken);
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) inner.Dispose();
+            base.Dispose(disposing);
+        }
+        public override async ValueTask DisposeAsync()
+        {
+            await inner.DisposeAsync().ConfigureAwait(false);
+            await base.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private sealed class PassThroughDbCommand(PassThroughDbConnection conn, DbCommand inner) : DbCommand
+    {
+        private DbConnection? _conn = conn;
+        private DbTransaction? _tx;
+        private readonly PassThroughParameterCollection _parameters = new(inner.Parameters);
+
+        [AllowNull]
+        public override string CommandText { get => inner.CommandText; set => inner.CommandText = value ?? string.Empty; }
+        public override int CommandTimeout { get => inner.CommandTimeout; set => inner.CommandTimeout = value; }
+        public override CommandType CommandType { get => inner.CommandType; set => inner.CommandType = value; }
+        public override bool DesignTimeVisible { get => inner.DesignTimeVisible; set => inner.DesignTimeVisible = value; }
+        public override UpdateRowSource UpdatedRowSource { get => inner.UpdatedRowSource; set => inner.UpdatedRowSource = value; }
+        protected override DbConnection? DbConnection { get => _conn; set => _conn = value; }
+        protected override DbParameterCollection DbParameterCollection => _parameters;
+        protected override DbTransaction? DbTransaction
+        {
+            get => _tx;
+            set
+            {
+                _tx = value;
+                inner.Transaction = value is PassThroughDbTransaction wrapped ? wrapped.Inner : value;
+            }
+        }
+        public override void Cancel() => inner.Cancel();
+        public override void Prepare() => inner.Prepare();
+        public override int ExecuteNonQuery() => inner.ExecuteNonQuery();
+        public override Task<int> ExecuteNonQueryAsync(CancellationToken cancellationToken) => inner.ExecuteNonQueryAsync(cancellationToken);
+        public override object? ExecuteScalar() => inner.ExecuteScalar();
+        public override Task<object?> ExecuteScalarAsync(CancellationToken cancellationToken) => inner.ExecuteScalarAsync(cancellationToken);
+        protected override DbDataReader ExecuteDbDataReader(CommandBehavior behavior) => inner.ExecuteReader(behavior);
+        protected override Task<DbDataReader> ExecuteDbDataReaderAsync(CommandBehavior behavior, CancellationToken cancellationToken) => inner.ExecuteReaderAsync(behavior, cancellationToken);
+        protected override DbParameter CreateDbParameter() => new PassThroughDbParameter(inner.CreateParameter());
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) inner.Dispose();
+            base.Dispose(disposing);
+        }
+    }
+
+    private sealed class PassThroughDbParameter(DbParameter inner) : DbParameter
+    {
+        internal DbParameter Inner => inner;
+        public override DbType DbType { get => inner.DbType; set => inner.DbType = value; }
+        public override ParameterDirection Direction { get => inner.Direction; set => inner.Direction = value; }
+        public override bool IsNullable { get => inner.IsNullable; set => inner.IsNullable = value; }
+        [AllowNull]
+        public override string ParameterName { get => inner.ParameterName; set => inner.ParameterName = value ?? string.Empty; }
+        [AllowNull]
+        public override string SourceColumn { get => inner.SourceColumn; set => inner.SourceColumn = value ?? string.Empty; }
+        public override object? Value { get => inner.Value; set => inner.Value = value; }
+        public override bool SourceColumnNullMapping { get => inner.SourceColumnNullMapping; set => inner.SourceColumnNullMapping = value; }
+        public override int Size { get => inner.Size; set => inner.Size = value; }
+        public override void ResetDbType() => inner.ResetDbType();
+    }
+
+    private sealed class PassThroughParameterCollection(DbParameterCollection inner) : DbParameterCollection
+    {
+        private readonly List<DbParameter> _wrappers = [];
+        public override int Count => _wrappers.Count;
+        public override object SyncRoot => ((ICollection)_wrappers).SyncRoot;
+        private static DbParameter Unwrap(object value) => value is PassThroughDbParameter w ? w.Inner : (DbParameter)value;
+        public override int Add(object value) { _wrappers.Add((DbParameter)value); return inner.Add(Unwrap(value)); }
+        public override void AddRange(Array values) { foreach (var v in values) _ = Add(v); }
+        public override void Clear() { _wrappers.Clear(); inner.Clear(); }
+        public override bool Contains(object value) => _wrappers.Contains((DbParameter)value);
+        public override bool Contains(string value) => inner.Contains(value);
+        public override void CopyTo(Array array, int index) => ((ICollection)_wrappers).CopyTo(array, index);
+        public override IEnumerator GetEnumerator() => _wrappers.GetEnumerator();
+        public override int IndexOf(object value) => _wrappers.IndexOf((DbParameter)value);
+        public override int IndexOf(string parameterName) => inner.IndexOf(parameterName);
+        public override void Insert(int index, object value) { _wrappers.Insert(index, (DbParameter)value); inner.Insert(index, Unwrap(value)); }
+        public override void Remove(object value) { _wrappers.Remove((DbParameter)value); inner.Remove(Unwrap(value)); }
+        public override void RemoveAt(int index) { _wrappers.RemoveAt(index); inner.RemoveAt(index); }
+        public override void RemoveAt(string parameterName) { var idx = IndexOf(parameterName); if (idx >= 0) RemoveAt(idx); }
+        protected override DbParameter GetParameter(int index) => _wrappers[index];
+        protected override DbParameter GetParameter(string parameterName) => _wrappers[IndexOf(parameterName)];
+        protected override void SetParameter(int index, DbParameter value) { _wrappers[index] = value; inner[index] = Unwrap(value); }
+        protected override void SetParameter(string parameterName, DbParameter value) { var idx = IndexOf(parameterName); SetParameter(idx, value); }
     }
 }

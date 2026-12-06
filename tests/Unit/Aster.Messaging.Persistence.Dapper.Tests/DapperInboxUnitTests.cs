@@ -3,6 +3,7 @@ using Aster.Messaging.Persistence.Dapper.SqlServer;
 using Aster.Messaging.Persistence.Dapper.Tests.Fakes;
 using Aster.Messaging.Transport;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Npgsql;
 using Xunit;
@@ -22,7 +23,7 @@ public sealed class DapperInboxUnitTests
         await using var sp = services.BuildServiceProvider();
         using var scope = sp.CreateScope();
 
-        var middleware = scope.ServiceProvider.GetServices<IConsumeMiddleware>().Single();
+        var middleware = scope.ServiceProvider.GetRequiredService<DapperInboxConsumeMiddleware>();
         var session = scope.ServiceProvider.GetRequiredService<IDapperConsumeSession>();
         var ctx = CreateMiddlewareContext(scope.ServiceProvider, typeof(SampleDapperConsumer), "msg-101");
 
@@ -54,7 +55,7 @@ public sealed class DapperInboxUnitTests
         await using var sp = services.BuildServiceProvider();
         using var scope = sp.CreateScope();
 
-        var middleware = scope.ServiceProvider.GetServices<IConsumeMiddleware>().Single();
+        var middleware = scope.ServiceProvider.GetRequiredService<DapperInboxConsumeMiddleware>();
         var ctx = CreateMiddlewareContext(scope.ServiceProvider, typeof(SampleDapperConsumer), "msg-dup-1");
 
         var calls = 0;
@@ -81,7 +82,7 @@ public sealed class DapperInboxUnitTests
         await using var sp = services.BuildServiceProvider();
         using var scope = sp.CreateScope();
 
-        var middleware = scope.ServiceProvider.GetServices<IConsumeMiddleware>().Single();
+        var middleware = scope.ServiceProvider.GetRequiredService<DapperInboxConsumeMiddleware>();
         var ctx = CreateMiddlewareContext(scope.ServiceProvider, typeof(SampleDapperConsumer), "msg-chk-dup");
 
         var calls = 0;
@@ -104,7 +105,7 @@ public sealed class DapperInboxUnitTests
         await using var sp = services.BuildServiceProvider();
         using var scope = sp.CreateScope();
 
-        var middleware = scope.ServiceProvider.GetServices<IConsumeMiddleware>().Single();
+        var middleware = scope.ServiceProvider.GetRequiredService<DapperInboxConsumeMiddleware>();
         var session = scope.ServiceProvider.GetRequiredService<IDapperConsumeSession>();
         var ctx = CreateMiddlewareContext(scope.ServiceProvider, typeof(SampleDapperConsumer), "msg-fail");
 
@@ -132,7 +133,7 @@ public sealed class DapperInboxUnitTests
         await using var sp = services.BuildServiceProvider();
         using var scope = sp.CreateScope();
 
-        var middleware = scope.ServiceProvider.GetServices<IConsumeMiddleware>().Single();
+        var middleware = scope.ServiceProvider.GetRequiredService<DapperInboxConsumeMiddleware>();
         var ctx = CreateMiddlewareContext(scope.ServiceProvider, typeof(SampleDapperConsumer), "msg-orders-pk");
 
         await Assert.ThrowsAsync<PostgresException>(() => middleware.Invoke(ctx, () => Task.CompletedTask));
@@ -159,6 +160,180 @@ public sealed class DapperInboxUnitTests
         var cmd = Assert.Single(fakeConn.Commands);
         Assert.DoesNotContain("UPDLOCK", cmd.CommandText, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("HOLDLOCK", cmd.CommandText, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task StartupValidator_Fails_When_InboxEndpointName_Exceeds200Chars()
+    {
+        var longEndpointName = new string('e', 201);
+        var fakeConn = new FakeDbConnection();
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddAsterMessaging(m =>
+        {
+            m.AddTransport<Aster.Messaging.Transport.InMemory.InMemoryTransport>("in-memory");
+            m.AddMessageContract<SampleDapperEvent>();
+            m.AddConsumer<SampleDapperConsumer>();
+            m.ConfigureEndpoint<SampleDapperConsumer>(e => e.Name = longEndpointName);
+        });
+        services.AddAsterDapperSqlServer(o =>
+        {
+            o.ConnectionFactory = _ => fakeConn;
+            o.ValidateSchemaOnStartup = false;
+        });
+        services.AddAsterDapperInbox(o => o.Consumers.Add(typeof(SampleDapperConsumer)));
+
+        await using var sp = services.BuildServiceProvider();
+        var validator = sp.GetServices<IHostedService>().OfType<DapperStartupValidator>().Single();
+
+        var ex = await Assert.ThrowsAsync<MessagingConfigurationException>(() => validator.StartAsync(CancellationToken.None));
+        Assert.Contains("200", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task InboxMiddleware_DoesNotTruncate_And_RejectsEndpointNameOver200Chars()
+    {
+        var longEndpointName = new string('a', 200) + "-tail";
+        var fakeConn = new FakeDbConnection();
+        var services = CreateInboxServices(fakeConn, InboxDuplicateCheck.InsertFirst, out _);
+        await using var sp = services.BuildServiceProvider();
+        using var scope = sp.CreateScope();
+
+        var middleware = scope.ServiceProvider.GetRequiredService<DapperInboxConsumeMiddleware>();
+        var envelope = new MessageEnvelope(
+            "msg-over-200",
+            "test.dapper.sample-event",
+            1,
+            "application/json",
+            DateTimeOffset.UtcNow,
+            null,
+            null,
+            null,
+            null,
+            null,
+            new Dictionary<string, string>(StringComparer.Ordinal),
+            "{\"orderId\":\"1\"}"u8.ToArray());
+        var ctx = new ConsumeMiddlewareContext(
+            new TestConsumeContext(envelope),
+            typeof(SampleDapperConsumer),
+            longEndpointName,
+            "in-memory",
+            scope.ServiceProvider);
+
+        var nextCalls = 0;
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            middleware.Invoke(ctx, () =>
+            {
+                nextCalls++;
+                return Task.CompletedTask;
+            }));
+
+        Assert.Equal(0, nextCalls);
+        Assert.Empty(fakeConn.Commands);
+    }
+
+    [Fact]
+    public async Task AddAsterDapperInbox_DoesNotRegisterDeadIConsumeMiddleware_And_RunsViaMessagingRuntime()
+    {
+        var fakeConn = new FakeDbConnection();
+        fakeConn.ScalarHandlers.Enqueue(_ => 1);
+        fakeConn.ScalarHandlers.Enqueue(_ => null);
+
+        var state = new RuntimeInboxState();
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton(state);
+        services.AddAsterMessaging(m =>
+        {
+            m.AddTransport<Aster.Messaging.Transport.InMemory.InMemoryTransport>("in-memory");
+            m.AddMessageContract<SampleDapperEvent>();
+            m.AddConsumer<RuntimeCountingDapperConsumer>();
+            m.ConfigureEndpoint<RuntimeCountingDapperConsumer>(e => e.Name = "runtime-inbox-ep");
+            m.UseConsumeMiddleware<RuntimeSettledObserverMiddleware>(ConsumeMiddlewarePosition.Outer);
+        });
+        services.AddAsterDapperSqlServer(o =>
+        {
+            o.ConnectionFactory = _ => fakeConn;
+            o.ValidateSchemaOnStartup = false;
+        });
+        services.AddAsterDapperInbox(o => o.Consumers.Add(typeof(RuntimeCountingDapperConsumer)));
+
+        Assert.DoesNotContain(services, static sd => sd.ServiceType == typeof(IConsumeMiddleware));
+
+        using var host = new HostBuilder()
+            .ConfigureServices(s =>
+            {
+                foreach (var sd in services)
+                {
+                    s.Add(sd);
+                }
+            })
+            .Build();
+
+        await host.StartAsync();
+        try
+        {
+            var publisher = host.Services.GetRequiredService<IPublishEndpoint>();
+            await publisher.Publish(new SampleDapperEvent("r1"), new PublishOptions { MessageId = "rt-dup-1" });
+            await state.FirstSettled.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            await publisher.Publish(new SampleDapperEvent("r1"), new PublishOptions { MessageId = "rt-dup-1" });
+            await state.SecondSettled.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Equal(1, state.Calls);
+            Assert.Contains(fakeConn.Commands, static c => c.CommandText.Contains("InboxMessages", StringComparison.Ordinal));
+        }
+        finally
+        {
+            await host.StopAsync();
+        }
+    }
+
+    private sealed class RuntimeInboxState
+    {
+        private int _calls;
+        private int _settled;
+        public int Calls => Volatile.Read(ref _calls);
+        public void IncrementCalls() => Interlocked.Increment(ref _calls);
+        public void RecordSettled()
+        {
+            var count = Interlocked.Increment(ref _settled);
+            if (count == 1)
+            {
+                FirstSettled.TrySetResult();
+            }
+            else if (count >= 2)
+            {
+                SecondSettled.TrySetResult();
+            }
+        }
+        public TaskCompletionSource FirstSettled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource SecondSettled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    private sealed class RuntimeSettledObserverMiddleware(RuntimeInboxState state) : IConsumeMiddleware
+    {
+        public async Task Invoke(ConsumeMiddlewareContext context, Func<Task> next)
+        {
+            try
+            {
+                await next();
+            }
+            finally
+            {
+                state.RecordSettled();
+            }
+        }
+    }
+
+    private sealed class RuntimeCountingDapperConsumer(RuntimeInboxState state) : IConsumer<SampleDapperEvent>
+    {
+        public Task Consume(ConsumeContext<SampleDapperEvent> context)
+        {
+            state.IncrementCalls();
+            return Task.CompletedTask;
+        }
     }
 
     private static ServiceCollection CreateInboxServices(

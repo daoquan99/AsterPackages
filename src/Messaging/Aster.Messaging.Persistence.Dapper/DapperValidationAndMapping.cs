@@ -14,6 +14,36 @@ internal static class DapperSchemaValidation
 {
     public const int SqlServerMaxIdentifierChars = 128;
     public const int PostgreSqlMaxIdentifierUtf8Bytes = 63;
+    public const int MaxConsumerNameLength = 200;
+    public const int MaxTransportNameLength = 128;
+    public const int MaxMessageIdLength = 128;
+    public const int MaxMessageTypeLength = 256;
+    public const int MaxContentTypeLength = 128;
+    public const int MaxDestinationLength = 512;
+    public const int MaxRoutingKeyLength = 256;
+    public const int MaxCorrelationIdLength = 128;
+    public const int MaxCausationIdLength = 128;
+    public const int MaxTraceParentLength = 256;
+    public const int MaxTenantIdLength = 128;
+    public const int MaxPartitionKeyLength = 256;
+    public const int MaxSagaNameLength = 200;
+    public const int MaxSagaStateLength = 128;
+
+    public static void ValidateRequiredMaxLength(string? value, int maxLength, string paramName)
+    {
+        if (string.IsNullOrEmpty(value) || value.Length > maxLength)
+        {
+            throw new ArgumentException($"{paramName} must be 1 to {maxLength} characters.", paramName);
+        }
+    }
+
+    public static void ValidateOptionalMaxLength(string? value, int maxLength, string paramName)
+    {
+        if (value is not null && value.Length > maxLength)
+        {
+            throw new ArgumentException($"{paramName} cannot exceed {maxLength} characters.", paramName);
+        }
+    }
 
     private static readonly SearchValues<char> ControlChars = SearchValues.Create(
         "\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\u0008\u0009\u000A\u000B\u000C\u000D\u000E\u000F" +
@@ -161,20 +191,21 @@ internal static class DapperGuidGenerator
     }
 
     /// <summary>
-    /// Generates a valid RFC 9562 UUIDv7 whose big-endian (<see cref="Guid.CompareTo(Guid)"/>)
-    /// and SQL Server (<c>uniqueidentifier</c>) sort orderings both strictly increase with
-    /// <paramref name="ordinal"/> for a given batch.
+    /// Generates a valid RFC 9562 UUIDv7 that monotonically increases with <paramref name="ordinal"/> under both
+    /// standard big-endian <see cref="Guid.CompareTo(Guid)"/> / PostgreSQL <c>uuid</c> ordering and SQL Server
+    /// <see cref="System.Data.SqlTypes.SqlGuid"/> clustered-key ordering (for ordinals <c>0..8191</c>) while
+    /// preserving 48 cryptographic random bits per generated ID.
     /// </summary>
     public static Guid NewBatchSequentialGuid(long unixMs, int ordinal)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(ordinal);
 
-        Span<byte> bytes = stackalloc byte[16];
-        RandomNumberGenerator.Fill(bytes[14..]);
-        RandomNumberGenerator.Fill(bytes[9..10]);
+        Span<byte> rand = stackalloc byte[7];
+        RandomNumberGenerator.Fill(rand);
 
-        var effectiveMs = unixMs + ((long)ordinal >> 18);
-        var subOrdinal = ordinal & 0x3FFFF;
+        Span<byte> bytes = stackalloc byte[16];
+        var effectiveMs = unixMs + ((long)ordinal >> 13);
+        var subOrdinal = ordinal & 0x1FFF;
 
         bytes[0] = (byte)(effectiveMs >> 40);
         bytes[1] = (byte)(effectiveMs >> 32);
@@ -182,16 +213,16 @@ internal static class DapperGuidGenerator
         bytes[3] = (byte)(effectiveMs >> 16);
         bytes[4] = (byte)(effectiveMs >> 8);
         bytes[5] = (byte)effectiveMs;
-        bytes[6] = (byte)(0x70 | ((subOrdinal >> 14) & 0x0F));
-        bytes[7] = (byte)((subOrdinal >> 6) & 0xFF);
-        bytes[8] = (byte)(0x80 | (subOrdinal & 0x3F));
-
-        // Encode monotonic ordinal into bytes[10..13] (SQL Server SqlGuid high sort key bytes)
-        // so SqlBulkCopy with ColumnOrderHints("Id", Ascending) streams directly into PK_OutboxDeliveries without re-sorting.
-        bytes[10] = (byte)(ordinal >> 24);
-        bytes[11] = (byte)(ordinal >> 16);
-        bytes[12] = (byte)(ordinal >> 8);
-        bytes[13] = (byte)ordinal;
+        bytes[6] = (byte)(0x70 | ((subOrdinal >> 9) & 0x0F));
+        bytes[7] = (byte)((subOrdinal >> 1) & 0xFF);
+        bytes[8] = (byte)(0x80 | ((subOrdinal & 0x01) << 5) | (rand[0] & 0x1F));
+        bytes[9] = rand[1];
+        bytes[10] = (byte)((subOrdinal >> 5) & 0xFF);
+        bytes[11] = (byte)(((subOrdinal & 0x1F) << 3) | (rand[2] & 0x07));
+        bytes[12] = rand[3];
+        bytes[13] = rand[4];
+        bytes[14] = rand[5];
+        bytes[15] = rand[6];
 
         return new Guid(bytes, bigEndian: true);
     }

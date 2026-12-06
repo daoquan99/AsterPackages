@@ -51,9 +51,13 @@ internal sealed class DapperInboxConsumeMiddleware : IConsumeMiddleware
         ct.ThrowIfCancellationRequested();
 
         var envelope = context.ConsumeContext.Envelope;
-        var consumerName = ResolveConsumerName(context.EndpointName);
+        DapperSchemaValidation.ValidateRequiredMaxLength(context.EndpointName, DapperSchemaValidation.MaxConsumerNameLength, nameof(context.EndpointName));
+        DapperSchemaValidation.ValidateRequiredMaxLength(context.TransportName, DapperSchemaValidation.MaxTransportNameLength, nameof(context.TransportName));
+        DapperSchemaValidation.ValidateRequiredMaxLength(envelope.MessageId, DapperSchemaValidation.MaxMessageIdLength, nameof(envelope.MessageId));
+        DapperSchemaValidation.ValidateRequiredMaxLength(envelope.MessageType, DapperSchemaValidation.MaxMessageTypeLength, nameof(envelope.MessageType));
+
         var record = new InboxInsertRecord(
-            consumerName,
+            context.EndpointName,
             context.TransportName,
             envelope.MessageId,
             envelope.MessageType,
@@ -118,11 +122,6 @@ internal sealed class DapperInboxConsumeMiddleware : IConsumeMiddleware
                 }
             }
         }
-    }
-
-    private static string ResolveConsumerName(string endpointName)
-    {
-        return endpointName.Length <= 200 ? endpointName : endpointName[..200];
     }
 
     private static async Task RollbackQuietlyAsync(System.Data.Common.DbTransaction transaction)

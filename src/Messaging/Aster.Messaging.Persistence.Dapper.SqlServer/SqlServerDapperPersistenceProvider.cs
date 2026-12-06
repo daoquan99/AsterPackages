@@ -33,6 +33,9 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
 
     public string ProviderName => ProviderNameValue;
 
+    public bool SupportsBulkInsert(DbConnection connection, DbTransaction transaction) =>
+        connection is SqlConnection && transaction is SqlTransaction;
+
     public static void ValidateSchemaNameStatic(string? schema, List<string> errors)
     {
         var before = errors.Count;
@@ -277,24 +280,72 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         var validated = RequireValidSchema(schema);
         var timeoutSec = ToTimeoutSeconds(commandTimeout);
 
-        var msgSql = $"""
-            INSERT INTO [{validated}].[OutboxMessages]
-                ([Id], [MessageId], [MessageType], [SchemaVersion], [ContentType], [Payload], [Headers], [CreatedAtUtc], [CorrelationId], [CausationId], [TraceParent], [TenantId], [PartitionKey])
-            VALUES
-                (@Id, @MessageId, @MessageType, @SchemaVersion, @ContentType, @Payload, @Headers, @CreatedAtUtc, @CorrelationId, @CausationId, @TraceParent, @TenantId, @PartitionKey);
-            """;
-
         var mp = BuildMessageParameters(message);
-        await connection.ExecuteAsync(new CommandDefinition(msgSql, mp, transaction, timeoutSec, cancellationToken: cancellationToken))
-            .ConfigureAwait(false);
+        ValidateDeliveries(deliveries);
 
         if (deliveries.Count == 0)
         {
+            var singleSql = $"""
+                INSERT INTO [{validated}].[OutboxMessages]
+                    ([Id], [MessageId], [MessageType], [SchemaVersion], [ContentType], [Payload], [Headers], [CreatedAtUtc], [CorrelationId], [CausationId], [TraceParent], [TenantId], [PartitionKey])
+                VALUES
+                    (@Id, @MessageId, @MessageType, @SchemaVersion, @ContentType, @Payload, @Headers, @CreatedAtUtc, @CorrelationId, @CausationId, @TraceParent, @TenantId, @PartitionKey);
+                """;
+            await connection.ExecuteAsync(new CommandDefinition(singleSql, mp, transaction, timeoutSec, cancellationToken: cancellationToken))
+                .ConfigureAwait(false);
             return;
         }
 
-        await EnqueueDeliveriesMultiRowCoreAsync(connection, transaction, validated, deliveries, timeoutSec, cancellationToken)
-            .ConfigureAwait(false);
+        if (deliveries.Count <= EnqueueDeliveriesChunkSize)
+        {
+            var sb = new StringBuilder(deliveries.Count * 110 + 512);
+            sb.AppendLine("SAVE TRANSACTION aster_dapper_enq;")
+                .AppendLine("BEGIN TRY")
+                .Append("INSERT INTO [").Append(validated).Append("].[OutboxMessages] ")
+                .Append("([Id], [MessageId], [MessageType], [SchemaVersion], [ContentType], [Payload], [Headers], [CreatedAtUtc], [CorrelationId], [CausationId], [TraceParent], [TenantId], [PartitionKey]) ")
+                .AppendLine("VALUES (@Id, @MessageId, @MessageType, @SchemaVersion, @ContentType, @Payload, @Headers, @CreatedAtUtc, @CorrelationId, @CausationId, @TraceParent, @TenantId, @PartitionKey);");
+            AppendDeliveriesOrderedInsertSql(sb, mp, validated, deliveries, offset: 0, count: deliveries.Count);
+            sb.AppendLine()
+                .AppendLine("END TRY")
+                .AppendLine("BEGIN CATCH")
+                .AppendLine("    IF @@TRANCOUNT > 0 AND XACT_STATE() = 1")
+                .AppendLine("        ROLLBACK TRANSACTION aster_dapper_enq;")
+                .AppendLine("    THROW;")
+                .Append("END CATCH;");
+
+            try
+            {
+                await connection.ExecuteAsync(new CommandDefinition(sb.ToString(), mp, transaction, timeoutSec, cancellationToken: cancellationToken))
+                    .ConfigureAwait(false);
+            }
+            catch
+            {
+                // A TDS attention signal (CommandTimeout or CancellationToken) aborts the SQL batch without
+                // entering T-SQL BEGIN CATCH; explicitly roll back the savepoint using CancellationToken.None.
+                await TryRollbackSavepointAsync(connection, transaction, timeoutSec).ConfigureAwait(false);
+                throw;
+            }
+            return;
+        }
+
+        await ExecuteInSavepointAsync(
+            connection,
+            transaction,
+            timeoutSec,
+            async () =>
+            {
+                var msgSql = $"""
+                    INSERT INTO [{validated}].[OutboxMessages]
+                        ([Id], [MessageId], [MessageType], [SchemaVersion], [ContentType], [Payload], [Headers], [CreatedAtUtc], [CorrelationId], [CausationId], [TraceParent], [TenantId], [PartitionKey])
+                    VALUES
+                        (@Id, @MessageId, @MessageType, @SchemaVersion, @ContentType, @Payload, @Headers, @CreatedAtUtc, @CorrelationId, @CausationId, @TraceParent, @TenantId, @PartitionKey);
+                    """;
+                await connection.ExecuteAsync(new CommandDefinition(msgSql, mp, transaction, timeoutSec, cancellationToken: cancellationToken))
+                    .ConfigureAwait(false);
+                await EnqueueDeliveriesMultiRowCoreAsync(connection, transaction, validated, deliveries, timeoutSec, cancellationToken)
+                    .ConfigureAwait(false);
+            },
+            cancellationToken).ConfigureAwait(false);
     }
 
     public async Task EnqueueBatchMultiRowAsync(
@@ -309,46 +360,57 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         var validated = RequireValidSchema(schema);
         var timeoutSec = ToTimeoutSeconds(commandTimeout);
 
-        for (var offset = 0; offset < messages.Count; offset += EnqueueMessagesChunkSize)
-        {
-            var count = Math.Min(EnqueueMessagesChunkSize, messages.Count - offset);
-            var sb = new StringBuilder(count * 120 + 256);
-            sb.Append("INSERT INTO [").Append(validated).Append("].[OutboxMessages] ")
-                .Append("([Id], [MessageId], [MessageType], [SchemaVersion], [ContentType], [Payload], [Headers], [CreatedAtUtc], [CorrelationId], [CausationId], [TraceParent], [TenantId], [PartitionKey]) VALUES ");
+        ValidateMessages(messages);
+        ValidateDeliveries(deliveries);
 
-            var dp = new DynamicParameters();
-            for (var i = 0; i < count; i++)
+        await ExecuteInSavepointAsync(
+            connection,
+            transaction,
+            timeoutSec,
+            async () =>
             {
-                if (i > 0)
+                for (var offset = 0; offset < messages.Count; offset += EnqueueMessagesChunkSize)
                 {
-                    sb.Append(',');
+                    var count = Math.Min(EnqueueMessagesChunkSize, messages.Count - offset);
+                    var sb = new StringBuilder(count * 120 + 256);
+                    sb.Append("INSERT INTO [").Append(validated).Append("].[OutboxMessages] ")
+                        .Append("([Id], [MessageId], [MessageType], [SchemaVersion], [ContentType], [Payload], [Headers], [CreatedAtUtc], [CorrelationId], [CausationId], [TraceParent], [TenantId], [PartitionKey]) VALUES ");
+
+                    var dp = new DynamicParameters();
+                    for (var i = 0; i < count; i++)
+                    {
+                        if (i > 0)
+                        {
+                            sb.Append(',');
+                        }
+
+                        var suffix = i.ToString(CultureInfo.InvariantCulture);
+                        sb.Append("(@id").Append(suffix)
+                            .Append(",@mid").Append(suffix)
+                            .Append(",@mty").Append(suffix)
+                            .Append(",@sv").Append(suffix)
+                            .Append(",@ct").Append(suffix)
+                            .Append(",@pl").Append(suffix)
+                            .Append(",@hd").Append(suffix)
+                            .Append(",@ca").Append(suffix)
+                            .Append(",@cid").Append(suffix)
+                            .Append(",@cau").Append(suffix)
+                            .Append(",@tp").Append(suffix)
+                            .Append(",@tid").Append(suffix)
+                            .Append(",@pk").Append(suffix).Append(')');
+
+                        AddIndexedMessageParameters(dp, suffix, messages[offset + i]);
+                    }
+
+                    sb.Append(';');
+                    await connection.ExecuteAsync(new CommandDefinition(sb.ToString(), dp, transaction, timeoutSec, cancellationToken: cancellationToken))
+                        .ConfigureAwait(false);
                 }
 
-                var suffix = i.ToString(CultureInfo.InvariantCulture);
-                sb.Append("(@id").Append(suffix)
-                    .Append(",@mid").Append(suffix)
-                    .Append(",@mty").Append(suffix)
-                    .Append(",@sv").Append(suffix)
-                    .Append(",@ct").Append(suffix)
-                    .Append(",@pl").Append(suffix)
-                    .Append(",@hd").Append(suffix)
-                    .Append(",@ca").Append(suffix)
-                    .Append(",@cid").Append(suffix)
-                    .Append(",@cau").Append(suffix)
-                    .Append(",@tp").Append(suffix)
-                    .Append(",@tid").Append(suffix)
-                    .Append(",@pk").Append(suffix).Append(')');
-
-                AddIndexedMessageParameters(dp, suffix, messages[offset + i]);
-            }
-
-            sb.Append(';');
-            await connection.ExecuteAsync(new CommandDefinition(sb.ToString(), dp, transaction, timeoutSec, cancellationToken: cancellationToken))
-                .ConfigureAwait(false);
-        }
-
-        await EnqueueDeliveriesMultiRowCoreAsync(connection, transaction, validated, deliveries, timeoutSec, cancellationToken)
-            .ConfigureAwait(false);
+                await EnqueueDeliveriesMultiRowCoreAsync(connection, transaction, validated, deliveries, timeoutSec, cancellationToken)
+                    .ConfigureAwait(false);
+            },
+            cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task EnqueueDeliveriesMultiRowCoreAsync(
@@ -362,54 +424,99 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         for (var offset = 0; offset < deliveries.Count; offset += EnqueueDeliveriesChunkSize)
         {
             var count = Math.Min(EnqueueDeliveriesChunkSize, deliveries.Count - offset);
-            var sb = new StringBuilder(count * 100 + 200);
-            sb.Append("INSERT INTO [").Append(validatedSchema).Append("].[OutboxDeliveries] ")
-                .Append("([Id], [OutboxMessageId], [TransportName], [Destination], [RoutingKey], [Status], [AttemptCount], [NextAttemptAtUtc]) VALUES ");
-
+            var sb = new StringBuilder(count * 110 + 256);
             var dp = new DynamicParameters();
-            for (var i = 0; i < count; i++)
-            {
-                if (i > 0)
-                {
-                    sb.Append(',');
-                }
+            AppendDeliveriesOrderedInsertSql(sb, dp, validatedSchema, deliveries, offset, count);
 
-                var d = deliveries[offset + i];
-                var suffix = i.ToString(CultureInfo.InvariantCulture);
-                sb.Append("(@did").Append(suffix)
-                    .Append(",@omid").Append(suffix)
-                    .Append(",@tn").Append(suffix)
-                    .Append(",@dst").Append(suffix)
-                    .Append(",@rk").Append(suffix)
-                    .Append(",@st").Append(suffix)
-                    .Append(",@ac").Append(suffix);
-
-                if (d.ScheduledNextAttemptAtUtc.HasValue)
-                {
-                    sb.Append(",@na").Append(suffix).Append(')');
-                    dp.Add("@na" + suffix, d.ScheduledNextAttemptAtUtc.Value, DbType.DateTime2);
-                }
-                else
-                {
-                    sb.Append(",DEFAULT)");
-                }
-
-                dp.Add("@did" + suffix, d.Id, DbType.Guid);
-                dp.Add("@omid" + suffix, d.OutboxMessageId, DbType.Guid);
-                dp.Add("@tn" + suffix, d.TransportName, DbType.String, size: 128);
-                dp.Add("@dst" + suffix, d.Destination, DbType.String, size: 512);
-                dp.Add("@rk" + suffix, d.RoutingKey, DbType.String, size: 256);
-                dp.Add("@st" + suffix, d.Status, DbType.Byte);
-                dp.Add("@ac" + suffix, d.AttemptCount, DbType.Int32);
-            }
-
-            sb.Append(';');
             await connection.ExecuteAsync(new CommandDefinition(sb.ToString(), dp, transaction, timeoutSec, cancellationToken: cancellationToken))
                 .ConfigureAwait(false);
         }
     }
 
-    public async Task BulkInsertBatchAsync(
+    private static void AppendDeliveriesOrderedInsertSql(
+        StringBuilder sb,
+        DynamicParameters dp,
+        string validatedSchema,
+        IReadOnlyList<OutboxDeliveryRecord> deliveries,
+        int offset,
+        int count)
+    {
+        var anyScheduled = false;
+        for (var i = 0; i < count; i++)
+        {
+            if (deliveries[offset + i].ScheduledNextAttemptAtUtc.HasValue)
+            {
+                anyScheduled = true;
+                break;
+            }
+        }
+
+        sb.Append("INSERT INTO [").Append(validatedSchema).Append("].[OutboxDeliveries] ")
+            .Append("([Id], [OutboxMessageId], [TransportName], [Destination], [RoutingKey], [Status], [AttemptCount]");
+        if (anyScheduled)
+        {
+            sb.Append(", [NextAttemptAtUtc]");
+        }
+
+        sb.Append(") SELECT v.[Id], v.[OutboxMessageId], v.[TransportName], v.[Destination], v.[RoutingKey], v.[Status], v.[AttemptCount]");
+        if (anyScheduled)
+        {
+            sb.Append(", COALESCE(v.[NextAttemptAtUtc], SYSUTCDATETIME())");
+        }
+
+        sb.Append(" FROM (VALUES ");
+        for (var i = 0; i < count; i++)
+        {
+            if (i > 0)
+            {
+                sb.Append(',');
+            }
+
+            var d = deliveries[offset + i];
+            var suffix = i.ToString(CultureInfo.InvariantCulture);
+            sb.Append('(').Append(suffix)
+                .Append(",@did").Append(suffix)
+                .Append(",@omid").Append(suffix)
+                .Append(",@tn").Append(suffix)
+                .Append(",@dst").Append(suffix)
+                .Append(",@rk").Append(suffix)
+                .Append(",@st").Append(suffix)
+                .Append(",@ac").Append(suffix);
+
+            if (anyScheduled)
+            {
+                if (d.ScheduledNextAttemptAtUtc.HasValue)
+                {
+                    sb.Append(",@na").Append(suffix);
+                    dp.Add("@na" + suffix, d.ScheduledNextAttemptAtUtc.Value, DbType.DateTime2);
+                }
+                else
+                {
+                    sb.Append(",CAST(NULL AS datetime2(7))");
+                }
+            }
+
+            sb.Append(')');
+
+            dp.Add("@did" + suffix, d.Id, DbType.Guid);
+            dp.Add("@omid" + suffix, d.OutboxMessageId, DbType.Guid);
+            AddRequiredString(dp, "@tn" + suffix, d.TransportName, DapperSchemaValidation.MaxTransportNameLength, nameof(d.TransportName));
+            AddRequiredString(dp, "@dst" + suffix, d.Destination, DapperSchemaValidation.MaxDestinationLength, nameof(d.Destination));
+            AddOptionalString(dp, "@rk" + suffix, d.RoutingKey, DapperSchemaValidation.MaxRoutingKeyLength, nameof(d.RoutingKey));
+            dp.Add("@st" + suffix, d.Status, DbType.Byte);
+            dp.Add("@ac" + suffix, d.AttemptCount, DbType.Int32);
+        }
+
+        sb.Append(") AS v([_Ord], [Id], [OutboxMessageId], [TransportName], [Destination], [RoutingKey], [Status], [AttemptCount]");
+        if (anyScheduled)
+        {
+            sb.Append(", [NextAttemptAtUtc]");
+        }
+
+        sb.Append(") ORDER BY v.[_Ord];");
+    }
+
+    public async Task<bool> BulkInsertBatchAsync(
         DbConnection connection,
         DbTransaction transaction,
         string schema,
@@ -418,51 +525,75 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         TimeSpan commandTimeout,
         CancellationToken cancellationToken)
     {
-        if (connection is not SqlConnection sqlConn || transaction is not SqlTransaction sqlTx)
+        if (connection is not SqlConnection sqlConn || transaction is not SqlTransaction sqlTx || deliveries.Count > 8_192)
         {
-            throw new InvalidOperationException("SQL Server Dapper bulk insert requires an active SqlConnection and SqlTransaction.");
+            await EnqueueBatchMultiRowAsync(
+                connection,
+                transaction,
+                schema,
+                messages,
+                deliveries,
+                commandTimeout,
+                cancellationToken).ConfigureAwait(false);
+            return false;
         }
 
         var validated = RequireValidSchema(schema);
         var timeoutSec = ToTimeoutSeconds(commandTimeout);
 
-        using (var msgCopy = new SqlBulkCopy(sqlConn, SqlBulkCopyOptions.KeepNulls, sqlTx))
-        {
-            msgCopy.DestinationTableName = $"[{validated}].[OutboxMessages]";
-            msgCopy.BulkCopyTimeout = timeoutSec;
-            msgCopy.BatchSize = messages.Count;
-            foreach (var col in OutboxMessagesBulkDataReader.Columns)
+        ValidateMessages(messages);
+        ValidateDeliveries(deliveries);
+
+        await ExecuteInSavepointAsync(
+            connection,
+            transaction,
+            timeoutSec,
+            async () =>
             {
-                msgCopy.ColumnMappings.Add(col, col);
-            }
+                const SqlBulkCopyOptions bulkOptions = SqlBulkCopyOptions.KeepNulls | SqlBulkCopyOptions.CheckConstraints;
 
-            using var msgReader = new OutboxMessagesBulkDataReader(messages);
-            await msgCopy.WriteToServerAsync(msgReader, cancellationToken).ConfigureAwait(false);
-        }
+                using (var msgCopy = new SqlBulkCopy(sqlConn, bulkOptions, sqlTx))
+                {
+                    msgCopy.DestinationTableName = $"[{validated}].[OutboxMessages]";
+                    msgCopy.BulkCopyTimeout = timeoutSec;
+                    msgCopy.BatchSize = messages.Count;
+                    foreach (var col in OutboxMessagesBulkDataReader.Columns)
+                    {
+                        msgCopy.ColumnMappings.Add(col, col);
+                    }
 
-        var includeNextAttempt = deliveries.Count > 0 && deliveries[0].ScheduledNextAttemptAtUtc.HasValue;
-        using (var delCopy = new SqlBulkCopy(sqlConn, SqlBulkCopyOptions.KeepNulls, sqlTx))
-        {
-            delCopy.DestinationTableName = $"[{validated}].[OutboxDeliveries]";
-            delCopy.BulkCopyTimeout = timeoutSec;
-            delCopy.BatchSize = deliveries.Count;
-            delCopy.ColumnMappings.Add("Id", "Id");
-            delCopy.ColumnMappings.Add("OutboxMessageId", "OutboxMessageId");
-            delCopy.ColumnMappings.Add("TransportName", "TransportName");
-            delCopy.ColumnMappings.Add("Destination", "Destination");
-            delCopy.ColumnMappings.Add("RoutingKey", "RoutingKey");
-            delCopy.ColumnMappings.Add("Status", "Status");
-            delCopy.ColumnMappings.Add("AttemptCount", "AttemptCount");
-            if (includeNextAttempt)
-            {
-                delCopy.ColumnMappings.Add("NextAttemptAtUtc", "NextAttemptAtUtc");
-            }
+                    using var msgReader = new OutboxMessagesBulkDataReader(messages);
+                    await msgCopy.WriteToServerAsync(msgReader, cancellationToken).ConfigureAwait(false);
+                }
 
-            delCopy.ColumnOrderHints.Add("Id", SortOrder.Ascending);
+                var includeNextAttempt = deliveries.Count > 0 && deliveries[0].ScheduledNextAttemptAtUtc.HasValue;
+                using (var delCopy = new SqlBulkCopy(sqlConn, bulkOptions, sqlTx))
+                {
+                    delCopy.DestinationTableName = $"[{validated}].[OutboxDeliveries]";
+                    delCopy.BulkCopyTimeout = timeoutSec;
+                    delCopy.BatchSize = deliveries.Count;
+                    delCopy.ColumnMappings.Add("Id", "Id");
+                    delCopy.ColumnMappings.Add("OutboxMessageId", "OutboxMessageId");
+                    delCopy.ColumnMappings.Add("TransportName", "TransportName");
+                    delCopy.ColumnMappings.Add("Destination", "Destination");
+                    delCopy.ColumnMappings.Add("RoutingKey", "RoutingKey");
+                    delCopy.ColumnMappings.Add("Status", "Status");
+                    delCopy.ColumnMappings.Add("AttemptCount", "AttemptCount");
+                    if (includeNextAttempt)
+                    {
+                        delCopy.ColumnMappings.Add("NextAttemptAtUtc", "NextAttemptAtUtc");
+                    }
 
-            using var delReader = new OutboxDeliveriesBulkDataReader(deliveries, includeNextAttempt);
-            await delCopy.WriteToServerAsync(delReader, cancellationToken).ConfigureAwait(false);
-        }
+                    // Batch delivery IDs are generated monotonic under SqlGuid comparison (bytes[10..11]) so SQL Server
+                    // assigns clustered IDENTITY Sequence in exact enqueue order without an intermediate Sort operator.
+                    delCopy.ColumnOrderHints.Add("Id", SortOrder.Ascending);
+
+                    using var delReader = new OutboxDeliveriesBulkDataReader(deliveries, includeNextAttempt);
+                    await delCopy.WriteToServerAsync(delReader, cancellationToken).ConfigureAwait(false);
+                }
+            },
+            cancellationToken).ConfigureAwait(false);
+        return true;
     }
 
     public async Task<IReadOnlyList<ClaimedOutboxDelivery>> ClaimAsync(
@@ -471,7 +602,6 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         int batchSize,
         TimeSpan leaseDuration,
         IReadOnlyCollection<string> transportNames,
-        DateTime? utcNowOverride,
         TimeSpan commandTimeout,
         CancellationToken cancellationToken)
     {
@@ -485,20 +615,19 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         dp.Add("@batch", batchSize, DbType.Int32);
         dp.Add("@leaseSec", leaseSec, DbType.Int32);
         dp.Add("@leaseMs", leaseMs, DbType.Int32);
-        dp.Add("@utcNowOverride", utcNowOverride, DbType.DateTime2);
 
         for (var i = 0; i < transports.Count; i++)
         {
             var p = string.Create(CultureInfo.InvariantCulture, $"@t{i}");
             paramNames[i] = p;
-            dp.Add(p, transports[i], DbType.String, size: 128);
+            AddRequiredString(dp, p, transports[i], DapperSchemaValidation.MaxTransportNameLength, nameof(transportNames));
         }
 
         var inClause = string.Join(", ", paramNames);
         var sql = $"""
             SET NOCOUNT ON;
 
-            DECLARE @now datetime2(7) = COALESCE(@utcNowOverride, SYSUTCDATETIME());
+            DECLARE @now datetime2(7) = SYSUTCDATETIME();
             DECLARE @leaseUntil datetime2(7) = DATEADD(second, @leaseSec, DATEADD(millisecond, @leaseMs, @now));
 
             DECLARE @claimed TABLE (
@@ -611,7 +740,6 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         string schema,
         Guid deliveryId,
         Guid leaseToken,
-        DateTime? utcNowOverride,
         TimeSpan commandTimeout,
         CancellationToken cancellationToken)
     {
@@ -619,7 +747,7 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         var sql = $"""
             UPDATE [{validated}].[OutboxDeliveries]
             SET Status = 2,
-                PublishedAtUtc = COALESCE(@utcNowOverride, SYSUTCDATETIME()),
+                PublishedAtUtc = SYSUTCDATETIME(),
                 LeaseToken = NULL,
                 LeaseUntilUtc = NULL,
                 LastError = NULL
@@ -629,7 +757,6 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         var dp = new DynamicParameters();
         dp.Add("@id", deliveryId, DbType.Guid);
         dp.Add("@leaseToken", leaseToken, DbType.Guid);
-        dp.Add("@utcNowOverride", utcNowOverride, DbType.DateTime2);
 
         var rows = await connection.ExecuteAsync(new CommandDefinition(
             sql,
@@ -643,7 +770,6 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         DbConnection connection,
         string schema,
         IReadOnlyList<OutboxLeaseRef> deliveries,
-        DateTime? utcNowOverride,
         TimeSpan commandTimeout,
         CancellationToken cancellationToken)
     {
@@ -663,7 +789,6 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
             var sql = BuildMarkPublishedBatchSql(validated, bucket);
 
             var dp = new DynamicParameters();
-            dp.Add("@utcNowOverride", utcNowOverride, DbType.DateTime2);
             for (var i = 0; i < bucket; i++)
             {
                 var suffix = i.ToString(CultureInfo.InvariantCulture);
@@ -707,7 +832,6 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         Guid deliveryId,
         Guid leaseToken,
         TimeSpan delay,
-        DateTime? nextAttemptAtUtcOverride,
         string error,
         TimeSpan commandTimeout,
         CancellationToken cancellationToken)
@@ -718,7 +842,7 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         var sql = $"""
             UPDATE [{validated}].[OutboxDeliveries]
             SET Status = 0,
-                NextAttemptAtUtc = COALESCE(@nextAttemptOverride, DATEADD(second, @delaySec, DATEADD(millisecond, @delayMs, SYSUTCDATETIME()))),
+                NextAttemptAtUtc = DATEADD(second, @delaySec, DATEADD(millisecond, @delayMs, SYSUTCDATETIME())),
                 LeaseToken = NULL,
                 LeaseUntilUtc = NULL,
                 LastError = @error
@@ -730,7 +854,6 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         dp.Add("@leaseToken", leaseToken, DbType.Guid);
         dp.Add("@delaySec", delaySec, DbType.Int32);
         dp.Add("@delayMs", delayMs, DbType.Int32);
-        dp.Add("@nextAttemptOverride", nextAttemptAtUtcOverride, DbType.DateTime2);
         dp.Add("@error", error, DbType.String, size: 4000);
 
         var rows = await connection.ExecuteAsync(new CommandDefinition(
@@ -746,7 +869,6 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         string schema,
         Guid deliveryId,
         Guid leaseToken,
-        DateTime? utcNowOverride,
         string error,
         TimeSpan commandTimeout,
         CancellationToken cancellationToken)
@@ -755,7 +877,7 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         var sql = $"""
             UPDATE [{validated}].[OutboxDeliveries]
             SET Status = 3,
-                DeadLetteredAtUtc = COALESCE(@utcNowOverride, SYSUTCDATETIME()),
+                DeadLetteredAtUtc = SYSUTCDATETIME(),
                 LeaseToken = NULL,
                 LeaseUntilUtc = NULL,
                 LastError = @error
@@ -765,7 +887,6 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         var dp = new DynamicParameters();
         dp.Add("@id", deliveryId, DbType.Guid);
         dp.Add("@leaseToken", leaseToken, DbType.Guid);
-        dp.Add("@utcNowOverride", utcNowOverride, DbType.DateTime2);
         dp.Add("@error", error, DbType.String, size: 4000);
 
         var rows = await connection.ExecuteAsync(new CommandDefinition(
@@ -901,7 +1022,6 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         DbConnection connection,
         string schema,
         IReadOnlyCollection<Guid> deliveryIds,
-        DateTime? utcNowOverride,
         TimeSpan commandTimeout,
         CancellationToken cancellationToken)
     {
@@ -913,7 +1033,6 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         var validated = RequireValidSchema(schema);
         var distinct = deliveryIds as IReadOnlyList<Guid> ?? deliveryIds.ToArray();
         var dp = new DynamicParameters();
-        dp.Add("@utcNowOverride", utcNowOverride, DbType.DateTime2);
 
         var paramNames = new string[distinct.Count];
         for (var i = 0; i < distinct.Count; i++)
@@ -927,7 +1046,7 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
             UPDATE [{validated}].[OutboxDeliveries]
             SET Status = 0,
                 AttemptCount = 0,
-                NextAttemptAtUtc = COALESCE(@utcNowOverride, SYSUTCDATETIME()),
+                NextAttemptAtUtc = SYSUTCDATETIME(),
                 LeaseToken = NULL,
                 LeaseUntilUtc = NULL,
                 DeadLetteredAtUtc = NULL,
@@ -982,7 +1101,6 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         DbConnection connection,
         string schema,
         TimeSpan age,
-        DateTime? cutoffUtcOverride,
         int batchSize,
         TimeSpan commandTimeout,
         CancellationToken cancellationToken)
@@ -991,7 +1109,7 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         SplitDuration(age, out var ageSec, out var ageMs);
         var sql = BuildDeletePublishedOutboxSql(validated);
 
-        return await ExecuteCleanupDeleteAsync(connection, sql, batchSize, ageSec, ageMs, cutoffUtcOverride, commandTimeout, cancellationToken)
+        return await ExecuteCleanupDeleteAsync(connection, sql, batchSize, ageSec, ageMs, commandTimeout, cancellationToken)
             .ConfigureAwait(false);
     }
 
@@ -999,7 +1117,7 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
     {
         var validated = RequireValidSchema(validatedSchema);
         return $"""
-            DECLARE @cutoff datetime2(7) = COALESCE(@cutoffOverride, DATEADD(second, -@ageSec, DATEADD(millisecond, -@ageMs, SYSUTCDATETIME())));
+            DECLARE @cutoff datetime2(7) = DATEADD(second, -@ageSec, DATEADD(millisecond, -@ageMs, SYSUTCDATETIME()));
 
             SET NOCOUNT ON;
             DECLARE @candidates TABLE (Id uniqueidentifier NOT NULL PRIMARY KEY);
@@ -1036,7 +1154,6 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         DbConnection connection,
         string schema,
         TimeSpan age,
-        DateTime? cutoffUtcOverride,
         int batchSize,
         TimeSpan commandTimeout,
         CancellationToken cancellationToken)
@@ -1044,7 +1161,7 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         var validated = RequireValidSchema(schema);
         SplitDuration(age, out var ageSec, out var ageMs);
         var sql = $"""
-            DECLARE @cutoff datetime2(7) = COALESCE(@cutoffOverride, DATEADD(second, -@ageSec, DATEADD(millisecond, -@ageMs, SYSUTCDATETIME())));
+            DECLARE @cutoff datetime2(7) = DATEADD(second, -@ageSec, DATEADD(millisecond, -@ageMs, SYSUTCDATETIME()));
 
             ;WITH targets AS (
                 SELECT TOP (@batch) ConsumerName, TransportName, MessageId
@@ -1060,7 +1177,7 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
                AND t.MessageId = i.MessageId;
             """;
 
-        return await ExecuteCleanupDeleteAsync(connection, sql, batchSize, ageSec, ageMs, cutoffUtcOverride, commandTimeout, cancellationToken)
+        return await ExecuteCleanupDeleteAsync(connection, sql, batchSize, ageSec, ageMs, commandTimeout, cancellationToken)
             .ConfigureAwait(false);
     }
 
@@ -1068,7 +1185,6 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         DbConnection connection,
         string schema,
         TimeSpan age,
-        DateTime? cutoffUtcOverride,
         int batchSize,
         TimeSpan commandTimeout,
         CancellationToken cancellationToken)
@@ -1076,7 +1192,7 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         var validated = RequireValidSchema(schema);
         SplitDuration(age, out var ageSec, out var ageMs);
         var sql = $"""
-            DECLARE @cutoff datetime2(7) = COALESCE(@cutoffOverride, DATEADD(second, -@ageSec, DATEADD(millisecond, -@ageMs, SYSUTCDATETIME())));
+            DECLARE @cutoff datetime2(7) = DATEADD(second, -@ageSec, DATEADD(millisecond, -@ageMs, SYSUTCDATETIME()));
 
             ;WITH targets AS (
                 SELECT TOP (@batch) SagaName, CorrelationId
@@ -1092,7 +1208,7 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
                AND t.CorrelationId = s.CorrelationId;
             """;
 
-        return await ExecuteCleanupDeleteAsync(connection, sql, batchSize, ageSec, ageMs, cutoffUtcOverride, commandTimeout, cancellationToken)
+        return await ExecuteCleanupDeleteAsync(connection, sql, batchSize, ageSec, ageMs, commandTimeout, cancellationToken)
             .ConfigureAwait(false);
     }
 
@@ -1116,9 +1232,9 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
             """;
 
         var dp = new DynamicParameters();
-        dp.Add("@consumerName", consumerName, DbType.String, size: 200);
-        dp.Add("@transportName", transportName, DbType.String, size: 128);
-        dp.Add("@messageId", messageId, DbType.String, size: 128);
+        AddRequiredString(dp, "@consumerName", consumerName, DapperSchemaValidation.MaxConsumerNameLength, nameof(consumerName));
+        AddRequiredString(dp, "@transportName", transportName, DapperSchemaValidation.MaxTransportNameLength, nameof(transportName));
+        AddRequiredString(dp, "@messageId", messageId, DapperSchemaValidation.MaxMessageIdLength, nameof(messageId));
 
         var scalar = await connection.ExecuteScalarAsync<int?>(new CommandDefinition(
             sql,
@@ -1152,10 +1268,10 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
             """;
 
         var dp = new DynamicParameters();
-        dp.Add("@consumerName", record.ConsumerName, DbType.String, size: 200);
-        dp.Add("@transportName", record.TransportName, DbType.String, size: 128);
-        dp.Add("@messageId", record.MessageId, DbType.String, size: 128);
-        dp.Add("@messageType", record.MessageType, DbType.String, size: 256);
+        AddRequiredString(dp, "@consumerName", record.ConsumerName, DapperSchemaValidation.MaxConsumerNameLength, nameof(record.ConsumerName));
+        AddRequiredString(dp, "@transportName", record.TransportName, DapperSchemaValidation.MaxTransportNameLength, nameof(record.TransportName));
+        AddRequiredString(dp, "@messageId", record.MessageId, DapperSchemaValidation.MaxMessageIdLength, nameof(record.MessageId));
+        AddRequiredString(dp, "@messageType", record.MessageType, DapperSchemaValidation.MaxMessageTypeLength, nameof(record.MessageType));
         dp.Add("@processedAtUtc", record.ProcessedAtUtc, DbType.DateTime2);
 
         try
@@ -1191,8 +1307,8 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
             """;
 
         var dp = new DynamicParameters();
-        dp.Add("@sagaName", sagaName, DbType.String, size: 200);
-        dp.Add("@correlationId", correlationId, DbType.String, size: 128);
+        AddRequiredString(dp, "@sagaName", sagaName, DapperSchemaValidation.MaxSagaNameLength, nameof(sagaName));
+        AddRequiredString(dp, "@correlationId", correlationId, DapperSchemaValidation.MaxCorrelationIdLength, nameof(correlationId));
 
         return await connection.QuerySingleOrDefaultAsync<RawSagaRow>(new CommandDefinition(
             sql,
@@ -1219,10 +1335,10 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
             """;
 
         var dp = new DynamicParameters();
-        dp.Add("@sagaName", record.SagaName, DbType.String, size: 200);
-        dp.Add("@correlationId", record.CorrelationId, DbType.String, size: 128);
-        dp.Add("@tenantId", record.TenantId, DbType.String, size: 128);
-        dp.Add("@currentState", record.CurrentState, DbType.String, size: 128);
+        AddRequiredString(dp, "@sagaName", record.SagaName, DapperSchemaValidation.MaxSagaNameLength, nameof(record.SagaName));
+        AddRequiredString(dp, "@correlationId", record.CorrelationId, DapperSchemaValidation.MaxCorrelationIdLength, nameof(record.CorrelationId));
+        AddOptionalString(dp, "@tenantId", record.TenantId, DapperSchemaValidation.MaxTenantIdLength, nameof(record.TenantId));
+        AddRequiredString(dp, "@currentState", record.CurrentState, DapperSchemaValidation.MaxSagaStateLength, nameof(record.CurrentState));
         dp.Add("@data", record.DataJson, DbType.String, size: -1);
         dp.Add("@utcNow", record.UtcNow, DbType.DateTime2);
         dp.Add("@completedAtUtc", record.CompletedAtUtc, DbType.DateTime2);
@@ -1293,10 +1409,10 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
             """;
 
         var dp = new DynamicParameters();
-        dp.Add("@sagaName", record.SagaName, DbType.String, size: 200);
-        dp.Add("@correlationId", record.CorrelationId, DbType.String, size: 128);
-        dp.Add("@tenantId", record.TenantId, DbType.String, size: 128);
-        dp.Add("@currentState", record.CurrentState, DbType.String, size: 128);
+        AddRequiredString(dp, "@sagaName", record.SagaName, DapperSchemaValidation.MaxSagaNameLength, nameof(record.SagaName));
+        AddRequiredString(dp, "@correlationId", record.CorrelationId, DapperSchemaValidation.MaxCorrelationIdLength, nameof(record.CorrelationId));
+        AddOptionalString(dp, "@tenantId", record.TenantId, DapperSchemaValidation.MaxTenantIdLength, nameof(record.TenantId));
+        AddRequiredString(dp, "@currentState", record.CurrentState, DapperSchemaValidation.MaxSagaStateLength, nameof(record.CurrentState));
         dp.Add("@data", record.DataJson, DbType.String, size: -1);
         dp.Add("@completedAtUtc", record.CompletedAtUtc, DbType.DateTime2);
         dp.Add("@utcNow", record.UtcNow, DbType.DateTime2);
@@ -1317,13 +1433,63 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         };
     }
 
+    private static async Task ExecuteInSavepointAsync(
+        DbConnection connection,
+        DbTransaction transaction,
+        int timeoutSec,
+        Func<Task> action,
+        CancellationToken cancellationToken)
+    {
+        const string saveSql = "SAVE TRANSACTION aster_dapper_enq;";
+
+        await connection.ExecuteAsync(new CommandDefinition(
+            saveSql,
+            transaction: transaction,
+            commandTimeout: timeoutSec,
+            cancellationToken: cancellationToken)).ConfigureAwait(false);
+
+        try
+        {
+            await action().ConfigureAwait(false);
+        }
+        catch
+        {
+            await TryRollbackSavepointAsync(connection, transaction, timeoutSec).ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    private static async Task TryRollbackSavepointAsync(
+        DbConnection connection,
+        DbTransaction transaction,
+        int timeoutSec)
+    {
+        const string rollbackSql = """
+            IF @@TRANCOUNT > 0 AND XACT_STATE() = 1
+                ROLLBACK TRANSACTION aster_dapper_enq;
+            """;
+
+        try
+        {
+            await connection.ExecuteAsync(new CommandDefinition(
+                rollbackSql,
+                transaction: transaction,
+                commandTimeout: timeoutSec,
+                cancellationToken: CancellationToken.None)).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Best-effort savepoint rollback (for example if cancelled before SAVE TRANSACTION ran);
+            // let the original enqueue exception propagate.
+        }
+    }
+
     private static async Task<int> ExecuteCleanupDeleteAsync(
         DbConnection connection,
         string sql,
         int batchSize,
         int ageSec,
         int ageMs,
-        DateTime? cutoffOverride,
         TimeSpan commandTimeout,
         CancellationToken cancellationToken)
     {
@@ -1331,7 +1497,6 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         dp.Add("@batch", batchSize, DbType.Int32);
         dp.Add("@ageSec", ageSec, DbType.Int32);
         dp.Add("@ageMs", ageMs, DbType.Int32);
-        dp.Add("@cutoffOverride", cutoffOverride, DbType.DateTime2);
 
         return await connection.ExecuteAsync(new CommandDefinition(
             sql,
@@ -1344,42 +1509,81 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
     {
         var dp = new DynamicParameters();
         dp.Add("@Id", message.Id, DbType.Guid);
-        dp.Add("@MessageId", message.MessageId, DbType.String, size: 128);
-        dp.Add("@MessageType", message.MessageType, DbType.String, size: 256);
+        AddRequiredString(dp, "@MessageId", message.MessageId, DapperSchemaValidation.MaxMessageIdLength, nameof(message.MessageId));
+        AddRequiredString(dp, "@MessageType", message.MessageType, DapperSchemaValidation.MaxMessageTypeLength, nameof(message.MessageType));
         dp.Add("@SchemaVersion", message.SchemaVersion, DbType.Int32);
-        dp.Add("@ContentType", message.ContentType, DbType.String, size: 128);
+        AddRequiredString(dp, "@ContentType", message.ContentType, DapperSchemaValidation.MaxContentTypeLength, nameof(message.ContentType));
         dp.Add("@Payload", message.PayloadText, DbType.String, size: -1);
         dp.Add("@Headers", message.HeadersJson, DbType.String, size: -1);
         dp.Add("@CreatedAtUtc", message.CreatedAtUtc, DbType.DateTime2);
-        dp.Add("@CorrelationId", message.CorrelationId, DbType.String, size: 128);
-        dp.Add("@CausationId", message.CausationId, DbType.String, size: 128);
-        dp.Add("@TraceParent", message.TraceParent, DbType.String, size: 256);
-        dp.Add("@TenantId", message.TenantId, DbType.String, size: 128);
-        dp.Add("@PartitionKey", message.PartitionKey, DbType.String, size: 256);
+        AddOptionalString(dp, "@CorrelationId", message.CorrelationId, DapperSchemaValidation.MaxCorrelationIdLength, nameof(message.CorrelationId));
+        AddOptionalString(dp, "@CausationId", message.CausationId, DapperSchemaValidation.MaxCausationIdLength, nameof(message.CausationId));
+        AddOptionalString(dp, "@TraceParent", message.TraceParent, DapperSchemaValidation.MaxTraceParentLength, nameof(message.TraceParent));
+        AddOptionalString(dp, "@TenantId", message.TenantId, DapperSchemaValidation.MaxTenantIdLength, nameof(message.TenantId));
+        AddOptionalString(dp, "@PartitionKey", message.PartitionKey, DapperSchemaValidation.MaxPartitionKeyLength, nameof(message.PartitionKey));
         return dp;
     }
 
     private static void AddIndexedMessageParameters(DynamicParameters dp, string suffix, OutboxMessageRecord message)
     {
         dp.Add("@id" + suffix, message.Id, DbType.Guid);
-        dp.Add("@mid" + suffix, message.MessageId, DbType.String, size: 128);
-        dp.Add("@mty" + suffix, message.MessageType, DbType.String, size: 256);
+        dp.Add("@mid" + suffix, message.MessageId, DbType.String, size: DapperSchemaValidation.MaxMessageIdLength);
+        dp.Add("@mty" + suffix, message.MessageType, DbType.String, size: DapperSchemaValidation.MaxMessageTypeLength);
         dp.Add("@sv" + suffix, message.SchemaVersion, DbType.Int32);
-        dp.Add("@ct" + suffix, message.ContentType, DbType.String, size: 128);
+        dp.Add("@ct" + suffix, message.ContentType, DbType.String, size: DapperSchemaValidation.MaxContentTypeLength);
         dp.Add("@pl" + suffix, message.PayloadText, DbType.String, size: -1);
         dp.Add("@hd" + suffix, message.HeadersJson, DbType.String, size: -1);
         dp.Add("@ca" + suffix, message.CreatedAtUtc, DbType.DateTime2);
-        dp.Add("@cid" + suffix, message.CorrelationId, DbType.String, size: 128);
-        dp.Add("@cau" + suffix, message.CausationId, DbType.String, size: 128);
-        dp.Add("@tp" + suffix, message.TraceParent, DbType.String, size: 256);
-        dp.Add("@tid" + suffix, message.TenantId, DbType.String, size: 128);
-        dp.Add("@pk" + suffix, message.PartitionKey, DbType.String, size: 256);
+        dp.Add("@cid" + suffix, message.CorrelationId, DbType.String, size: DapperSchemaValidation.MaxCorrelationIdLength);
+        dp.Add("@cau" + suffix, message.CausationId, DbType.String, size: DapperSchemaValidation.MaxCausationIdLength);
+        dp.Add("@tp" + suffix, message.TraceParent, DbType.String, size: DapperSchemaValidation.MaxTraceParentLength);
+        dp.Add("@tid" + suffix, message.TenantId, DbType.String, size: DapperSchemaValidation.MaxTenantIdLength);
+        dp.Add("@pk" + suffix, message.PartitionKey, DbType.String, size: DapperSchemaValidation.MaxPartitionKeyLength);
+    }
+
+    private static void ValidateMessages(IReadOnlyList<OutboxMessageRecord> messages)
+    {
+        for (var i = 0; i < messages.Count; i++)
+        {
+            var m = messages[i];
+            DapperSchemaValidation.ValidateRequiredMaxLength(m.MessageId, DapperSchemaValidation.MaxMessageIdLength, nameof(m.MessageId));
+            DapperSchemaValidation.ValidateRequiredMaxLength(m.MessageType, DapperSchemaValidation.MaxMessageTypeLength, nameof(m.MessageType));
+            DapperSchemaValidation.ValidateRequiredMaxLength(m.ContentType, DapperSchemaValidation.MaxContentTypeLength, nameof(m.ContentType));
+            DapperSchemaValidation.ValidateOptionalMaxLength(m.CorrelationId, DapperSchemaValidation.MaxCorrelationIdLength, nameof(m.CorrelationId));
+            DapperSchemaValidation.ValidateOptionalMaxLength(m.CausationId, DapperSchemaValidation.MaxCausationIdLength, nameof(m.CausationId));
+            DapperSchemaValidation.ValidateOptionalMaxLength(m.TraceParent, DapperSchemaValidation.MaxTraceParentLength, nameof(m.TraceParent));
+            DapperSchemaValidation.ValidateOptionalMaxLength(m.TenantId, DapperSchemaValidation.MaxTenantIdLength, nameof(m.TenantId));
+            DapperSchemaValidation.ValidateOptionalMaxLength(m.PartitionKey, DapperSchemaValidation.MaxPartitionKeyLength, nameof(m.PartitionKey));
+        }
+    }
+
+    private static void ValidateDeliveries(IReadOnlyList<OutboxDeliveryRecord> deliveries)
+    {
+        for (var i = 0; i < deliveries.Count; i++)
+        {
+            var d = deliveries[i];
+            DapperSchemaValidation.ValidateRequiredMaxLength(d.TransportName, DapperSchemaValidation.MaxTransportNameLength, nameof(d.TransportName));
+            DapperSchemaValidation.ValidateRequiredMaxLength(d.Destination, DapperSchemaValidation.MaxDestinationLength, nameof(d.Destination));
+            DapperSchemaValidation.ValidateOptionalMaxLength(d.RoutingKey, DapperSchemaValidation.MaxRoutingKeyLength, nameof(d.RoutingKey));
+        }
+    }
+
+    private static void AddRequiredString(DynamicParameters dp, string name, string value, int maxLength, string paramName)
+    {
+        DapperSchemaValidation.ValidateRequiredMaxLength(value, maxLength, paramName);
+        dp.Add(name, value, DbType.String, size: maxLength);
+    }
+
+    private static void AddOptionalString(DynamicParameters dp, string name, string? value, int maxLength, string paramName)
+    {
+        DapperSchemaValidation.ValidateOptionalMaxLength(value, maxLength, paramName);
+        dp.Add(name, value, DbType.String, size: maxLength);
     }
 
     private static string BuildMarkPublishedBatchSql(string schema, int rowCount)
     {
         var sb = new StringBuilder(rowCount * 16 + 256);
-        sb.Append("UPDATE d SET Status = 2, PublishedAtUtc = COALESCE(@utcNowOverride, SYSUTCDATETIME()), LeaseToken = NULL, LeaseUntilUtc = NULL, LastError = NULL ");
+        sb.Append("UPDATE d SET Status = 2, PublishedAtUtc = SYSUTCDATETIME(), LeaseToken = NULL, LeaseUntilUtc = NULL, LastError = NULL ");
         sb.Append("OUTPUT inserted.Id FROM [").Append(schema).Append("].[OutboxDeliveries] d WITH (ROWLOCK) JOIN (VALUES ");
         for (var i = 0; i < rowCount; i++)
         {

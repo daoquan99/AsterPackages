@@ -1,3 +1,4 @@
+using Aster.Messaging.Persistence.Dapper.SqlServer;
 using Aster.Messaging.Persistence.Dapper.Tests.Fakes;
 using Aster.Messaging.Sagas;
 using Microsoft.Extensions.DependencyInjection;
@@ -131,5 +132,59 @@ public sealed class DapperSagaAndCleanupUnitTests
 
         using var sp = services.BuildServiceProvider();
         Assert.Contains(sp.GetServices<IHostedService>(), static h => h.GetType().Name.Contains("Cleanup", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task SagaStore_Load_Rejects_Overlength_SagaName_And_CorrelationId()
+    {
+        var fakeConn = new FakeDbConnection();
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddAsterMessaging(m =>
+        {
+            m.AddTransport<Aster.Messaging.Transport.InMemory.InMemoryTransport>("in-memory");
+            m.AddMessageContract<SampleDapperEvent>();
+        });
+        services.AddAsterDapperSqlServer(o =>
+        {
+            o.ConnectionFactory = _ => fakeConn;
+            o.ValidateSchemaOnStartup = false;
+        });
+        services.AddAsterDapperSagaStore(o => o.Sagas.Add(typeof(SampleDapperSagaData)));
+
+        await using var sp = services.BuildServiceProvider();
+        var store = sp.GetRequiredService<ISagaStore>();
+
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            store.Load<SampleDapperSagaData>(new string('s', 201), "corr-ok", CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            store.Load<SampleDapperSagaData>("sample-saga", new string('c', 129), CancellationToken.None));
+        Assert.Empty(fakeConn.Commands);
+    }
+
+    [Fact]
+    public async Task SqlServerProvider_DirectEntrypoints_RejectOverlengthStrings_InsteadOfTruncating()
+    {
+        var fakeConn = new FakeDbConnection();
+        fakeConn.Open();
+        using var tx = fakeConn.BeginTransaction();
+        var provider = new SqlServerDapperPersistenceProvider();
+
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            provider.LoadSagaAsync(fakeConn, tx, "messaging", new string('s', 201), "c1", TimeSpan.FromSeconds(5), CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            provider.LoadSagaAsync(fakeConn, tx, "messaging", "s1", new string('c', 129), TimeSpan.FromSeconds(5), CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            provider.ExistsInboxAsync(fakeConn, tx, "messaging", new string('e', 201), "mem", "m1", TimeSpan.FromSeconds(5), CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            provider.TryInsertInboxFirstAsync(
+                fakeConn,
+                tx,
+                "messaging",
+                new InboxInsertRecord("ep", "mem", new string('m', 129), "evt", DateTime.UtcNow),
+                TimeSpan.FromSeconds(5),
+                CancellationToken.None));
+
+        Assert.Empty(fakeConn.Commands);
     }
 }

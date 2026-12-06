@@ -21,7 +21,7 @@ public sealed class DapperParityTests
         using var sp = BuildInboxServiceProvider(provider, InboxDuplicateCheck.InsertFirst, out _);
         using var scope = sp.CreateScope();
 
-        var middleware = scope.ServiceProvider.GetServices<IConsumeMiddleware>().Single();
+        var middleware = scope.ServiceProvider.GetRequiredService<DapperInboxConsumeMiddleware>();
         var ctx = CreateMiddlewareContext(scope.ServiceProvider, typeof(SampleDapperConsumer), "orders-queue", "msg-ep-1");
 
         await middleware.Invoke(ctx, () => Task.CompletedTask);
@@ -38,7 +38,7 @@ public sealed class DapperParityTests
         using var sp = BuildInboxServiceProvider(provider, InboxDuplicateCheck.CheckFirst, out _);
         using var scope = sp.CreateScope();
 
-        var middleware = scope.ServiceProvider.GetServices<IConsumeMiddleware>().Single();
+        var middleware = scope.ServiceProvider.GetRequiredService<DapperInboxConsumeMiddleware>();
         var ctx = CreateMiddlewareContext(scope.ServiceProvider, typeof(SampleDapperConsumer), "orders-queue", "msg-chk-order");
 
         await middleware.Invoke(ctx, () =>
@@ -204,8 +204,7 @@ public sealed class DapperParityTests
         await using var sp = services.BuildServiceProvider();
         await using var scope = sp.CreateAsyncScope();
         var middleware = scope.ServiceProvider.GetRequiredService<DapperInboxConsumeMiddleware>();
-        var middlewares = scope.ServiceProvider.GetServices<IConsumeMiddleware>();
-        Assert.Contains(middlewares, static m => m is DapperInboxConsumeMiddleware);
+        Assert.Empty(scope.ServiceProvider.GetServices<IConsumeMiddleware>());
 
         var ctx = CreateMiddlewareContext(scope.ServiceProvider, typeof(SampleDapperConsumer), "ep-no-logging", "msg-no-log");
         var invoked = false;
@@ -356,6 +355,8 @@ public sealed class DapperParityTests
 
         public bool IsTransientConflict(Exception exception) => false;
 
+        public bool SupportsBulkInsert(DbConnection c, DbTransaction tx) => true;
+
         public Task EnsureSchemaAsync(DbConnection c, string schema, TimeSpan commandTimeout, CancellationToken ct) =>
             Task.CompletedTask;
 
@@ -388,7 +389,7 @@ public sealed class DapperParityTests
             return Task.CompletedTask;
         }
 
-        public Task BulkInsertBatchAsync(
+        public Task<bool> BulkInsertBatchAsync(
             DbConnection c,
             DbTransaction tx,
             string schema,
@@ -398,7 +399,7 @@ public sealed class DapperParityTests
             CancellationToken ct)
         {
             BulkCalls++;
-            return Task.CompletedTask;
+            return Task.FromResult(true);
         }
 
         public Task<bool> ExistsInboxAsync(
@@ -428,19 +429,19 @@ public sealed class DapperParityTests
             return Task.FromResult(insertResult);
         }
 
-        public Task<IReadOnlyList<ClaimedOutboxDelivery>> ClaimAsync(DbConnection c, string schema, int batchSize, TimeSpan leaseDuration, IReadOnlyCollection<string> transportNames, DateTime? utcNowOverride, TimeSpan commandTimeout, CancellationToken ct) => throw new NotImplementedException();
-        public Task<bool> MarkPublishedAsync(DbConnection c, string schema, Guid deliveryId, Guid leaseToken, DateTime? utcNowOverride, TimeSpan commandTimeout, CancellationToken ct) => throw new NotImplementedException();
-        public Task<IReadOnlyList<Guid>> MarkPublishedBatchAsync(DbConnection c, string schema, IReadOnlyList<OutboxLeaseRef> deliveries, DateTime? utcNowOverride, TimeSpan commandTimeout, CancellationToken ct) => throw new NotImplementedException();
-        public Task<bool> RescheduleAsync(DbConnection c, string schema, Guid deliveryId, Guid leaseToken, TimeSpan delay, DateTime? nextAttemptAtUtcOverride, string error, TimeSpan commandTimeout, CancellationToken ct) => throw new NotImplementedException();
-        public Task<bool> MarkDeadLetteredAsync(DbConnection c, string schema, Guid deliveryId, Guid leaseToken, DateTime? utcNowOverride, string error, TimeSpan commandTimeout, CancellationToken ct) => throw new NotImplementedException();
+        public Task<IReadOnlyList<ClaimedOutboxDelivery>> ClaimAsync(DbConnection c, string schema, int batchSize, TimeSpan leaseDuration, IReadOnlyCollection<string> transportNames, TimeSpan commandTimeout, CancellationToken ct) => throw new NotImplementedException();
+        public Task<bool> MarkPublishedAsync(DbConnection c, string schema, Guid deliveryId, Guid leaseToken, TimeSpan commandTimeout, CancellationToken ct) => throw new NotImplementedException();
+        public Task<IReadOnlyList<Guid>> MarkPublishedBatchAsync(DbConnection c, string schema, IReadOnlyList<OutboxLeaseRef> deliveries, TimeSpan commandTimeout, CancellationToken ct) => throw new NotImplementedException();
+        public Task<bool> RescheduleAsync(DbConnection c, string schema, Guid deliveryId, Guid leaseToken, TimeSpan delay, string error, TimeSpan commandTimeout, CancellationToken ct) => throw new NotImplementedException();
+        public Task<bool> MarkDeadLetteredAsync(DbConnection c, string schema, Guid deliveryId, Guid leaseToken, string error, TimeSpan commandTimeout, CancellationToken ct) => throw new NotImplementedException();
         public Task<bool> ReleaseLeaseAsync(DbConnection c, string schema, Guid deliveryId, Guid leaseToken, TimeSpan commandTimeout, CancellationToken ct) => throw new NotImplementedException();
         public Task<OutboxStatistics> GetStatisticsAsync(DbConnection c, string schema, TimeSpan commandTimeout, CancellationToken ct) => throw new NotImplementedException();
         public Task<IReadOnlyList<OutboxDeadLetteredDelivery>> GetDeadLetteredAsync(DbConnection c, string schema, int maxCount, TimeSpan commandTimeout, CancellationToken ct) => throw new NotImplementedException();
-        public Task<int> ReplayAsync(DbConnection c, string schema, IReadOnlyCollection<Guid> deliveryIds, DateTime? utcNowOverride, TimeSpan commandTimeout, CancellationToken ct) => throw new NotImplementedException();
+        public Task<int> ReplayAsync(DbConnection c, string schema, IReadOnlyCollection<Guid> deliveryIds, TimeSpan commandTimeout, CancellationToken ct) => throw new NotImplementedException();
         public Task<bool> CancelScheduledAsync(DbConnection c, string schema, string messageId, TimeSpan commandTimeout, CancellationToken ct) => throw new NotImplementedException();
-        public Task<int> DeletePublishedOutboxOlderThanAsync(DbConnection c, string schema, TimeSpan age, DateTime? cutoffUtcOverride, int batchSize, TimeSpan commandTimeout, CancellationToken ct) => throw new NotImplementedException();
-        public Task<int> DeleteProcessedInboxOlderThanAsync(DbConnection c, string schema, TimeSpan age, DateTime? cutoffUtcOverride, int batchSize, TimeSpan commandTimeout, CancellationToken ct) => throw new NotImplementedException();
-        public Task<int> DeleteCompletedSagasOlderThanAsync(DbConnection c, string schema, TimeSpan age, DateTime? cutoffUtcOverride, int batchSize, TimeSpan commandTimeout, CancellationToken ct) => throw new NotImplementedException();
+        public Task<int> DeletePublishedOutboxOlderThanAsync(DbConnection c, string schema, TimeSpan age, int batchSize, TimeSpan commandTimeout, CancellationToken ct) => throw new NotImplementedException();
+        public Task<int> DeleteProcessedInboxOlderThanAsync(DbConnection c, string schema, TimeSpan age, int batchSize, TimeSpan commandTimeout, CancellationToken ct) => throw new NotImplementedException();
+        public Task<int> DeleteCompletedSagasOlderThanAsync(DbConnection c, string schema, TimeSpan age, int batchSize, TimeSpan commandTimeout, CancellationToken ct) => throw new NotImplementedException();
         public Task<RawSagaRow?> LoadSagaAsync(DbConnection c, DbTransaction? tx, string schema, string sagaName, string correlationId, TimeSpan commandTimeout, CancellationToken ct) => throw new NotImplementedException();
         public Task InsertSagaAsync(DbConnection c, DbTransaction? tx, string schema, RawSagaInsertRecord record, TimeSpan commandTimeout, CancellationToken ct) => throw new NotImplementedException();
         public Task<SagaUpdateOutcome> UpdateSagaAsync(DbConnection c, DbTransaction? tx, string schema, RawSagaUpdateRecord record, TimeSpan commandTimeout, CancellationToken ct) => throw new NotImplementedException();

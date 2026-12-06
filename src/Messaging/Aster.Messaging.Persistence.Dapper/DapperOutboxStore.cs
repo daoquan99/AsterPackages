@@ -53,7 +53,6 @@ internal sealed class DapperOutboxStore(
             }
         }
 
-        var utcNowOverride = GetUtcNowOverride();
         return await ExecuteWithRetryAsync(
             "Claim",
             async (conn, ct) => await provider.ClaimAsync(
@@ -62,7 +61,6 @@ internal sealed class DapperOutboxStore(
                 batchSize,
                 leaseDuration,
                 deduplicated,
-                utcNowOverride,
                 _options.CommandTimeout,
                 ct).ConfigureAwait(false),
             cancellationToken).ConfigureAwait(false);
@@ -73,10 +71,9 @@ internal sealed class DapperOutboxStore(
         Guid leaseToken,
         CancellationToken cancellationToken = default)
     {
-        var utcNowOverride = GetUtcNowOverride();
         return ExecuteWithRetryAsync(
             "MarkPublished",
-            (conn, ct) => provider.MarkPublishedAsync(conn, _options.Schema, deliveryId, leaseToken, utcNowOverride, _options.CommandTimeout, ct),
+            (conn, ct) => provider.MarkPublishedAsync(conn, _options.Schema, deliveryId, leaseToken, _options.CommandTimeout, ct),
             cancellationToken);
     }
 
@@ -99,12 +96,11 @@ internal sealed class DapperOutboxStore(
             return [];
         }
 
-        var utcNowOverride = GetUtcNowOverride();
         if (deliveries.Count <= BatchMarkChunkSize)
         {
             return await ExecuteWithRetryAsync(
                 "MarkPublishedBatch",
-                (conn, ct) => provider.MarkPublishedBatchAsync(conn, _options.Schema, deliveries, utcNowOverride, _options.CommandTimeout, ct),
+                (conn, ct) => provider.MarkPublishedBatchAsync(conn, _options.Schema, deliveries, _options.CommandTimeout, ct),
                 cancellationToken).ConfigureAwait(false);
         }
 
@@ -117,7 +113,7 @@ internal sealed class DapperOutboxStore(
                 : deliveries.Skip(offset).Take(len).ToArray();
             var chunkLost = await ExecuteWithRetryAsync(
                 "MarkPublishedBatch",
-                (conn, ct) => provider.MarkPublishedBatchAsync(conn, _options.Schema, chunk, utcNowOverride, _options.CommandTimeout, ct),
+                (conn, ct) => provider.MarkPublishedBatchAsync(conn, _options.Schema, chunk, _options.CommandTimeout, ct),
                 cancellationToken).ConfigureAwait(false);
             lost.AddRange(chunkLost);
         }
@@ -135,7 +131,6 @@ internal sealed class DapperOutboxStore(
         ArgumentOutOfRangeException.ThrowIfLessThan(delay, TimeSpan.Zero);
         ArgumentException.ThrowIfNullOrEmpty(error);
 
-        var nextAttemptOverride = GetNextAttemptOverride(delay);
         var sanitizedError = DapperEnvelopeMapper.TruncateError(error);
         return ExecuteWithRetryAsync(
             "Reschedule",
@@ -145,7 +140,6 @@ internal sealed class DapperOutboxStore(
                 deliveryId,
                 leaseToken,
                 delay,
-                nextAttemptOverride,
                 sanitizedError,
                 _options.CommandTimeout,
                 ct),
@@ -160,7 +154,6 @@ internal sealed class DapperOutboxStore(
     {
         ArgumentException.ThrowIfNullOrEmpty(error);
 
-        var utcNowOverride = GetUtcNowOverride();
         var sanitizedError = DapperEnvelopeMapper.TruncateError(error);
         return ExecuteWithRetryAsync(
             "MarkDeadLettered",
@@ -169,7 +162,6 @@ internal sealed class DapperOutboxStore(
                 _options.Schema,
                 deliveryId,
                 leaseToken,
-                utcNowOverride,
                 sanitizedError,
                 _options.CommandTimeout,
                 ct),
@@ -229,10 +221,9 @@ internal sealed class DapperOutboxStore(
         }
 
         var uniqueIds = deliveryIds.Distinct().ToArray();
-        var utcNowOverride = GetUtcNowOverride();
         return ExecuteWithRetryAsync(
             "Replay",
-            (conn, ct) => provider.ReplayAsync(conn, _options.Schema, uniqueIds, utcNowOverride, _options.CommandTimeout, ct),
+            (conn, ct) => provider.ReplayAsync(conn, _options.Schema, uniqueIds, _options.CommandTimeout, ct),
             cancellationToken);
     }
 
@@ -253,10 +244,9 @@ internal sealed class DapperOutboxStore(
         ArgumentOutOfRangeException.ThrowIfLessThan(age, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
 
-        var cutoffOverride = GetCutoffOverride(age);
         return ExecuteWithRetryAsync(
             "DeletePublishedOlderThan",
-            (conn, ct) => provider.DeletePublishedOutboxOlderThanAsync(conn, _options.Schema, age, cutoffOverride, batchSize, _options.CommandTimeout, ct),
+            (conn, ct) => provider.DeletePublishedOutboxOlderThanAsync(conn, _options.Schema, age, batchSize, _options.CommandTimeout, ct),
             cancellationToken);
     }
 
@@ -268,10 +258,9 @@ internal sealed class DapperOutboxStore(
         ArgumentOutOfRangeException.ThrowIfLessThan(age, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
 
-        var cutoffOverride = GetCutoffOverride(age);
         return ExecuteWithRetryAsync(
             "DeleteProcessedInboxOlderThan",
-            (conn, ct) => provider.DeleteProcessedInboxOlderThanAsync(conn, _options.Schema, age, cutoffOverride, batchSize, _options.CommandTimeout, ct),
+            (conn, ct) => provider.DeleteProcessedInboxOlderThanAsync(conn, _options.Schema, age, batchSize, _options.CommandTimeout, ct),
             cancellationToken);
     }
 
@@ -283,10 +272,9 @@ internal sealed class DapperOutboxStore(
         ArgumentOutOfRangeException.ThrowIfLessThan(age, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
 
-        var cutoffOverride = GetCutoffOverride(age);
         return ExecuteWithRetryAsync(
             "DeleteCompletedSagasOlderThan",
-            (conn, ct) => provider.DeleteCompletedSagasOlderThanAsync(conn, _options.Schema, age, cutoffOverride, batchSize, _options.CommandTimeout, ct),
+            (conn, ct) => provider.DeleteCompletedSagasOlderThanAsync(conn, _options.Schema, age, batchSize, _options.CommandTimeout, ct),
             cancellationToken);
     }
 
@@ -310,26 +298,5 @@ internal sealed class DapperOutboxStore(
                 }
             },
             cancellationToken);
-    }
-
-    private DateTime? GetUtcNowOverride() =>
-        ReferenceEquals(timeProvider, TimeProvider.System) ? null : timeProvider.GetUtcNow().UtcDateTime;
-
-    private DateTime? GetCutoffOverride(TimeSpan age) =>
-        ReferenceEquals(timeProvider, TimeProvider.System) ? null : SafeSubtract(timeProvider.GetUtcNow().UtcDateTime, age);
-
-    private DateTime? GetNextAttemptOverride(TimeSpan delay) =>
-        ReferenceEquals(timeProvider, TimeProvider.System) ? null : SafeAdd(timeProvider.GetUtcNow().UtcDateTime, delay);
-
-    private static DateTime SafeAdd(DateTime utcNow, TimeSpan delay)
-    {
-        var max = DateTime.MaxValue - utcNow;
-        return delay >= max ? DateTime.MaxValue : utcNow.Add(delay);
-    }
-
-    private static DateTime SafeSubtract(DateTime utcNow, TimeSpan age)
-    {
-        var max = utcNow - DateTime.MinValue;
-        return age >= max ? DateTime.MinValue : utcNow.Subtract(age);
     }
 }

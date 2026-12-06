@@ -6,6 +6,12 @@ namespace Aster.Messaging.Persistence.Dapper;
 /// Enqueues individual messages into the transactional outbox using an active ADO.NET transaction or ambient consume session.
 /// Delivery guarantees remain at-least-once across broker publishes.
 /// </summary>
+/// <remarks>
+/// Outbox writes participate atomically within the enclosing transaction via provider savepoints so a partial enqueue
+/// failure does not leave orphaned <c>OutboxMessages</c> rows even if an exception is caught; callers should still roll back
+/// their outer transaction on failure so application state stays aligned with messaging intent. Wrapped <see cref="DbConnection"/>
+/// and <see cref="DbTransaction"/> instances (such as instrumentation or telemetry decorators) are supported.
+/// </remarks>
 public interface IDapperOutboxPublisher
 {
     /// <summary>
@@ -116,6 +122,13 @@ public interface IDapperOutboxPublisher
 /// Enqueues batches of up to 1,000 messages atomically into the transactional outbox using multi-row parameterized
 /// <c>INSERT</c> or provider bulk insert (<c>SqlBulkCopy</c> / binary <c>COPY</c>).
 /// </summary>
+/// <remarks>
+/// Wrapped <see cref="DbConnection"/> and <see cref="DbTransaction"/> decorators are supported automatically: when a batch
+/// reaches <see cref="AsterDapperMessagingOptions.BulkInsertThreshold"/> on a wrapped connection or transaction that cannot
+/// supply provider-native bulk insert, the publisher logs a fallback warning and uses parameterized multi-row <c>INSERT</c>.
+/// Writes are guarded with a transaction savepoint so partial failures do not leave orphaned <c>OutboxMessages</c>; callers
+/// should still roll back the outer transaction on exception so business writes and outbox state remain consistent.
+/// </remarks>
 public interface IDapperOutboxBatchPublisher
 {
     /// <summary>

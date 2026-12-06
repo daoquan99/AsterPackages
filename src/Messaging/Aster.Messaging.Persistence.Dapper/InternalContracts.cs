@@ -14,6 +14,8 @@ internal interface IDapperPersistenceProvider
 
     bool IsTransientConflict(Exception exception);
 
+    bool SupportsBulkInsert(DbConnection connection, DbTransaction transaction);
+
     Task EnsureSchemaAsync(DbConnection connection, string schema, TimeSpan commandTimeout, CancellationToken cancellationToken);
 
     Task<IReadOnlyList<string>> ValidateStartupSchemaAsync(
@@ -40,7 +42,7 @@ internal interface IDapperPersistenceProvider
         TimeSpan commandTimeout,
         CancellationToken cancellationToken);
 
-    Task BulkInsertBatchAsync(
+    Task<bool> BulkInsertBatchAsync(
         DbConnection connection,
         DbTransaction transaction,
         string schema,
@@ -55,7 +57,6 @@ internal interface IDapperPersistenceProvider
         int batchSize,
         TimeSpan leaseDuration,
         IReadOnlyCollection<string> transportNames,
-        DateTime? utcNowOverride,
         TimeSpan commandTimeout,
         CancellationToken cancellationToken);
 
@@ -64,7 +65,6 @@ internal interface IDapperPersistenceProvider
         string schema,
         Guid deliveryId,
         Guid leaseToken,
-        DateTime? utcNowOverride,
         TimeSpan commandTimeout,
         CancellationToken cancellationToken);
 
@@ -72,7 +72,6 @@ internal interface IDapperPersistenceProvider
         DbConnection connection,
         string schema,
         IReadOnlyList<OutboxLeaseRef> deliveries,
-        DateTime? utcNowOverride,
         TimeSpan commandTimeout,
         CancellationToken cancellationToken);
 
@@ -82,7 +81,6 @@ internal interface IDapperPersistenceProvider
         Guid deliveryId,
         Guid leaseToken,
         TimeSpan delay,
-        DateTime? nextAttemptAtUtcOverride,
         string error,
         TimeSpan commandTimeout,
         CancellationToken cancellationToken);
@@ -92,7 +90,6 @@ internal interface IDapperPersistenceProvider
         string schema,
         Guid deliveryId,
         Guid leaseToken,
-        DateTime? utcNowOverride,
         string error,
         TimeSpan commandTimeout,
         CancellationToken cancellationToken);
@@ -122,7 +119,6 @@ internal interface IDapperPersistenceProvider
         DbConnection connection,
         string schema,
         IReadOnlyCollection<Guid> deliveryIds,
-        DateTime? utcNowOverride,
         TimeSpan commandTimeout,
         CancellationToken cancellationToken);
 
@@ -137,7 +133,6 @@ internal interface IDapperPersistenceProvider
         DbConnection connection,
         string schema,
         TimeSpan age,
-        DateTime? cutoffUtcOverride,
         int batchSize,
         TimeSpan commandTimeout,
         CancellationToken cancellationToken);
@@ -146,7 +141,6 @@ internal interface IDapperPersistenceProvider
         DbConnection connection,
         string schema,
         TimeSpan age,
-        DateTime? cutoffUtcOverride,
         int batchSize,
         TimeSpan commandTimeout,
         CancellationToken cancellationToken);
@@ -155,7 +149,6 @@ internal interface IDapperPersistenceProvider
         DbConnection connection,
         string schema,
         TimeSpan age,
-        DateTime? cutoffUtcOverride,
         int batchSize,
         TimeSpan commandTimeout,
         CancellationToken cancellationToken);

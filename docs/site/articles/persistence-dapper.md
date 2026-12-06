@@ -114,10 +114,10 @@ Inside a consumer protected by `AddAsterDapperInbox`:
 | Feature | SQL Server (`Aster.Messaging.Persistence.Dapper.SqlServer`) | PostgreSQL (`Aster.Messaging.Persistence.Dapper.PostgreSql`) |
 |---|---|---|
 | **Delivery Claim** | `WITH (INDEX(IX_OutboxDeliveries_Claim), UPDLOCK, READPAST, ROWLOCK, READCOMMITTEDLOCK)` returning `(NextAttemptAtUtc, CreatedAtUtc, Sequence, Id)` order | `FOR UPDATE OF d SKIP LOCKED` with server `now()` lease expiration and `(NextAttemptAtUtc, CreatedAtUtc, Sequence, Id)` order |
-| **Mark Published Batch** | Bucketed updates (`<= 2000` IDs/tokens per round-trip) | Chunked `unnest(@ids, @tokens)` (`500` deliveries per chunk) |
+| **Mark Published Batch** | Bucketed updates (`<= 500` IDs/tokens per round-trip) | Chunked `unnest(@ids, @tokens)` (`500` deliveries per chunk) |
 | **Bulk Enqueue (`>= 32`)** | Streaming zero-`DataTable` `SqlBulkCopy` + `ColumnOrderHints("Id", Ascending)` | Dual `NpgsqlBinaryImporter` (`COPY ... (FORMAT BINARY)`) |
-| **Batch ID Ordering** | `DapperGuidGenerator.NewBatchSequentialGuid` encodes ordinal into `bytes[10..13]` matching `SqlGuid` & RFC 9562 | Same monotonic RFC 9562 UUIDv7 batch generator |
-| **Saga Concurrency** | SQL `rowversion` returned via `OUTPUT INSERTED.[Version]` | 16-byte generated `bytea` rotated atomically on `Insert`/`Update` |
+| **Batch ID Ordering** | `DapperGuidGenerator.NewBatchSequentialGuid` encodes 13-bit ordinal in `bytes[6..8]` & `bytes[10..11]` (48 random bits) matching `SqlGuid` & RFC 9562 | Same dual-monotonic RFC 9562 UUIDv7 batch generator |
+| **Saga Concurrency** | SQL `rowversion` checked via `DATALENGTH(@expectedVersion) = 8` (`@@ROWCOUNT = 0`) | 16-byte generated `bytea` rotated atomically on `Insert`/`Update` |
 | **Transient Retries** | SQL Server `1205` (deadlock), `50/100/200 ms ±50%` jitter | PostgreSQL `40P01` (deadlock) and `40001` (serialization), `50/100/200 ms ±50%` jitter |
 
 ## Diagnostics (`EventId 3701–3717`)

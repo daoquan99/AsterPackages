@@ -43,15 +43,36 @@ internal sealed class DapperStartupValidator(
 
         var errors = new List<string>();
         DapperSchemaValidation.ValidateMessagingOptions(_options, provider.ProviderName, provider.ValidateSchemaName, errors);
+
+        var inboxConsumers = serviceProvider.GetService<IOptions<AsterDapperInboxOptions>>()?.Value.Consumers;
+        if (inboxConsumers is { Count: > 0 })
+        {
+            var topology = serviceProvider.GetService<IMessagingTopology>();
+            if (topology is not null)
+            {
+                foreach (var (endpointKey, consumerType) in topology.EndpointConsumers)
+                {
+                    if (!inboxConsumers.Contains(consumerType))
+                    {
+                        continue;
+                    }
+
+                    var slash = endpointKey.IndexOf('/', StringComparison.Ordinal);
+                    var endpointName = slash >= 0 ? endpointKey[(slash + 1)..] : endpointKey;
+                    if (endpointName.Length > DapperSchemaValidation.MaxConsumerNameLength)
+                    {
+                        errors.Add(
+                            $"Endpoint name '{endpointName}' for inbox consumer '{consumerType.FullName}' exceeds maximum ConsumerName length of {DapperSchemaValidation.MaxConsumerNameLength} characters.");
+                    }
+                }
+            }
+        }
+
         DapperSchemaValidation.ThrowIfErrors(errors);
 
-        if (serviceProvider.GetService<ISagaStore>() is DapperSagaStore)
+        if (serviceProvider.GetService<ISagaStore>() is DapperSagaStore && (inboxConsumers is null || inboxConsumers.Count == 0))
         {
-            var inboxConsumers = serviceProvider.GetService<IOptions<AsterDapperInboxOptions>>()?.Value.Consumers;
-            if (inboxConsumers is null || inboxConsumers.Count == 0)
-            {
-                DapperLog.SagaStoreWithoutInbox(logger);
-            }
+            DapperLog.SagaStoreWithoutInbox(logger);
         }
 
         if (!_options.ValidateSchemaOnStartup)

@@ -34,8 +34,8 @@ internal sealed class DapperSagaStore(
         CancellationToken cancellationToken)
         where TData : class
     {
-        ArgumentException.ThrowIfNullOrEmpty(sagaName);
-        ArgumentException.ThrowIfNullOrEmpty(correlationId);
+        DapperSchemaValidation.ValidateRequiredMaxLength(sagaName, DapperSchemaValidation.MaxSagaNameLength, nameof(sagaName));
+        DapperSchemaValidation.ValidateRequiredMaxLength(correlationId, DapperSchemaValidation.MaxCorrelationIdLength, nameof(correlationId));
         cancellationToken.ThrowIfCancellationRequested();
 
         return await WithConnectionAsync(
@@ -191,24 +191,9 @@ internal sealed class DapperSagaStore(
 
     private static void ValidateLengths(string sagaName, string correlationId, string state, string? tenantId)
     {
-        if (string.IsNullOrEmpty(sagaName) || sagaName.Length > 200)
-        {
-            throw new ArgumentException("SagaName must be 1 to 200 characters.", nameof(sagaName));
-        }
-
-        if (string.IsNullOrEmpty(correlationId) || correlationId.Length > 128)
-        {
-            throw new ArgumentException("CorrelationId must be 1 to 128 characters.", nameof(correlationId));
-        }
-
-        if (string.IsNullOrEmpty(state) || state.Length > 128)
-        {
-            throw new ArgumentException("State must be 1 to 128 characters.", nameof(state));
-        }
-
-        if (tenantId is not null && tenantId.Length > 128)
-        {
-            throw new ArgumentException("TenantId cannot exceed 128 characters.", nameof(tenantId));
-        }
+        DapperSchemaValidation.ValidateRequiredMaxLength(sagaName, DapperSchemaValidation.MaxSagaNameLength, nameof(sagaName));
+        DapperSchemaValidation.ValidateRequiredMaxLength(correlationId, DapperSchemaValidation.MaxCorrelationIdLength, nameof(correlationId));
+        DapperSchemaValidation.ValidateRequiredMaxLength(state, DapperSchemaValidation.MaxSagaStateLength, nameof(state));
+        DapperSchemaValidation.ValidateOptionalMaxLength(tenantId, DapperSchemaValidation.MaxTenantIdLength, nameof(tenantId));
     }
 }

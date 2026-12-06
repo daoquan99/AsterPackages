@@ -186,6 +186,9 @@ internal sealed class FakeDbParameter : DbParameter
 {
     private string _name = string.Empty;
     private string _sourceColumn = string.Empty;
+    private object? _value;
+
+    public bool RejectArraysAndTimeSpan { get; set; }
 
     public override DbType DbType { get; set; } = DbType.String;
     public override ParameterDirection Direction { get; set; } = ParameterDirection.Input;
@@ -197,11 +200,181 @@ internal sealed class FakeDbParameter : DbParameter
     [AllowNull]
     public override string SourceColumn { get => _sourceColumn; set => _sourceColumn = value ?? string.Empty; }
 
-    public override object? Value { get; set; }
+    public override object? Value
+    {
+        get => _value;
+        set
+        {
+            if (RejectArraysAndTimeSpan && value is Array and not byte[] || (RejectArraysAndTimeSpan && value is TimeSpan))
+            {
+                throw new NotSupportedException($"Wrapped non-provider parameter cannot bind {value.GetType().Name}.");
+            }
+
+            _value = value;
+        }
+    }
+
     public override bool SourceColumnNullMapping { get; set; }
     public override int Size { get; set; }
 
     public override void ResetDbType() { }
+}
+
+internal sealed class StrictPassThroughDbConnection(FakeDbConnection inner) : DbConnection
+{
+    [AllowNull]
+    public override string ConnectionString { get => inner.ConnectionString; set => inner.ConnectionString = value ?? string.Empty; }
+    public override string Database => inner.Database;
+    public override string DataSource => inner.DataSource;
+    public override string ServerVersion => inner.ServerVersion;
+    public override ConnectionState State => inner.State;
+    public override void ChangeDatabase(string databaseName) => inner.ChangeDatabase(databaseName);
+    public override void Close() => inner.Close();
+    public override void Open() => inner.Open();
+    public override Task OpenAsync(CancellationToken cancellationToken) => inner.OpenAsync(cancellationToken);
+
+    protected override DbTransaction BeginDbTransaction(IsolationLevel isolationLevel) =>
+        new StrictPassThroughDbTransaction(this, inner.BeginTransaction(isolationLevel));
+
+    protected override DbCommand CreateDbCommand() =>
+        new StrictPassThroughDbCommand(this, inner.CreateCommand());
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            inner.Dispose();
+        }
+
+        base.Dispose(disposing);
+    }
+
+    public override async ValueTask DisposeAsync()
+    {
+        await inner.DisposeAsync().ConfigureAwait(false);
+        await base.DisposeAsync().ConfigureAwait(false);
+    }
+}
+
+internal sealed class StrictPassThroughDbTransaction(StrictPassThroughDbConnection conn, DbTransaction inner) : DbTransaction
+{
+    internal DbTransaction Inner => inner;
+    public override IsolationLevel IsolationLevel => inner.IsolationLevel;
+    protected override DbConnection DbConnection => conn;
+    public override void Commit() => inner.Commit();
+    public override Task CommitAsync(CancellationToken cancellationToken = default) => inner.CommitAsync(cancellationToken);
+    public override void Rollback() => inner.Rollback();
+    public override Task RollbackAsync(CancellationToken cancellationToken = default) => inner.RollbackAsync(cancellationToken);
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            inner.Dispose();
+        }
+
+        base.Dispose(disposing);
+    }
+
+    public override async ValueTask DisposeAsync()
+    {
+        await inner.DisposeAsync().ConfigureAwait(false);
+        await base.DisposeAsync().ConfigureAwait(false);
+    }
+}
+
+internal sealed class StrictPassThroughDbCommand(StrictPassThroughDbConnection conn, DbCommand inner) : DbCommand
+{
+    private DbConnection? _conn = conn;
+    private DbTransaction? _tx;
+    private readonly StrictPassThroughParameterCollection _parameters = new(inner.Parameters);
+
+    [AllowNull]
+    public override string CommandText { get => inner.CommandText; set => inner.CommandText = value ?? string.Empty; }
+    public override int CommandTimeout { get => inner.CommandTimeout; set => inner.CommandTimeout = value; }
+    public override CommandType CommandType { get => inner.CommandType; set => inner.CommandType = value; }
+    public override bool DesignTimeVisible { get => inner.DesignTimeVisible; set => inner.DesignTimeVisible = value; }
+    public override UpdateRowSource UpdatedRowSource { get => inner.UpdatedRowSource; set => inner.UpdatedRowSource = value; }
+    protected override DbConnection? DbConnection { get => _conn; set => _conn = value; }
+    protected override DbParameterCollection DbParameterCollection => _parameters;
+
+    protected override DbTransaction? DbTransaction
+    {
+        get => _tx;
+        set
+        {
+            _tx = value;
+            inner.Transaction = value is StrictPassThroughDbTransaction wrapped ? wrapped.Inner : value;
+        }
+    }
+
+    public override void Cancel() => inner.Cancel();
+    public override void Prepare() => inner.Prepare();
+    public override int ExecuteNonQuery() => inner.ExecuteNonQuery();
+    public override Task<int> ExecuteNonQueryAsync(CancellationToken cancellationToken) => inner.ExecuteNonQueryAsync(cancellationToken);
+    public override object? ExecuteScalar() => inner.ExecuteScalar();
+    public override Task<object?> ExecuteScalarAsync(CancellationToken cancellationToken) => inner.ExecuteScalarAsync(cancellationToken);
+
+    protected override DbDataReader ExecuteDbDataReader(CommandBehavior behavior) => inner.ExecuteReader(behavior);
+    protected override Task<DbDataReader> ExecuteDbDataReaderAsync(CommandBehavior behavior, CancellationToken cancellationToken) => inner.ExecuteReaderAsync(behavior, cancellationToken);
+
+    protected override DbParameter CreateDbParameter()
+    {
+        var p = (FakeDbParameter)inner.CreateParameter();
+        p.RejectArraysAndTimeSpan = true;
+        return new StrictPassThroughDbParameter(p);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            inner.Dispose();
+        }
+
+        base.Dispose(disposing);
+    }
+}
+
+internal sealed class StrictPassThroughDbParameter(FakeDbParameter inner) : DbParameter
+{
+    internal FakeDbParameter Inner => inner;
+    public override DbType DbType { get => inner.DbType; set => inner.DbType = value; }
+    public override ParameterDirection Direction { get => inner.Direction; set => inner.Direction = value; }
+    public override bool IsNullable { get => inner.IsNullable; set => inner.IsNullable = value; }
+    [AllowNull]
+    public override string ParameterName { get => inner.ParameterName; set => inner.ParameterName = value ?? string.Empty; }
+    [AllowNull]
+    public override string SourceColumn { get => inner.SourceColumn; set => inner.SourceColumn = value ?? string.Empty; }
+    public override object? Value { get => inner.Value; set => inner.Value = value; }
+    public override bool SourceColumnNullMapping { get => inner.SourceColumnNullMapping; set => inner.SourceColumnNullMapping = value; }
+    public override int Size { get => inner.Size; set => inner.Size = value; }
+    public override void ResetDbType() => inner.ResetDbType();
+}
+
+internal sealed class StrictPassThroughParameterCollection(DbParameterCollection inner) : DbParameterCollection
+{
+    private readonly List<DbParameter> _wrappers = [];
+    public override int Count => _wrappers.Count;
+    public override object SyncRoot => ((ICollection)_wrappers).SyncRoot;
+    private static DbParameter Unwrap(object value) => value is StrictPassThroughDbParameter w ? w.Inner : (DbParameter)value;
+    public override int Add(object value) { _wrappers.Add((DbParameter)value); return inner.Add(Unwrap(value)); }
+    public override void AddRange(Array values) { foreach (var v in values) _ = Add(v); }
+    public override void Clear() { _wrappers.Clear(); inner.Clear(); }
+    public override bool Contains(object value) => _wrappers.Contains((DbParameter)value);
+    public override bool Contains(string value) => inner.Contains(value);
+    public override void CopyTo(Array array, int index) => ((ICollection)_wrappers).CopyTo(array, index);
+    public override IEnumerator GetEnumerator() => _wrappers.GetEnumerator();
+    public override int IndexOf(object value) => _wrappers.IndexOf((DbParameter)value);
+    public override int IndexOf(string parameterName) => inner.IndexOf(parameterName);
+    public override void Insert(int index, object value) { _wrappers.Insert(index, (DbParameter)value); inner.Insert(index, Unwrap(value)); }
+    public override void Remove(object value) { _wrappers.Remove((DbParameter)value); inner.Remove(Unwrap(value)); }
+    public override void RemoveAt(int index) { _wrappers.RemoveAt(index); inner.RemoveAt(index); }
+    public override void RemoveAt(string parameterName) { var idx = IndexOf(parameterName); if (idx >= 0) RemoveAt(idx); }
+    protected override DbParameter GetParameter(int index) => _wrappers[index];
+    protected override DbParameter GetParameter(string parameterName) => _wrappers[IndexOf(parameterName)];
+    protected override void SetParameter(int index, DbParameter value) { _wrappers[index] = value; inner[index] = Unwrap(value); }
+    protected override void SetParameter(string parameterName, DbParameter value) { var idx = IndexOf(parameterName); SetParameter(idx, value); }
 }
 
 internal sealed class FakeDbParameterCollection : DbParameterCollection

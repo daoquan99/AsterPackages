@@ -17,7 +17,6 @@ internal sealed class DapperOutboxPublisher(
 {
     private const int MaxBatchMessages = 1_000;
     private const int MaxNotBeforeDays = 365;
-    private const int MaxDestinationLength = 512;
 
     private readonly AsterDapperMessagingOptions _options = optionsAccessor.Value;
 
@@ -172,7 +171,7 @@ internal sealed class DapperOutboxPublisher(
             var msg = messages[i];
             if (msg is null)
             {
-                throw new ArgumentException($"Message at index {i} cannot be null.", nameof(messages));
+                throw new ArgumentNullException(nameof(messages), $"Message at index {i} cannot be null.");
             }
 
             var itemOptions = options?.Invoke(msg);
@@ -191,9 +190,17 @@ internal sealed class DapperOutboxPublisher(
 
         if (builtDeliveries.Count >= _options.BulkInsertThreshold)
         {
-            if (AreUniformScheduling(builtDeliveries))
+            if (!provider.SupportsBulkInsert(connection, transaction))
             {
-                await provider.BulkInsertBatchAsync(
+                DapperLog.BulkInsertFallback(
+                    logger,
+                    provider.ProviderName,
+                    builtDeliveries.Count,
+                    "connection/transaction wrapper does not expose native provider bulk insert");
+            }
+            else if (AreUniformScheduling(builtDeliveries))
+            {
+                var usedBulk = await provider.BulkInsertBatchAsync(
                     connection,
                     transaction,
                     _options.Schema,
@@ -201,11 +208,25 @@ internal sealed class DapperOutboxPublisher(
                     builtDeliveries,
                     _options.CommandTimeout,
                     cancellationToken).ConfigureAwait(false);
-                DapperLog.BulkInsertCompleted(logger, provider.ProviderName, builtMessages.Count, builtDeliveries.Count);
+                if (usedBulk)
+                {
+                    DapperLog.BulkInsertCompleted(logger, provider.ProviderName, builtMessages.Count, builtDeliveries.Count);
+                }
+                else
+                {
+                    DapperLog.BulkInsertFallback(
+                        logger,
+                        provider.ProviderName,
+                        builtDeliveries.Count,
+                        "provider bulk delivery ordering limit exceeded");
+                }
+
                 return;
             }
-
-            DapperLog.BulkInsertFallback(logger, provider.ProviderName, builtDeliveries.Count, "deliveries have mixed NotBefore scheduling");
+            else
+            {
+                DapperLog.BulkInsertFallback(logger, provider.ProviderName, builtDeliveries.Count, "deliveries have mixed NotBefore scheduling");
+            }
         }
 
         await provider.EnqueueBatchMultiRowAsync(
@@ -261,6 +282,15 @@ internal sealed class DapperOutboxPublisher(
             throw new NotSupportedException(
                 $"Dapper outbox persistence requires a JSON content type; serializer produced '{envelope.ContentType}'.");
         }
+
+        DapperSchemaValidation.ValidateRequiredMaxLength(envelope.MessageId, DapperSchemaValidation.MaxMessageIdLength, nameof(envelope.MessageId));
+        DapperSchemaValidation.ValidateRequiredMaxLength(envelope.MessageType, DapperSchemaValidation.MaxMessageTypeLength, nameof(envelope.MessageType));
+        DapperSchemaValidation.ValidateRequiredMaxLength(envelope.ContentType, DapperSchemaValidation.MaxContentTypeLength, nameof(envelope.ContentType));
+        DapperSchemaValidation.ValidateOptionalMaxLength(envelope.CorrelationId, DapperSchemaValidation.MaxCorrelationIdLength, nameof(envelope.CorrelationId));
+        DapperSchemaValidation.ValidateOptionalMaxLength(envelope.CausationId, DapperSchemaValidation.MaxCausationIdLength, nameof(envelope.CausationId));
+        DapperSchemaValidation.ValidateOptionalMaxLength(envelope.TraceParent, DapperSchemaValidation.MaxTraceParentLength, nameof(envelope.TraceParent));
+        DapperSchemaValidation.ValidateOptionalMaxLength(envelope.TenantId, DapperSchemaValidation.MaxTenantIdLength, nameof(envelope.TenantId));
+        DapperSchemaValidation.ValidateOptionalMaxLength(envelope.PartitionKey, DapperSchemaValidation.MaxPartitionKeyLength, nameof(envelope.PartitionKey));
 
         var transports = ResolveTransports(publishOptions);
         var destination = ResolveDestination(envelope, validatedSendTo, publishOptions);
@@ -366,18 +396,18 @@ internal sealed class DapperOutboxPublisher(
         if (validatedSendTo is not null)
         {
             var destination = OutboxDestinations.SendPrefix + validatedSendTo;
-            if (destination.Length > MaxDestinationLength)
+            if (destination.Length > DapperSchemaValidation.MaxDestinationLength)
             {
-                throw new ArgumentException($"SendTo destination exceeds maximum length of {MaxDestinationLength}.", nameof(publishOptions));
+                throw new ArgumentException($"SendTo destination exceeds maximum length of {DapperSchemaValidation.MaxDestinationLength}.", nameof(publishOptions));
             }
 
             return destination;
         }
 
         var pubDest = $"{OutboxDestinations.PublishPrefix}{envelope.MessageType}/v{envelope.SchemaVersion}";
-        if (pubDest.Length > MaxDestinationLength)
+        if (pubDest.Length > DapperSchemaValidation.MaxDestinationLength)
         {
-            throw new ArgumentException($"Publish destination exceeds maximum length of {MaxDestinationLength}.", nameof(publishOptions));
+            throw new ArgumentException($"Publish destination exceeds maximum length of {DapperSchemaValidation.MaxDestinationLength}.", nameof(publishOptions));
         }
 
         return pubDest;
