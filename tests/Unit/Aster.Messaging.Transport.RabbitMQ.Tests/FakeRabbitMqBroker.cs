@@ -420,10 +420,25 @@ internal sealed class FakeRabbitMqChannel : IChannel
         _dispatchConcurrency = options?.ConsumerDispatchConcurrency ?? 1;
     }
 
+    private ShutdownEventArgs? _closeReason;
+    private int _disposed;
+
     public FakeRabbitMqConnection? OwnerConnection { get; }
-    public bool WasExplicitlyClosedByApplication => CloseReason?.Initiator == ShutdownInitiator.Application;
+    public bool WasExplicitlyClosedByApplication => _closeReason?.Initiator == ShutdownInitiator.Application;
     public int ChannelNumber { get; }
-    public ShutdownEventArgs? CloseReason { get; private set; }
+    public bool ThrowObjectDisposedOnCloseReasonAfterDispose { get; set; }
+    public ShutdownEventArgs? CloseReason
+    {
+        get
+        {
+            ObjectDisposedException.ThrowIf(
+                ThrowObjectDisposedOnCloseReasonAfterDispose && Volatile.Read(ref _disposed) != 0,
+                "RabbitMQ.Client.Impl.AutorecoveringChannel");
+
+            return _closeReason;
+        }
+        private set => _closeReason = value;
+    }
     public IAsyncBasicConsumer? DefaultConsumer { get; set; }
     public bool IsClosed => !IsOpen;
     public bool IsOpen
@@ -905,6 +920,12 @@ internal sealed class FakeRabbitMqChannel : IChannel
         await CloseCoreAsync(args).ConfigureAwait(false);
     }
 
+    public async Task SimulatePeerShutdownBeforeEventDispatchedAsync(ushort replyCode = 504, string replyText = "simulated pre-event peer shutdown")
+    {
+        var args = new ShutdownEventArgs(ShutdownInitiator.Peer, replyCode, replyText);
+        await CloseCoreAsync(args, suppressShutdownEvent: true).ConfigureAwait(false);
+    }
+
     internal void SimulateAutoRecoverForTest()
     {
         lock (_gate)
@@ -930,7 +951,9 @@ internal sealed class FakeRabbitMqChannel : IChannel
     public Task CloseAsync(ShutdownEventArgs reason, bool abort, CancellationToken cancellationToken)
         => CloseCoreAsync(reason);
 
-    private async Task CloseCoreAsync(ShutdownEventArgs args)
+    private Task CloseCoreAsync(ShutdownEventArgs args) => CloseCoreAsync(args, suppressShutdownEvent: false);
+
+    private async Task CloseCoreAsync(ShutdownEventArgs args, bool suppressShutdownEvent)
     {
         List<BrokerQueuedMessage> toRequeue;
         List<TaskCompletionSource> pendingConfirms;
@@ -951,7 +974,7 @@ internal sealed class FakeRabbitMqChannel : IChannel
             _unacked.Clear();
             pendingConfirms = _pendingPublishConfirms.Values.ToList();
             _pendingPublishConfirms.Clear();
-            shutdownHandler = ChannelShutdownAsync;
+            shutdownHandler = suppressShutdownEvent ? null : ChannelShutdownAsync;
         }
 
         if (!SimulateOrphanedConfirmOnClose && pendingConfirms.Count > 0)
@@ -979,9 +1002,17 @@ internal sealed class FakeRabbitMqChannel : IChannel
         }
     }
 
-    public ValueTask DisposeAsync() => new(CloseAsync());
+    public async ValueTask DisposeAsync()
+    {
+        await CloseAsync().ConfigureAwait(false);
+        Volatile.Write(ref _disposed, 1);
+    }
 
-    public void Dispose() => CloseAsync().GetAwaiter().GetResult();
+    public void Dispose()
+    {
+        CloseAsync().GetAwaiter().GetResult();
+        Volatile.Write(ref _disposed, 1);
+    }
 
     public void PumpDeliveries()
     {

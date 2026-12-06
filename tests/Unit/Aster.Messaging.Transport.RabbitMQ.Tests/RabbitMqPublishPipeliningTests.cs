@@ -1985,4 +1985,247 @@ public sealed class RabbitMqPublishPipeliningTests
         Assert.Contains("stopping or stopped", ex.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(0, transport.PublishConfirmTimeoutRecordedCount);
     }
+
+    [Fact]
+    public async Task Send_WhenChannelClosedUnexpectedlyBeforeShutdownEventFires_ClearsDeclaredExchangesCache()
+    {
+        var (broker, created, hooks) = CreateHarness();
+
+        await using var transport = new RabbitMqTransport
+        {
+            PublisherChannelCount = 1,
+            MaxInFlightPublishesPerChannel = 8,
+            SeparateConsumerConnection = false,
+            PublishTimeout = TimeSpan.FromSeconds(5),
+            TestHooks = hooks,
+        }.ConnectionString("amqp://guest:guest@localhost:5672/");
+
+        await transport.Start("rmq");
+        var pubConn = created[0].Connection;
+
+        // 1. Seed _declaredExchanges via an initial Publish.
+        var seed = await transport.Publisher.Publish(CreateEnvelope("seed-evict"));
+        Assert.True(seed is { Confirmed: true, Routed: true });
+        var ch1 = Assert.Single(pubConn.Channels);
+        Assert.Equal(1, ch1.ExchangeDeclareCount);
+
+        // 2. Simulate an unexpected peer channel close (504) during Send BEFORE ChannelShutdownAsync event fires:
+        //    SendCore calls ResetChannelCoreAsync / ResetChannelIfCurrentAsync, which unsubscribes ChannelShutdownAsync.
+        var closedOnce = 0;
+        hooks.BeforeBasicPublish = async _ =>
+        {
+            if (Interlocked.Exchange(ref closedOnce, 1) == 0)
+            {
+                await ch1.SimulatePeerShutdownBeforeEventDispatchedAsync(504, "pre-event peer channel close").ConfigureAwait(false);
+                throw new AlreadyClosedException(new ShutdownEventArgs(ShutdownInitiator.Peer, 504, "pre-event peer channel close"));
+            }
+        };
+
+        var sendResult = await transport.Publisher.Send(CreateEnvelope("trigger-send"), "orders").WaitAsync(SafetyTimeout);
+        Assert.True(sendResult is { Confirmed: true, Routed: true });
+        Assert.Equal(2, pubConn.Channels.Count);
+        var ch2 = pubConn.Channels[1];
+
+        // 3. Subsequent Publish must re-declare the exchange because ch1 closed unexpectedly.
+        hooks.BeforeBasicPublish = null;
+        var afterPublish = await transport.Publisher.Publish(CreateEnvelope("after-evict")).WaitAsync(SafetyTimeout);
+        Assert.True(afterPublish is { Confirmed: true, Routed: true });
+        Assert.True(ch2.ExchangeDeclareCount >= 1, $"Expected _declaredExchanges eviction on unexpected channel close before shutdown event, ch2.ExchangeDeclareCount={ch2.ExchangeDeclareCount}.");
+
+        // 4. Also verify post-dispatch unexpected 504 shutdown during Send (before ChannelShutdownAsync fires) clears _declaredExchanges.
+        var postDispatchOnce = 0;
+        broker.BeforeBasicPublishAsync = async (_, _, _) =>
+        {
+            if (Interlocked.Exchange(ref postDispatchOnce, 1) == 0)
+            {
+                await ch2.SimulatePeerShutdownBeforeEventDispatchedAsync(504, "post-dispatch pre-event peer close").ConfigureAwait(false);
+                throw new AlreadyClosedException(new ShutdownEventArgs(ShutdownInitiator.Peer, 504, "post-dispatch pre-event peer close"));
+            }
+        };
+
+        await Assert.ThrowsAsync<TransportUnavailableException>(() =>
+            transport.Publisher.Send(CreateEnvelope("trigger-send-post"), "orders")).WaitAsync(SafetyTimeout);
+        broker.BeforeBasicPublishAsync = null;
+
+        var afterPostDispatch = await transport.Publisher.Publish(CreateEnvelope("after-post-evict")).WaitAsync(SafetyTimeout);
+        Assert.True(afterPostDispatch is { Confirmed: true, Routed: true });
+        Assert.Equal(3, pubConn.Channels.Count);
+        var ch3 = pubConn.Channels[2];
+        Assert.True(ch3.ExchangeDeclareCount >= 1, $"Expected _declaredExchanges eviction after post-dispatch unexpected channel close, ch3.ExchangeDeclareCount={ch3.ExchangeDeclareCount}.");
+
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task PublishBatch_MultiChunk_Chunk2TimesOutWaitingForInFlightGate_DoesNotRecordConfirmTimeoutOrResetChannel()
+    {
+        var (broker, created, hooks) = CreateHarness();
+        const int maxInFlight = 2;
+        var b0InFlight = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var b1InBeforePublish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseB1BeforePublish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseChunk1Confirms = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hogEnteredCount = 0;
+        var bothHogsInFlight = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseHogs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var b1Seen = 0;
+
+        hooks.BeforeBasicPublish = async ct =>
+        {
+            // b-1 is the 2nd item of Chunk 1 (after warm): hold WriteGate here briefly so hog-1/hog-2 queue on InFlightGate AHEAD of Chunk 2.
+            if (Interlocked.Increment(ref b1Seen) == 3) // 1=warm, 2=b-0, 3=b-1
+            {
+                b1InBeforePublish.TrySetResult();
+                await releaseB1BeforePublish.Task.WaitAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+            }
+        };
+
+        broker.BasicPublishConfirmAsync = async (_, _, props, _, ct) =>
+        {
+            if (props.MessageId == "b-0")
+            {
+                b0InFlight.TrySetResult();
+                await releaseChunk1Confirms.Task.WaitAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+            }
+            else if (props.MessageId == "b-1")
+            {
+                await releaseChunk1Confirms.Task.WaitAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+            }
+            else if (props.MessageId is "hog-1" or "hog-2")
+            {
+                if (Interlocked.Increment(ref hogEnteredCount) == 2)
+                {
+                    bothHogsInFlight.TrySetResult();
+                }
+
+                await releaseHogs.Task.WaitAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+            }
+        };
+
+        await using var transport = new RabbitMqTransport
+        {
+            PublisherChannelCount = 1,
+            MaxInFlightPublishesPerChannel = maxInFlight,
+            SeparateConsumerConnection = true,
+            PublishTimeout = TimeSpan.FromMilliseconds(600),
+            ConsumerAckBatchSize = 1,
+            ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(5),
+            TestHooks = hooks,
+        }.ConnectionString("amqp://guest:guest@localhost:5672/");
+
+        await transport.Start("rmq");
+        var conConn = created.Single(c => c.Factory.ClientProvidedName?.EndsWith("-consume", StringComparison.Ordinal) == true).Connection;
+        var ep = new EndpointDefinition("orders", "rmq", [new MessageContractId("orders.pipelined", 1)], PrefetchCount: 16, ConcurrentMessageLimit: 1, Durable: true);
+        await transport.Provisioner.Provision(ep);
+        await using var consumer = transport.CreateConsumer(ep, (_, _) => Task.CompletedTask);
+        await consumer.Start();
+        var conCh = conConn.LatestConsumerChannel!;
+
+        Assert.True((await transport.Publisher.Publish(CreateEnvelope("warm"))).Confirmed);
+        var batchPublisher = Assert.IsAssignableFrom<ITransportBatchPublisher>(transport.Publisher);
+
+        try
+        {
+            var batchItems = new[]
+            {
+                new TransportBatchItem(CreateEnvelope("b-0"), Destination: null),
+                new TransportBatchItem(CreateEnvelope("b-1"), Destination: null),
+                new TransportBatchItem(CreateEnvelope("b-2"), Destination: null),
+            };
+
+            var batchTask = batchPublisher.PublishBatch(batchItems);
+            await Task.WhenAll(b0InFlight.Task, b1InBeforePublish.Task).WaitAsync(SafetyTimeout);
+            await Task.Delay(200);
+
+            // Launch hog-1 & hog-2 while b-1 holds WriteGate (so InFlightGate permits == 0 and Chunk 2 hasn't called InFlightGate.WaitAsync yet).
+            var hog1 = transport.Publisher.Publish(CreateEnvelope("hog-1"));
+            var hog2 = transport.Publisher.Publish(CreateEnvelope("hog-2"));
+            await Task.Delay(30);
+
+            // Release b-1 from BeforeBasicPublish -> Chunk 1 finishes emitting b-1, releases WriteGate, then Chunk 2 queues behind hog-1/hog-2.
+            releaseB1BeforePublish.TrySetResult();
+            await Task.Delay(20);
+
+            // Release Chunk 1 confirms -> b-0 and b-1 confirm; hog-1 & hog-2 acquire both InFlightGate permits ahead of Chunk 2.
+            releaseChunk1Confirms.TrySetResult();
+            await bothHogsInFlight.Task.WaitAsync(SafetyTimeout);
+
+            var results = await batchTask.WaitAsync(SafetyTimeout);
+            Assert.Equal(3, results.Count);
+            Assert.True(results[0].Result is { Confirmed: true, Routed: true });
+            Assert.True(results[1].Result is { Confirmed: true, Routed: true });
+            var b2Err = Assert.IsType<TransportUnavailableException>(results[2].Error);
+            Assert.IsType<TimeoutException>(b2Err.InnerException);
+
+            // Chunk 2 timed out waiting on client InFlightGate (NOT broker confirm): must NOT record confirm timeout, pause consumer, or reset healthy channel!
+            Assert.Equal(0, transport.PublishConfirmTimeoutRecordedCount);
+            Assert.Equal(0L, transport.PublisherChannelResetCount);
+            Assert.Equal(TransportHealthStatus.Healthy, ((ITransportHealthProbe)transport).GetHealth().Status);
+            Assert.True(conCh.IsOpen);
+
+            releaseHogs.TrySetResult();
+            var h1 = await hog1.WaitAsync(SafetyTimeout);
+            var h2 = await hog2.WaitAsync(SafetyTimeout);
+            Assert.True(h1.Confirmed && h2.Confirmed);
+            Assert.Equal(maxInFlight, transport.AvailablePublisherInFlightPermitsForTesting);
+        }
+        finally
+        {
+            releaseB1BeforePublish.TrySetResult();
+            releaseChunk1Confirms.TrySetResult();
+            releaseHogs.TrySetResult();
+        }
+
+        await consumer.Stop();
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task PublishBatch_WhenChannelDisposedBeforeInnerLoopCloseReasonRead_MapsToTransportUnavailableNotObjectDisposedException()
+    {
+        var (broker, created, hooks) = CreateHarness();
+        var emitIndex = 0;
+
+        await using var transport = new RabbitMqTransport
+        {
+            PublisherChannelCount = 1,
+            MaxInFlightPublishesPerChannel = 8,
+            SeparateConsumerConnection = false,
+            PublishTimeout = TimeSpan.FromSeconds(5),
+            TestHooks = hooks,
+        }.ConnectionString("amqp://guest:guest@localhost:5672/");
+
+        await transport.Start("rmq");
+        var pubConn = created[0].Connection;
+        var batchPublisher = Assert.IsAssignableFrom<ITransportBatchPublisher>(transport.Publisher);
+
+        // Warm up ch1 and configure CloseReason to throw ObjectDisposedException once disposed (mirrors RabbitMQ.Client AutorecoveringChannel).
+        Assert.True((await transport.Publisher.Send(CreateEnvelope("warm-dispose"), "orders")).Confirmed);
+        var ch1 = Assert.Single(pubConn.Channels);
+        ch1.ThrowObjectDisposedOnCloseReasonAfterDispose = true;
+
+        hooks.BeforeBasicPublish = async _ =>
+        {
+            if (Interlocked.Increment(ref emitIndex) == 2)
+            {
+                await ch1.SimulateChannelShutdownAsync(320, "CONNECTION_FORCED").ConfigureAwait(false);
+            }
+        };
+
+        var results = await batchPublisher.PublishBatch(
+        [
+            new TransportBatchItem(CreateEnvelope("d-0"), Destination: "orders"),
+            new TransportBatchItem(CreateEnvelope("d-1"), Destination: "orders"),
+            new TransportBatchItem(CreateEnvelope("d-2"), Destination: "orders"),
+            new TransportBatchItem(CreateEnvelope("d-3"), Destination: "orders"),
+        ]).WaitAsync(SafetyTimeout);
+
+        Assert.Equal(4, results.Count);
+        Assert.IsType<TransportUnavailableException>(results[1].Error);
+        Assert.IsType<TransportUnavailableException>(results[2].Error);
+        Assert.IsType<TransportUnavailableException>(results[3].Error);
+        Assert.Equal(8, transport.AvailablePublisherInFlightPermitsForTesting);
+
+        await transport.Stop();
+    }
 }

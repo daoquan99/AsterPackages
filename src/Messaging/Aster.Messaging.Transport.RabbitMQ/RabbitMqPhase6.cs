@@ -530,7 +530,9 @@ public sealed partial class RabbitMqTransport
                         channelState = slot.TryAcquireChannelState(channel);
                         if (channelState is null || !channel.IsOpen || channelState.IsShutdownRequested)
                         {
-                            throw new AlreadyClosedException(channel.CloseReason ?? new ShutdownEventArgs(ShutdownInitiator.Peer, 200, "RabbitMQ channel closed before dead-letter dispatch."));
+                            throw new AlreadyClosedException(
+                                TryGetCloseReasonSafe(channel, channelState)
+                                ?? new ShutdownEventArgs(ShutdownInitiator.Peer, 200, "RabbitMQ channel closed before dead-letter dispatch."));
                         }
 
                         attemptCts = CancellationTokenSource.CreateLinkedTokenSource(token, channelState.ShutdownCts.Token);
@@ -582,6 +584,11 @@ public sealed partial class RabbitMqTransport
                     }
 
                     var refusal = IsChannelLevelRefusal(ex, connection);
+                    if (ex.ShutdownReason is { Initiator: not ShutdownInitiator.Application } && !refusal)
+                    {
+                        _declaredExchanges.Clear();
+                    }
+
                     if (attempt == 0 && ((!basicPublishInvoked && ex is AlreadyClosedException) || refusal))
                     {
                         continue;
@@ -659,6 +666,16 @@ public sealed partial class RabbitMqTransport
         catch (ObjectDisposedException) when (IsDisposeRequested() || IsStoppingOrStopped())
         {
             throw new InvalidOperationException("RabbitMqTransport is stopping or stopped.");
+        }
+        catch (ObjectDisposedException ex)
+        {
+            if (enteredBrokerSection)
+            {
+                await slot.ResetChannelIfCurrentAsync(channel, GetSafeDisposeToken()).ConfigureAwait(false);
+            }
+
+            _declaredExchanges.Clear();
+            throw CreatePublishUnavailableException($"RabbitMQ transport channel was disposed ({ex.GetType().Name}).");
         }
         catch (Exception ex) when (ex is IOException or SocketException or BrokerUnreachableException or ConnectFailureException)
         {
