@@ -22,5 +22,5 @@ public static TransportHealth CheckHealth(ITransportHealthProbe probe) =>
 
 ## Documentation
 
-- [Messaging Runtime Guide](../../../docs/site/articles/messaging.md)
-- [Delivery Semantics](../../../docs/site/articles/delivery-semantics.md)
+- See the *Messaging Runtime Guide* article in the ASTER documentation (`docs/site/articles/messaging.md`).
+- See the *Delivery Semantics* article in the ASTER documentation (`docs/site/articles/delivery-semantics.md`).

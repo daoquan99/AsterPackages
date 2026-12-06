@@ -39,5 +39,5 @@ services.AddAsterMessaging(messaging =>
 
 ## Documentation
 
-- [Redis Streams Transport Guide](../../../docs/site/articles/transports-redis.md)
-- [Delivery Semantics](../../../docs/site/articles/delivery-semantics.md)
+- See the *Redis Streams Transport Guide* article in the ASTER documentation (`docs/site/articles/transports-redis.md`).
+- See the *Delivery Semantics* article in the ASTER documentation (`docs/site/articles/delivery-semantics.md`).

@@ -38,5 +38,5 @@ var reply = await sender.Send(new Ping("hello"), CancellationToken.None);
 
 ## Documentation
 
-- [Mediator Guide](../../../docs/site/articles/mediator.md)
-- [Source Generators Guide](../../../docs/site/articles/source-generators.md)
+- See the *Mediator Guide* article in the ASTER documentation (`docs/site/articles/mediator.md`).
+- See the *Source Generators Guide* article in the ASTER documentation (`docs/site/articles/source-generators.md`).

@@ -33,5 +33,5 @@ var dto = mapper.Map<Order, OrderDto>(new Order { Id = 1, Customer = new Custome
 
 ## Documentation
 
-- [Mapping Guide](../../../docs/site/articles/mapping.md)
-- [Source Generators Guide](../../../docs/site/articles/source-generators.md)
+- See the *Mapping Guide* article in the ASTER documentation (`docs/site/articles/mapping.md`).
+- See the *Source Generators Guide* article in the ASTER documentation (`docs/site/articles/source-generators.md`).

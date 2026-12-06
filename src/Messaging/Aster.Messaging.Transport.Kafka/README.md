@@ -35,5 +35,5 @@ services.AddAsterMessaging(messaging =>
 
 ## Documentation
 
-- [Kafka Transport Guide](../../../docs/site/articles/transports-kafka.md)
-- [Delivery Semantics](../../../docs/site/articles/delivery-semantics.md)
+- See the *Kafka Transport Guide* article in the ASTER documentation (`docs/site/articles/transports-kafka.md`).
+- See the *Delivery Semantics* article in the ASTER documentation (`docs/site/articles/delivery-semantics.md`).

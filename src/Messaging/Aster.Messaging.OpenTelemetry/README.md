@@ -7,7 +7,12 @@ OpenTelemetry instrumentation registration helpers (`AddAsterMessagingInstrument
 ```bash
 dotnet add package Aster.Messaging --prerelease
 dotnet add package Aster.Messaging.OpenTelemetry --prerelease
+# Aster.Messaging.OpenTelemetry depends only on OpenTelemetry.Api; install hosting & an exporter in your app:
+dotnet add package OpenTelemetry.Extensions.Hosting
+dotnet add package OpenTelemetry.Exporter.OpenTelemetryProtocol
 ```
+
+`Aster.Messaging.OpenTelemetry` references only `OpenTelemetry.Api`, so applications wiring `AddOpenTelemetry()` and `.AddOtlpExporter()` should install `OpenTelemetry.Extensions.Hosting` and `OpenTelemetry.Exporter.OpenTelemetryProtocol` (or your chosen OpenTelemetry exporter).
 
 ## Quick Start
 
@@ -27,5 +32,5 @@ services.AddOpenTelemetry()
 
 ## Documentation
 
-- [Observability Guide](../../../docs/site/articles/observability.md)
-- [Security Guide](../../../docs/site/articles/security.md)
+- See the *Observability Guide* article in the ASTER documentation (`docs/site/articles/observability.md`).
+- See the *Security Guide* article in the ASTER documentation (`docs/site/articles/security.md`).

@@ -13,7 +13,7 @@ dotnet add package Aster.Messaging.Abstractions --prerelease
 ```csharp
 using Aster.Messaging;
 
-[AsterMessage("orders.order-created", Version = 1)]
+[AsterMessage("orders.order-created", 1)]
 public sealed record OrderCreated(Guid OrderId, decimal Total);
 
 public sealed class OrderCreatedConsumer : IConsumer<OrderCreated>
@@ -27,5 +27,5 @@ public sealed class OrderCreatedConsumer : IConsumer<OrderCreated>
 
 ## Documentation
 
-- [Messaging Runtime Guide](../../../docs/site/articles/messaging.md)
-- [Delivery Semantics](../../../docs/site/articles/delivery-semantics.md)
+- See the *Messaging Runtime Guide* article in the ASTER documentation (`docs/site/articles/messaging.md`).
+- See the *Delivery Semantics* article in the ASTER documentation (`docs/site/articles/delivery-semantics.md`).

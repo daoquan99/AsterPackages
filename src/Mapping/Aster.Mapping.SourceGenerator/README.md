@@ -40,5 +40,5 @@ services.AddAsterMapping(cfg =>
 
 ## Documentation
 
-- [Source Generators Guide](../../../docs/site/articles/source-generators.md)
-- [Mapping Guide](../../../docs/site/articles/mapping.md)
+- See the *Source Generators Guide* article in the ASTER documentation (`docs/site/articles/source-generators.md`).
+- See the *Mapping Guide* article in the ASTER documentation (`docs/site/articles/mapping.md`).

@@ -16,7 +16,7 @@ Toàn bộ số liệu dưới đây giữ **nguyên văn** từ báo cáo Bench
 
 ### A. So sánh Mediator (`MediatorComparisonBenchmarks`)
 
-> **Lưu ý phương pháp đo:** Do tạo/hủy `IServiceScope` mỗi lần lặp (`[IterationSetup]`/`[IterationCleanup]`), BenchmarkDotNet ép `InvocationCount=1, UnrollFactor=1`, nên `Mean` chứa chi phí timer theo từng lần gọi (microsecond) và đa số khoảng chồng lấn. Chỉ dùng cột **`Allocated`** để so sánh cho suite này; tốc độ nanosecond thực tế xem ở bảng *Hot Path vs W0 Baseline* bên dưới.
+> **Lưu ý phương pháp đo:** Do tạo/hủy `IServiceScope` mỗi lần lặp (`[IterationSetup]`/`[IterationCleanup]`), BenchmarkDotNet ép `InvocationCount=1, UnrollFactor=1`, nên `Mean` chứa chi phí timer theo từng lần gọi (microsecond) và đa số khoảng chồng lấn. Chỉ dùng cột **`Allocated`** để so sánh cho suite này; tốc độ nanosecond thực tế xem ở bảng *Hot Path trước/sau tối ưu* bên dưới.
 
 | Method | Mean | Error | StdDev | Median | Allocated |
 |---|---:|---:|---:|---:|---:|
@@ -58,14 +58,14 @@ Toàn bộ số liệu dưới đây giữ **nguyên văn** từ báo cáo Bench
 | `Mapperly` | 92.55 ns | 1.851 ns | 1.731 ns | 1.02 | 928 B |
 | `HandWritten` | 90.64 ns | 1.776 ns | 1.661 ns | 1.00 | 928 B |
 
-### D. Hot Path ASTER trước/sau tối ưu Phase 6–9 (`Aster.Benchmarks` vs W0 `baseline-bbf02f4`)
+### D. Hot Path ASTER trước/sau tối ưu Phase 6–9 (`Aster.Benchmarks` vs baseline `bbf02f4`)
 
 | Benchmark / Method | Baseline Mean | Baseline Error | Baseline Allocated | After Mean | After Error | After StdDev | After Allocated | Nhận xét |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
 | `MediatorBenchmarks`: `Send_NoBehavior` (Transient) | 41.08 ns | 0.742 ns | 248 B | 29.51 ns | 0.355 ns | 0.332 ns | 168 B | Nhanh hơn (không chồng lấn); −80 B |
 | `MediatorBenchmarks`: `Send_TwoBehaviors` (Transient) | 85.06 ns | 1.734 ns | 568 B | 66.27 ns | 0.789 ns | 0.738 ns | 400 B | Nhanh hơn (không chồng lấn); −168 B |
 | `MediatorBenchmarks`: `Publish_TwoHandlers` | 37.63 ns | 0.627 ns | 48 B | 31.56 ns | 0.494 ns | 0.642 ns | 48 B | Nhanh hơn (không chồng lấn) |
-| `MediatorBenchmarks`: `Send_NoBehavior_Singleton` | — | — | — | 29.88 ns | 0.629 ns | 0.903 ns | 144 B | AC-P1 baseline |
+| `MediatorBenchmarks`: `Send_NoBehavior_Singleton` | — | — | — | 29.88 ns | 0.629 ns | 0.903 ns | 144 B | Singleton baseline (0 behavior) |
 | `MediatorBenchmarks`: `Send_TwoBehaviors_Singleton` | — | — | — | 65.47 ns | 1.167 ns | 1.092 ns | 328 B | Chi phí 2 behavior: 184 B (≤ 202 B) |
 | `MappingBenchmarks`: `Flat DTO (10 properties)` | 19.63 ns | 0.452 ns | 104 B | 17.35 ns | 0.280 ns | 0.262 ns | 104 B | Nhanh hơn (không chồng lấn) |
 | `MappingBenchmarks`: `Nested DTO + List (10 items)` | 157.19 ns | 3.046 ns | 792 B | 134.97 ns | 2.656 ns | 2.485 ns | 792 B | Nhanh hơn (không chồng lấn) |

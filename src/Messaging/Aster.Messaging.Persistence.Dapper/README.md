@@ -9,7 +9,9 @@ Install one database provider package (`Aster.Messaging.Persistence.Dapper.SqlSe
 ```bash
 dotnet add package Aster.Messaging --prerelease
 dotnet add package Aster.Messaging.Persistence --prerelease
-dotnet add package Aster.Messaging.Persistence.Dapper --prerelease
+# Choose one database provider (pulls Aster.Messaging.Persistence.Dapper transitively):
+dotnet add package Aster.Messaging.Persistence.Dapper.SqlServer --prerelease
+# or: dotnet add package Aster.Messaging.Persistence.Dapper.PostgreSql --prerelease
 ```
 
 ## Quick Start
@@ -18,6 +20,13 @@ dotnet add package Aster.Messaging.Persistence.Dapper --prerelease
 using Aster.Messaging.Persistence;
 using Aster.Messaging.Persistence.Dapper;
 using Microsoft.Extensions.DependencyInjection;
+
+// Register a single Dapper provider (or AddAsterDapperPostgreSql(postgresConnectionString, ...)):
+services.AddAsterDapperSqlServer(sqlConnectionString, o =>
+{
+    o.DefaultTransport = "rabbit";
+    o.BulkInsertThreshold = 32;
+});
 
 services.AddAsterDapperInbox(o =>
 {
@@ -31,5 +40,5 @@ services.AddAsterOutboxDispatcher(o => o.BatchSize = 100);
 
 ## Documentation
 
-- [Dapper Persistence Guide](../../../docs/site/articles/persistence-dapper.md)
-- [Delivery Semantics](../../../docs/site/articles/delivery-semantics.md)
+- See the *Dapper Persistence Guide* article in the ASTER documentation (`docs/site/articles/persistence-dapper.md`).
+- See the *Delivery Semantics* article in the ASTER documentation (`docs/site/articles/delivery-semantics.md`).

@@ -72,9 +72,9 @@ Từ `1.0.0-rc.3`, giới hạn cấu hình của `RabbitMqTransport.PublisherCh
 
 ---
 
-## 3. `ChannelAckBatcher`: Phục hồi kênh sau Recovery (ADR-035 N1) & Chống trôi bộ đếm
+## 3. `ChannelAckBatcher`: Phục hồi kênh sau Recovery (ADR-035) & Chống trôi bộ đếm
 
-1. **Khôi phục batch ack sau mất kết nối (`ADR-035 N1`):** Ở `1.0.0-rc.2`, khi kết nối rớt và `RabbitMQ.Client` tự phục hồi `AutorecoveringChannel`, consumer giữ kênh cũ ở trạng thái ack đơn vĩnh viễn (`_permanentlyIndividualAck = true`). Từ `1.0.0-rc.3`, sau khi connection recovery hoàn tất, consumer chủ động đóng kênh cũ và tạo **`IChannel` mới** + **`ChannelAckBatcher` mới** để khôi phục cumulative `basic.ack(multiple: true)`.
+1. **Khôi phục batch ack sau mất kết nối (`ADR-035`):** Ở `1.0.0-rc.2`, khi kết nối rớt và `RabbitMQ.Client` tự phục hồi `AutorecoveringChannel`, consumer giữ kênh cũ ở trạng thái ack đơn vĩnh viễn (`_permanentlyIndividualAck = true`). Từ `1.0.0-rc.3`, sau khi connection recovery hoàn tất, consumer chủ động đóng kênh cũ và tạo **`IChannel` mới** + **`ChannelAckBatcher` mới** để khôi phục cumulative `basic.ack(multiple: true)`.
    - Hàng rào thế hệ (`IsGenerationActive` được kiểm tra lại bên trong `_channelOpGate`) ngăn tuyệt đối việc gửi `BasicAck`/`BasicNack`/`BasicReject` bằng delivery tag của kênh cũ sang kênh mới. Các delivery đang in-flight/unacked trên kênh cũ tại thời điểm recovery sẽ được broker redeliver một lần sang kênh mới (giữ nguyên **at-least-once**).
 2. **Sửa lỗi trôi `_aboveWatermarkReadyCount`:** `ChannelAckBatcher.DrainAboveWatermarkReadyToAckLocked` nay luôn đồng bộ `_aboveWatermarkReadyCount` và biên `_readyMinTag`/`_readyMaxTag` về `0`, đồng thời `FlushLoopAsync` xóa sạch cờ chờ khi hết việc, loại bỏ nguy cơ spin loop hoặc treo khi `Stop()`/`DisposeAsync()`.
 

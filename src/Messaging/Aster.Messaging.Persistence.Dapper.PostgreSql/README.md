@@ -35,5 +35,5 @@ services.AddAsterOutboxDispatcher(o => o.BatchSize = 100);
 
 ## Documentation
 
-- [Dapper Persistence Guide](../../../docs/site/articles/persistence-dapper.md)
-- [Delivery Semantics](../../../docs/site/articles/delivery-semantics.md)
+- See the *Dapper Persistence Guide* article in the ASTER documentation (`docs/site/articles/persistence-dapper.md`).
+- See the *Delivery Semantics* article in the ASTER documentation (`docs/site/articles/delivery-semantics.md`).

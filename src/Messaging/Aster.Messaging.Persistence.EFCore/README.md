@@ -32,5 +32,5 @@ services.AddAsterOutboxDispatcher();
 
 ## Documentation
 
-- [Outbox, Inbox & Scheduling Guide](../../../docs/site/articles/outbox-inbox.md)
-- [PostgreSQL Persistence Guide](../../../docs/site/articles/persistence-postgresql.md)
+- See the *Outbox, Inbox & Scheduling Guide* article in the ASTER documentation (`docs/site/articles/outbox-inbox.md`).
+- See the *PostgreSQL Persistence Guide* article in the ASTER documentation (`docs/site/articles/persistence-postgresql.md`).

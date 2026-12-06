@@ -30,5 +30,5 @@ services.AddAsterMessaging(messaging =>
 
 ## Documentation
 
-- [Getting Started](../../../docs/site/articles/getting-started.md)
-- [Messaging Runtime Guide](../../../docs/site/articles/messaging.md)
+- See the *Getting Started* article in the ASTER documentation (`docs/site/articles/getting-started.md`).
+- See the *Messaging Runtime Guide* article in the ASTER documentation (`docs/site/articles/messaging.md`).

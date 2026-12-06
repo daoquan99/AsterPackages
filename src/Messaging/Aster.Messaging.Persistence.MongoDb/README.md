@@ -37,5 +37,5 @@ services.AddAsterOutboxDispatcher(o => o.BatchSize = 100);
 
 ## Documentation
 
-- [MongoDB Persistence Guide](../../../docs/site/articles/persistence-mongodb.md)
-- [Delivery Semantics](../../../docs/site/articles/delivery-semantics.md)
+- See the *MongoDB Persistence Guide* article in the ASTER documentation (`docs/site/articles/persistence-mongodb.md`).
+- See the *Delivery Semantics* article in the ASTER documentation (`docs/site/articles/delivery-semantics.md`).

@@ -54,5 +54,5 @@ The generator writes `AsterMediator.g.cs` containing an internal `Aster.Mediator
 
 ## Documentation
 
-- [Source Generators Guide](../../../docs/site/articles/source-generators.md)
-- [Mediator Guide](../../../docs/site/articles/mediator.md)
+- See the *Source Generators Guide* article in the ASTER documentation (`docs/site/articles/source-generators.md`).
+- See the *Mediator Guide* article in the ASTER documentation (`docs/site/articles/mediator.md`).

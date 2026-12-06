@@ -34,5 +34,5 @@ services.AddHealthChecks()
 
 ## Documentation
 
-- [Health Checks Guide](../../../docs/site/articles/health-checks.md)
-- [Observability Guide](../../../docs/site/articles/observability.md)
+- See the *Health Checks Guide* article in the ASTER documentation (`docs/site/articles/health-checks.md`).
+- See the *Observability Guide* article in the ASTER documentation (`docs/site/articles/observability.md`).

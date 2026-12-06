@@ -102,7 +102,7 @@ using Aster.Messaging;
 using Aster.Messaging.Transport.InMemory;
 using Microsoft.Extensions.Hosting;
 
-[AsterMessage("orders.placed", Version = 1)]
+[AsterMessage("orders.placed", 1)]
 public sealed record OrderPlaced(Guid OrderId);
 
 public sealed class OrderPlacedConsumer : IConsumer<OrderPlaced>

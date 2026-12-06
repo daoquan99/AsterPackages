@@ -21,5 +21,5 @@ public static async Task<OutboxStatistics> ReadBacklogAsync(
 
 ## Documentation
 
-- [Outbox, Inbox & Scheduling Guide](../../../docs/site/articles/outbox-inbox.md)
-- [Delivery Semantics](../../../docs/site/articles/delivery-semantics.md)
+- See the *Outbox, Inbox & Scheduling Guide* article in the ASTER documentation (`docs/site/articles/outbox-inbox.md`).
+- See the *Delivery Semantics* article in the ASTER documentation (`docs/site/articles/delivery-semantics.md`).

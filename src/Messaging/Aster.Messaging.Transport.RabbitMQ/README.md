@@ -1,6 +1,6 @@
 # Aster.Messaging.Transport.RabbitMQ
 
-RabbitMQ transport for ASTER Messaging built on `RabbitMQ.Client` (`7.3.0`), supporting separate publish/consume connections (`SeparateConsumerConnection = true`), single-channel publisher confirm pipelining (`MaxInFlightPublishesPerChannel = 128`), cumulative consumer ack batching (`ConsumerAckBatchSize`), per-endpoint prefetch memory budgets (`ConsumerPrefetchMemoryBudgetBytes`), quorum queues, TTL delayed redelivery, DLQ administration, and strict TLS 1.2+. Delivery is at-least-once (never exactly-once).
+RabbitMQ transport for ASTER Messaging built on `RabbitMQ.Client` (`7.3.0`), supporting separate publish/consume connections (`SeparateConsumerConnection = true`), per-channel publisher-confirm pipelining (up to 128 in-flight publishes per channel, across a pool of publisher channels; `MaxInFlightPublishesPerChannel = 128`), cumulative consumer ack batching (`ConsumerAckBatchSize`), per-endpoint prefetch memory budgets (`ConsumerPrefetchMemoryBudgetBytes`), quorum queues, TTL delayed redelivery, DLQ administration, and strict TLS 1.2+. Delivery is at-least-once (never exactly-once).
 
 ## Installation
 
@@ -34,5 +34,5 @@ services.AddAsterMessaging(messaging =>
 
 ## Documentation
 
-- [RabbitMQ Transport Guide](../../../docs/site/articles/transports-rabbitmq.md)
-- [Delivery Semantics](../../../docs/site/articles/delivery-semantics.md)
+- See the *RabbitMQ Transport Guide* article in the ASTER documentation (`docs/site/articles/transports-rabbitmq.md`).
+- See the *Delivery Semantics* article in the ASTER documentation (`docs/site/articles/delivery-semantics.md`).

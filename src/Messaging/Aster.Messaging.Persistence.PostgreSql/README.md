@@ -12,6 +12,25 @@ dotnet add package Aster.Messaging.Persistence.PostgreSql --prerelease
 
 ## Quick Start
 
+Configure the PostgreSQL dialect on your `DbContext`:
+
+```csharp
+using Aster.Messaging.Persistence.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore;
+
+public sealed class OrdersDbContext(DbContextOptions<OrdersDbContext> options) : DbContext(options)
+{
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
+    {
+        modelBuilder.ConfigureAsterOutboxEntities(AsterStoreDialect.PostgreSql);
+        modelBuilder.ConfigureAsterInboxEntities(AsterStoreDialect.PostgreSql);
+        modelBuilder.ConfigureAsterSagaEntities(AsterStoreDialect.PostgreSql);
+    }
+}
+```
+
+Register the store, outbox/inbox, dispatcher, and apply migrations:
+
 ```csharp
 using Aster.Messaging.Persistence.EntityFrameworkCore;
 using Aster.Messaging.Persistence.PostgreSql;
@@ -31,5 +50,5 @@ await AsterPostgreSqlMessagingSchemaMigrator.MigrateAsync(serviceProvider, cance
 
 ## Documentation
 
-- [PostgreSQL Persistence Guide](../../../docs/site/articles/persistence-postgresql.md)
-- [Outbox, Inbox & Scheduling Guide](../../../docs/site/articles/outbox-inbox.md)
+- See the *PostgreSQL Persistence Guide* article in the ASTER documentation (`docs/site/articles/persistence-postgresql.md`).
+- See the *Outbox, Inbox & Scheduling Guide* article in the ASTER documentation (`docs/site/articles/outbox-inbox.md`).

@@ -33,5 +33,5 @@ services.AddAsterMessaging(m =>
 
 ## Documentation
 
-- [Newtonsoft.Json Serialization Guide](../../../docs/site/articles/serialization-newtonsoft.md)
-- [Messaging Runtime Guide](../../../docs/site/articles/messaging.md)
+- See the *Newtonsoft.Json Serialization Guide* article in the ASTER documentation (`docs/site/articles/serialization-newtonsoft.md`).
+- See the *Messaging Runtime Guide* article in the ASTER documentation (`docs/site/articles/messaging.md`).

@@ -1,6 +1,6 @@
 # Aster.Messaging.Persistence
 
-Provider-neutral background outbox dispatcher (`OutboxDispatcher`, `OutboxDispatcherOptions`, `AddAsterOutboxDispatcher`) for ASTER Messaging with zero Entity Framework Core dependency. Supports lease-based batch claiming, native-batch transport chunking, sequential `PartitionKey` lane ordering, `PublishConfirms` fail-closed startup checks, and BCL telemetry/metrics across SQL Server, PostgreSQL, Dapper, MongoDB, or custom `IOutboxStore` implementations.
+Provider-neutral background outbox dispatcher (configured via `OutboxDispatcherOptions`, `AddAsterOutboxDispatcher`) for ASTER Messaging with zero Entity Framework Core dependency. Supports lease-based batch claiming, native-batch transport chunking, sequential `PartitionKey` lane ordering, `PublishConfirms` fail-closed startup checks, and BCL telemetry/metrics across SQL Server, PostgreSQL, Dapper, MongoDB, or custom `IOutboxStore` implementations.
 
 ## Installation
 
@@ -26,6 +26,6 @@ services.AddAsterOutboxDispatcher(options =>
 
 ## Documentation
 
-- [Outbox, Inbox & Scheduling Guide](../../../docs/site/articles/outbox-inbox.md)
-- [Dapper Persistence Guide](../../../docs/site/articles/persistence-dapper.md)
-- [MongoDB Persistence Guide](../../../docs/site/articles/persistence-mongodb.md)
+- See the *Outbox, Inbox & Scheduling Guide* article in the ASTER documentation (`docs/site/articles/outbox-inbox.md`).
+- See the *Dapper Persistence Guide* article in the ASTER documentation (`docs/site/articles/persistence-dapper.md`).
+- See the *MongoDB Persistence Guide* article in the ASTER documentation (`docs/site/articles/persistence-mongodb.md`).

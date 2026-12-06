@@ -26,7 +26,7 @@
 
 ### Message Contract (`[AsterMessage]`)
 
-Mọi message gửi/nhận bắt buộc gắn `[AsterMessage(name, Version = N)]` với tên dài `1..256` ký tự khớp `^[a-z0-9]+([.-][a-z0-9]+)*$` và `Version >= 1`:
+Mọi message gửi/nhận bắt buộc gắn `[AsterMessage(name, version)]` (mặc định `version = 1`) với tên dài `1..256` ký tự khớp `^[a-z0-9]+([.-][a-z0-9]+)*$` và `Version >= 1`:
 
 ```csharp
 using Aster.Messaging;
