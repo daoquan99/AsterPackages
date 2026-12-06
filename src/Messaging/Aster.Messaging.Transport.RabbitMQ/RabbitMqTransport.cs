@@ -3577,6 +3577,36 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                     }
                     catch (OperationInterruptedException ex)
                     {
+                        if (ex.ShutdownReason?.Initiator == ShutdownInitiator.Application)
+                        {
+                            if (cancellationToken.IsCancellationRequested)
+                            {
+                                return (true, true, false, null, null);
+                            }
+
+                            if (blockedToken.IsCancellationRequested && !IsStoppingOrStopped())
+                            {
+                                results[idx] = new TransportBatchResult(CreatePublishBlockedException());
+                                return (false, true, false, itemChannels[idx], null);
+                            }
+
+                            if (IsDisposeRequested() || IsStoppingOrStopped())
+                            {
+                                results[idx] = new TransportBatchResult(CreatePublishUnavailableException("RabbitMqTransport is stopping or stopped."));
+                                return (false, true, false, itemChannels[idx], null);
+                            }
+
+                            if (timeoutCtsLifetime.IsCancellationRequested)
+                            {
+                                var isBrokerConfirmTimeout = itemBasicPublishInvoked[idx]
+                                    || (enteredBrokerPublishWait && (!timedOutWaitingForClientGate || batchConfirmTimeoutRecorded));
+                                results[idx] = new TransportBatchResult(IsPublishConnectionBlocked
+                                    ? CreatePublishBlockedException()
+                                    : (isBrokerConfirmTimeout ? GetBatchTimeoutException() : GetClientGateTimeoutException()));
+                                return (false, true, false, itemChannels[idx], null);
+                            }
+                        }
+
                         if (IsDisposeRequested() || IsStoppingOrStopped())
                         {
                             results[idx] = new TransportBatchResult(CreatePublishUnavailableException("RabbitMqTransport is stopping or stopped."));

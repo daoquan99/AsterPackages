@@ -3001,6 +3001,104 @@ public sealed class RabbitMqPublishPipeliningTests
     }
 
     [Fact]
+    public async Task PublishBatch_Chunk2DeclareTimeoutWithSynchronousApplicationClose_MapsPendingChunk1ToTimeoutAndRecordsOnce()
+    {
+        var (broker, created, hooks) = CreateHarness();
+        const int maxInFlight = 2;
+        var chunk1Entered = 0;
+        var chunk1AllEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseChunk1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseC1d1Only = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var chunk2Exchange = RabbitMqValidation.FormatContractExchangeName("orders.c2declare.syncclose", 1);
+        var chunk2DeclareArm = 0;
+        var chunk2DeclareEntered = 0;
+        FakeRabbitMqConnection? pubConn = null;
+
+        broker.BasicPublishConfirmAsync = async (_, _, props, _, ct) =>
+        {
+            if (props.MessageId?.StartsWith("c1sc-", StringComparison.Ordinal) == true)
+            {
+                if (Interlocked.Increment(ref chunk1Entered) == maxInFlight)
+                {
+                    chunk1AllEntered.TrySetResult();
+                }
+
+                var gate = props.MessageId == "c1sc-1" ? releaseC1d1Only.Task : releaseChunk1.Task;
+                await gate.WaitAsync(SafetyTimeout, ct).ConfigureAwait(false);
+            }
+        };
+
+        broker.BeforeExchangeDeclareAsync = async (exchange, ct) =>
+        {
+            if (Volatile.Read(ref chunk2DeclareArm) == 1
+                && string.Equals(exchange, chunk2Exchange, StringComparison.Ordinal))
+            {
+                Interlocked.Exchange(ref chunk2DeclareEntered, 1);
+                var ch = pubConn!.Channels[^1];
+                using var _ = ct.Register(() => ch.CloseAsync().GetAwaiter().GetResult());
+                await Task.Delay(Timeout.InfiniteTimeSpan, ct).ConfigureAwait(false);
+            }
+        };
+
+        await using var transport = new RabbitMqTransport
+        {
+            PublisherChannelCount = 1,
+            MaxInFlightPublishesPerChannel = maxInFlight,
+            SeparateConsumerConnection = false,
+            PublishTimeout = TimeSpan.FromMilliseconds(450),
+            TestHooks = hooks,
+        }.ConnectionString("amqp://guest:guest@localhost:5672/");
+
+        var declaredExchangesField = typeof(RabbitMqTransport).GetField(
+            "_declaredExchanges",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        var declaredExchanges = Assert.IsAssignableFrom<ConcurrentDictionary<string, byte>>(declaredExchangesField.GetValue(transport));
+
+        await transport.Start("rmq");
+        pubConn = created[0].Connection;
+        var batchPublisher = Assert.IsAssignableFrom<ITransportBatchPublisher>(transport.Publisher);
+
+        Assert.True((await transport.Publisher.Publish(CreateEnvelope("warm-c1sc", "orders.c1ready.syncclose"))).Confirmed);
+        Assert.True((await transport.Publisher.Publish(CreateEnvelope("warm-c2sc", "orders.c2declare.syncclose"))).Confirmed);
+
+        try
+        {
+            var batchTask = batchPublisher.PublishBatch(
+            [
+                new TransportBatchItem(CreateEnvelope("c1sc-0", "orders.c1ready.syncclose"), Destination: null),
+                new TransportBatchItem(CreateEnvelope("c1sc-1", "orders.c1ready.syncclose"), Destination: null),
+                new TransportBatchItem(CreateEnvelope("c2sc-2", "orders.c2declare.syncclose"), Destination: null),
+            ]);
+
+            await chunk1AllEntered.Task.WaitAsync(SafetyTimeout);
+            Volatile.Write(ref chunk2DeclareArm, 1);
+            declaredExchanges.TryRemove(chunk2Exchange, out _);
+            releaseC1d1Only.TrySetResult();
+
+            var results = await batchTask.WaitAsync(SafetyTimeout);
+            Assert.Equal(3, results.Count);
+            Assert.Equal(1, Volatile.Read(ref chunk2DeclareEntered));
+            var err0 = Assert.IsType<TransportUnavailableException>(results[0].Error);
+            Assert.IsType<TimeoutException>(err0.InnerException);
+            Assert.True(results[1].Result is { Confirmed: true, Routed: true });
+            var err2 = Assert.IsType<TransportUnavailableException>(results[2].Error);
+            Assert.IsType<TimeoutException>(err2.InnerException);
+            Assert.Same(err0, err2);
+            Assert.True(transport.IsOriginatingTransientPublishFailure(err0));
+
+            Assert.Equal(1, transport.PublishConfirmTimeoutRecordedCount);
+            Assert.Equal(maxInFlight, transport.AvailablePublisherInFlightPermitsForTesting);
+        }
+        finally
+        {
+            releaseC1d1Only.TrySetResult();
+            releaseChunk1.TrySetResult();
+        }
+
+        await transport.Stop();
+    }
+
+    [Fact]
     public async Task PublishBatch_TimeoutWhileAcquiringGatesBeforeBrokerWait_DoesNotRecordConfirmTimeout()
     {
         var (broker, created, hooks) = CreateHarness();

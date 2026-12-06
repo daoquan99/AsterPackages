@@ -577,6 +577,11 @@ public sealed class RabbitMqPublishPipeliningIntegrationTests(RabbitMqContainerF
 
         var burstActive = 0;
         var aDispatched = 0;
+        var aInFlight = 0;
+        var bAttemptCount = 0;
+        var aInFlightAtBAttempt0 = 0;
+        var aDispatchedFlags = new int[aTotal];
+        var currentPublishTarget = new AsyncLocal<int?>();
         var readyForB = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         await using var transport = new RabbitMqTransport
@@ -591,10 +596,26 @@ public sealed class RabbitMqPublishPipeliningIntegrationTests(RabbitMqContainerF
             {
                 BeforeBasicPublish = _ =>
                 {
-                    if (Volatile.Read(ref burstActive) == 1
-                        && Interlocked.Increment(ref aDispatched) == triggerBAfterADispatched)
+                    var target = currentPublishTarget.Value;
+                    if (target is >= 0 and int aIdx)
                     {
-                        readyForB.TrySetResult();
+                        if (Interlocked.Exchange(ref aDispatchedFlags[aIdx], 1) == 0)
+                        {
+                            Interlocked.Increment(ref aInFlight);
+                        }
+
+                        if (Volatile.Read(ref burstActive) == 1
+                            && Interlocked.Increment(ref aDispatched) == triggerBAfterADispatched)
+                        {
+                            readyForB.TrySetResult();
+                        }
+                    }
+                    else if (target == -1)
+                    {
+                        if (Interlocked.Increment(ref bAttemptCount) == 1)
+                        {
+                            Volatile.Write(ref aInFlightAtBAttempt0, Volatile.Read(ref aInFlight));
+                        }
                     }
 
                     return Task.CompletedTask;
@@ -675,6 +696,7 @@ public sealed class RabbitMqPublishPipeliningIntegrationTests(RabbitMqContainerF
         var aTasks = Enumerable.Range(0, aTotal).Select(async i =>
         {
             var id = $"a-{i}";
+            currentPublishTarget.Value = i;
             try
             {
                 var res = await transport.Publisher.Publish(CreateEnvelope(contractA, id, payloadBytes: 16 * 1024)).ConfigureAwait(false);
@@ -696,15 +718,43 @@ public sealed class RabbitMqPublishPipeliningIntegrationTests(RabbitMqContainerF
             {
                 unexpectedErrors.Enqueue(ex);
             }
+            finally
+            {
+                if (Interlocked.Exchange(ref aDispatchedFlags[i], 0) == 1)
+                {
+                    Interlocked.Decrement(ref aInFlight);
+                }
+
+                currentPublishTarget.Value = null;
+            }
         }).ToArray();
 
         await readyForB.Task.WaitAsync(SafetyTimeout);
-        var bResult = await transport.Publisher.Publish(CreateEnvelope(contractB, "b-after-delete")).WaitAsync(SafetyTimeout);
+        currentPublishTarget.Value = -1;
+        TransportPublishResult bResult;
+        try
+        {
+            bResult = await transport.Publisher.Publish(CreateEnvelope(contractB, "b-after-delete")).WaitAsync(SafetyTimeout);
+        }
+        finally
+        {
+            currentPublishTarget.Value = null;
+        }
+
         Volatile.Write(ref burstActive, 0);
 
         await Task.WhenAll(aTasks).WaitAsync(SafetyTimeout);
         Assert.Empty(unexpectedErrors);
         Assert.True(bResult is { Confirmed: true, Routed: true });
+        Assert.True(
+            aInFlightAtBAttempt0 >= 1,
+            $"Expected at least 1 A publish in flight when B attempted publish before 404 refusal, observed {aInFlightAtBAttempt0}.");
+        Assert.True(
+            Volatile.Read(ref bAttemptCount) >= 2 && transport.PublisherChannelResetCount >= 1,
+            $"Expected B publish to hit 404 refusal, reset channel, and retry (bAttemptCount={Volatile.Read(ref bAttemptCount)}, resets={transport.PublisherChannelResetCount}).");
+        Assert.True(
+            !unavailableA.IsEmpty,
+            $"Expected at least 1 dispatched A publish to fail with TransportUnavailableException during B's 404 channel reset (confirmed={confirmedA.Count}).");
         await bAfterDeleteReceived.Task.WaitAsync(SafetyTimeout);
 
         // Drain both quorum queues before checking delivery counts.
