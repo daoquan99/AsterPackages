@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using DotNet.Testcontainers.Containers;
 using Testcontainers.Kafka;
 using Testcontainers.MsSql;
@@ -23,9 +24,16 @@ public static class LoadContainerHelpers
     public const string RedisImage = "redis:7.4-alpine";
 
     internal const string RabbitMqUsername = "guest";
-    internal const string RabbitMqPassword = "guest";
-    internal const string SqlServerPassword = "AsterLoad!Passw0rd2026";
-    internal const string PostgreSqlPassword = "AsterLoad!Pg2026";
+    internal static readonly string RabbitMqPassword = CreateEphemeralPassword();
+    internal static readonly string SqlServerPassword = CreateEphemeralPassword();
+    internal static readonly string PostgreSqlPassword = CreateEphemeralPassword();
+
+    internal static string CreateEphemeralPassword()
+    {
+        Span<byte> randomBytes = stackalloc byte[12];
+        RandomNumberGenerator.Fill(randomBytes);
+        return $"A1!{Convert.ToHexString(randomBytes)}z";
+    }
 
     public static int FindUnusedTcpPort()
     {

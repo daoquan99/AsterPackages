@@ -111,16 +111,22 @@ public static class SoakLeakEvaluator
                     $"RSS leak detected: slope {growthPctPerHour:F2}%/h (net {netGrowthPct:F2}%) exceeds threshold {maxRssGrowthPercentPerHour:F2}%/h."));
             }
         }
-        else if (netGrowthPct > maxRssGrowthPercentPerHour)
+        else
         {
-            failures.Add(string.Create(
-                CultureInfo.InvariantCulture,
-                $"RSS growth {netGrowthPct:F2}% over {span.TotalMinutes:F1}m exceeds threshold {maxRssGrowthPercentPerHour:F2}%."));
+            var shortRunMaxNetPct = Math.Min(
+                maxRssGrowthPercentPerHour,
+                Math.Max(3.0, (maxRssGrowthPercentPerHour * Math.Max(span.TotalHours, 0.0)) + 2.0));
+            if (netGrowthPct > shortRunMaxNetPct)
+            {
+                failures.Add(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"RSS growth {netGrowthPct:F2}% over {span.TotalMinutes:F1}m exceeds proportional threshold {shortRunMaxNetPct:F2}%."));
+            }
         }
 
         if (baseChan is { } bc && finalChan is { } fc)
         {
-            var chanLimit = Math.Max((bc * 2) + 16, 64);
+            var chanLimit = bc + 4;
             if (fc > chanLimit)
             {
                 failures.Add($"Broker channel leak detected: baseline={bc}, final={fc}, limit={chanLimit}.");
@@ -129,16 +135,19 @@ public static class SoakLeakEvaluator
 
         if (baseConn is { } bcn && finalConn is { } fcn)
         {
-            var connLimit = Math.Max((bcn * 2) + 8, 32);
+            var connLimit = bcn + 4;
             if (fcn > connLimit)
             {
                 failures.Add($"Broker connection leak detected: baseline={bcn}, final={fcn}, limit={connLimit}.");
             }
         }
 
-        if (span >= TimeSpan.FromMinutes(15) && baselineHandles > 0 && finalHandles > 0)
+        if (baselineHandles > 0 && finalHandles > 0)
         {
-            var handleLimit = Math.Max((baselineHandles * 2) + 500, 4000);
+            var durationScale = Math.Clamp(span.TotalHours, 1.0 / 12.0, 1.0);
+            var hourlyHandleAllowance = Math.Max(250.0, baselineHandles * 0.5);
+            var allowedHandleGrowth = (int)Math.Ceiling(Math.Max(100.0, hourlyHandleAllowance * durationScale));
+            var handleLimit = baselineHandles + allowedHandleGrowth;
             if (finalHandles > handleLimit)
             {
                 failures.Add($"OS handle leak detected: baseline={baselineHandles}, final={finalHandles}, limit={handleLimit}.");

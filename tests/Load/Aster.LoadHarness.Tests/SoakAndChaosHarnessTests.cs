@@ -239,6 +239,85 @@ public sealed class SoakAndChaosHarnessTests
 
         var shortBlowupVerdict = SoakLeakEvaluator.Evaluate(shortBlowupSamples, maxRssGrowthPercentPerHour: 10.0);
         Assert.False(shortBlowupVerdict.Passed);
+
+        // 6. Short 5-minute run with +5% RSS leak (60%/h) => FAIL under proportional short-run threshold
+        var shortModerateLeakSamples = Enumerable.Range(0, 6)
+            .Select(m => steadySamples[m] with
+            {
+                WorkingSetBytes = 200_000_000L + (m * 2_000_000L),
+            })
+            .ToArray();
+
+        var shortModerateLeakVerdict = SoakLeakEvaluator.Evaluate(shortModerateLeakSamples, maxRssGrowthPercentPerHour: 10.0);
+        Assert.False(shortModerateLeakVerdict.Passed);
+        Assert.Contains("RSS", shortModerateLeakVerdict.FailureReason, StringComparison.OrdinalIgnoreCase);
+
+        // 7. Short 5-minute run with OS handle leak (500 -> 650) => FAIL even when < 15 minutes
+        var shortHandleLeakSamples = Enumerable.Range(0, 6)
+            .Select(m => steadySamples[m] with
+            {
+                HandleCount = 500 + (m * 30),
+            })
+            .ToArray();
+
+        var shortHandleLeakVerdict = SoakLeakEvaluator.Evaluate(shortHandleLeakSamples, maxRssGrowthPercentPerHour: 10.0);
+        Assert.False(shortHandleLeakVerdict.Passed);
+        Assert.Contains("handle", shortHandleLeakVerdict.FailureReason, StringComparison.OrdinalIgnoreCase);
+
+        // 8. 1-hour run with moderate OS handle leak (500 -> 800) => FAIL
+        var longHandleLeakSamples = Enumerable.Range(0, 61)
+            .Select(m => steadySamples[m] with
+            {
+                HandleCount = 500 + (m * 5),
+            })
+            .ToArray();
+
+        var longHandleLeakVerdict = SoakLeakEvaluator.Evaluate(longHandleLeakSamples, maxRssGrowthPercentPerHour: 10.0);
+        Assert.False(longHandleLeakVerdict.Passed);
+        Assert.Contains("handle", longHandleLeakVerdict.FailureReason, StringComparison.OrdinalIgnoreCase);
+
+        // 9. Tightened broker channel leak threshold (baseline + 4: 18 -> 23 fails)
+        var smallChannelLeakSamples = Enumerable.Range(0, 6)
+            .Select(m => steadySamples[m] with
+            {
+                BrokerChannelCount = 18 + m,
+            })
+            .ToArray();
+
+        var smallChannelLeakVerdict = SoakLeakEvaluator.Evaluate(smallChannelLeakSamples, maxRssGrowthPercentPerHour: 10.0);
+        Assert.False(smallChannelLeakVerdict.Passed);
+        Assert.Contains("channel", smallChannelLeakVerdict.FailureReason, StringComparison.OrdinalIgnoreCase);
+
+        // 10. Tightened broker connection leak threshold (baseline + 4: 2 -> 7 fails)
+        var smallConnLeakSamples = Enumerable.Range(0, 6)
+            .Select(m => steadySamples[m] with
+            {
+                BrokerConnectionCount = 2 + m,
+            })
+            .ToArray();
+
+        var smallConnLeakVerdict = SoakLeakEvaluator.Evaluate(smallConnLeakSamples, maxRssGrowthPercentPerHour: 10.0);
+        Assert.False(smallConnLeakVerdict.Passed);
+        Assert.Contains("connection", smallConnLeakVerdict.FailureReason, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void LoadContainerHelpers_UsesNonHardcodedEphemeralPasswords_WithSafeCharacters()
+    {
+        var p1 = LoadContainerHelpers.CreateEphemeralPassword();
+        var p2 = LoadContainerHelpers.CreateEphemeralPassword();
+
+        Assert.NotEqual(p1, p2);
+        Assert.True(p1.Length >= 20);
+        Assert.Contains(p1, char.IsUpper);
+        Assert.Contains(p1, char.IsLower);
+        Assert.Contains(p1, char.IsDigit);
+        Assert.Contains('!', p1);
+        Assert.DoesNotContain(p1, c => c is '@' or ':' or '/' or '?' or '#' or '%' or ';' or '=' or '\'' or '"');
+
+        Assert.NotEqual("AsterLoad!Passw0rd2026", LoadContainerHelpers.SqlServerPassword);
+        Assert.NotEqual("AsterLoad!Pg2026", LoadContainerHelpers.PostgreSqlPassword);
+        Assert.NotEqual("guest", LoadContainerHelpers.RabbitMqPassword);
     }
 
     [Fact]
