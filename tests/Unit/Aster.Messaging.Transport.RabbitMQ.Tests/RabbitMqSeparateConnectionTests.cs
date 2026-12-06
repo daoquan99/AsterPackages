@@ -2091,34 +2091,54 @@ public sealed class RabbitMqSeparateConnectionTests
     {
         var (broker, created) = CreateDualConnectionHarness();
         var fakeTime = new FakeTimeProvider(new DateTimeOffset(2026, 12, 6, 0, 0, 0, TimeSpan.Zero));
+        TaskCompletionSource? inFlightEntered = null;
+        TaskCompletionSource? releaseInFlight = null;
 
         await using var transport = new RabbitMqTransport
         {
             ClientProvidedName = "svc",
             SeparateConsumerConnection = true,
+            PublisherChannelCount = 2,
             TimeProvider = fakeTime,
         }.ConnectionString("amqp://guest:guest@localhost:5672/");
-        transport.TestHooks = CreateHooksForHarness(broker, created);
+        var hooks = CreateHooksForHarness(broker, created);
+        hooks.BeforeBasicPublish = async ct =>
+        {
+            var entered = Volatile.Read(ref inFlightEntered);
+            var release = Volatile.Read(ref releaseInFlight);
+            if (entered is not null && release is not null)
+            {
+                entered.TrySetResult();
+                await release.Task.ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+            }
+        };
+        transport.TestHooks = hooks;
 
         await transport.Start("rmq");
         var pubConn = created.Single(c => c.Factory.ClientProvidedName == "svc-publish").Connection;
 
         for (var cycle = 0; cycle < 10; cycle++)
         {
-            var pubTask = transport.Publisher.Publish(CreateEnvelope($"ok-{cycle}"));
-            await pubConn.SimulateConnectionBlockedAsync("memory");
-            try
-            {
-                await pubTask;
-            }
-            catch (TransportUnavailableException)
-            {
-            }
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Volatile.Write(ref inFlightEntered, entered);
+            Volatile.Write(ref releaseInFlight, release);
 
+            var pubTask = transport.Publisher.Publish(CreateEnvelope($"in-flight-{cycle}"));
+            await entered.Task.WaitAsync(SafetyTimeout);
+
+            // Replace/dispose _publishBlockedCts across Block -> Unblock -> DropAndRecovery WHILE pubTask still holds linked timeoutCts.
+            await pubConn.SimulateConnectionBlockedAsync("memory");
             await pubConn.SimulateConnectionUnblockedAsync();
             await pubConn.SimulateConnectionDropAndRecoveryAsync();
+
+            release.TrySetResult();
+            await Assert.ThrowsAsync<TransportUnavailableException>(() => pubTask).WaitAsync(SafetyTimeout);
         }
 
+        Volatile.Write(ref inFlightEntered, null);
+        Volatile.Write(ref releaseInFlight, null);
         var finalResult = await transport.Publisher.Publish(CreateEnvelope("final-ok"));
         Assert.True(finalResult.Confirmed && finalResult.Routed);
 
@@ -2494,6 +2514,674 @@ public sealed class RabbitMqSeparateConnectionTests
         finally
         {
             releaseHandler.TrySetResult();
+        }
+    }
+
+    [Fact]
+    public async Task ForeignTransportUnavailableException_WhileRabbitMqPublishHealthy_RoutesToFailurePathWithoutRequeueLoop()
+    {
+        var (broker, created) = CreateDualConnectionHarness();
+        var fakeTime = new FakeTimeProvider(new DateTimeOffset(2026, 12, 6, 0, 0, 0, TimeSpan.Zero));
+
+        await using var transport = new RabbitMqTransport
+        {
+            ClientProvidedName = "svc",
+            SeparateConsumerConnection = true,
+            ConsumerAckBatchSize = 1,
+            ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(5),
+            TimeProvider = fakeTime,
+        }.ConnectionString("amqp://guest:guest@localhost:5672/");
+        transport.TestHooks = CreateHooksForHarness(broker, created);
+
+        var (foreignBroker, foreignCreated) = CreateDualConnectionHarness();
+        await using var foreignTransport = new RabbitMqTransport
+        {
+            ClientProvidedName = "foreign",
+            SeparateConsumerConnection = true,
+            TimeProvider = fakeTime,
+        }.ConnectionString("amqp://guest:guest@localhost:5672/");
+        foreignTransport.TestHooks = CreateHooksForHarness(foreignBroker, foreignCreated);
+
+        await transport.Start("rmq");
+        await foreignTransport.Start("rmq-foreign");
+        var pubConn = created.Single(c => c.Factory.ClientProvidedName == "svc-publish").Connection;
+        var conConn = created.Single(c => c.Factory.ClientProvidedName == "svc-consume").Connection;
+        var foreignPubConn = foreignCreated.Single(c => c.Factory.ClientProvidedName == "foreign-publish").Connection;
+
+        // Place RabbitMQ publish into the recent-recovery window while keeping it healthy now.
+        await pubConn.SimulateConnectionBlockedAsync("memory");
+        await pubConn.SimulateConnectionUnblockedAsync();
+        fakeTime.Advance(TimeSpan.FromSeconds(2));
+        await WaitUntilAsync(
+            () => ((ITransportHealthProbe)transport).GetHealth().Status == TransportHealthStatus.Healthy,
+            "primary RabbitMQ transport healthy within recent-unavailable window");
+
+        // Block foreign transport so calling it throws an authentic TransportUnavailableException from another RabbitMqTransport instance.
+        await foreignPubConn.SimulateConnectionBlockedAsync("foreign-memory-alarm");
+
+        var ep = new EndpointDefinition(
+            "orders",
+            "rmq",
+            [new MessageContractId("orders.created", 1)],
+            PrefetchCount: 16,
+            ConcurrentMessageLimit: 1,
+            Durable: true);
+        await transport.Provisioner.Provision(ep);
+
+        var plainForeignAttempts = 0;
+        var otherInstanceAttempts = 0;
+        var healthyProcessed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var consumer = transport.CreateConsumer(ep, async (msg, ct) =>
+        {
+            switch (msg.Envelope.MessageId)
+            {
+                case "foreign-kafka-down":
+                    Interlocked.Increment(ref plainForeignAttempts);
+                    throw new TransportUnavailableException("Kafka broker unavailable.");
+                case "foreign-other-rabbit":
+                    Interlocked.Increment(ref otherInstanceAttempts);
+                    await foreignTransport.Publisher.Publish(CreateEnvelope("to-foreign"), ct).ConfigureAwait(false);
+                    break;
+                case "healthy-after-foreign":
+                    healthyProcessed.TrySetResult();
+                    break;
+            }
+        });
+        await consumer.Start();
+        var ch1 = conConn.LatestConsumerChannel!;
+
+        broker.Enqueue("orders", CreateBrokerMessage("foreign-kafka-down"));
+        broker.Enqueue("orders", CreateBrokerMessage("foreign-other-rabbit"));
+
+        await WaitUntilAsync(
+            () => broker.DeadLetters.Count == 2,
+            "foreign TransportUnavailableException failures immediately dead-lettered without requeue loop");
+
+        Assert.Equal(1, Volatile.Read(ref plainForeignAttempts));
+        Assert.Equal(1, Volatile.Read(ref otherInstanceAttempts));
+        Assert.Empty(ch1.Nacks);
+        Assert.Equal(TransportHealthStatus.Healthy, ((ITransportHealthProbe)transport).GetHealth().Status);
+
+        broker.Enqueue("orders", CreateBrokerMessage("healthy-after-foreign"));
+        await healthyProcessed.Task.WaitAsync(SafetyTimeout);
+        await WaitUntilAsync(() => ch1.UnackedCount == 0, "healthy follow-up message acked cleanly");
+
+        await consumer.Stop();
+        await foreignTransport.Stop();
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task OriginatingRabbitMqPublishFailure_WhenRecoveredBeforeCatch_RequeuesOnceAndSucceeds()
+    {
+        var (broker, created) = CreateDualConnectionHarness();
+        var fakeTime = new FakeTimeProvider(new DateTimeOffset(2026, 12, 6, 0, 0, 0, TimeSpan.Zero));
+        var hooks = CreateHooksForHarness(broker, created);
+
+        await using var transport = new RabbitMqTransport
+        {
+            ClientProvidedName = "svc",
+            SeparateConsumerConnection = true,
+            ConsumerAckBatchSize = 1,
+            ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(5),
+            TimeProvider = fakeTime,
+        }.ConnectionString("amqp://guest:guest@localhost:5672/");
+
+        var failFirstPublish = 1;
+        hooks.BeforeBasicPublish = _ =>
+        {
+            if (Interlocked.Exchange(ref failFirstPublish, 0) == 1)
+            {
+                throw new IOException("transient socket glitch right after recovery");
+            }
+
+            return Task.CompletedTask;
+        };
+        transport.TestHooks = hooks;
+
+        await transport.Start("rmq");
+        var pubConn = created.Single(c => c.Factory.ClientProvidedName == "svc-publish").Connection;
+        var conConn = created.Single(c => c.Factory.ClientProvidedName == "svc-consume").Connection;
+
+        // Place RabbitMQ publish into the recent-recovery window while operational now so the originating
+        // TransportUnavailableException hits the BasicNack(requeue: true) branch cleanly on ch1.
+        await pubConn.SimulateConnectionBlockedAsync("memory");
+        await pubConn.SimulateConnectionUnblockedAsync();
+        fakeTime.Advance(TimeSpan.FromSeconds(2));
+        await WaitUntilAsync(
+            () => ((ITransportHealthProbe)transport).GetHealth().Status == TransportHealthStatus.Healthy,
+            "transport healthy within recent-unavailable window");
+
+        var ep = new EndpointDefinition(
+            "orders",
+            "rmq",
+            [new MessageContractId("orders.created", 1)],
+            PrefetchCount: 16,
+            ConcurrentMessageLimit: 1,
+            Durable: true);
+        await transport.Provisioner.Provision(ep);
+
+        var attempts = 0;
+        var succeeded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var consumer = transport.CreateConsumer(ep, async (msg, ct) =>
+        {
+            Interlocked.Increment(ref attempts);
+            await transport.Publisher.Publish(CreateEnvelope($"out-{msg.Envelope.MessageId}"), ct).ConfigureAwait(false);
+            succeeded.TrySetResult();
+        });
+        await consumer.Start();
+        var ch1 = conConn.LatestConsumerChannel!;
+
+        broker.Enqueue("orders", CreateBrokerMessage("origin-race"));
+        await succeeded.Task.WaitAsync(SafetyTimeout);
+        await WaitUntilAsync(() => broker.QueueDepth("orders") == 0 && ch1.UnackedCount == 0, "redelivered message succeeded and acked");
+
+        Assert.Equal(2, Volatile.Read(ref attempts));
+        Assert.Empty(broker.DeadLetters);
+        Assert.Contains(ch1.Nacks, n => n.Requeue);
+
+        await consumer.Stop();
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task PublishSlotGateWaitTimeout_DoesNotRecordConfirmTimeoutOrPauseDurableConsumer()
+    {
+        var (broker, created) = CreateDualConnectionHarness();
+        var fakeTime = new FakeTimeProvider(new DateTimeOffset(2026, 12, 6, 0, 0, 0, TimeSpan.Zero));
+        var hooks = CreateHooksForHarness(broker, created);
+
+        var callAEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseCallA = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var callBEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseCallB = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var publishCallIndex = 0;
+
+        hooks.BeforeBasicPublish = async _ =>
+        {
+            var idx = Interlocked.Increment(ref publishCallIndex);
+            if (idx == 1)
+            {
+                callAEntered.TrySetResult();
+                await releaseCallA.Task.ConfigureAwait(false);
+                throw new AlreadyClosedException(new ShutdownEventArgs(ShutdownInitiator.Peer, 200, "trigger slot retry"));
+            }
+
+            if (idx == 2)
+            {
+                callBEntered.TrySetResult();
+                await releaseCallB.Task.ConfigureAwait(false);
+            }
+        };
+
+        await using var transport = new RabbitMqTransport
+        {
+            ClientProvidedName = "svc",
+            SeparateConsumerConnection = true,
+            PublisherChannelCount = 1,
+            PublishTimeout = TimeSpan.FromMilliseconds(500),
+            ConsumerAckBatchSize = 1,
+            ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(5),
+            TimeProvider = fakeTime,
+        }.ConnectionString("amqp://guest:guest@localhost:5672/");
+        transport.TestHooks = hooks;
+
+        await transport.Start("rmq");
+        var conConn = created.Single(c => c.Factory.ClientProvidedName == "svc-consume").Connection;
+
+        var ep = new EndpointDefinition(
+            "orders",
+            "rmq",
+            [new MessageContractId("orders.created", 1)],
+            PrefetchCount: 16,
+            ConcurrentMessageLimit: 1,
+            Durable: true);
+        await transport.Provisioner.Provision(ep);
+
+        var handled = new ConcurrentQueue<string>();
+        await using var consumer = transport.CreateConsumer(ep, (msg, _) =>
+        {
+            handled.Enqueue(msg.Envelope.MessageId);
+            return Task.CompletedTask;
+        });
+        await consumer.Start();
+        var conCh = conConn.LatestConsumerChannel!;
+
+        try
+        {
+            // callA enters BeforeBasicPublish (holding slot.Gate) with deadline ~t+500ms.
+            var callA = transport.Publisher.Publish(CreateEnvelope("call-a"));
+            await callAEntered.Task.WaitAsync(SafetyTimeout);
+
+            // Delay half the timeout so callB (queued synchronously on slot.Gate) has ~250ms more deadline than callA.
+            await Task.Delay(250);
+            var callB = transport.Publisher.Publish(CreateEnvelope("call-b"));
+
+            // callA fails attempt 0 with AlreadyClosedException, releases slot.Gate so callB acquires it, then callA times out on slot.Gate.WaitAsync in attempt 1.
+            releaseCallA.TrySetResult();
+            await callBEntered.Task.WaitAsync(SafetyTimeout);
+
+            var timeoutEx = await Assert.ThrowsAsync<MessagingException>(() => callA).WaitAsync(SafetyTimeout);
+            Assert.IsType<TimeoutException>(timeoutEx.InnerException);
+
+            // Release callB well before callB's deadline so callB completes normally without broker timeout.
+            releaseCallB.TrySetResult();
+            var callBResult = await callB.WaitAsync(SafetyTimeout);
+            Assert.True(callBResult.Confirmed && callBResult.Routed);
+
+            // Client-side slot.Gate wait timeout MUST NOT record a broker confirm timeout or pause durable consumers.
+            Assert.Equal(0, transport.PublishConfirmTimeoutRecordedCount);
+            Assert.Equal(TransportHealthStatus.Healthy, ((ITransportHealthProbe)transport).GetHealth().Status);
+            Assert.True(conCh.IsOpen);
+
+            broker.Enqueue("orders", CreateBrokerMessage("after-slot-wait-timeout"));
+            await WaitUntilAsync(() => handled.Count == 1 && conCh.UnackedCount == 0, "consumer still active without pause");
+            Assert.Single(conConn.Channels, c => c.ConsumedQueue == "orders");
+
+            await consumer.Stop();
+            await transport.Stop();
+        }
+        finally
+        {
+            releaseCallA.TrySetResult();
+            releaseCallB.TrySetResult();
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PublishBatch_MultipleTimedOutItems_RecordsConfirmTimeoutOnce(bool blockInBasicPublish)
+    {
+        var (broker, created) = CreateDualConnectionHarness();
+        var fakeTime = new FakeTimeProvider(new DateTimeOffset(2026, 12, 6, 0, 0, 0, TimeSpan.Zero));
+        var hooks = CreateHooksForHarness(broker, created);
+
+        if (blockInBasicPublish)
+        {
+            broker.BeforeBasicPublishAsync = (_, _, ct) => Task.Delay(Timeout.InfiniteTimeSpan, ct);
+        }
+        else
+        {
+            hooks.BeforeBasicPublish = ct => Task.Delay(Timeout.InfiniteTimeSpan, ct);
+        }
+
+        await using var transport = new RabbitMqTransport
+        {
+            ClientProvidedName = "svc",
+            SeparateConsumerConnection = true,
+            PublisherChannelCount = 1,
+            PublishTimeout = TimeSpan.FromMilliseconds(100),
+            ConsumerAckBatchSize = 1,
+            ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(5),
+            TimeProvider = fakeTime,
+        }.ConnectionString("amqp://guest:guest@localhost:5672/");
+        transport.TestHooks = hooks;
+
+        await transport.Start("rmq");
+
+        var ep = new EndpointDefinition(
+            "orders",
+            "rmq",
+            [new MessageContractId("orders.created", 1)],
+            PrefetchCount: 16,
+            ConcurrentMessageLimit: 1,
+            Durable: true);
+        await transport.Provisioner.Provision(ep);
+        await using var consumer = transport.CreateConsumer(ep, (_, _) => Task.CompletedTask);
+        await consumer.Start();
+
+        var batchPublisher = Assert.IsAssignableFrom<ITransportBatchPublisher>(transport.Publisher);
+        var items = Enumerable.Range(0, 5)
+            .Select(i => new TransportBatchItem(CreateEnvelope($"b-{i}"), Destination: null))
+            .ToArray();
+
+        var results = await batchPublisher.PublishBatch(items).WaitAsync(SafetyTimeout);
+        Assert.Equal(5, results.Count);
+        Assert.All(results, r =>
+        {
+            var err = Assert.IsType<TransportUnavailableException>(r.Error);
+            Assert.IsType<TimeoutException>(err.InnerException);
+        });
+
+        Assert.Equal(1, transport.PublishConfirmTimeoutRecordedCount);
+
+        await consumer.Stop();
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task StartupBlockMode_SeparateTrue_PublishBlockedThenDropThenRecoverDuringStartup_StartsHealthyAndConsumersNotPaused()
+    {
+        var (broker, created) = CreateDualConnectionHarness();
+        var fakeTime = new FakeTimeProvider(new DateTimeOffset(2026, 12, 6, 0, 0, 0, TimeSpan.Zero));
+        var publishAttached = new TaskCompletionSource<FakeRabbitMqConnection>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowConsumeConnect = new TaskCompletionSource<FakeRabbitMqConnection>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var transport = new RabbitMqTransport
+        {
+            ClientProvidedName = "svc",
+            SeparateConsumerConnection = true,
+            StartupConnectMode = StartupConnectMode.Block,
+            ConsumerAckBatchSize = 1,
+            ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(5),
+            TimeProvider = fakeTime,
+        }.ConnectionString("amqp://guest:guest@localhost:5672/");
+
+        FakeRabbitMqConnection? capturedPubConn = null;
+        transport.TestHooks = new RabbitMqTestHooks
+        {
+            CreateConnectionOverride = async (factory, _) =>
+            {
+                var conn = new FakeRabbitMqConnection(broker, factory.ClientProvidedName, factory.TopologyRecoveryFilter);
+                lock (created)
+                {
+                    created.Add((factory, conn));
+                }
+
+                if (factory.ClientProvidedName == "svc-consume")
+                {
+                    publishAttached.TrySetResult(capturedPubConn!);
+                    return await allowConsumeConnect.Task.ConfigureAwait(false);
+                }
+
+                capturedPubConn = conn;
+                return conn;
+            },
+        };
+
+        var startTask = transport.Start("rmq");
+        var pubConn = await publishAttached.Task.WaitAsync(SafetyTimeout);
+
+        // During TransportState.Starting (slow -consume connect), -publish goes Blocked -> Drop -> Auto-Recovery.
+        await pubConn.SimulateConnectionBlockedAsync("memory");
+        await pubConn.SimulatePeerShutdownAsync();
+        await pubConn.SimulateRecoverySucceededAsync();
+
+        var conConn = new FakeRabbitMqConnection(broker, "svc-consume", new TopologyRecoveryFilter { ConsumerFilter = static _ => false });
+        allowConsumeConnect.TrySetResult(conConn);
+        await startTask.WaitAsync(SafetyTimeout);
+
+        var health = ((ITransportHealthProbe)transport).GetHealth();
+        Assert.Equal(TransportHealthStatus.Healthy, health.Status);
+        Assert.Equal("healthy", health.Description);
+
+        var pubResult = await transport.Publisher.Publish(CreateEnvelope("after-startup-recovery")).WaitAsync(SafetyTimeout);
+        Assert.True(pubResult.Confirmed && pubResult.Routed);
+
+        var ep = new EndpointDefinition(
+            "orders",
+            "rmq",
+            [new MessageContractId("orders.created", 1)],
+            PrefetchCount: 16,
+            ConcurrentMessageLimit: 2,
+            Durable: true);
+        await transport.Provisioner.Provision(ep);
+
+        var delivered = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var consumer = transport.CreateConsumer(ep, (msg, _) =>
+        {
+            delivered.TrySetResult(msg.Envelope.MessageId);
+            return Task.CompletedTask;
+        });
+
+        broker.Enqueue("orders", CreateBrokerMessage("m-after-startup-recovery"));
+        await consumer.Start();
+
+        Assert.Equal("m-after-startup-recovery", await delivered.Task.WaitAsync(SafetyTimeout));
+        Assert.Equal(TransportHealthStatus.Healthy, ((ITransportHealthProbe)transport).GetHealth().Status);
+
+        await consumer.Stop();
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task StartupBlockMode_SeparateTrue_RecoveryThenBlockedDuringStartup_RetainsBlockedState()
+    {
+        var (broker, created) = CreateDualConnectionHarness();
+        var publishAttached = new TaskCompletionSource<FakeRabbitMqConnection>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowConsumeConnect = new TaskCompletionSource<FakeRabbitMqConnection>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var transport = new RabbitMqTransport
+        {
+            ClientProvidedName = "svc",
+            SeparateConsumerConnection = true,
+            StartupConnectMode = StartupConnectMode.Block,
+        }.ConnectionString("amqp://guest:guest@localhost:5672/");
+
+        FakeRabbitMqConnection? capturedPubConn = null;
+        transport.TestHooks = new RabbitMqTestHooks
+        {
+            CreateConnectionOverride = async (factory, _) =>
+            {
+                var conn = new FakeRabbitMqConnection(broker, factory.ClientProvidedName, factory.TopologyRecoveryFilter);
+                lock (created)
+                {
+                    created.Add((factory, conn));
+                }
+
+                if (factory.ClientProvidedName == "svc-consume")
+                {
+                    publishAttached.TrySetResult(capturedPubConn!);
+                    return await allowConsumeConnect.Task.ConfigureAwait(false);
+                }
+
+                capturedPubConn = conn;
+                return conn;
+            },
+        };
+
+        var startTask = transport.Start("rmq");
+        var pubConn = await publishAttached.Task.WaitAsync(SafetyTimeout);
+
+        // Latest event before Start finishes is ConnectionBlockedAsync -> MUST remain blocked!
+        await pubConn.SimulatePeerShutdownAsync();
+        await pubConn.SimulateRecoverySucceededAsync();
+        await pubConn.SimulateConnectionBlockedAsync("memory-still-high");
+
+        var conConn = new FakeRabbitMqConnection(broker, "svc-consume", new TopologyRecoveryFilter { ConsumerFilter = static _ => false });
+        allowConsumeConnect.TrySetResult(conConn);
+        await startTask.WaitAsync(SafetyTimeout);
+
+        var health = ((ITransportHealthProbe)transport).GetHealth();
+        Assert.Equal(TransportHealthStatus.Degraded, health.Status);
+        Assert.Equal("publish-connection-blocked", health.Description);
+        await Assert.ThrowsAsync<TransportUnavailableException>(() =>
+            transport.Publisher.Publish(CreateEnvelope("blocked-after-startup")));
+
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task PublishBatch_BlockedBetweenValidationAndSend_ReturnsPerItemResults()
+    {
+        var (broker, created) = CreateDualConnectionHarness();
+        var hooks = CreateHooksForHarness(broker, created);
+
+        await using var transport = new RabbitMqTransport
+        {
+            ClientProvidedName = "svc",
+            SeparateConsumerConnection = true,
+        }.ConnectionString("amqp://guest:guest@localhost:5672/");
+        transport.TestHooks = hooks;
+
+        await transport.Start("rmq");
+        var pubConn = created.Single(c => c.Factory.ClientProvidedName == "svc-publish").Connection;
+        hooks.BeforeBatchAcquireSlot = () =>
+            pubConn.SimulateConnectionBlockedAsync("memory-between-validation-and-send").GetAwaiter().GetResult();
+
+        var batchPublisher = Assert.IsAssignableFrom<ITransportBatchPublisher>(transport.Publisher);
+        var results = await batchPublisher.PublishBatch(
+        [
+            new TransportBatchItem(null!, Destination: null),
+            new TransportBatchItem(CreateEnvelope("valid-item"), Destination: null),
+        ]).WaitAsync(SafetyTimeout);
+
+        Assert.Equal(2, results.Count);
+        Assert.IsType<ArgumentNullException>(results[0].Error);
+        Assert.IsType<TransportUnavailableException>(results[1].Error);
+
+        await transport.Stop();
+    }
+
+    [Fact]
+    public async Task SendSlotGateWaitTimeout_DoesNotRecordConfirmTimeoutOrPauseDurableConsumer()
+    {
+        var (broker, created) = CreateDualConnectionHarness();
+        var fakeTime = new FakeTimeProvider(new DateTimeOffset(2026, 12, 6, 0, 0, 0, TimeSpan.Zero));
+        var hooks = CreateHooksForHarness(broker, created);
+
+        var callAEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseCallA = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var callBEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseCallB = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var callIndex = 0;
+
+        hooks.BeforeBasicPublish = async _ =>
+        {
+            var idx = Interlocked.Increment(ref callIndex);
+            if (idx == 1)
+            {
+                callAEntered.TrySetResult();
+                await releaseCallA.Task.ConfigureAwait(false);
+                throw new AlreadyClosedException(new ShutdownEventArgs(ShutdownInitiator.Peer, 200, "trigger send slot retry"));
+            }
+
+            if (idx == 2)
+            {
+                callBEntered.TrySetResult();
+                await releaseCallB.Task.ConfigureAwait(false);
+            }
+        };
+
+        await using var transport = new RabbitMqTransport
+        {
+            ClientProvidedName = "svc",
+            SeparateConsumerConnection = true,
+            PublisherChannelCount = 1,
+            PublishTimeout = TimeSpan.FromMilliseconds(500),
+            ConsumerAckBatchSize = 1,
+            ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(5),
+            TimeProvider = fakeTime,
+        }.ConnectionString("amqp://guest:guest@localhost:5672/");
+        transport.TestHooks = hooks;
+
+        await transport.Start("rmq");
+        var conConn = created.Single(c => c.Factory.ClientProvidedName == "svc-consume").Connection;
+
+        var ep = new EndpointDefinition(
+            "orders",
+            "rmq",
+            [new MessageContractId("orders.created", 1)],
+            PrefetchCount: 16,
+            ConcurrentMessageLimit: 1,
+            Durable: true);
+        await transport.Provisioner.Provision(ep);
+
+        var handled = new ConcurrentQueue<string>();
+        await using var consumer = transport.CreateConsumer(ep, (msg, _) =>
+        {
+            handled.Enqueue(msg.Envelope.MessageId);
+            return Task.CompletedTask;
+        });
+        await consumer.Start();
+        var conCh = conConn.LatestConsumerChannel!;
+
+        try
+        {
+            var callA = transport.Publisher.Send(CreateEnvelope("send-a"), "orders");
+            await callAEntered.Task.WaitAsync(SafetyTimeout);
+
+            await Task.Delay(250);
+            var callB = transport.Publisher.Send(CreateEnvelope("send-b"), "orders");
+
+            releaseCallA.TrySetResult();
+            await callBEntered.Task.WaitAsync(SafetyTimeout);
+
+            var timeoutEx = await Assert.ThrowsAsync<MessagingException>(() => callA).WaitAsync(SafetyTimeout);
+            Assert.IsType<TimeoutException>(timeoutEx.InnerException);
+
+            releaseCallB.TrySetResult();
+            var callBResult = await callB.WaitAsync(SafetyTimeout);
+            Assert.True(callBResult.Confirmed && callBResult.Routed);
+
+            Assert.Equal(0, transport.PublishConfirmTimeoutRecordedCount);
+            Assert.Equal(TransportHealthStatus.Healthy, ((ITransportHealthProbe)transport).GetHealth().Status);
+            Assert.True(conCh.IsOpen);
+
+            broker.Enqueue("orders", CreateBrokerMessage("after-send-slot-wait-timeout"));
+            await WaitUntilAsync(() => handled.Count == 1 && conCh.UnackedCount == 0, "consumer still active after send slot wait timeout");
+
+            await consumer.Stop();
+            await transport.Stop();
+        }
+        finally
+        {
+            releaseCallA.TrySetResult();
+            releaseCallB.TrySetResult();
+        }
+    }
+
+    [Fact]
+    public async Task PublishBatch_SlotGateWaitTimeout_DoesNotRecordConfirmTimeout()
+    {
+        var (broker, created) = CreateDualConnectionHarness();
+        var fakeTime = new FakeTimeProvider(new DateTimeOffset(2026, 12, 6, 0, 0, 0, TimeSpan.Zero));
+        var hooks = CreateHooksForHarness(broker, created);
+
+        var holderEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseHolder = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        hooks.BeforeBasicPublish = async _ =>
+        {
+            if (holderEntered.TrySetResult())
+            {
+                await releaseHolder.Task.WaitAsync(SafetyTimeout, CancellationToken.None).ConfigureAwait(false);
+            }
+        };
+
+        await using var transport = new RabbitMqTransport
+        {
+            ClientProvidedName = "svc",
+            SeparateConsumerConnection = true,
+            PublisherChannelCount = 1,
+            PublishTimeout = TimeSpan.FromMilliseconds(200),
+            TimeProvider = fakeTime,
+        }.ConnectionString("amqp://guest:guest@localhost:5672/");
+        transport.TestHooks = hooks;
+
+        await transport.Start("rmq");
+
+        try
+        {
+            // Holder acquires slot.Gate and holds it inside BeforeBasicPublish until released.
+            var holderTask = transport.Publisher.Publish(CreateEnvelope("holder"));
+            await holderEntered.Task.WaitAsync(SafetyTimeout);
+
+            // Batch of 5 waits on slot.Gate and times out waiting for slot.Gate (must NOT record confirm timeout).
+            var batchPublisher = Assert.IsAssignableFrom<ITransportBatchPublisher>(transport.Publisher);
+            var items = Enumerable.Range(0, 5)
+                .Select(i => new TransportBatchItem(CreateEnvelope($"wait-{i}"), Destination: null))
+                .ToArray();
+
+            var batchResults = await batchPublisher.PublishBatch(items).WaitAsync(SafetyTimeout);
+            Assert.Equal(5, batchResults.Count);
+            Assert.All(batchResults, r =>
+            {
+                var err = Assert.IsType<TransportUnavailableException>(r.Error);
+                Assert.IsType<TimeoutException>(err.InnerException);
+            });
+            Assert.Equal(0, transport.PublishConfirmTimeoutRecordedCount);
+
+            releaseHolder.TrySetResult();
+            await Assert.ThrowsAsync<MessagingException>(() => holderTask).WaitAsync(SafetyTimeout);
+            Assert.Equal(1, transport.PublishConfirmTimeoutRecordedCount);
+
+            await transport.Stop();
+        }
+        finally
+        {
+            releaseHolder.TrySetResult();
         }
     }
 

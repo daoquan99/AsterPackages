@@ -928,7 +928,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                     settled = true;
                     LogMessageAbandoned(transportMessage.Envelope.MessageId, transportMessage.Envelope.MessageType);
                 }
-                else if (!Endpoint.Temporary && IsTransientPublishFailureException(ex) && _transport.WasPublishUnavailableRecently())
+                else if (!Endpoint.Temporary && _transport.IsOriginatingTransientPublishFailure(ex) && _transport.WasPublishUnavailableRecently())
                 {
                     var nacked = (batcher is null || batcher.IsGenerationActive(deliveryGen))
                         && await BasicNackSafeAsync(channel, batcher, deliveryGen, ea.DeliveryTag, requeue: true).ConfigureAwait(false);
@@ -1206,10 +1206,6 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             _recoveryTask = Task.Run(RecoverConsumerLoopAsync, CancellationToken.None);
         }
     }
-
-    private static bool IsTransientPublishFailureException(Exception ex) =>
-        ex is TransportUnavailableException
-        || (ex is MessagingException && ex.InnerException is TimeoutException && ex.Message == RabbitMqTransport.PublishConfirmTimeoutMessage);
 
     private async Task RecoverConsumerLoopAsync()
     {

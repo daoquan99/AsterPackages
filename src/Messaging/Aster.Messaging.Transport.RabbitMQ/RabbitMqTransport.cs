@@ -71,9 +71,11 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
     private static readonly TimeSpan DefaultMaximumConsumerPauseDuration = TimeSpan.FromSeconds(8);
     private static readonly TimeSpan DefaultFlapResetWindow = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan RecentUnavailableWindow = TimeSpan.FromSeconds(5);
+    private static readonly object PublishFailureOriginDataKey = new();
 
     private readonly ILogger<RabbitMqTransport> _logger;
     private readonly object _gate = new();
+    private readonly object _publishFailureOriginToken = new();
     private readonly CancellationTokenSource _shutdownCts = new();
     private readonly Dictionary<string, ProvisionedEndpointRecord> _endpoints = new(StringComparer.Ordinal);
     private readonly List<RabbitMqTransportConsumer> _consumers = [];
@@ -116,6 +118,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
     private int _consumerUnexpectedShutdownCount;
     private int _consumerRecoveryCount;
     private int _pausedDurableConsumerCount;
+    private int _publishConfirmTimeoutRecordedCount;
     private bool _publishConnectionBlocked;
     private bool _inUnavailableEpisode;
     private long _publishConfirmUnavailableStartTimestamp;
@@ -560,6 +563,8 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
 
     internal int ConsumerRecoveryCount => Volatile.Read(ref _consumerRecoveryCount);
 
+    internal int PublishConfirmTimeoutRecordedCount => Volatile.Read(ref _publishConfirmTimeoutRecordedCount);
+
     internal void RecordConsumerUnexpectedShutdown() => Interlocked.Increment(ref _consumerUnexpectedShutdownCount);
 
     internal void RecordConsumerRecovery() => Interlocked.Increment(ref _consumerRecoveryCount);
@@ -595,6 +600,30 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
             }
         }
     }
+
+    internal bool IsOriginatingTransientPublishFailure(Exception ex)
+    {
+        if (ex is TransportUnavailableException
+            || (ex is MessagingException && ex.InnerException is TimeoutException && ex.Message == PublishConfirmTimeoutMessage))
+        {
+            return ReferenceEquals(ex.Data[PublishFailureOriginDataKey], _publishFailureOriginToken);
+        }
+
+        return false;
+    }
+
+    private TException MarkPublishOrigin<TException>(TException exception)
+        where TException : Exception
+    {
+        exception.Data[PublishFailureOriginDataKey] = _publishFailureOriginToken;
+        return exception;
+    }
+
+    private TransportUnavailableException CreatePublishUnavailableException(string message) =>
+        MarkPublishOrigin(new TransportUnavailableException(message));
+
+    private TransportUnavailableException CreatePublishBlockedException() =>
+        CreatePublishUnavailableException("RabbitMQ publish connection is blocked by the broker.");
 
     internal bool WasPublishUnavailableRecently()
     {
@@ -819,6 +848,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                 return;
             }
 
+            Interlocked.Increment(ref _publishConfirmTimeoutRecordedCount);
             var now = TimeProvider.GetTimestamp();
             var holdDwell = RecordConsumerPauseWindowLocked(now, startConfirmUnavailable: true);
             if (!_publishConnectionBlocked && holdDwell > TimeSpan.Zero)
@@ -863,6 +893,57 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         }
     }
 
+    private bool TryCreatePublishTimeoutCts(
+        string operation,
+        CancellationToken callerToken,
+        out CancellationTokenSource? timeoutCts,
+        out CancellationToken blockedToken,
+        out TransportUnavailableException? unavailableError)
+    {
+        lock (_gate)
+        {
+            if (_state == TransportState.Faulted)
+            {
+                timeoutCts = null;
+                blockedToken = default;
+                unavailableError = CreatePublishUnavailableException($"RabbitMqTransport '{_transportName}' is faulted due to connection loss.");
+                return false;
+            }
+
+            if (_state != TransportState.Started)
+            {
+                timeoutCts = null;
+                blockedToken = default;
+                unavailableError = CreatePublishUnavailableException("RabbitMqTransport is stopping or stopped.");
+                return false;
+            }
+
+            if (_connection is not { IsOpen: true })
+            {
+                timeoutCts = null;
+                blockedToken = default;
+                unavailableError = CreatePublishUnavailableException("RabbitMQ transport is not currently connected to the broker.");
+                return false;
+            }
+
+            if (_publishConnectionBlocked)
+            {
+                timeoutCts = null;
+                blockedToken = default;
+                unavailableError = CreatePublishUnavailableException(
+                    $"RabbitMQ publish connection is blocked by the broker; cannot execute {operation}.");
+                return false;
+            }
+
+            _publishBlockedCts ??= new CancellationTokenSource();
+            blockedToken = _publishBlockedCts.Token;
+            timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(callerToken, blockedToken);
+            timeoutCts.CancelAfter(_publishTimeout);
+            unavailableError = null;
+            return true;
+        }
+    }
+
     private void ValidatePublishReadyLocked(string operation, bool allowWhenStopping)
     {
         if (allowWhenStopping && _state == TransportState.Stopping)
@@ -879,12 +960,12 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
 
         if (_connection is not { IsOpen: true })
         {
-            throw new TransportUnavailableException("RabbitMQ transport is not currently connected to the broker.");
+            throw CreatePublishUnavailableException("RabbitMQ transport is not currently connected to the broker.");
         }
 
         if (_publishConnectionBlocked)
         {
-            throw new TransportUnavailableException(
+            throw CreatePublishUnavailableException(
                 $"RabbitMQ publish connection is blocked by the broker; cannot execute {operation}.");
         }
     }
@@ -1177,6 +1258,10 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                     conConnSnapshot = _consumerConnection;
                     publishClosedAfterStart = pubConnSnapshot is not null && !pubConnSnapshot.IsOpen;
                     consumerClosedAfterStart = conConnSnapshot is not null && !conConnSnapshot.IsOpen;
+                    if (!publishClosedAfterStart && pubConnSnapshot is not null && !_publishConnectionBlocked)
+                    {
+                        _publishBlockedCts ??= new CancellationTokenSource();
+                    }
                 }
             }
 
@@ -1602,7 +1687,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
     {
         if (_state == TransportState.Faulted)
         {
-            throw new TransportUnavailableException($"RabbitMqTransport '{_transportName}' is faulted due to connection loss.");
+            throw CreatePublishUnavailableException($"RabbitMqTransport '{_transportName}' is faulted due to connection loss.");
         }
 
         if (_state != TransportState.Started)
@@ -2036,7 +2121,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
 
         lock (_gate)
         {
-            if (_state != TransportState.Started)
+            if (_state is not (TransportState.Starting or TransportState.Started))
             {
                 return Task.CompletedTask;
             }
@@ -2046,6 +2131,27 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
             var expectedConnection = isConsumer ? _consumerConnection : _connection;
             if (expectedConnection is null)
             {
+                return Task.CompletedTask;
+            }
+
+            if (_state == TransportState.Starting)
+            {
+                if (isConsumer)
+                {
+                    Interlocked.Increment(ref _consumerConnectionEpoch);
+                }
+                else
+                {
+                    Interlocked.Increment(ref _connectionEpoch);
+                    _publishConnectionBlocked = false;
+                    _publishConfirmUnavailableStartTimestamp = 0;
+                    _publishConfirmUnavailableDuration = TimeSpan.Zero;
+                    _consumerPauseHoldStartTimestamp = 0;
+                    _consumerPauseHoldDuration = TimeSpan.Zero;
+                    _inUnavailableEpisode = false;
+                    DisarmConsumerResumeTimerLocked();
+                }
+
                 return Task.CompletedTask;
             }
 
@@ -2114,19 +2220,21 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         RabbitMqTransportLog.ConnectionRecovered(_logger, _transportName);
         _declaredExchanges.Clear();
 
-        bool separate;
-        bool publishOperational;
+        bool separate = false;
+        bool publishOperational = false;
+        bool isStarting;
         List<string>? nonTempKeys = null;
         RabbitMqTransportConsumer[]? consumers = null;
         RabbitMqTransportConsumer[]? durableConsumersToResume = null;
         CancellationTokenSource? previousBlockedCts;
         lock (_gate)
         {
-            if (_connection is null || _state != TransportState.Started)
+            if (_connection is null || _state is not (TransportState.Starting or TransportState.Started))
             {
                 return Task.CompletedTask;
             }
 
+            isStarting = _state == TransportState.Starting;
             _publishConnectionBlocked = false;
             _publishConfirmUnavailableStartTimestamp = 0;
             _publishConfirmUnavailableDuration = TimeSpan.Zero;
@@ -2134,30 +2242,46 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
             _consumerPauseHoldDuration = TimeSpan.Zero;
             _inUnavailableEpisode = false;
             _consumerPauseFlapStreak = 0;
-            _lastPublishRecoveredTimestamp = TimeProvider.GetTimestamp();
+            if (!isStarting)
+            {
+                _lastPublishRecoveredTimestamp = TimeProvider.GetTimestamp();
+            }
+
             DisarmConsumerResumeTimerLocked();
             previousBlockedCts = _publishBlockedCts;
             _publishBlockedCts = new CancellationTokenSource();
 
-            publishOperational = _connection is { IsOpen: true } && !_publishConnectionBlocked;
-            separate = _separateConsumerConnection;
-            if (!separate)
+            if (isStarting)
             {
-                consumers = _consumers.ToArray();
+                _declaredEndpoints.Clear();
             }
             else
             {
-                nonTempKeys = _endpoints.Values
-                    .Where(static r => !r.Definition.Temporary)
-                    .Select(static r => r.Definition.Name)
-                    .ToList();
-                durableConsumersToResume = publishOperational
-                    ? _consumers.Where(static c => !c.Endpoint.Temporary).ToArray()
-                    : null;
+                publishOperational = _connection is { IsOpen: true } && !_publishConnectionBlocked;
+                separate = _separateConsumerConnection;
+                if (!separate)
+                {
+                    consumers = _consumers.ToArray();
+                }
+                else
+                {
+                    nonTempKeys = _endpoints.Values
+                        .Where(static r => !r.Definition.Temporary)
+                        .Select(static r => r.Definition.Name)
+                        .ToList();
+                    durableConsumersToResume = publishOperational
+                        ? _consumers.Where(static c => !c.Endpoint.Temporary).ToArray()
+                        : null;
+                }
             }
         }
 
         previousBlockedCts?.Dispose();
+
+        if (isStarting)
+        {
+            return Task.CompletedTask;
+        }
 
         if (!separate)
         {
@@ -2424,16 +2548,16 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && blockedToken.IsCancellationRequested && !IsStoppingOrStopped())
                 {
-                    throw new TransportUnavailableException("RabbitMQ publish connection is blocked by the broker.");
+                    throw CreatePublishBlockedException();
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
                 {
                     if (IsPublishConnectionBlocked)
                     {
-                        throw new TransportUnavailableException("RabbitMQ publish connection is blocked by the broker.");
+                        throw CreatePublishBlockedException();
                     }
 
-                    throw CreatePublishTimeoutException();
+                    throw CreatePublishTimeoutException(recordConfirmTimeout: false);
                 }
 
                 try
@@ -2476,17 +2600,17 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && blockedToken.IsCancellationRequested && !IsStoppingOrStopped())
                 {
                     await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
-                    throw new TransportUnavailableException("RabbitMQ publish connection is blocked by the broker.");
+                    throw CreatePublishBlockedException();
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
                 {
                     await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
                     if (IsPublishConnectionBlocked)
                     {
-                        throw new TransportUnavailableException("RabbitMQ publish connection is blocked by the broker.");
+                        throw CreatePublishBlockedException();
                     }
 
-                    throw CreatePublishTimeoutException();
+                    throw CreatePublishTimeoutException(recordConfirmTimeout: true);
                 }
                 catch (PublishException)
                 {
@@ -2513,32 +2637,32 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                     await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
                     if (IsChannelLevelRefusal(ex, TryGetOpenConnection()))
                         throw new MessagingException($"RabbitMQ refused the operation (replyCode={ex.ShutdownReason?.ReplyCode ?? 0}).");
-                    throw new TransportUnavailableException(
+                    throw CreatePublishUnavailableException(
                         $"RabbitMQ transport channel or connection is closed ({ex.GetType().Name}, replyCode={ex.ShutdownReason?.ReplyCode ?? 0}).");
                 }
                 catch (BrokerUnreachableException ex)
                 {
                     _declaredExchanges.Clear();
                     await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
-                    throw new TransportUnavailableException($"RabbitMQ broker is unreachable ({ex.GetType().Name}).");
+                    throw CreatePublishUnavailableException($"RabbitMQ broker is unreachable ({ex.GetType().Name}).");
                 }
                 catch (ConnectFailureException ex)
                 {
                     _declaredExchanges.Clear();
                     await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
-                    throw new TransportUnavailableException($"RabbitMQ broker connection failed ({ex.GetType().Name}).");
+                    throw CreatePublishUnavailableException($"RabbitMQ broker connection failed ({ex.GetType().Name}).");
                 }
                 catch (IOException ex)
                 {
                     _declaredExchanges.Clear();
                     await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
-                    throw new TransportUnavailableException($"RabbitMQ transport I/O failure ({ex.GetType().Name}).");
+                    throw CreatePublishUnavailableException($"RabbitMQ transport I/O failure ({ex.GetType().Name}).");
                 }
                 catch (SocketException ex)
                 {
                     _declaredExchanges.Clear();
                     await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
-                    throw new TransportUnavailableException($"RabbitMQ transport socket failure ({ex.GetType().Name}).");
+                    throw CreatePublishUnavailableException($"RabbitMQ transport socket failure ({ex.GetType().Name}).");
                 }
                 catch (OperationInterruptedException ex)
                 {
@@ -2549,7 +2673,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                     if (IsConnectionLevelInterruption(ex))
                     {
                         _declaredExchanges.Clear();
-                        throw new TransportUnavailableException(
+                        throw CreatePublishUnavailableException(
                             $"RabbitMQ connection was interrupted during publish ({ex.GetType().Name}, replyCode={ex.ShutdownReason?.ReplyCode ?? 0}).");
                     }
 
@@ -2561,7 +2685,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                 }
             }
 
-            throw new TransportUnavailableException("RabbitMQ publish failed after channel recovery retry.");
+            throw CreatePublishUnavailableException("RabbitMQ publish failed after channel recovery retry.");
         }
         finally
         {
@@ -2629,16 +2753,16 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && blockedToken.IsCancellationRequested && !IsStoppingOrStopped())
                 {
-                    throw new TransportUnavailableException("RabbitMQ publish connection is blocked by the broker.");
+                    throw CreatePublishBlockedException();
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
                 {
                     if (IsPublishConnectionBlocked)
                     {
-                        throw new TransportUnavailableException("RabbitMQ publish connection is blocked by the broker.");
+                        throw CreatePublishBlockedException();
                     }
 
-                    throw CreatePublishTimeoutException();
+                    throw CreatePublishTimeoutException(recordConfirmTimeout: false);
                 }
 
                 try
@@ -2666,17 +2790,17 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && blockedToken.IsCancellationRequested && !IsStoppingOrStopped())
             {
                 await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
-                throw new TransportUnavailableException("RabbitMQ publish connection is blocked by the broker.");
+                throw CreatePublishBlockedException();
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
             {
                 await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
                 if (IsPublishConnectionBlocked)
                 {
-                    throw new TransportUnavailableException("RabbitMQ publish connection is blocked by the broker.");
+                    throw CreatePublishBlockedException();
                 }
 
-                throw CreatePublishTimeoutException();
+                throw CreatePublishTimeoutException(recordConfirmTimeout: true);
             }
             catch (PublishException ex) when (ex.IsReturn)
             {
@@ -2707,28 +2831,28 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                 await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
                 if (IsChannelLevelRefusal(ex, TryGetOpenConnection()))
                     throw new MessagingException($"RabbitMQ refused the operation (replyCode={ex.ShutdownReason?.ReplyCode ?? 0}).");
-                throw new TransportUnavailableException(
+                throw CreatePublishUnavailableException(
                     $"RabbitMQ transport channel or connection is closed ({ex.GetType().Name}, replyCode={ex.ShutdownReason?.ReplyCode ?? 0}).");
             }
             catch (BrokerUnreachableException ex)
             {
                 await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
-                throw new TransportUnavailableException($"RabbitMQ broker is unreachable ({ex.GetType().Name}).");
+                throw CreatePublishUnavailableException($"RabbitMQ broker is unreachable ({ex.GetType().Name}).");
             }
             catch (ConnectFailureException ex)
             {
                 await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
-                throw new TransportUnavailableException($"RabbitMQ broker connection failed ({ex.GetType().Name}).");
+                throw CreatePublishUnavailableException($"RabbitMQ broker connection failed ({ex.GetType().Name}).");
             }
             catch (IOException ex)
             {
                 await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
-                throw new TransportUnavailableException($"RabbitMQ transport I/O failure ({ex.GetType().Name}).");
+                throw CreatePublishUnavailableException($"RabbitMQ transport I/O failure ({ex.GetType().Name}).");
             }
             catch (SocketException ex)
             {
                 await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
-                throw new TransportUnavailableException($"RabbitMQ transport socket failure ({ex.GetType().Name}).");
+                throw CreatePublishUnavailableException($"RabbitMQ transport socket failure ({ex.GetType().Name}).");
             }
             catch (OperationInterruptedException ex)
             {
@@ -2737,7 +2861,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                     throw new MessagingException($"RabbitMQ refused the operation (replyCode={ex.ShutdownReason?.ReplyCode ?? 0}).");
                 if (IsConnectionLevelInterruption(ex))
                 {
-                    throw new TransportUnavailableException(
+                    throw CreatePublishUnavailableException(
                         $"RabbitMQ connection was interrupted during send ({ex.GetType().Name}, replyCode={ex.ShutdownReason?.ReplyCode ?? 0}).");
                 }
 
@@ -2748,7 +2872,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                 slot.Gate.Release();
             }
             }
-            throw new TransportUnavailableException("RabbitMQ send failed after channel recovery retry.");
+            throw CreatePublishUnavailableException("RabbitMQ send failed after channel recovery retry.");
         }
         finally
         {
@@ -2826,9 +2950,34 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                 }
             }
 
-            using var timeoutCts = CreatePublishTimeoutCtsOrThrow("publish batch", cancellationToken, out var blockedToken);
+            TestHooks?.BeforeBatchAcquireSlot?.Invoke();
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!TryCreatePublishTimeoutCts("publish batch", cancellationToken, out var timeoutCts, out var blockedToken, out var unavailableError))
+            {
+                for (var i = 0; i < count; i++)
+                {
+                    results[i] ??= new TransportBatchResult(unavailableError!);
+                }
+
+                return FinalizeBatchResults(results);
+            }
+
+            using var timeoutCtsLifetime = timeoutCts!;
             var slot = SelectIdleFirstSlot(_publisherSlots, ref _nextPublisherSlot, "publisher");
-            var ct = timeoutCts.Token;
+            var ct = timeoutCtsLifetime.Token;
+            var batchConfirmTimeoutRecorded = false;
+            TransportUnavailableException? sharedBatchTimeoutEx = null;
+
+            TransportUnavailableException GetBatchTimeoutException()
+            {
+                if (!batchConfirmTimeoutRecorded)
+                {
+                    batchConfirmTimeoutRecorded = true;
+                    sharedBatchTimeoutEx = CreateBatchTimeoutException(recordConfirmTimeout: true);
+                }
+
+                return sharedBatchTimeoutEx!;
+            }
 
             try
             {
@@ -2836,7 +2985,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && blockedToken.IsCancellationRequested && !IsStoppingOrStopped())
             {
-                var blockedEx = new TransportUnavailableException("RabbitMQ publish connection is blocked by the broker.");
+                var blockedEx = CreatePublishBlockedException();
                 for (var i = 0; i < count; i++)
                 {
                     results[i] ??= new TransportBatchResult(blockedEx);
@@ -2844,11 +2993,11 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
 
                 return FinalizeBatchResults(results);
             }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && timeoutCtsLifetime.IsCancellationRequested)
             {
                 var timeoutEx = IsPublishConnectionBlocked
-                    ? new TransportUnavailableException("RabbitMQ publish connection is blocked by the broker.")
-                    : CreateBatchTimeoutException();
+                    ? CreatePublishBlockedException()
+                    : CreateBatchTimeoutException(recordConfirmTimeout: false);
                 for (var i = 0; i < count; i++)
                 {
                     results[i] ??= new TransportBatchResult(timeoutEx);
@@ -2898,10 +3047,10 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                             isSend,
                             attempt,
                             cancellationToken,
-                            timeoutCts.Token,
+                            timeoutCtsLifetime.Token,
                             ct).ConfigureAwait(false);
                     }
-                    catch (TransportUnavailableException ex) when (attempt > 0 || blockedToken.IsCancellationRequested || (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested))
+                    catch (TransportUnavailableException ex) when (attempt > 0 || blockedToken.IsCancellationRequested || (!cancellationToken.IsCancellationRequested && timeoutCtsLifetime.IsCancellationRequested))
                     {
                         await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
                         for (var i = 0; i < count; i++)
@@ -3000,14 +3149,14 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                             else if (blockedToken.IsCancellationRequested && !IsStoppingOrStopped())
                             {
                                 needsChannelReset = true;
-                                results[i] = new TransportBatchResult(new TransportUnavailableException("RabbitMQ publish connection is blocked by the broker."));
+                                results[i] = new TransportBatchResult(CreatePublishBlockedException());
                             }
-                            else if (timeoutCts.IsCancellationRequested)
+                            else if (timeoutCtsLifetime.IsCancellationRequested)
                             {
                                 needsChannelReset = true;
                                 results[i] = new TransportBatchResult(IsPublishConnectionBlocked
-                                    ? new TransportUnavailableException("RabbitMQ publish connection is blocked by the broker.")
-                                    : CreateBatchTimeoutException());
+                                    ? CreatePublishBlockedException()
+                                    : GetBatchTimeoutException());
                             }
                             else
                             {
@@ -3046,19 +3195,19 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                         catch (OperationCanceledException) when (blockedToken.IsCancellationRequested && !IsStoppingOrStopped())
                         {
                             needsChannelReset = true;
-                            results[i] = new TransportBatchResult(new TransportUnavailableException("RabbitMQ publish connection is blocked by the broker."));
+                            results[i] = new TransportBatchResult(CreatePublishBlockedException());
                         }
-                        catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested)
+                        catch (OperationCanceledException) when (timeoutCtsLifetime.IsCancellationRequested)
                         {
                             needsChannelReset = true;
                             results[i] = new TransportBatchResult(IsPublishConnectionBlocked
-                                ? new TransportUnavailableException("RabbitMQ publish connection is blocked by the broker.")
-                                : CreateBatchTimeoutException());
+                                ? CreatePublishBlockedException()
+                                : GetBatchTimeoutException());
                         }
                         catch (OperationCanceledException) when (IsStoppingOrStopped())
                         {
                             needsChannelReset = true;
-                            results[i] = new TransportBatchResult(new TransportUnavailableException("RabbitMqTransport is stopping or stopped."));
+                            results[i] = new TransportBatchResult(CreatePublishUnavailableException("RabbitMqTransport is stopping or stopped."));
                         }
                         catch (PublishException ex) when (ex.IsReturn)
                         {
@@ -3079,7 +3228,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                             needsChannelReset = true;
                             if (IsStoppingOrStopped())
                             {
-                                results[i] = new TransportBatchResult(new TransportUnavailableException("RabbitMqTransport is stopping or stopped."));
+                                results[i] = new TransportBatchResult(CreatePublishUnavailableException("RabbitMqTransport is stopping or stopped."));
                                 continue;
                             }
 
@@ -3113,7 +3262,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                             needsChannelReset = true;
                             _declaredExchanges.Clear();
                             results[i] = new TransportBatchResult(
-                                new TransportUnavailableException($"RabbitMQ transport I/O or connectivity failure ({ex.GetType().Name})."));
+                                CreatePublishUnavailableException($"RabbitMQ transport I/O or connectivity failure ({ex.GetType().Name})."));
                         }
                         catch (Exception ex)
                         {
@@ -3125,7 +3274,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                         && sawChannelLevelRefusal
                         && !callerCancelled
                         && !blockedToken.IsCancellationRequested
-                        && !timeoutCts.IsCancellationRequested
+                        && !timeoutCtsLifetime.IsCancellationRequested
                         && !IsStoppingOrStopped();
 
                     if (canRetryRefusal)
@@ -3162,17 +3311,17 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
 
                             if (blockedToken.IsCancellationRequested && !IsStoppingOrStopped())
                             {
-                                results[i] = new TransportBatchResult(new TransportUnavailableException("RabbitMQ publish connection is blocked by the broker."));
+                                results[i] = new TransportBatchResult(CreatePublishBlockedException());
                             }
-                            else if (timeoutCts.IsCancellationRequested)
+                            else if (timeoutCtsLifetime.IsCancellationRequested)
                             {
                                 results[i] = new TransportBatchResult(IsPublishConnectionBlocked
-                                    ? new TransportUnavailableException("RabbitMQ publish connection is blocked by the broker.")
-                                    : CreateBatchTimeoutException());
+                                    ? CreatePublishBlockedException()
+                                    : GetBatchTimeoutException());
                             }
                             else if (IsStoppingOrStopped())
                             {
-                                results[i] = new TransportBatchResult(new TransportUnavailableException("RabbitMqTransport is stopping or stopped."));
+                                results[i] = new TransportBatchResult(CreatePublishUnavailableException("RabbitMqTransport is stopping or stopped."));
                             }
                             else if (deferredRefusalExceptions?[i] is { } interruptedEx)
                             {
@@ -3180,7 +3329,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                             }
                             else
                             {
-                                results[i] = new TransportBatchResult(new TransportUnavailableException(
+                                results[i] = new TransportBatchResult(CreatePublishUnavailableException(
                                     "RabbitMQ batch publish aborted due to transport channel or connection interruption."));
                             }
                         }
@@ -3222,13 +3371,13 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         }
     }
 
-    private static TransportBatchResult[] FinalizeBatchResults(TransportBatchResult?[] results)
+    private TransportBatchResult[] FinalizeBatchResults(TransportBatchResult?[] results)
     {
         for (var i = 0; i < results.Length; i++)
         {
             if (results[i] is null)
             {
-                results[i] = new TransportBatchResult(new TransportUnavailableException(
+                results[i] = new TransportBatchResult(CreatePublishUnavailableException(
                     "RabbitMQ batch publish did not produce a result for one or more items."));
             }
         }
@@ -3290,11 +3439,11 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
             catch (OperationCanceledException) when (ct.IsCancellationRequested && IsPublishConnectionBlocked && !IsStoppingOrStopped())
             {
                 await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
-                throw new TransportUnavailableException("RabbitMQ publish connection is blocked by the broker.");
+                throw CreatePublishBlockedException();
             }
             catch (OperationCanceledException) when (timeoutToken.IsCancellationRequested)
             {
-                throw CreateBatchTimeoutException();
+                throw CreateBatchTimeoutException(recordConfirmTimeout: true);
             }
             catch (Exception ex) when (attempt == 0 && !IsStoppingOrStopped()
                 && (ex is AlreadyClosedException || (ex is OperationInterruptedException oie && IsChannelLevelRefusal(oie, TryGetOpenConnection()))))
@@ -3322,7 +3471,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
             {
                 _declaredExchanges.Clear();
                 await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
-                throw new TransportUnavailableException($"RabbitMQ connection was interrupted during exchange declaration ({ex.GetType().Name}).");
+                throw CreatePublishUnavailableException($"RabbitMQ connection was interrupted during exchange declaration ({ex.GetType().Name}).");
             }
         }
 
@@ -3348,11 +3497,11 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
             catch (OperationCanceledException) when (ct.IsCancellationRequested && IsPublishConnectionBlocked && !IsStoppingOrStopped())
             {
                 await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
-                throw new TransportUnavailableException("RabbitMQ publish connection is blocked by the broker.");
+                throw CreatePublishBlockedException();
             }
             catch (OperationCanceledException) when (timeoutToken.IsCancellationRequested)
             {
-                throw CreateBatchTimeoutException();
+                throw CreateBatchTimeoutException(recordConfirmTimeout: true);
             }
             catch (TransportUnavailableException)
             {
@@ -3365,18 +3514,18 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
             catch (Exception ex) when (ex is OperationInterruptedException or BrokerUnreachableException or ConnectFailureException or IOException or SocketException)
             {
                 await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
-                throw new TransportUnavailableException($"RabbitMQ broker connection unavailable ({ex.GetType().Name}).");
+                throw CreatePublishUnavailableException($"RabbitMQ broker connection unavailable ({ex.GetType().Name}).");
             }
         }
 
-        throw new TransportUnavailableException("RabbitMQ batch channel recovery failed.");
+        throw CreatePublishUnavailableException("RabbitMQ batch channel recovery failed.");
     }
 
     private Exception MapChannelInterruptedException(OperationInterruptedException ex, bool isSend, string? exchangeName = null)
     {
         if (IsStoppingOrStopped())
         {
-            return new TransportUnavailableException("RabbitMqTransport is stopping or stopped.");
+            return CreatePublishUnavailableException("RabbitMqTransport is stopping or stopped.");
         }
 
         if (IsChannelLevelRefusal(ex, TryGetOpenConnection()))
@@ -3394,7 +3543,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         }
 
         _declaredExchanges.Clear();
-        return new TransportUnavailableException(
+        return CreatePublishUnavailableException(
             $"RabbitMQ connection was interrupted during {(isSend ? "send" : "publish")} ({ex.GetType().Name}, replyCode={ex.ShutdownReason?.ReplyCode ?? 0}).");
     }
 
@@ -3420,16 +3569,28 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         return code == 0 || code == Constants.ConnectionForced || code >= 500;
     }
 
-    private MessagingException CreatePublishTimeoutException()
+    private MessagingException CreatePublishTimeoutException(bool recordConfirmTimeout)
     {
-        RecordPublishConfirmTimeout();
-        return new(PublishConfirmTimeoutMessage, new TimeoutException(PublishConfirmTimeoutMessage));
+        var ex = new MessagingException(PublishConfirmTimeoutMessage, new TimeoutException(PublishConfirmTimeoutMessage));
+        if (recordConfirmTimeout)
+        {
+            RecordPublishConfirmTimeout();
+            return MarkPublishOrigin(ex);
+        }
+
+        return ex;
     }
 
-    private TransportUnavailableException CreateBatchTimeoutException()
+    private TransportUnavailableException CreateBatchTimeoutException(bool recordConfirmTimeout)
     {
-        RecordPublishConfirmTimeout();
-        return new(PublishConfirmTimeoutMessage, new TimeoutException(PublishConfirmTimeoutMessage));
+        var ex = new TransportUnavailableException(PublishConfirmTimeoutMessage, new TimeoutException(PublishConfirmTimeoutMessage));
+        if (recordConfirmTimeout)
+        {
+            RecordPublishConfirmTimeout();
+            return MarkPublishOrigin(ex);
+        }
+
+        return ex;
     }
 
     private void EnterInFlightPublish()
@@ -3648,7 +3809,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
             await ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
 
             var connection = owner.TryGetOpenConnection()
-                ?? throw new TransportUnavailableException("RabbitMQ transport is not currently connected to the broker.");
+                ?? throw owner.CreatePublishUnavailableException("RabbitMQ transport is not currently connected to the broker.");
 
             var options = new CreateChannelOptions(
                 publisherConfirmationsEnabled: _confirmsEnabled,

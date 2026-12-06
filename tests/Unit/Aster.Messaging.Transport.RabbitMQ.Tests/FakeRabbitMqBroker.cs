@@ -698,6 +698,8 @@ internal sealed class FakeRabbitMqChannel : IChannel
         ReadOnlyMemory<byte> body,
         CancellationToken cancellationToken = default) where TProperties : IReadOnlyBasicProperties, IAmqpHeader
     {
+        cancellationToken.ThrowIfCancellationRequested();
+
         lock (_gate)
         {
             EnsureOpenLocked();
@@ -707,6 +709,8 @@ internal sealed class FakeRabbitMqChannel : IChannel
         {
             await beforePub(exchange, routingKey, cancellationToken).ConfigureAwait(false);
         }
+
+        cancellationToken.ThrowIfCancellationRequested();
 
         var bodyBytes = body.ToArray();
         _broker.RecordPublished(OwnerConnection?.ClientProvidedName, exchange, routingKey, basicProperties, bodyBytes);

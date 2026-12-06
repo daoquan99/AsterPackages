@@ -24,4 +24,6 @@ internal sealed class RabbitMqTestHooks
     public Func<Task>? BeforeReplyEndpointRedeclare { get; set; }
 
     public Action? OnReplyConsumerAttached { get; set; }
+
+    public Action? BeforeBatchAcquireSlot { get; set; }
 }

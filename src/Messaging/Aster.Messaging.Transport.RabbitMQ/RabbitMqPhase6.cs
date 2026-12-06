@@ -228,10 +228,10 @@ public sealed partial class RabbitMqTransport
         {
             EnterInFlightPublish();
             entered = true;
-            var connection = TryGetOpenConnection() ?? throw new TransportUnavailableException("RabbitMQ transport is not connected.");
+            var connection = TryGetOpenConnection() ?? throw CreatePublishUnavailableException("RabbitMQ transport is not connected.");
             if (IsPublishConnectionBlocked)
             {
-                throw new TransportUnavailableException("RabbitMQ publish connection is blocked by the broker.");
+                throw CreatePublishBlockedException();
             }
             IChannel channel;
             try
@@ -245,7 +245,7 @@ public sealed partial class RabbitMqTransport
             catch (ChannelAllocationException)
             {
                 if (IsStoppingOrStopped()) throw new InvalidOperationException("RabbitMqTransport is stopping or stopped.");
-                throw new TransportUnavailableException("RabbitMQ channel could not be allocated.");
+                throw CreatePublishUnavailableException("RabbitMQ channel could not be allocated.");
             }
             catch (ObjectDisposedException) when (IsStoppingOrStopped())
             {
@@ -254,7 +254,7 @@ public sealed partial class RabbitMqTransport
             catch (Exception ex) when (ex is IOException or SocketException or BrokerUnreachableException or ConnectFailureException)
             {
                 if (IsStoppingOrStopped()) throw new InvalidOperationException("RabbitMqTransport is stopping or stopped.");
-                throw new TransportUnavailableException($"RabbitMQ transport failure ({ex.GetType().Name}).");
+                throw CreatePublishUnavailableException($"RabbitMQ transport failure ({ex.GetType().Name}).");
             }
 
             await using var channelLifetime = channel.ConfigureAwait(false);
@@ -271,7 +271,7 @@ public sealed partial class RabbitMqTransport
             catch (Exception ex) when (ex is IOException or SocketException)
             {
                 if (IsStoppingOrStopped()) throw new InvalidOperationException("RabbitMqTransport is stopping or stopped.");
-                throw new TransportUnavailableException($"RabbitMQ transport I/O failure ({ex.GetType().Name}).");
+                throw CreatePublishUnavailableException($"RabbitMQ transport I/O failure ({ex.GetType().Name}).");
             }
 
             var limit = (int)Math.Min((uint)maxMessages, snapshot.MessageCount);
@@ -365,7 +365,7 @@ public sealed partial class RabbitMqTransport
         if (IsStoppingOrStopped()) return new InvalidOperationException("RabbitMqTransport is stopping or stopped.");
         if (IsChannelLevelRefusal(ex, connection))
             return new MessagingException($"RabbitMQ refused the operation (replyCode={ex.ShutdownReason?.ReplyCode ?? 0}).");
-        return new TransportUnavailableException("RabbitMQ channel or connection is closed.");
+        return CreatePublishUnavailableException("RabbitMQ channel or connection is closed.");
     }
 
     private async Task AckAdminOriginalAsync(IChannel channel, ulong deliveryTag)
@@ -389,7 +389,7 @@ public sealed partial class RabbitMqTransport
             // The confirmed copy already exists; the unacknowledged original returns to the DLQ when the channel closes,
             // so the message may now exist twice (at-least-once, A15).
             if (IsStoppingOrStopped()) throw new InvalidOperationException("RabbitMqTransport is stopping or stopped.");
-            throw new TransportUnavailableException(
+            throw CreatePublishUnavailableException(
                 "A confirmed copy was published but the original dead-letter message could not be acknowledged; it may be duplicated.");
         }
     }
@@ -519,7 +519,7 @@ public sealed partial class RabbitMqTransport
                         throw new MessagingException($"RabbitMQ refused the operation (replyCode={ex.ShutdownReason?.ReplyCode ?? 0}).");
                     }
 
-                    throw new TransportUnavailableException("RabbitMQ channel or connection is closed.");
+                    throw CreatePublishUnavailableException("RabbitMQ channel or connection is closed.");
                 }
             }
         }
@@ -530,7 +530,7 @@ public sealed partial class RabbitMqTransport
                 await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
             }
 
-            throw new TransportUnavailableException("RabbitMQ publish connection is blocked by the broker.");
+            throw CreatePublishBlockedException();
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -542,10 +542,10 @@ public sealed partial class RabbitMqTransport
 
             if (IsPublishConnectionBlocked)
             {
-                throw new TransportUnavailableException("RabbitMQ publish connection is blocked by the broker.");
+                throw CreatePublishBlockedException();
             }
 
-            throw CreatePublishTimeoutException();
+            throw CreatePublishTimeoutException(recordConfirmTimeout: acquired);
         }
         catch (OperationCanceledException)
         {
@@ -567,7 +567,7 @@ public sealed partial class RabbitMqTransport
                 throw new InvalidOperationException("RabbitMqTransport is stopping or stopped.");
             }
 
-            throw new TransportUnavailableException("RabbitMQ channel could not be allocated.");
+            throw CreatePublishUnavailableException("RabbitMQ channel could not be allocated.");
         }
         catch (ObjectDisposedException) when (IsStoppingOrStopped())
         {
@@ -585,7 +585,7 @@ public sealed partial class RabbitMqTransport
                 throw new InvalidOperationException("RabbitMqTransport is stopping or stopped.");
             }
 
-            throw new TransportUnavailableException($"RabbitMQ transport failure ({ex.GetType().Name}).");
+            throw CreatePublishUnavailableException($"RabbitMQ transport failure ({ex.GetType().Name}).");
         }
         finally
         {
