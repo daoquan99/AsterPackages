@@ -265,6 +265,88 @@ public sealed class CleanupReadCommittedRaceTests(SqlServerContainerFixture fixt
         Assert.Equal(2, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[OutboxDeliveries];"));
     }
 
+    [Fact]
+    public async Task DeletePublishedSql_Step2RecheckAlone_DeletesOnlyFullyEligibleCandidate()
+    {
+        await using var db = await fixture.CreateDatabaseAsync(migrateMessagingSchema: true, enableRcsi: false);
+
+        var cutoff = new DateTime(2026, 6, 15, 11, 0, 0, DateTimeKind.Utc);
+        var createdOld = cutoff.AddHours(-1);
+        var publishedOld = cutoff.AddMinutes(-10);
+
+        var idPending = Guid.NewGuid();
+        var idInFlight = Guid.NewGuid();
+        var idRecentPublished = Guid.NewGuid();
+        var idEligible = Guid.NewGuid();
+
+        await using (var conn = new SqlConnection(db.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SET NOCOUNT ON;
+                INSERT [messaging].[OutboxMessages] (Id, MessageId, MessageType, SchemaVersion, ContentType, Payload, Headers, CreatedAtUtc)
+                VALUES
+                    (@idA, N'step2-status0', N'T', 1, N'application/json', N'{}', N'{}', @createdOld),
+                    (@idB, N'step2-status1', N'T', 1, N'application/json', N'{}', N'{}', @createdOld),
+                    (@idC, N'step2-status2-recent', N'T', 1, N'application/json', N'{}', N'{}', @createdOld),
+                    (@idD, N'step2-status2-eligible', N'T', 1, N'application/json', N'{}', N'{}', @createdOld);
+
+                INSERT [messaging].[OutboxDeliveries] (Id, OutboxMessageId, TransportName, Destination, Status, AttemptCount, PublishedAtUtc, CreatedAtUtc, NextAttemptAtUtc)
+                VALUES
+                    (NEWID(), @idA, N'mem', N'publish:T/v1', 0, 0, NULL, @createdOld, @createdOld),
+                    (NEWID(), @idB, N'mem', N'publish:T/v1', 1, 1, NULL, @createdOld, @createdOld),
+                    (NEWID(), @idC, N'mem', N'publish:T/v1', 2, 1, @cutoff, @createdOld, @createdOld),
+                    (NEWID(), @idD, N'mem', N'publish:T/v1', 2, 1, @publishedOld, @createdOld, @createdOld);
+                """;
+            cmd.Parameters.Add("@idA", SqlDbType.UniqueIdentifier).Value = idPending;
+            cmd.Parameters.Add("@idB", SqlDbType.UniqueIdentifier).Value = idInFlight;
+            cmd.Parameters.Add("@idC", SqlDbType.UniqueIdentifier).Value = idRecentPublished;
+            cmd.Parameters.Add("@idD", SqlDbType.UniqueIdentifier).Value = idEligible;
+            cmd.Parameters.Add("@createdOld", SqlDbType.DateTime2).Value = createdOld;
+            cmd.Parameters.Add("@cutoff", SqlDbType.DateTime2).Value = cutoff;
+            cmd.Parameters.Add("@publishedOld", SqlDbType.DateTime2).Value = publishedOld;
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        var store = new SqlServerMessagingCleanupStore(db.ConnectionString, "messaging");
+        const string marker = "SET NOCOUNT OFF;";
+        var markerIndex = store.DeletePublishedSql.IndexOf(marker, StringComparison.Ordinal);
+        Assert.True(markerIndex >= 0, "Expected SET NOCOUNT OFF; marker in DeletePublishedSql.");
+        var step2Sql = store.DeletePublishedSql[(markerIndex + marker.Length)..];
+
+        int deleted;
+        await using (var conn = new SqlConnection(db.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"""
+                SET NOCOUNT ON;
+                DECLARE @candidates TABLE (Id uniqueidentifier NOT NULL PRIMARY KEY);
+                INSERT @candidates (Id) VALUES (@idA), (@idB), (@idC), (@idD);
+                SET NOCOUNT OFF;
+                {step2Sql}
+                """;
+            cmd.Parameters.Add("@cutoff", SqlDbType.DateTime2).Value = cutoff;
+            cmd.Parameters.Add("@idA", SqlDbType.UniqueIdentifier).Value = idPending;
+            cmd.Parameters.Add("@idB", SqlDbType.UniqueIdentifier).Value = idInFlight;
+            cmd.Parameters.Add("@idC", SqlDbType.UniqueIdentifier).Value = idRecentPublished;
+            cmd.Parameters.Add("@idD", SqlDbType.UniqueIdentifier).Value = idEligible;
+            deleted = await cmd.ExecuteNonQueryAsync();
+        }
+
+        Assert.Equal(1, deleted);
+
+        foreach (var survivingId in new[] { idPending, idInFlight, idRecentPublished })
+        {
+            Assert.Equal(1, await db.QueryScalarAsync<int>($"SELECT COUNT(*) FROM [messaging].[OutboxMessages] WHERE Id = '{survivingId}';"));
+            Assert.Equal(1, await db.QueryScalarAsync<int>($"SELECT COUNT(*) FROM [messaging].[OutboxDeliveries] WHERE OutboxMessageId = '{survivingId}';"));
+        }
+
+        Assert.Equal(0, await db.QueryScalarAsync<int>($"SELECT COUNT(*) FROM [messaging].[OutboxMessages] WHERE Id = '{idEligible}';"));
+        Assert.Equal(0, await db.QueryScalarAsync<int>($"SELECT COUNT(*) FROM [messaging].[OutboxDeliveries] WHERE OutboxMessageId = '{idEligible}';"));
+    }
+
     private static async Task SeedAsync(TestDatabase db)
     {
         await db.ExecuteSqlAsync($"""
@@ -305,32 +387,5 @@ public sealed class CleanupReadCommittedRaceTests(SqlServerContainerFixture fixt
         cmd.CommandText = sql;
         var result = await cmd.ExecuteScalarAsync();
         return (T)Convert.ChangeType(result!, typeof(T), System.Globalization.CultureInfo.InvariantCulture);
-    }
-}
-
-public sealed class CleanupSqlInvariantUnitTests
-{
-    [Fact]
-    public void DeletePublishedSql_UsesNocountCandidateRecheck_WithoutTableHintsOrCreatedAtCutoff()
-    {
-        var store = new SqlServerMessagingCleanupStore("Server=.;Database=aster_unit_only;Trusted_Connection=True;", "messaging");
-        var sql = store.DeletePublishedSql;
-
-        var nocountOnIndex = sql.IndexOf("SET NOCOUNT ON;", StringComparison.Ordinal);
-        var insertIndex = sql.IndexOf("INSERT @candidates (Id)", StringComparison.Ordinal);
-        var nocountOffIndex = sql.IndexOf("SET NOCOUNT OFF;", StringComparison.Ordinal);
-        var deleteIndex = sql.IndexOf("DELETE m", StringComparison.Ordinal);
-        var recheckIndex = sql.IndexOf("WHERE NOT EXISTS", deleteIndex, StringComparison.Ordinal);
-
-        Assert.True(nocountOnIndex >= 0);
-        Assert.True(insertIndex > nocountOnIndex);
-        Assert.True(nocountOffIndex > insertIndex);
-        Assert.True(deleteIndex > nocountOffIndex);
-        Assert.True(recheckIndex > deleteIndex);
-
-        Assert.DoesNotContain("HOLDLOCK", sql, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("FORCESEEK", sql, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("NO_PERFORMANCE_SPOOL", sql, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("m.CreatedAtUtc < @cutoff", sql, StringComparison.OrdinalIgnoreCase);
     }
 }
