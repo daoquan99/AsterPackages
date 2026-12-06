@@ -20,6 +20,8 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
   - Fixed durable consumer permanent-pause races (`SeparateConsumerConnection = false` recovery after `ConnectionBlocked` + disconnect without `ConnectionUnblocked`, stale check-then-act `OnPublishConnectionUnavailable` re-checking `IsPublishConnectionOperational` under `_gate`, `_publishBlockedCts` disposal before overwrite, early closed-connection detection on attach, and `RecoverConsumerLoopAsync` `_recovering` `finally` race).
   - Removed the unguarded `BasicAckForHandlerAsync` fallback path in `RabbitMqTransportConsumer` so every handler completion settles strictly through `ChannelAckBatcher` with channel-generation protection.
   - Added `Debug.Assert` and `LogLevel.Debug` (`EventId 4021`, `AckBatcherCounterDrift`) diagnostics in `ChannelAckBatcher.DrainAboveWatermarkReadyToAckLocked` if above-watermark ready counter reconciliation detects drift.
+- **`Aster.Messaging.Persistence.SqlServer`:**
+  - Fixed a `READ COMMITTED` (`READ_COMMITTED_SNAPSHOT` OFF) race in `SqlServerMessagingCleanupStore.DeletePublishedOlderThan` where SQL Server could build an `OutboxDeliveries` `Index Spool` or `Hash` anti semi join before scanning `OutboxMessages` and silently delete an unpublished message whose pending delivery committed mid-statement; materialized candidate IDs into `@candidates` (bracketed by `SET NOCOUNT ON`/`OFF` so `ExecuteNonQueryAsync` counts only deleted rows) and re-evaluated the `NOT EXISTS` eligibility predicate on the `DELETE` statement without table hints.
 
 ## [1.0.0-rc.3] — 2026-12-03
 

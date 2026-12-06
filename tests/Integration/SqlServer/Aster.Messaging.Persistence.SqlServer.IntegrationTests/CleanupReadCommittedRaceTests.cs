@@ -1,5 +1,7 @@
 using System.Data;
+using Aster.Messaging.Persistence.EntityFrameworkCore;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Options;
 
 namespace Aster.Messaging.Persistence.SqlServer.IntegrationTests;
 
@@ -38,7 +40,8 @@ public sealed class CleanupReadCommittedRaceTests(SqlServerContainerFixture fixt
         var eligible = await db.QueryScalarAsync<int>($"""
             DECLARE @cutoff datetime2(7) = DATEADD(second, -{AgeSeconds}, SYSUTCDATETIME());
             SELECT COUNT(*) FROM [messaging].[OutboxMessages] m
-            WHERE NOT EXISTS (SELECT 1 FROM [messaging].[OutboxDeliveries] d WHERE d.OutboxMessageId = m.Id
+            WHERE EXISTS (SELECT 1 FROM [messaging].[OutboxDeliveries] d WHERE d.OutboxMessageId = m.Id)
+              AND NOT EXISTS (SELECT 1 FROM [messaging].[OutboxDeliveries] d WHERE d.OutboxMessageId = m.Id
                               AND (d.Status <> 2 OR d.PublishedAtUtc IS NULL OR d.PublishedAtUtc >= @cutoff));
             """);
         Assert.InRange(eligible, 2_000, BatchSize - 1); // the sweep must scan up to the newest rows
@@ -105,17 +108,27 @@ public sealed class CleanupReadCommittedRaceTests(SqlServerContainerFixture fixt
         // Precondition: the race-prone plan shape (OutboxDeliveries materialized before the OutboxMessages scan)
         // must still be what the optimizer picked, otherwise this test would pass vacuously.
         var plan = await db.QueryScalarAsync<string>("""
-            SELECT TOP (1) CAST(p.query_plan AS nvarchar(max))
+            SELECT TOP (1) tp.query_plan
             FROM sys.dm_exec_query_stats qs
             CROSS APPLY sys.dm_exec_sql_text(qs.sql_handle) t
-            CROSS APPLY sys.dm_exec_query_plan(qs.plan_handle) p
-            WHERE t.dbid = DB_ID() AND t.text LIKE N'%TOP (@batch)%' AND t.text LIKE N'%OutboxDeliveries%' AND t.text NOT LIKE N'%dm_exec_query_stats%';
+            CROSS APPLY sys.dm_exec_text_query_plan(qs.plan_handle, qs.statement_start_offset, qs.statement_end_offset) tp
+            CROSS APPLY sys.dm_exec_plan_attributes(qs.plan_handle) pa
+            WHERE pa.attribute = N'dbid'
+              AND TRY_CAST(pa.value AS int) = DB_ID()
+              AND SUBSTRING(
+                    t.text,
+                    (qs.statement_start_offset / 2) + 1,
+                    ((CASE qs.statement_end_offset WHEN -1 THEN DATALENGTH(t.text) ELSE qs.statement_end_offset END - qs.statement_start_offset) / 2) + 1
+                  ) LIKE N'%TOP (@batch)%'
+              AND t.text LIKE N'%OutboxDeliveries%'
+              AND t.text NOT LIKE N'%dm_exec_query_stats%'
+            ORDER BY qs.last_execution_time DESC;
             """);
         Assert.False(string.IsNullOrEmpty(plan), "Cleanup plan not found in the plan cache.");
         Assert.True(
             plan!.Contains("PhysicalOp=\"Index Spool\"", StringComparison.Ordinal)
-                || (plan.Contains("PhysicalOp=\"Hash Match\"", StringComparison.Ordinal) && plan.Contains("Anti Semi Join", StringComparison.Ordinal)),
-            "Optimizer no longer builds an Index Spool / Hash anti semi join over OutboxDeliveries; this race test is no longer meaningful — re-derive the repro.");
+                || (plan.Contains("PhysicalOp=\"Hash Match\"", StringComparison.Ordinal) && plan.Contains("Right Anti Semi Join", StringComparison.Ordinal)),
+            "Optimizer no longer builds an Index Spool / Hash Right Anti Semi Join over OutboxDeliveries; this race test is no longer meaningful — re-derive the repro.");
 
         Assert.Equal(1, await db.QueryScalarAsync<int>($"SELECT COUNT(*) FROM [messaging].[OutboxMessages] WHERE Id = '{VictimId}';"));
         Assert.Equal(1, await db.QueryScalarAsync<int>($"SELECT COUNT(*) FROM [messaging].[OutboxDeliveries] WHERE OutboxMessageId = '{VictimId}';"));
@@ -124,6 +137,132 @@ public sealed class CleanupReadCommittedRaceTests(SqlServerContainerFixture fixt
         var remaining = await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[OutboxMessages];");
         Assert.Equal(SeedRows + 1 - remaining, deleted);
         Assert.InRange(deleted, eligible, BatchSize - 1);
+    }
+
+    [Fact]
+    public async Task DeletePublishedOlderThan_ReturnedCount_EqualsActualDeletedRows_AndStopsPartialBatchLoop()
+    {
+        await using var db = await fixture.CreateDatabaseAsync(migrateMessagingSchema: true, enableRcsi: false);
+
+        // Seed 5 eligible old published messages + 1 pending + 1 recent published.
+        await db.ExecuteSqlAsync("""
+            SET NOCOUNT ON;
+            DECLARE @now datetime2(7) = SYSUTCDATETIME();
+            DECLARE @old datetime2(7) = DATEADD(hour, -2, @now);
+            DECLARE @recent datetime2(7) = DATEADD(minute, -5, @now);
+
+            DECLARE @i int = 1;
+            WHILE @i <= 5
+            BEGIN
+                DECLARE @mid uniqueidentifier = NEWID();
+                INSERT [messaging].[OutboxMessages] (Id, MessageId, MessageType, SchemaVersion, ContentType, Payload, Headers, CreatedAtUtc)
+                VALUES (@mid, CONCAT(N'batch-old-', @i), N'T', 1, N'application/json', N'{}', N'{}', @old);
+                INSERT [messaging].[OutboxDeliveries] (Id, OutboxMessageId, TransportName, Destination, Status, AttemptCount, PublishedAtUtc, CreatedAtUtc, NextAttemptAtUtc)
+                VALUES (NEWID(), @mid, N'mem', N'publish:T/v1', 2, 1, @old, @old, @old);
+                SET @i += 1;
+            END;
+
+            DECLARE @pend uniqueidentifier = NEWID();
+            INSERT [messaging].[OutboxMessages] (Id, MessageId, MessageType, SchemaVersion, ContentType, Payload, Headers, CreatedAtUtc)
+            VALUES (@pend, N'batch-pending', N'T', 1, N'application/json', N'{}', N'{}', @old);
+            INSERT [messaging].[OutboxDeliveries] (Id, OutboxMessageId, TransportName, Destination, Status, AttemptCount, PublishedAtUtc, CreatedAtUtc, NextAttemptAtUtc)
+            VALUES (NEWID(), @pend, N'mem', N'publish:T/v1', 0, 0, NULL, @old, @old);
+
+            DECLARE @rec uniqueidentifier = NEWID();
+            INSERT [messaging].[OutboxMessages] (Id, MessageId, MessageType, SchemaVersion, ContentType, Payload, Headers, CreatedAtUtc)
+            VALUES (@rec, N'batch-recent', N'T', 1, N'application/json', N'{}', N'{}', @recent);
+            INSERT [messaging].[OutboxDeliveries] (Id, OutboxMessageId, TransportName, Destination, Status, AttemptCount, PublishedAtUtc, CreatedAtUtc, NextAttemptAtUtc)
+            VALUES (NEWID(), @rec, N'mem', N'publish:T/v1', 2, 1, @recent, @recent, @recent);
+            """);
+
+        var store = new SqlServerMessagingCleanupStore(db.ConnectionString, "messaging");
+
+        // SET NOCOUNT ON must suppress the @candidates INSERT count so ExecuteNonQueryAsync returns only rows deleted.
+        Assert.Equal(3, await store.DeletePublishedOlderThan(TimeSpan.FromHours(1), batchSize: 3));
+        Assert.Equal(2, await store.DeletePublishedOlderThan(TimeSpan.FromHours(1), batchSize: 3));
+        Assert.Equal(0, await store.DeletePublishedOlderThan(TimeSpan.FromHours(1), batchSize: 3));
+        Assert.Equal(2, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[OutboxMessages];"));
+
+        // Seed 5 more eligible rows and verify MessagingCleanupService terminates on partial batch (2 < 3) with exact total 5.
+        await db.ExecuteSqlAsync("""
+            SET NOCOUNT ON;
+            DECLARE @old datetime2(7) = DATEADD(hour, -2, SYSUTCDATETIME());
+            DECLARE @i int = 1;
+            WHILE @i <= 5
+            BEGIN
+                DECLARE @mid uniqueidentifier = NEWID();
+                INSERT [messaging].[OutboxMessages] (Id, MessageId, MessageType, SchemaVersion, ContentType, Payload, Headers, CreatedAtUtc)
+                VALUES (@mid, CONCAT(N'svc-old-', @i), N'T', 1, N'application/json', N'{}', N'{}', @old);
+                INSERT [messaging].[OutboxDeliveries] (Id, OutboxMessageId, TransportName, Destination, Status, AttemptCount, PublishedAtUtc, CreatedAtUtc, NextAttemptAtUtc)
+                VALUES (NEWID(), @mid, N'mem', N'publish:T/v1', 2, 1, @old, @old, @old);
+                SET @i += 1;
+            END;
+            """);
+
+        var service = new MessagingCleanupService(
+            Options.Create(new MessagingCleanupOptions
+            {
+                Enabled = true,
+                PublishedOutboxRetention = TimeSpan.FromHours(1),
+                ProcessedInboxRetention = TimeSpan.FromHours(1),
+                BatchSize = 3,
+                MaxBatchesPerRun = 10,
+            }),
+            store);
+
+        Assert.Equal(5, await service.RunOnceAsync(CancellationToken.None));
+        Assert.Equal(2, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[OutboxMessages];"));
+        Assert.Equal(2, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[OutboxDeliveries];"));
+    }
+
+    [Fact]
+    public async Task DeletePublishedOlderThan_AgeZero_AndCreatedAtUtcAheadOfCutoff_DeletesPublishedOnly()
+    {
+        await using var db = await fixture.CreateDatabaseAsync(migrateMessagingSchema: true, enableRcsi: false);
+
+        // OutboxMessages.CreatedAtUtc is stamped from app TimeProvider while PublishedAtUtc is stamped by SQL Server.
+        // With age = 0 (allowed by IMessagingCleanupStore) or app clock ahead of DB clock, CreatedAtUtc can be >= @cutoff
+        // even when every delivery is Published with PublishedAtUtc < @cutoff.
+        await db.ExecuteSqlAsync("""
+            SET NOCOUNT ON;
+            DECLARE @now datetime2(7) = SYSUTCDATETIME();
+            DECLARE @pastPub datetime2(7) = DATEADD(second, -10, @now);
+            DECLARE @futureCreated datetime2(7) = DATEADD(minute, 5, @now);
+            DECLARE @futurePub datetime2(7) = DATEADD(minute, 5, @now);
+
+            DECLARE @mAhead uniqueidentifier = NEWID();
+            INSERT [messaging].[OutboxMessages] (Id, MessageId, MessageType, SchemaVersion, ContentType, Payload, Headers, CreatedAtUtc)
+            VALUES (@mAhead, N'age0-ahead-created', N'T', 1, N'application/json', N'{}', N'{}', @futureCreated);
+            INSERT [messaging].[OutboxDeliveries] (Id, OutboxMessageId, TransportName, Destination, Status, AttemptCount, PublishedAtUtc, CreatedAtUtc, NextAttemptAtUtc)
+            VALUES (NEWID(), @mAhead, N'mem', N'publish:T/v1', 2, 1, @pastPub, @futureCreated, @pastPub);
+
+            DECLARE @mPast uniqueidentifier = NEWID();
+            INSERT [messaging].[OutboxMessages] (Id, MessageId, MessageType, SchemaVersion, ContentType, Payload, Headers, CreatedAtUtc)
+            VALUES (@mPast, N'age0-past-created', N'T', 1, N'application/json', N'{}', N'{}', @pastPub);
+            INSERT [messaging].[OutboxDeliveries] (Id, OutboxMessageId, TransportName, Destination, Status, AttemptCount, PublishedAtUtc, CreatedAtUtc, NextAttemptAtUtc)
+            VALUES (NEWID(), @mPast, N'mem', N'publish:T/v1', 2, 1, @pastPub, @pastPub, @pastPub);
+
+            DECLARE @mPending uniqueidentifier = NEWID();
+            INSERT [messaging].[OutboxMessages] (Id, MessageId, MessageType, SchemaVersion, ContentType, Payload, Headers, CreatedAtUtc)
+            VALUES (@mPending, N'age0-pending', N'T', 1, N'application/json', N'{}', N'{}', DATEADD(hour, -1, @now));
+            INSERT [messaging].[OutboxDeliveries] (Id, OutboxMessageId, TransportName, Destination, Status, AttemptCount, PublishedAtUtc, CreatedAtUtc, NextAttemptAtUtc)
+            VALUES (NEWID(), @mPending, N'mem', N'publish:T/v1', 0, 0, NULL, DATEADD(hour, -1, @now), @now);
+
+            DECLARE @mFuturePub uniqueidentifier = NEWID();
+            INSERT [messaging].[OutboxMessages] (Id, MessageId, MessageType, SchemaVersion, ContentType, Payload, Headers, CreatedAtUtc)
+            VALUES (@mFuturePub, N'age0-future-pub', N'T', 1, N'application/json', N'{}', N'{}', @pastPub);
+            INSERT [messaging].[OutboxDeliveries] (Id, OutboxMessageId, TransportName, Destination, Status, AttemptCount, PublishedAtUtc, CreatedAtUtc, NextAttemptAtUtc)
+            VALUES (NEWID(), @mFuturePub, N'mem', N'publish:T/v1', 2, 1, @futurePub, @pastPub, @pastPub);
+            """);
+
+        var store = new SqlServerMessagingCleanupStore(db.ConnectionString, "messaging");
+        var deleted = await store.DeletePublishedOlderThan(TimeSpan.Zero, batchSize: 100);
+
+        Assert.Equal(2, deleted);
+        Assert.Equal(0, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[OutboxMessages] WHERE MessageId IN (N'age0-ahead-created', N'age0-past-created');"));
+        Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[OutboxMessages] WHERE MessageId = N'age0-pending';"));
+        Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[OutboxMessages] WHERE MessageId = N'age0-future-pub';"));
+        Assert.Equal(2, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[OutboxDeliveries];"));
     }
 
     private static async Task SeedAsync(TestDatabase db)
@@ -166,5 +305,32 @@ public sealed class CleanupReadCommittedRaceTests(SqlServerContainerFixture fixt
         cmd.CommandText = sql;
         var result = await cmd.ExecuteScalarAsync();
         return (T)Convert.ChangeType(result!, typeof(T), System.Globalization.CultureInfo.InvariantCulture);
+    }
+}
+
+public sealed class CleanupSqlInvariantUnitTests
+{
+    [Fact]
+    public void DeletePublishedSql_UsesNocountCandidateRecheck_WithoutTableHintsOrCreatedAtCutoff()
+    {
+        var store = new SqlServerMessagingCleanupStore("Server=.;Database=aster_unit_only;Trusted_Connection=True;", "messaging");
+        var sql = store.DeletePublishedSql;
+
+        var nocountOnIndex = sql.IndexOf("SET NOCOUNT ON;", StringComparison.Ordinal);
+        var insertIndex = sql.IndexOf("INSERT @candidates (Id)", StringComparison.Ordinal);
+        var nocountOffIndex = sql.IndexOf("SET NOCOUNT OFF;", StringComparison.Ordinal);
+        var deleteIndex = sql.IndexOf("DELETE m", StringComparison.Ordinal);
+        var recheckIndex = sql.IndexOf("WHERE NOT EXISTS", deleteIndex, StringComparison.Ordinal);
+
+        Assert.True(nocountOnIndex >= 0);
+        Assert.True(insertIndex > nocountOnIndex);
+        Assert.True(nocountOffIndex > insertIndex);
+        Assert.True(deleteIndex > nocountOffIndex);
+        Assert.True(recheckIndex > deleteIndex);
+
+        Assert.DoesNotContain("HOLDLOCK", sql, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("FORCESEEK", sql, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("NO_PERFORMANCE_SPOOL", sql, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("m.CreatedAtUtc < @cutoff", sql, StringComparison.OrdinalIgnoreCase);
     }
 }
