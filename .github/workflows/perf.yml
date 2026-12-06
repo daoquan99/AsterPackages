@@ -40,6 +40,11 @@ on:
         required: false
         default: false
         type: boolean
+      bootstrap_baseline:
+        description: 'Allow seeding initial perf-baseline-linux-x64 when no baseline artifact exists'
+        required: false
+        default: false
+        type: boolean
   schedule:
     - cron: '0 2 * * *'
 
@@ -219,7 +224,9 @@ jobs:
           MICRO_THRESHOLD_PCT: ${{ inputs.micro_threshold_pct || '5' }}
           LOAD_THRESHOLD_PCT: ${{ inputs.load_threshold_pct || '10' }}
           UPDATE_BASELINE: ${{ inputs.update_baseline }}
+          BOOTSTRAP_BASELINE: ${{ inputs.bootstrap_baseline }}
           RUN_LOAD: ${{ github.event_name == 'schedule' || inputs.run_load }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
           GITHUB_REF: ${{ github.ref }}
         run: |
           $ErrorActionPreference = 'Stop'
@@ -231,16 +238,33 @@ jobs:
             Write-Error "Cannot promote perf-baseline-linux-x64 with run_load=false because it would overwrite the combined baseline without LoadHarness data." -ErrorAction Continue
             exit 1
           }
+          if ($env:BOOTSTRAP_BASELINE -eq 'true' -and $env:GITHUB_REF -ne 'refs/heads/main') {
+            Write-Error "Cannot bootstrap perf-baseline-linux-x64 from ref '$($env:GITHUB_REF)'; baseline bootstrap is restricted to 'refs/heads/main'." -ErrorAction Continue
+            exit 1
+          }
+          if ($env:BOOTSTRAP_BASELINE -eq 'true' -and $env:RUN_LOAD -ne 'true') {
+            Write-Error "Cannot bootstrap perf-baseline-linux-x64 with run_load=false because initial baseline requires LoadHarness data." -ErrorAction Continue
+            exit 1
+          }
           $sha = (git rev-parse --short=7 HEAD).Trim()
           $candDir = "artifacts/perf-current/$sha"
           if ($env:HAS_BASELINE -ne 'true') {
-            Write-Host "::notice::No stored baseline artifact (perf-baseline-linux-x64) found; skipping comparison."
+            $canBootstrap = ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') -and ($env:BOOTSTRAP_BASELINE -eq 'true') -and ($env:GITHUB_REF -eq 'refs/heads/main') -and ($env:RUN_LOAD -eq 'true')
+            if ($env:GITHUB_EVENT_NAME -eq 'schedule') {
+              Write-Host "::warning::No stored baseline artifact (perf-baseline-linux-x64) found on scheduled run (it may have expired after 90-day retention). Auto-bootstrap is disabled; run workflow_dispatch on main with bootstrap_baseline=true to seed a new baseline."
+            }
+            elseif ($canBootstrap) {
+              Write-Host "::notice::No stored baseline artifact (perf-baseline-linux-x64) found; bootstrapping initial baseline from this workflow_dispatch run on main."
+            }
+            else {
+              Write-Host "::warning::No stored baseline artifact (perf-baseline-linux-x64) found; skipping comparison and baseline bootstrap."
+            }
             if ($env:GITHUB_STEP_SUMMARY) {
-              $seedNote = if ($env:GITHUB_REF -eq 'refs/heads/main' -and $env:RUN_LOAD -eq 'true') {
-                'This initial run on `main` will seed the baseline.'
+              $seedNote = if ($canBootstrap) {
+                'This `workflow_dispatch` run on `main` with `bootstrap_baseline=true` will seed the baseline.'
               }
               else {
-                'Bootstrap upload skipped (requires `main` with `run_load=true`).'
+                'Auto-bootstrap is disabled; trigger `workflow_dispatch` on `main` with `bootstrap_baseline=true` and `run_load=true` to seed the baseline.'
               }
               Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "## Performance Comparison`n`nNo stored ``perf-baseline-linux-x64`` baseline artifact found. $seedNote"
             }
@@ -256,14 +280,21 @@ jobs:
             'artifacts/perf-baseline-download'
           }
 
-          pwsh eng/scripts/perf-compare.ps1 `
-            -Action Compare `
-            -Baseline $baseDir `
-            -Candidate $candDir `
-            -MicroThresholdPct ([double]$env:MICRO_THRESHOLD_PCT) `
-            -LoadThresholdPct ([double]$env:LOAD_THRESHOLD_PCT) `
-            -RequireControl `
-            -OutDir artifacts/perf-compare
+          $compareArgs = @(
+            '-NoProfile', '-File', 'eng/scripts/perf-compare.ps1',
+            '-Action', 'Compare',
+            '-MicroThresholdPct', $env:MICRO_THRESHOLD_PCT,
+            '-LoadThresholdPct', $env:LOAD_THRESHOLD_PCT,
+            '-RequireControl',
+            '-OutDir', 'artifacts/perf-compare'
+          )
+          if ($env:RUN_LOAD -eq 'true') {
+            $compareArgs += @('-Baseline', $baseDir, '-Candidate', $candDir)
+          }
+          else {
+            $compareArgs += @('-MicroBaseline', $baseDir, '-MicroCandidate', $candDir)
+          }
+          & pwsh @compareArgs
           $exitCode = $LASTEXITCODE
 
           if ((Test-Path 'artifacts/perf-compare/perf-compare.md') -and $env:GITHUB_STEP_SUMMARY) {
@@ -272,17 +303,27 @@ jobs:
 
           if ($exitCode -eq 2) {
             Add-Content -Path $env:GITHUB_OUTPUT -Value "status=INVALID"
-            Write-Warning "Performance comparison marked INVALID (noisy machine or environment mismatch)."
+            Write-Warning "Performance comparison marked INVALID (noisy machine, missing baseline items, or environment mismatch). Baseline will not be promoted."
             exit 2
           }
-          if ($exitCode -ne 0) {
+          if ($exitCode -eq 3) {
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "status=TOOLING_ERROR"
+            Write-Error "Performance comparison tooling/invocation error (exit code 3). Baseline will not be promoted." -ErrorAction Continue
+            exit 3
+          }
+          if ($exitCode -eq 1) {
             if ($env:UPDATE_BASELINE -eq 'true' -and $env:GITHUB_REF -eq 'refs/heads/main') {
               Add-Content -Path $env:GITHUB_OUTPUT -Value "status=REGRESSION_PROMOTED"
-              Write-Warning "Performance regression detected (exit code $exitCode), continuing because update_baseline=true."
+              Write-Warning "Performance regression detected (exit code 1), continuing because update_baseline=true."
               exit 0
             }
             Add-Content -Path $env:GITHUB_OUTPUT -Value "status=REGRESSION"
-            Write-Error "Performance regression detected (exit code $exitCode)." -ErrorAction Continue
+            Write-Error "Performance regression detected (exit code 1)." -ErrorAction Continue
+            exit 1
+          }
+          if ($exitCode -ne 0) {
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "status=TOOLING_ERROR"
+            Write-Error "Unexpected perf-compare exit code $exitCode. Baseline will not be promoted." -ErrorAction Continue
             exit $exitCode
           }
           Add-Content -Path $env:GITHUB_OUTPUT -Value "status=PASS"
@@ -295,8 +336,8 @@ jobs:
           path: artifacts/perf-compare/
           retention-days: 30
 
-      - name: Update stored baseline artifact (manual promotion or initial bootstrap)
-        if: ${{ success() && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.run_load) && (inputs.update_baseline || steps.find_baseline.outputs.run_id == '') }}
+      - name: Update stored baseline artifact (manual promotion or explicit bootstrap)
+        if: ${{ success() && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.run_load) && (inputs.update_baseline || (github.event_name == 'workflow_dispatch' && inputs.bootstrap_baseline && steps.find_baseline.outputs.run_id == '')) }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: perf-baseline-linux-x64

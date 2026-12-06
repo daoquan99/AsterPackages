@@ -113,6 +113,7 @@ pwsh eng/scripts/perf-compare.ps1 `
   - `-OutputFormat Both|Markdown|Json|None`: controls stdout (`Both` prints Markdown table + JSON block; `Json` emits pure JSON).
   - `-OutDir <dir>`: writes `perf-compare.md` and `perf-compare.json`.
   - `-RequireControl`: requires `Baseline_StjDirect` to be present in micro runs (otherwise `INVALID`).
+  - `-AllowMissing`: allows baseline benchmarks or load scenarios missing from the candidate (emits warnings instead of marking `INVALID`).
   - `-AllowDifferentMachine`: bypasses the same-CPU / same-OS validation guard (not recommended for regression gating).
 
 ---
@@ -125,7 +126,8 @@ pwsh eng/scripts/perf-compare.ps1 `
 |---|---:|---|
 | `PASS` | `0` | Machine & control checks valid; zero regressions and zero failed load scenarios. |
 | `REGRESSION` | `1` | Machine & control checks valid; at least one benchmark/scenario regressed or failed. |
-| `INVALID` | `2` | Noisy machine (`Baseline_StjDirect` outside `±20%`), CPU/OS mismatch, missing required control, or invalid/unmatched inputs. Do **not** treat as pass or fail. |
+| `INVALID` | `2` | Noisy machine (`Baseline_StjDirect` outside `±20%`), CPU/OS mismatch, missing required control, missing baseline items (unless `-AllowMissing`), or invalid/unmatched inputs. Do **not** treat as pass or fail. |
+| `TOOLING_ERROR` | `3` | Tooling or invocation error (missing required arguments, bad paths, or I/O write failure). Do **not** promote baselines on exit `2` or `3`. |
 
 ### 3.1 Regression & Statistical Rules
 
@@ -140,6 +142,7 @@ pwsh eng/scripts/perf-compare.ps1 `
    - **LoadHarness (higher `Msg/s` is better):** Flagged as `FAILED` if the candidate scenario failed or lost messages (`totalMissing > 0`), or `REGRESSION` **only** when:
      1. Min–max `Msg/s` ranges do **not** overlap (`candidate.maxMsgPerSec < baseline.minMsgPerSec`), **and**
      2. Median throughput drop exceeds `-LoadThresholdPct` (default **`10%`**).
+   - **Reported but not gated:** Microbenchmark allocations (`Alloc (B -> C)`) and LoadHarness `p50` / `p99` latencies (`p50 ms (B -> C)`, `p99 ms (B -> C)`), along with `totalDuplicates`, are reported for visibility in Markdown and JSON, but are **not** regression-gated (gating applies only to BDN `MeanNs` and LoadHarness `Msg/s`, status allowlist `PASSED` / `PASSED_NO_CONSUMER`, and `totalMissing == 0`).
    - **Row verdicts:**
      - `REGRESSION` / `FAILED`: non-overlapping slowdown above threshold (or failed load run).
      - `IMPROVED`: non-overlapping speedup above threshold.
@@ -153,9 +156,9 @@ pwsh eng/scripts/perf-compare.ps1 `
 
 ## 4. CI Nightly / Manual Performance Workflow (`.github/workflows/perf.yml`)
 
-- **Triggers:** `workflow_dispatch` (manual, with inputs for `job`, `repeat`, `run_load`, `micro_threshold_pct`, `load_threshold_pct`, `update_baseline`) and nightly `schedule` (`0 2 * * *` UTC).
-- **Runner:** Fixed self-hosted Linux runner label `[self-hosted, linux, x64, aster-perf]` with non-canceling serial `concurrency` (`perf-self-hosted-linux`) so runs never overlap on the same host.
+- **Triggers:** `workflow_dispatch` (manual, with inputs for `job`, `repeat`, `run_load`, `micro_threshold_pct`, `load_threshold_pct`, `update_baseline`, `bootstrap_baseline`) and nightly `schedule` (`0 2 * * *` UTC).
+- **Runner:** Fixed self-hosted Linux runner label `[self-hosted, linux, x64, aster-perf]` with non-canceling serial `concurrency` (`perf-self-hosted-linux`) so runs never overlap on the same host. The runner must have the GitHub CLI (`gh`) installed and on `PATH`.
 - **Reduced Suite:**
   1. `eng/scripts/bench.ps1 -Project Aster.Benchmarks.Messaging -Job short -Filter '*.A?Aster*' -Affinity auto -Repeat 3` (`A1`–`A4`, including `Baseline_StjDirect`).
-  2. `eng/scripts/load.ps1 -Scenario rabbitmq.e2e -Messages 20000 -Warmup 2000 -Producers 8 -ConsumerConcurrency 8 -Prefetch 256 -Repeat 3 -MaxDuration 300s -Affinity auto` (when `run_load` is enabled / nightly).
-- **Artifacts & Baseline:** Uploads `perf-run-<run_number>` and `perf-compare-<run_number>`, locates `perf-baseline-linux-x64` from the latest non-expired successful `main` workflow run, runs `perf-compare.ps1 -RequireControl`, posts the Markdown table to `$GITHUB_STEP_SUMMARY`, and updates `perf-baseline-linux-x64` on `main` upon manual promotion (`update_baseline=true` with `run_load=true`) or initial bootstrap.
+  2. `eng/scripts/load.ps1 -Scenario rabbitmq.e2e -Messages 20000 -Warmup 2000 -Producers 8 -ConsumerConcurrency 8 -Prefetch 256 -Repeat 3 -MaxDuration 300s -Affinity auto` (when `run_load` is enabled / nightly). When `run_load=false`, the workflow passes micro-only inputs (`-MicroBaseline` / `-MicroCandidate`) so the comparison does not go `INVALID` due to missing load data.
+- **Artifacts & Baseline:** Uploads `perf-run-<run_number>` and `perf-compare-<run_number>`, locates `perf-baseline-linux-x64` from the latest non-expired successful `main` workflow run, runs `perf-compare.ps1 -RequireControl`, posts the Markdown table to `$GITHUB_STEP_SUMMARY`, and updates `perf-baseline-linux-x64` on `main` only upon manual promotion (`update_baseline=true` with `run_load=true`) or explicit initial bootstrap (`workflow_dispatch` with `bootstrap_baseline=true` and `run_load=true` when no baseline exists). Scheduled runs never silently auto-bootstrap an expired/missing baseline (`90`-day artifact retention): if no baseline is found, the job emits a `::warning::` and skips seeding until `workflow_dispatch` is run with `bootstrap_baseline=true`. Baselines are never promoted on `INVALID` (exit `2`) or `TOOLING_ERROR` (exit `3`).

@@ -496,6 +496,7 @@ public sealed class PerfCompareScriptTests
             "-Baseline", "aaaa111",
             "-Candidate", candLoad,
             "-BaselineDir", baselineStore,
+            "-AllowMissing",
             "-OutputFormat", "Json");
 
         Assert.Equal(0, result.ExitCode);
@@ -503,6 +504,8 @@ public sealed class PerfCompareScriptTests
         Assert.Equal("PASS", doc.RootElement.GetProperty("status").GetString());
         Assert.True(doc.RootElement.GetProperty("valid").GetBoolean());
         Assert.Equal(1, doc.RootElement.GetProperty("summary").GetProperty("loadTotal").GetInt32());
+        var warnings = doc.RootElement.GetProperty("warnings").EnumerateArray().Select(e => e.GetString()).ToArray();
+        Assert.Contains(warnings, w => w is not null && w.Contains("M.Send", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -824,7 +827,7 @@ public sealed class PerfCompareScriptTests
     }
 
     [Fact]
-    public async Task Compare_AllowDifferentMachineAndUnmatchedAndMissingMessages_WorkAsSpecified()
+    public async Task Compare_AllowDifferentMachine_PassesWhenCpuAndOsDiffer()
     {
         using var temp = new TempDir();
         var baseMicro = Path.Combine(temp.Path, "base-micro.json");
@@ -837,13 +840,13 @@ public sealed class PerfCompareScriptTests
             baseMicro,
             [
                 ("A4.Baseline_StjDirect", "A4", "Baseline_StjDirect", 220.0, 215.0, 225.0, 232.0),
-                ("M.RemovedBench", "M", "RemovedBench", 50.0, 48.0, 52.0, 128.0),
+                ("M.Send", "M", "Send", 50.0, 48.0, 52.0, 128.0),
             ]);
         WriteMicroSummary(
             candMicro,
             [
-                ("A4.Baseline_StjDirect", "A4", "Baseline_StjDirect", 220.0, 215.0, 225.0, 232.0),
-                ("M.AddedBench", "M", "AddedBench", 30.0, 28.0, 32.0, 64.0),
+                ("A4.Baseline_StjDirect", "A4", "Baseline_StjDirect", 221.0, 216.0, 226.0, 232.0),
+                ("M.Send", "M", "Send", 49.0, 47.0, 51.0, 128.0),
             ]);
 
         WriteLoadSummary(
@@ -851,6 +854,84 @@ public sealed class PerfCompareScriptTests
             commit: "1111111",
             cpu: "Intel Core i7-13700H",
             os: "Windows 11",
+            scenarios: [("rabbitmq.e2e", "PASSED", 20000.0, 19500.0, 20500.0, 150.0, 300.0)]);
+        WriteLoadSummary(
+            candLoad,
+            commit: "2222222",
+            cpu: "AMD EPYC 7763",
+            os: "Ubuntu 24.04",
+            scenarios: [("rabbitmq.e2e", "PASSED", 20100.0, 19600.0, 20600.0, 149.0, 295.0)]);
+
+        var result = await RunPerfCompareAsync(
+            "-MicroBaseline", baseMicro,
+            "-MicroCandidate", candMicro,
+            "-LoadBaseline", baseLoad,
+            "-LoadCandidate", candLoad,
+            "-AllowDifferentMachine",
+            "-OutDir", outDir,
+            "-RequireControl");
+
+        Assert.Equal(0, result.ExitCode);
+        using var doc = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(outDir, "perf-compare.json")));
+        Assert.Equal("PASS", doc.RootElement.GetProperty("status").GetString());
+        Assert.True(doc.RootElement.GetProperty("valid").GetBoolean());
+    }
+
+    [Fact]
+    public async Task Compare_NewInCandidate_PassesAndReportsUnmatched()
+    {
+        using var temp = new TempDir();
+        var baseMicro = Path.Combine(temp.Path, "base-micro.json");
+        var candMicro = Path.Combine(temp.Path, "cand-micro.json");
+        var outDir = Path.Combine(temp.Path, "out");
+
+        WriteMicroSummary(
+            baseMicro,
+            [
+                ("A4.Baseline_StjDirect", "A4", "Baseline_StjDirect", 220.0, 215.0, 225.0, 232.0),
+                ("M.Keep", "M", "Keep", 50.0, 48.0, 52.0, 128.0),
+            ]);
+        WriteMicroSummary(
+            candMicro,
+            [
+                ("A4.Baseline_StjDirect", "A4", "Baseline_StjDirect", 220.0, 215.0, 225.0, 232.0),
+                ("M.Keep", "M", "Keep", 50.0, 48.0, 52.0, 128.0),
+                ("M.AddedBench", "M", "AddedBench", 30.0, 28.0, 32.0, 64.0),
+            ]);
+
+        var result = await RunPerfCompareAsync(
+            "-Baseline", baseMicro,
+            "-Candidate", candMicro,
+            "-OutDir", outDir,
+            "-RequireControl");
+
+        Assert.Equal(0, result.ExitCode);
+        using var doc = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(outDir, "perf-compare.json")));
+        Assert.Equal("PASS", doc.RootElement.GetProperty("status").GetString());
+
+        var newInCand = doc.RootElement.GetProperty("unmatched").GetProperty("newInCandidate").EnumerateArray().Select(e => e.GetString()).ToArray();
+        var missingFromCand = doc.RootElement.GetProperty("unmatched").GetProperty("missingFromCandidate").EnumerateArray().Select(e => e.GetString()).ToArray();
+        Assert.Contains("M.AddedBench", newInCand);
+        Assert.Empty(missingFromCand);
+
+        var md = await File.ReadAllTextAsync(Path.Combine(outDir, "perf-compare.md"));
+        Assert.Contains("## Unmatched Entries", md, StringComparison.Ordinal);
+        Assert.Contains("M.AddedBench", md, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CompareLoad_CandidateStatusPassedWithTotalMissing_FlagsFailure()
+    {
+        using var temp = new TempDir();
+        var baseLoad = Path.Combine(temp.Path, "base-load.json");
+        var candLoad = Path.Combine(temp.Path, "cand-load.json");
+        var outDir = Path.Combine(temp.Path, "out");
+
+        WriteLoadSummary(
+            baseLoad,
+            commit: "1111111",
+            cpu: "AMD EPYC 7763",
+            os: "Ubuntu 24.04",
             scenarios: [("rabbitmq.e2e", "PASSED", 20000.0, 19500.0, 20500.0, 150.0, 300.0)]);
 
         // Candidate claims status PASSED but has totalMissing = 3 -> must still fail
@@ -877,28 +958,583 @@ public sealed class PerfCompareScriptTests
         """);
 
         var result = await RunPerfCompareAsync(
-            "-MicroBaseline", baseMicro,
-            "-MicroCandidate", candMicro,
-            "-LoadBaseline", baseLoad,
-            "-LoadCandidate", candLoad,
-            "-AllowDifferentMachine",
-            "-OutDir", outDir,
-            "-RequireControl");
+            "-Baseline", baseLoad,
+            "-Candidate", candLoad,
+            "-OutDir", outDir);
 
         Assert.Equal(1, result.ExitCode);
         using var doc = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(outDir, "perf-compare.json")));
         Assert.Equal("REGRESSION", doc.RootElement.GetProperty("status").GetString());
         Assert.Equal(1, doc.RootElement.GetProperty("summary").GetProperty("loadFailures").GetInt32());
+        var row = Assert.Single(doc.RootElement.GetProperty("load").EnumerateArray());
+        Assert.Equal("FAILED", row.GetProperty("verdict").GetString());
+    }
 
-        var newInCand = doc.RootElement.GetProperty("unmatched").GetProperty("newInCandidate").EnumerateArray().Select(e => e.GetString()).ToArray();
-        var missingFromCand = doc.RootElement.GetProperty("unmatched").GetProperty("missingFromCandidate").EnumerateArray().Select(e => e.GetString()).ToArray();
-        Assert.Contains("M.AddedBench", newInCand);
-        Assert.Contains("M.RemovedBench", missingFromCand);
+    [Fact]
+    public async Task CompareMicro_MissingBenchmarkFromCandidate_MarksInvalidWithReason()
+    {
+        using var temp = new TempDir();
+        var basePath = Path.Combine(temp.Path, "base.json");
+        var candPath = Path.Combine(temp.Path, "cand.json");
+        var outDir = Path.Combine(temp.Path, "out");
+
+        WriteMicroSummary(
+            basePath,
+            [
+                ("A4.Baseline_StjDirect", "A4", "Baseline_StjDirect", 220.0, 215.0, 225.0, 232.0),
+                ("M.Hot", "M", "Hot", 40.0, 38.0, 42.0, 128.0),
+                ("M.Other", "M", "Other", 60.0, 58.0, 62.0, 128.0),
+            ]);
+        WriteMicroSummary(
+            candPath,
+            [
+                ("A4.Baseline_StjDirect", "A4", "Baseline_StjDirect", 221.0, 216.0, 226.0, 232.0),
+                ("M.Other", "M", "Other", 60.0, 58.0, 62.0, 128.0),
+            ]);
+
+        var result = await RunPerfCompareAsync(
+            "-Baseline", basePath,
+            "-Candidate", candPath,
+            "-OutDir", outDir,
+            "-RequireControl");
+
+        Assert.Equal(2, result.ExitCode);
+        using var doc = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(outDir, "perf-compare.json")));
+        Assert.Equal("INVALID", doc.RootElement.GetProperty("status").GetString());
+        Assert.False(doc.RootElement.GetProperty("valid").GetBoolean());
+        var reasons = doc.RootElement.GetProperty("invalidReasons").EnumerateArray().Select(e => e.GetString()).ToArray();
+        Assert.Contains(reasons, r => r is not null && r.Contains("M.Hot", StringComparison.Ordinal));
+        var md = await File.ReadAllTextAsync(Path.Combine(outDir, "perf-compare.md"));
+        Assert.Contains("M.Hot", md, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CompareMicro_OnlyControlLeftInCandidate_MarksInvalid()
+    {
+        using var temp = new TempDir();
+        var basePath = Path.Combine(temp.Path, "base.json");
+        var candPath = Path.Combine(temp.Path, "cand.json");
+
+        WriteMicroSummary(
+            basePath,
+            [
+                ("A4.Baseline_StjDirect", "A4", "Baseline_StjDirect", 220.0, 215.0, 225.0, 232.0),
+                ("M.Hot", "M", "Hot", 40.0, 38.0, 42.0, 128.0),
+            ]);
+        WriteMicroSummary(
+            candPath,
+            [
+                ("A4.Baseline_StjDirect", "A4", "Baseline_StjDirect", 221.0, 216.0, 226.0, 232.0),
+            ]);
+
+        var result = await RunPerfCompareAsync(
+            "-Baseline", basePath,
+            "-Candidate", candPath,
+            "-OutputFormat", "Json",
+            "-RequireControl");
+
+        Assert.Equal(2, result.ExitCode);
+        using var doc = JsonDocument.Parse(result.StdOut);
+        Assert.Equal("INVALID", doc.RootElement.GetProperty("status").GetString());
+        var reasons = doc.RootElement.GetProperty("invalidReasons").EnumerateArray().Select(e => e.GetString()).ToArray();
+        Assert.Contains(reasons, r => r is not null && r.Contains("M.Hot", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task CompareLoad_MissingScenarioFromCandidate_MarksInvalidWithReason()
+    {
+        using var temp = new TempDir();
+        var basePath = Path.Combine(temp.Path, "load-base.json");
+        var candPath = Path.Combine(temp.Path, "load-cand.json");
+
+        WriteLoadSummary(
+            basePath,
+            commit: "1111111",
+            cpu: "AMD EPYC 7763",
+            os: "Ubuntu 24.04",
+            scenarios:
+            [
+                ("rabbitmq.e2e", "PASSED", 20000.0, 19500.0, 20500.0, 150.0, 300.0),
+                ("kafka.e2e", "PASSED", 40000.0, 38000.0, 42000.0, 30.0, 60.0),
+            ]);
+        WriteLoadSummary(
+            candPath,
+            commit: "2222222",
+            cpu: "AMD EPYC 7763",
+            os: "Ubuntu 24.04",
+            scenarios:
+            [
+                ("rabbitmq.e2e", "PASSED", 20100.0, 19600.0, 20600.0, 148.0, 298.0),
+            ]);
+
+        var result = await RunPerfCompareAsync(
+            "-Baseline", basePath,
+            "-Candidate", candPath,
+            "-OutputFormat", "Json");
+
+        Assert.Equal(2, result.ExitCode);
+        using var doc = JsonDocument.Parse(result.StdOut);
+        Assert.Equal("INVALID", doc.RootElement.GetProperty("status").GetString());
+        var reasons = doc.RootElement.GetProperty("invalidReasons").EnumerateArray().Select(e => e.GetString()).ToArray();
+        Assert.Contains(reasons, r => r is not null && r.Contains("kafka.e2e", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Compare_AllowMissing_AllowsMissingBenchmarksAndScenariosWithWarning()
+    {
+        using var temp = new TempDir();
+        var baseMicro = Path.Combine(temp.Path, "base-micro.json");
+        var candMicro = Path.Combine(temp.Path, "cand-micro.json");
+        var baseLoad = Path.Combine(temp.Path, "base-load.json");
+        var candLoad = Path.Combine(temp.Path, "cand-load.json");
+        var outDir = Path.Combine(temp.Path, "out");
+
+        WriteMicroSummary(
+            baseMicro,
+            [
+                ("A4.Baseline_StjDirect", "A4", "Baseline_StjDirect", 220.0, 215.0, 225.0, 232.0),
+                ("M.Hot", "M", "Hot", 40.0, 38.0, 42.0, 128.0),
+                ("M.Other", "M", "Other", 60.0, 58.0, 62.0, 128.0),
+            ]);
+        WriteMicroSummary(
+            candMicro,
+            [
+                ("A4.Baseline_StjDirect", "A4", "Baseline_StjDirect", 221.0, 216.0, 226.0, 232.0),
+                ("M.Other", "M", "Other", 60.0, 58.0, 62.0, 128.0),
+            ]);
+
+        WriteLoadSummary(
+            baseLoad,
+            commit: "1111111",
+            cpu: "AMD EPYC 7763",
+            os: "Ubuntu 24.04",
+            scenarios:
+            [
+                ("rabbitmq.e2e", "PASSED", 20000.0, 19500.0, 20500.0, 150.0, 300.0),
+                ("kafka.e2e", "PASSED", 40000.0, 38000.0, 42000.0, 30.0, 60.0),
+            ]);
+        WriteLoadSummary(
+            candLoad,
+            commit: "2222222",
+            cpu: "AMD EPYC 7763",
+            os: "Ubuntu 24.04",
+            scenarios:
+            [
+                ("rabbitmq.e2e", "PASSED", 20100.0, 19600.0, 20600.0, 148.0, 298.0),
+            ]);
+
+        var result = await RunPerfCompareAsync(
+            "-MicroBaseline", baseMicro,
+            "-MicroCandidate", candMicro,
+            "-LoadBaseline", baseLoad,
+            "-LoadCandidate", candLoad,
+            "-AllowMissing",
+            "-OutDir", outDir,
+            "-RequireControl");
+
+        Assert.NotEqual(2, result.ExitCode);
+        Assert.Equal(0, result.ExitCode);
+
+        using var doc = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(outDir, "perf-compare.json")));
+        Assert.Equal("PASS", doc.RootElement.GetProperty("status").GetString());
+        var warnings = doc.RootElement.GetProperty("warnings").EnumerateArray().Select(e => e.GetString()).ToArray();
+        Assert.Contains(warnings, w => w is not null && w.Contains("M.Hot", StringComparison.Ordinal));
+        Assert.Contains(warnings, w => w is not null && w.Contains("kafka.e2e", StringComparison.Ordinal));
+
+        var missing = doc.RootElement.GetProperty("unmatched").GetProperty("missingFromCandidate").EnumerateArray().Select(e => e.GetString()).ToArray();
+        Assert.Contains("M.Hot", missing);
+        Assert.Contains("kafka.e2e", missing);
 
         var md = await File.ReadAllTextAsync(Path.Combine(outDir, "perf-compare.md"));
-        Assert.Contains("## Unmatched Entries", md, StringComparison.Ordinal);
-        Assert.Contains("M.AddedBench", md, StringComparison.Ordinal);
-        Assert.Contains("M.RemovedBench", md, StringComparison.Ordinal);
+        Assert.Contains("### Warnings", md, StringComparison.Ordinal);
+        Assert.Contains("M.Hot", md, StringComparison.Ordinal);
+        Assert.Contains("kafka.e2e", md, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Compare_MissingBaselineArgument_Exits3ToolingError()
+    {
+        using var temp = new TempDir();
+        var candPath = Path.Combine(temp.Path, "cand.json");
+        WriteMicroSummary(
+            candPath,
+            [("A4.Baseline_StjDirect", "A4", "Baseline_StjDirect", 220.0, 215.0, 225.0, 232.0)]);
+
+        var result = await RunPerfCompareAsync(
+            "-Action", "Compare",
+            "-Candidate", candPath);
+
+        Assert.Equal(3, result.ExitCode);
+        Assert.False(string.IsNullOrWhiteSpace(result.StdErr));
+    }
+
+    [Fact]
+    public async Task Compare_BadOutDir_Exits3ToolingError()
+    {
+        using var temp = new TempDir();
+        var basePath = Path.Combine(temp.Path, "base.json");
+        var candPath = Path.Combine(temp.Path, "cand.json");
+        var blockingFile = Path.Combine(temp.Path, "not-a-dir");
+
+        WriteMicroSummary(
+            basePath,
+            [("A4.Baseline_StjDirect", "A4", "Baseline_StjDirect", 220.0, 215.0, 225.0, 232.0)]);
+        WriteMicroSummary(
+            candPath,
+            [("A4.Baseline_StjDirect", "A4", "Baseline_StjDirect", 221.0, 216.0, 226.0, 232.0)]);
+        await File.WriteAllTextAsync(blockingFile, "file blocking directory creation");
+
+        var result = await RunPerfCompareAsync(
+            "-Baseline", basePath,
+            "-Candidate", candPath,
+            "-OutDir", blockingFile,
+            "-OutputFormat", "None");
+
+        Assert.Equal(3, result.ExitCode);
+        Assert.False(string.IsNullOrWhiteSpace(result.StdErr));
+    }
+
+    [Fact]
+    public async Task CompareLoad_PassedNoConsumerMatched_Passes()
+    {
+        using var temp = new TempDir();
+        var basePath = Path.Combine(temp.Path, "load-base.json");
+        var candPath = Path.Combine(temp.Path, "load-cand.json");
+
+        WriteLoadSummary(
+            basePath,
+            commit: "1111111",
+            cpu: "AMD EPYC 7763",
+            os: "Ubuntu 24.04",
+            scenarios: [("outbox.sqlserver.enqueue-batch", "PASSED_NO_CONSUMER", 30000.0, 29000.0, 31000.0, 5.0, 15.0)]);
+        WriteLoadSummary(
+            candPath,
+            commit: "2222222",
+            cpu: "AMD EPYC 7763",
+            os: "Ubuntu 24.04",
+            scenarios: [("outbox.sqlserver.enqueue-batch", "PASSED_NO_CONSUMER", 30200.0, 29200.0, 31200.0, 4.9, 14.5)]);
+
+        var result = await RunPerfCompareAsync(
+            "-Baseline", basePath,
+            "-Candidate", candPath,
+            "-OutputFormat", "Json");
+
+        Assert.Equal(0, result.ExitCode);
+        using var doc = JsonDocument.Parse(result.StdOut);
+        Assert.Equal("PASS", doc.RootElement.GetProperty("status").GetString());
+    }
+
+    [Fact]
+    public async Task CompareLoad_BaselinePassedVsCandidatePassedNoConsumer_MarksInvalid()
+    {
+        using var temp = new TempDir();
+        var basePath = Path.Combine(temp.Path, "load-base.json");
+        var candPath = Path.Combine(temp.Path, "load-cand.json");
+
+        WriteLoadSummary(
+            basePath,
+            commit: "1111111",
+            cpu: "AMD EPYC 7763",
+            os: "Ubuntu 24.04",
+            scenarios: [("rabbitmq.e2e", "PASSED", 20000.0, 19500.0, 20500.0, 150.0, 300.0)]);
+        WriteLoadSummary(
+            candPath,
+            commit: "2222222",
+            cpu: "AMD EPYC 7763",
+            os: "Ubuntu 24.04",
+            scenarios: [("rabbitmq.e2e", "PASSED_NO_CONSUMER", 25000.0, 24000.0, 26000.0, 100.0, 200.0)]);
+
+        var result = await RunPerfCompareAsync(
+            "-Baseline", basePath,
+            "-Candidate", candPath,
+            "-OutputFormat", "Json");
+
+        Assert.Equal(2, result.ExitCode);
+        using var doc = JsonDocument.Parse(result.StdOut);
+        Assert.Equal("INVALID", doc.RootElement.GetProperty("status").GetString());
+        Assert.False(doc.RootElement.GetProperty("valid").GetBoolean());
+    }
+
+    [Theory]
+    [InlineData("SKIPPED")]
+    [InlineData("ERROR")]
+    [InlineData(null)]
+    public async Task CompareLoad_NonAllowlistedCandidateStatus_MarksInvalid(string? badStatus)
+    {
+        using var temp = new TempDir();
+        var basePath = Path.Combine(temp.Path, "load-base.json");
+        var candPath = Path.Combine(temp.Path, "load-cand.json");
+
+        WriteLoadSummary(
+            basePath,
+            commit: "1111111",
+            cpu: "AMD EPYC 7763",
+            os: "Ubuntu 24.04",
+            scenarios: [("rabbitmq.e2e", "PASSED", 20000.0, 19500.0, 20500.0, 150.0, 300.0)]);
+
+        var statusLine = badStatus is null ? string.Empty : $"\"status\": \"{badStatus}\",";
+        await File.WriteAllTextAsync(candPath, $$"""
+        {
+          "commit": "2222222",
+          "environment": { "cpu": "AMD EPYC 7763", "os": "Ubuntu 24.04" },
+          "summaries": [
+            {
+              "scenario": "rabbitmq.e2e",
+              {{statusLine}}
+              "medianMsgPerSec": 20100.0,
+              "minMsgPerSec": 19600.0,
+              "maxMsgPerSec": 20600.0,
+              "medianP50Ms": 149.0,
+              "medianP99Ms": 295.0,
+              "totalMissing": 0
+            }
+          ]
+        }
+        """);
+
+        var result = await RunPerfCompareAsync(
+            "-Baseline", basePath,
+            "-Candidate", candPath,
+            "-OutputFormat", "Json");
+
+        Assert.Equal(2, result.ExitCode);
+        using var doc = JsonDocument.Parse(result.StdOut);
+        Assert.Equal("INVALID", doc.RootElement.GetProperty("status").GetString());
+        Assert.False(doc.RootElement.GetProperty("valid").GetBoolean());
+    }
+
+    [Theory]
+    [InlineData("SKIPPED")]
+    [InlineData(null)]
+    public async Task CompareLoad_NonAllowlistedBaselineStatus_MarksInvalid(string? badStatus)
+    {
+        using var temp = new TempDir();
+        var basePath = Path.Combine(temp.Path, "load-base.json");
+        var candPath = Path.Combine(temp.Path, "load-cand.json");
+
+        var statusLine = badStatus is null ? string.Empty : $"\"status\": \"{badStatus}\",";
+        await File.WriteAllTextAsync(basePath, $$"""
+        {
+          "commit": "1111111",
+          "environment": { "cpu": "AMD EPYC 7763", "os": "Ubuntu 24.04" },
+          "summaries": [
+            {
+              "scenario": "rabbitmq.e2e",
+              {{statusLine}}
+              "medianMsgPerSec": 20000.0,
+              "minMsgPerSec": 19500.0,
+              "maxMsgPerSec": 20500.0,
+              "medianP50Ms": 150.0,
+              "medianP99Ms": 300.0,
+              "totalMissing": 0
+            }
+          ]
+        }
+        """);
+
+        WriteLoadSummary(
+            candPath,
+            commit: "2222222",
+            cpu: "AMD EPYC 7763",
+            os: "Ubuntu 24.04",
+            scenarios: [("rabbitmq.e2e", "PASSED", 20100.0, 19600.0, 20600.0, 149.0, 295.0)]);
+
+        var result = await RunPerfCompareAsync(
+            "-Baseline", basePath,
+            "-Candidate", candPath,
+            "-OutputFormat", "Json");
+
+        Assert.Equal(2, result.ExitCode);
+        using var doc = JsonDocument.Parse(result.StdOut);
+        Assert.Equal("INVALID", doc.RootElement.GetProperty("status").GetString());
+    }
+
+    [Fact]
+    public async Task CompareMicro_MultipleControlRows_ZeroBaselineOrDriftMarksInvalid()
+    {
+        using var temp = new TempDir();
+        var baseZero = Path.Combine(temp.Path, "base-zero.json");
+        var candZero = Path.Combine(temp.Path, "cand-zero.json");
+
+        // Pair 1 has bMed = 0.0 (invalid!), Pair 2 has +1% drift (within threshold).
+        WriteMicroSummary(
+            baseZero,
+            [
+                ("A4.Baseline_StjDirect(Size: 64)", "A4", "Baseline_StjDirect [Size=64]", 0.0, 0.0, 0.0, 232.0),
+                ("A4.Baseline_StjDirect(Size: 1024)", "A4", "Baseline_StjDirect [Size=1024]", 500.0, 490.0, 510.0, 512.0),
+                ("M.Send", "M", "Send", 40.0, 39.0, 41.0, 128.0),
+            ]);
+        WriteMicroSummary(
+            candZero,
+            [
+                ("A4.Baseline_StjDirect(Size: 64)", "A4", "Baseline_StjDirect [Size=64]", 220.0, 215.0, 225.0, 232.0),
+                ("A4.Baseline_StjDirect(Size: 1024)", "A4", "Baseline_StjDirect [Size=1024]", 505.0, 495.0, 515.0, 512.0),
+                ("M.Send", "M", "Send", 40.0, 39.0, 41.0, 128.0),
+            ]);
+
+        var zeroResult = await RunPerfCompareAsync(
+            "-Baseline", baseZero,
+            "-Candidate", candZero,
+            "-OutputFormat", "Json",
+            "-RequireControl");
+
+        Assert.Equal(2, zeroResult.ExitCode);
+        using var zeroDoc = JsonDocument.Parse(zeroResult.StdOut);
+        Assert.Equal("INVALID", zeroDoc.RootElement.GetProperty("status").GetString());
+        Assert.Equal("INVALID", zeroDoc.RootElement.GetProperty("controlCheck").GetProperty("status").GetString());
+
+        // Pair 1 drifts +30% while Pair 2 is within +1% -> must be INVALID
+        var baseDrift = Path.Combine(temp.Path, "base-drift.json");
+        var candDrift = Path.Combine(temp.Path, "cand-drift.json");
+        WriteMicroSummary(
+            baseDrift,
+            [
+                ("A4.Baseline_StjDirect(Size: 64)", "A4", "Baseline_StjDirect [Size=64]", 200.0, 195.0, 205.0, 232.0),
+                ("A4.Baseline_StjDirect(Size: 1024)", "A4", "Baseline_StjDirect [Size=1024]", 500.0, 490.0, 510.0, 512.0),
+            ]);
+        WriteMicroSummary(
+            candDrift,
+            [
+                ("A4.Baseline_StjDirect(Size: 64)", "A4", "Baseline_StjDirect [Size=64]", 260.0, 255.0, 265.0, 232.0),
+                ("A4.Baseline_StjDirect(Size: 1024)", "A4", "Baseline_StjDirect [Size=1024]", 505.0, 495.0, 515.0, 512.0),
+            ]);
+
+        var driftResult = await RunPerfCompareAsync(
+            "-Baseline", baseDrift,
+            "-Candidate", candDrift,
+            "-OutputFormat", "Json",
+            "-RequireControl");
+
+        Assert.Equal(2, driftResult.ExitCode);
+        using var driftDoc = JsonDocument.Parse(driftResult.StdOut);
+        Assert.Equal("INVALID", driftDoc.RootElement.GetProperty("status").GetString());
+        Assert.Equal("INVALID", driftDoc.RootElement.GetProperty("controlCheck").GetProperty("status").GetString());
+    }
+
+    [Fact]
+    public async Task CompareMicro_ZeroBaselineMedian_MarksInvalid()
+    {
+        using var temp = new TempDir();
+        var basePath = Path.Combine(temp.Path, "base.json");
+        var candPath = Path.Combine(temp.Path, "cand.json");
+
+        WriteMicroSummary(
+            basePath,
+            [
+                ("A4.Baseline_StjDirect", "A4", "Baseline_StjDirect", 220.0, 215.0, 225.0, 232.0),
+                ("M.Zero", "M", "Zero", 0.0, 0.0, 0.0, 0.0),
+            ]);
+        WriteMicroSummary(
+            candPath,
+            [
+                ("A4.Baseline_StjDirect", "A4", "Baseline_StjDirect", 221.0, 216.0, 226.0, 232.0),
+                ("M.Zero", "M", "Zero", 10.0, 9.0, 11.0, 0.0),
+            ]);
+
+        var result = await RunPerfCompareAsync(
+            "-Baseline", basePath,
+            "-Candidate", candPath,
+            "-OutputFormat", "Json",
+            "-RequireControl");
+
+        Assert.Equal(2, result.ExitCode);
+        using var doc = JsonDocument.Parse(result.StdOut);
+        Assert.Equal("INVALID", doc.RootElement.GetProperty("status").GetString());
+    }
+
+    [Fact]
+    public async Task Compare_DuplicateKeys_And_SingleRepeatRun_EmitWarnings_And_ReportTotalDuplicates()
+    {
+        using var temp = new TempDir();
+        var baseMicro = Path.Combine(temp.Path, "base-micro.json");
+        var candMicro = Path.Combine(temp.Path, "cand-micro.json");
+        var baseLoad = Path.Combine(temp.Path, "base-load.json");
+        var candLoad = Path.Combine(temp.Path, "cand-load.json");
+        var outDir = Path.Combine(temp.Path, "out");
+
+        await File.WriteAllTextAsync(baseMicro, """
+        {
+          "driftThresholdPercent": 20.0,
+          "rows": [
+            { "fullName": "A4.Baseline_StjDirect", "className": "A4", "methodName": "Baseline_StjDirect", "runCount": 1, "medianMeanNs": 220.0, "minMeanNs": 220.0, "maxMeanNs": 220.0, "medianAllocatedBytes": 232.0 },
+            { "fullName": "M.Dup", "className": "M", "methodName": "Dup", "runCount": 1, "medianMeanNs": 50.0, "minMeanNs": 50.0, "maxMeanNs": 50.0, "medianAllocatedBytes": 128.0 },
+            { "fullName": "M.Dup", "className": "M", "methodName": "Dup", "runCount": 1, "medianMeanNs": 51.0, "minMeanNs": 51.0, "maxMeanNs": 51.0, "medianAllocatedBytes": 128.0 }
+          ],
+          "warnings": []
+        }
+        """);
+        await File.WriteAllTextAsync(candMicro, """
+        {
+          "driftThresholdPercent": 20.0,
+          "rows": [
+            { "fullName": "A4.Baseline_StjDirect", "className": "A4", "methodName": "Baseline_StjDirect", "runCount": 1, "medianMeanNs": 221.0, "minMeanNs": 221.0, "maxMeanNs": 221.0, "medianAllocatedBytes": 232.0 },
+            { "fullName": "M.Dup", "className": "M", "methodName": "Dup", "runCount": 1, "medianMeanNs": 51.0, "minMeanNs": 51.0, "maxMeanNs": 51.0, "medianAllocatedBytes": 128.0 }
+          ],
+          "warnings": []
+        }
+        """);
+
+        await File.WriteAllTextAsync(baseLoad, """
+        {
+          "commit": "1111111",
+          "environment": { "cpu": "AMD EPYC 7763", "os": "Ubuntu 24.04" },
+          "summaries": [
+            {
+              "scenario": "rabbitmq.e2e",
+              "status": "PASSED",
+              "totalRuns": 1,
+              "medianMsgPerSec": 20000.0,
+              "minMsgPerSec": 20000.0,
+              "maxMsgPerSec": 20000.0,
+              "medianP50Ms": 150.0,
+              "medianP99Ms": 300.0,
+              "totalDuplicates": 2,
+              "totalMissing": 0
+            }
+          ]
+        }
+        """);
+        await File.WriteAllTextAsync(candLoad, """
+        {
+          "commit": "2222222",
+          "environment": { "cpu": "AMD EPYC 7763", "os": "Ubuntu 24.04" },
+          "summaries": [
+            {
+              "scenario": "rabbitmq.e2e",
+              "status": "PASSED",
+              "totalRuns": 1,
+              "medianMsgPerSec": 20100.0,
+              "minMsgPerSec": 20100.0,
+              "maxMsgPerSec": 20100.0,
+              "medianP50Ms": 149.0,
+              "medianP99Ms": 295.0,
+              "totalDuplicates": 5,
+              "totalMissing": 0
+            }
+          ]
+        }
+        """);
+
+        var result = await RunPerfCompareAsync(
+            "-MicroBaseline", baseMicro,
+            "-MicroCandidate", candMicro,
+            "-LoadBaseline", baseLoad,
+            "-LoadCandidate", candLoad,
+            "-OutDir", outDir,
+            "-RequireControl");
+
+        Assert.Equal(0, result.ExitCode);
+        using var doc = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(outDir, "perf-compare.json")));
+        var warnings = doc.RootElement.GetProperty("warnings").EnumerateArray().Select(e => e.GetString()).ToArray();
+        Assert.Contains(warnings, w => w is not null && w.Contains("Duplicate", StringComparison.OrdinalIgnoreCase) && w.Contains("M.Dup", StringComparison.Ordinal));
+        Assert.Contains(warnings, w => w is not null && w.Contains("Repeat 1", StringComparison.OrdinalIgnoreCase));
+
+        var loadRow = Assert.Single(doc.RootElement.GetProperty("load").EnumerateArray());
+        Assert.Equal(2L, loadRow.GetProperty("baselineTotalDuplicates").GetInt64());
+        Assert.Equal(5L, loadRow.GetProperty("candidateTotalDuplicates").GetInt64());
+
+        var md = await File.ReadAllTextAsync(Path.Combine(outDir, "perf-compare.md"));
+        Assert.Contains("2 -> 5", md, StringComparison.Ordinal);
     }
 
     private static async Task<(int ExitCode, string StdOut, string StdErr)> RunPerfCompareAsync(params string[] args)
@@ -979,23 +1615,27 @@ public sealed class PerfCompareScriptTests
                 wsl2Kernel = "n/a",
                 images = Array.Empty<string>(),
             },
-            summaries = scenarios.Select(s => new
+            summaries = scenarios.Select(s =>
             {
-                scenario = s.Scenario,
-                status = s.Status,
-                passedRuns = s.Status == "PASSED" ? 3 : 0,
-                totalRuns = 3,
-                medianMsgPerSec = s.MedianTps,
-                minMsgPerSec = s.MinTps,
-                maxMsgPerSec = s.MaxTps,
-                medianP50Ms = s.P50Ms,
-                medianP90Ms = s.P50Ms * 1.5,
-                medianP99Ms = s.P99Ms,
-                maxLatencyMs = s.P99Ms * 1.2,
-                medianClientCpuPercent = 10.0,
-                medianAllocBytesPerMessage = 8000.0,
-                totalDuplicates = 0L,
-                totalMissing = s.Status == "PASSED" ? 0L : 10L,
+                var isPassed = s.Status is "PASSED" or "PASSED_NO_CONSUMER";
+                return new
+                {
+                    scenario = s.Scenario,
+                    status = s.Status,
+                    passedRuns = isPassed ? 3 : 0,
+                    totalRuns = 3,
+                    medianMsgPerSec = s.MedianTps,
+                    minMsgPerSec = s.MinTps,
+                    maxMsgPerSec = s.MaxTps,
+                    medianP50Ms = s.P50Ms,
+                    medianP90Ms = s.P50Ms * 1.5,
+                    medianP99Ms = s.P99Ms,
+                    maxLatencyMs = s.P99Ms * 1.2,
+                    medianClientCpuPercent = 10.0,
+                    medianAllocBytesPerMessage = 8000.0,
+                    totalDuplicates = 0L,
+                    totalMissing = isPassed ? 0L : 10L,
+                };
             }).ToArray(),
             runs = Array.Empty<object>(),
         };

@@ -21,7 +21,8 @@
     Exit codes (Compare):
       0 = PASS (valid comparison, 0 regressions)
       1 = REGRESSION (valid comparison, >= 1 regression or failed load scenario)
-      2 = INVALID (noisy machine / control drift > threshold, machine mismatch, or invalid/unmatched inputs)
+      2 = INVALID (noisy machine / control drift > threshold, machine mismatch, missing baseline items without -AllowMissing, or invalid/unmatched inputs)
+      3 = TOOLING_ERROR (unexpected error, missing/invalid arguments, or I/O failure)
 
 .EXAMPLE
     pwsh eng/scripts/perf-compare.ps1 -Action Store -InputPath artifacts/bench/run-7449669 -Commit 7449669
@@ -62,6 +63,7 @@ param(
 
     [switch] $RequireControl,
     [switch] $AllowDifferentMachine,
+    [switch] $AllowMissing,
 
     [string] $OutDir,
     [string] $MarkdownPath,
@@ -462,7 +464,12 @@ function Read-PerfBundle {
     if (-not [string]::IsNullOrWhiteSpace($ExplicitMicro)) {
         try {
             $mResolved = Resolve-TargetLocation -Spec $ExplicitMicro -StoreRoot $StoreRoot
+            if ([string]::IsNullOrWhiteSpace($bundle.source)) {
+                $bundle.source = $mResolved
+            }
             if (Test-Path -LiteralPath $mResolved -PathType Container) {
+                $candMeta = Join-Path $mResolved 'metadata.json'
+                if (-not $metaPath -and (Test-Path -LiteralPath $candMeta -PathType Leaf)) { $metaPath = $candMeta }
                 $mSub = Join-Path $mResolved (Join-Path 'micro' 'summary.json')
                 $mRoot = Join-Path $mResolved 'summary.json'
                 $mResolved = if (Test-Path -LiteralPath $mSub -PathType Leaf) { $mSub } else { $mRoot }
@@ -479,7 +486,12 @@ function Read-PerfBundle {
     if (-not [string]::IsNullOrWhiteSpace($ExplicitLoad)) {
         try {
             $lResolved = Resolve-TargetLocation -Spec $ExplicitLoad -StoreRoot $StoreRoot
+            if ([string]::IsNullOrWhiteSpace($bundle.source)) {
+                $bundle.source = $lResolved
+            }
             if (Test-Path -LiteralPath $lResolved -PathType Container) {
+                $candMeta = Join-Path $lResolved 'metadata.json'
+                if (-not $metaPath -and (Test-Path -LiteralPath $candMeta -PathType Leaf)) { $metaPath = $candMeta }
                 $lSub = Join-Path $lResolved (Join-Path 'load' 'summary.json')
                 $lRoot = Join-Path $lResolved 'summary.json'
                 $lResolved = if (Test-Path -LiteralPath $lSub -PathType Leaf) { $lSub } else { $lRoot }
@@ -815,15 +827,16 @@ function Build-CompareMarkdown {
     if (@($Report.load).Count -gt 0) {
         [void]$sb.AppendLine("## Load Harness")
         [void]$sb.AppendLine()
-        [void]$sb.AppendLine("| Scenario | Baseline Msg/s (Min-Max) | Candidate Msg/s (Min-Max) | Delta % | Overlap? | p50 ms (B -> C) | p99 ms (B -> C) | Verdict |")
-        [void]$sb.AppendLine("|---|---:|---:|---:|:---:|---:|---:|---|")
+        [void]$sb.AppendLine("| Scenario | Baseline Msg/s (Min-Max) | Candidate Msg/s (Min-Max) | Delta % | Overlap? | p50 ms (B -> C) | p99 ms (B -> C) | Dup (B -> C) | Verdict |")
+        [void]$sb.AppendLine("|---|---:|---:|---:|:---:|---:|---:|---:|---|")
         foreach ($l in $Report.load) {
             $bCell = [string]::Format($inv, "{0:F1} ({1:F1}-{2:F1})", $l.baselineMedianMsgPerSec, $l.baselineMinMsgPerSec, $l.baselineMaxMsgPerSec)
             $cCell = [string]::Format($inv, "{0:F1} ({1:F1}-{2:F1})", $l.candidateMedianMsgPerSec, $l.candidateMinMsgPerSec, $l.candidateMaxMsgPerSec)
             $overlapText = if ($l.rangesOverlap) { 'Yes' } else { 'No' }
             $p50Cell = [string]::Format($inv, "{0:F2} -> {1:F2}", $l.baselineMedianP50Ms, $l.candidateMedianP50Ms)
             $p99Cell = [string]::Format($inv, "{0:F2} -> {1:F2}", $l.baselineMedianP99Ms, $l.candidateMedianP99Ms)
-            [void]$sb.AppendLine("| ``$(Format-MarkdownCell $l.scenario)`` | $bCell | $cCell | $(Format-SignedPercent $l.medianDeltaPercent) | $overlapText | $p50Cell | $p99Cell | **$($l.verdict)** |")
+            $dupCell = [string]::Format($inv, "{0} -> {1}", $l.baselineTotalDuplicates, $l.candidateTotalDuplicates)
+            [void]$sb.AppendLine("| ``$(Format-MarkdownCell $l.scenario)`` | $bCell | $cCell | $(Format-SignedPercent $l.medianDeltaPercent) | $overlapText | $p50Cell | $p99Cell | $dupCell | **$($l.verdict)** |")
         }
         [void]$sb.AppendLine()
     }
@@ -891,16 +904,43 @@ function Invoke-ComparePerf {
     foreach ($w in $baseBundle.microWarnings) { $warnings.Add("Baseline micro warning: $w") }
     foreach ($w in $candBundle.microWarnings) { $warnings.Add("Candidate micro warning: $w") }
 
-    # Build lookup maps for micro rows
+    # Build lookup maps for micro rows (warn on duplicate keys)
     $baseMicroByKey = [ordered]@{}
+    $hasSingleRepeat = $false
     foreach ($r in $baseBundle.microRows) {
+        $rc = TryGet-FiniteDouble $r 'runCount'
+        if ($null -ne $rc -and $rc -eq 1.0) { $hasSingleRepeat = $true }
         $k = [string](Get-OptionalProp $r 'fullName' (Get-OptionalProp $r 'methodName' ''))
-        if (-not [string]::IsNullOrWhiteSpace($k)) { $baseMicroByKey[$k] = $r }
+        if (-not [string]::IsNullOrWhiteSpace($k)) {
+            if ($baseMicroByKey.Contains($k)) {
+                $warnings.Add("Duplicate microbenchmark key '$k' in baseline summary; using last occurrence.")
+            }
+            $baseMicroByKey[$k] = $r
+        }
     }
     $candMicroByKey = [ordered]@{}
     foreach ($r in $candBundle.microRows) {
+        $rc = TryGet-FiniteDouble $r 'runCount'
+        if ($null -ne $rc -and $rc -eq 1.0) { $hasSingleRepeat = $true }
         $k = [string](Get-OptionalProp $r 'fullName' (Get-OptionalProp $r 'methodName' ''))
-        if (-not [string]::IsNullOrWhiteSpace($k)) { $candMicroByKey[$k] = $r }
+        if (-not [string]::IsNullOrWhiteSpace($k)) {
+            if ($candMicroByKey.Contains($k)) {
+                $warnings.Add("Duplicate microbenchmark key '$k' in candidate summary; using last occurrence.")
+            }
+            $candMicroByKey[$k] = $r
+        }
+    }
+
+    foreach ($s in $baseBundle.loadSummaries) {
+        $tr = TryGet-FiniteDouble $s 'totalRuns'
+        if ($null -ne $tr -and $tr -eq 1.0) { $hasSingleRepeat = $true }
+    }
+    foreach ($s in $candBundle.loadSummaries) {
+        $tr = TryGet-FiniteDouble $s 'totalRuns'
+        if ($null -ne $tr -and $tr -eq 1.0) { $hasSingleRepeat = $true }
+    }
+    if ($hasSingleRepeat) {
+        $warnings.Add("Single-run results detected (-Repeat 1 / runCount=1); min-max range overlap rule degenerates to point comparison — verify Mean +/- Error (99.9% CI) manually.")
     }
 
     # Control benchmark check (Baseline_StjDirect)
@@ -961,7 +1001,9 @@ function Invoke-ComparePerf {
     else {
         $worstAbsDelta = -1.0
         $worstControlInfo = $null
+        $worstInvalidInfo = $null
         $matchedControlPairs = 0
+        $controlInvalidMessages = [System.Collections.Generic.List[string]]::new()
 
         foreach ($bc in $baseControls) {
             $bKey = [string](Get-OptionalProp $bc 'fullName' (Get-OptionalProp $bc 'methodName' ''))
@@ -969,17 +1011,48 @@ function Invoke-ComparePerf {
             if ($null -eq $cc -and $baseControls.Count -eq 1 -and $candControls.Count -eq 1) {
                 $cc = $candControls[0]
             }
-            if ($null -eq $cc) { continue }
+            if ($null -eq $cc) {
+                $controlInvalidMessages.Add("Control '$ControlBenchmark' entry '$bKey' in baseline was not found in candidate.")
+                continue
+            }
             $matchedControlPairs++
 
             $bCtrlMed = TryGet-FiniteDouble $bc 'medianMeanNs'
             $cCtrlMed = TryGet-FiniteDouble $cc 'medianMeanNs'
             if ($null -eq $bCtrlMed -or $null -eq $cCtrlMed) {
-                $invalidReasons.Add("Control '$ControlBenchmark' has missing or non-finite medianMeanNs.")
+                $controlInvalidMessages.Add("Control '$ControlBenchmark' ($bKey) has missing or non-finite medianMeanNs.")
                 continue
             }
-            $ctrlDelta = if ($bCtrlMed -gt 0.0) { (($cCtrlMed - $bCtrlMed) / $bCtrlMed) * 100.0 } else { 0.0 }
+            if ($bCtrlMed -le 0.0 -or $cCtrlMed -le 0.0) {
+                $controlInvalidMessages.Add("Control '$ControlBenchmark' ($bKey) has non-positive medianMeanNs (baseline=$bCtrlMed, candidate=$cCtrlMed).")
+                if ($null -eq $worstInvalidInfo) {
+                    $worstInvalidInfo = [ordered]@{
+                        bMed     = $bCtrlMed
+                        cMed     = $cCtrlMed
+                        delta    = 0.0
+                        absDelta = 0.0
+                    }
+                }
+                continue
+            }
+
+            $ctrlDelta = (($cCtrlMed - $bCtrlMed) / $bCtrlMed) * 100.0
             $absDelta = [Math]::Abs($ctrlDelta)
+
+            if ($absDelta -gt $ControlThresholdPct) {
+                $controlInvalidMessages.Add([string]::Format(
+                    $inv,
+                    "Noisy machine detected: '{0}' ({1}) shifted by {2} (outside +/-{3:F1}% threshold).",
+                    $ControlBenchmark, $bKey, (Format-SignedPercent $ctrlDelta), $ControlThresholdPct))
+                if ($null -eq $worstInvalidInfo -or $absDelta -gt $worstInvalidInfo.absDelta) {
+                    $worstInvalidInfo = [ordered]@{
+                        bMed     = $bCtrlMed
+                        cMed     = $cCtrlMed
+                        delta    = $ctrlDelta
+                        absDelta = $absDelta
+                    }
+                }
+            }
 
             if ($absDelta -gt $worstAbsDelta) {
                 $worstAbsDelta = $absDelta
@@ -992,34 +1065,34 @@ function Invoke-ComparePerf {
             }
         }
 
-        if ($matchedControlPairs -eq 0 -or $null -eq $worstControlInfo) {
+        $displayControl = if ($null -ne $worstInvalidInfo) { $worstInvalidInfo } else { $worstControlInfo }
+        if ($null -ne $displayControl) {
+            $controlCheck.baselineMedianNs = $displayControl.bMed
+            $controlCheck.candidateMedianNs = $displayControl.cMed
+            $controlCheck.deltaPercent = [Math]::Round($displayControl.delta, 4)
+        }
+
+        if ($matchedControlPairs -eq 0 -or $controlInvalidMessages.Count -gt 0 -or $null -eq $displayControl) {
             $controlCheck.status = 'INVALID'
             $controlCheck.withinThreshold = $false
-            $controlCheck.details = "Control '$ControlBenchmark' entries could not be matched between baseline and candidate."
-            $invalidReasons.Add($controlCheck.details)
-        }
-        else {
-            $controlCheck.baselineMedianNs = $worstControlInfo.bMed
-            $controlCheck.candidateMedianNs = $worstControlInfo.cMed
-            $controlCheck.deltaPercent = [Math]::Round($worstControlInfo.delta, 4)
-
-            if ($worstControlInfo.bMed -le 0.0 -or $worstControlInfo.cMed -le 0.0 -or $worstControlInfo.absDelta -gt $ControlThresholdPct) {
-                $controlCheck.status = 'INVALID'
-                $controlCheck.withinThreshold = $false
-                $controlCheck.details = [string]::Format(
-                    $inv,
-                    "Noisy machine detected: '{0}' shifted by {1} (outside +/-{2:F1}% threshold).",
-                    $ControlBenchmark, (Format-SignedPercent $worstControlInfo.delta), $ControlThresholdPct)
-                $invalidReasons.Add($controlCheck.details)
+            if ($controlInvalidMessages.Count -gt 0) {
+                $controlCheck.details = $controlInvalidMessages[0]
+                foreach ($msg in $controlInvalidMessages) {
+                    $invalidReasons.Add($msg)
+                }
             }
             else {
-                $controlCheck.status = 'PASS'
-                $controlCheck.withinThreshold = $true
-                $controlCheck.details = [string]::Format(
-                    $inv,
-                    "Control '{0}' within +/-{1:F1}% threshold ({2}).",
-                    $ControlBenchmark, $ControlThresholdPct, (Format-SignedPercent $worstControlInfo.delta))
+                $controlCheck.details = "Control '$ControlBenchmark' entries could not be matched between baseline and candidate."
+                $invalidReasons.Add($controlCheck.details)
             }
+        }
+        else {
+            $controlCheck.status = 'PASS'
+            $controlCheck.withinThreshold = $true
+            $controlCheck.details = [string]::Format(
+                $inv,
+                "Control '{0}' within +/-{1:F1}% threshold ({2}).",
+                $ControlBenchmark, $ControlThresholdPct, (Format-SignedPercent $displayControl.delta))
         }
     }
 
@@ -1057,10 +1130,10 @@ function Invoke-ComparePerf {
 
         $metricsValid = ($null -ne $bMed) -and ($null -ne $bMin) -and ($null -ne $bMax) -and
             ($null -ne $cMed) -and ($null -ne $cMin) -and ($null -ne $cMax) -and
-            ($bMin -le $bMax) -and ($cMin -le $cMax) -and ($bMed -ge 0.0) -and ($cMed -ge 0.0)
+            ($bMin -le $bMax) -and ($cMin -le $cMax) -and ($bMed -gt 0.0) -and ($cMed -ge 0.0)
 
         if (-not $metricsValid) {
-            $invalidReasons.Add("Microbenchmark '$k' has missing, non-finite, or inverted (min > max) timing metrics.")
+            $invalidReasons.Add("Microbenchmark '$k' has missing, non-finite, non-positive baseline median, or inverted (min > max) timing metrics.")
             $microResults.Add([ordered]@{
                 fullName            = $k
                 className           = [string](Get-OptionalProp $b 'className' '')
@@ -1136,18 +1209,29 @@ function Invoke-ComparePerf {
         }
     }
 
-    # Compare Load scenarios
+    # Compare Load scenarios (warn on duplicate keys)
     $baseLoadByScenario = [ordered]@{}
     foreach ($s in $baseBundle.loadSummaries) {
         $sc = [string](Get-OptionalProp $s 'scenario' '')
-        if (-not [string]::IsNullOrWhiteSpace($sc)) { $baseLoadByScenario[$sc] = $s }
+        if (-not [string]::IsNullOrWhiteSpace($sc)) {
+            if ($baseLoadByScenario.Contains($sc)) {
+                $warnings.Add("Duplicate load scenario '$sc' in baseline summary; using last occurrence.")
+            }
+            $baseLoadByScenario[$sc] = $s
+        }
     }
     $candLoadByScenario = [ordered]@{}
     foreach ($s in $candBundle.loadSummaries) {
         $sc = [string](Get-OptionalProp $s 'scenario' '')
-        if (-not [string]::IsNullOrWhiteSpace($sc)) { $candLoadByScenario[$sc] = $s }
+        if (-not [string]::IsNullOrWhiteSpace($sc)) {
+            if ($candLoadByScenario.Contains($sc)) {
+                $warnings.Add("Duplicate load scenario '$sc' in candidate summary; using last occurrence.")
+            }
+            $candLoadByScenario[$sc] = $s
+        }
     }
 
+    $allowedLoadStatuses = @('PASSED', 'PASSED_NO_CONSUMER')
     $loadResults = [System.Collections.Generic.List[object]]::new()
     $loadRegressions = 0
     $loadFailures = 0
@@ -1163,10 +1247,14 @@ function Invoke-ComparePerf {
         $b = $baseLoadByScenario[$sc]
         $c = $candLoadByScenario[$sc]
 
-        $bStatus = [string](Get-OptionalProp $b 'status' 'UNKNOWN')
-        $cStatus = [string](Get-OptionalProp $c 'status' 'UNKNOWN')
+        $bRawStatus = [string](Get-OptionalProp $b 'status' '')
+        $bStatus = if ([string]::IsNullOrWhiteSpace($bRawStatus)) { 'UNKNOWN' } else { $bRawStatus.Trim() }
+        $cRawStatus = [string](Get-OptionalProp $c 'status' '')
+        $cStatus = if ([string]::IsNullOrWhiteSpace($cRawStatus)) { 'UNKNOWN' } else { $cRawStatus.Trim() }
         $bMissing = [int64](Get-OptionalProp $b 'totalMissing' 0)
         $cMissing = [int64](Get-OptionalProp $c 'totalMissing' 0)
+        $bDuplicates = [int64](Get-OptionalProp $b 'totalDuplicates' 0)
+        $cDuplicates = [int64](Get-OptionalProp $c 'totalDuplicates' 0)
 
         $bMed = TryGet-FiniteDouble $b 'medianMsgPerSec'
         $bMin = TryGet-FiniteDouble $b 'minMsgPerSec'
@@ -1187,12 +1275,23 @@ function Invoke-ComparePerf {
             ($null -ne $cMed) -and ($null -ne $cMin) -and ($null -ne $cMax) -and
             ($bMin -le $bMax) -and ($cMin -le $cMax)
 
-        $baselineInvalid = ($bStatus -eq 'FAILED') -or ($bMissing -gt 0) -or (-not $metricsValid) -or ($bMed -le 0.0)
-        if ($bStatus -eq 'FAILED' -or $bMissing -gt 0 -or ($null -ne $bMed -and $bMed -le 0.0)) {
+        $bStatusAllowed = $bStatus -in $allowedLoadStatuses
+        $cStatusAllowed = $cStatus -in $allowedLoadStatuses
+        $statusMismatch = $bStatusAllowed -and $cStatusAllowed -and ($bStatus -ne $cStatus)
+
+        $baselineInvalid = (-not $bStatusAllowed) -or ($bMissing -gt 0) -or (-not $metricsValid) -or ($bMed -le 0.0)
+        if ((-not $bStatusAllowed) -or $bMissing -gt 0 -or ($null -ne $bMed -and $bMed -le 0.0)) {
             $invalidReasons.Add("Baseline load scenario '$sc' is not valid for comparison (status='$bStatus', totalMissing=$bMissing, medianMsgPerSec=$(if ($null -ne $bMed) { $bMed } else { 'null' })).")
         }
         elseif (-not $metricsValid) {
             $invalidReasons.Add("Load scenario '$sc' has missing, non-finite, or inverted (min > max) throughput metrics.")
+        }
+
+        if ($statusMismatch) {
+            $invalidReasons.Add("Load scenario '$sc' status mismatch: baseline='$bStatus' vs candidate='$cStatus' (cannot compare consumer vs no-consumer runs).")
+        }
+        elseif ((-not $cStatusAllowed) -and ($cStatus -ne 'FAILED')) {
+            $invalidReasons.Add("Candidate load scenario '$sc' has disallowed status '$cStatus' (allowed: PASSED, PASSED_NO_CONSUMER).")
         }
 
         if (-not $metricsValid) {
@@ -1216,6 +1315,8 @@ function Invoke-ComparePerf {
                 candidateMedianP50Ms      = $cP50
                 baselineMedianP99Ms       = $bP99
                 candidateMedianP99Ms      = $cP99
+                baselineTotalDuplicates   = $bDuplicates
+                candidateTotalDuplicates  = $cDuplicates
                 verdict                   = $verdict
             })
             continue
@@ -1231,7 +1332,7 @@ function Invoke-ComparePerf {
             $verdict = 'FAILED'
             $loadFailures++
         }
-        elseif ($baselineInvalid -or $invalidReasons.Count -gt 0) {
+        elseif ((-not $cStatusAllowed) -or $statusMismatch -or $baselineInvalid -or $invalidReasons.Count -gt 0) {
             $verdict = 'INVALID'
         }
         elseif ((-not $rangesOverlap) -and ($cMax -lt $bMin) -and ($slowdownPct -gt $LoadThresholdPct)) {
@@ -1269,6 +1370,8 @@ function Invoke-ComparePerf {
             candidateMedianP50Ms      = $cP50
             baselineMedianP99Ms       = $bP99
             candidateMedianP99Ms      = $cP99
+            baselineTotalDuplicates   = $bDuplicates
+            candidateTotalDuplicates  = $cDuplicates
             verdict                   = $verdict
         })
     }
@@ -1276,6 +1379,16 @@ function Invoke-ComparePerf {
     foreach ($sc in $candLoadByScenario.Keys) {
         if (-not $baseLoadByScenario.Contains($sc)) {
             $newInCandidate.Add($sc)
+        }
+    }
+
+    if ($missingFromCandidate.Count -gt 0) {
+        $missingList = ($missingFromCandidate -join ', ')
+        if ($AllowMissing) {
+            $warnings.Add("Missing from candidate (-AllowMissing enabled): $missingList.")
+        }
+        else {
+            $invalidReasons.Add("Baseline benchmark(s)/scenario(s) missing from candidate: $missingList. Pass -AllowMissing to allow partial comparison.")
         }
     }
 
@@ -1403,11 +1516,17 @@ function Invoke-ComparePerf {
     return $exitCode
 }
 
-if ($Action -eq 'Store') {
-    $code = Invoke-StoreBaseline
-    exit $code
+try {
+    if ($Action -eq 'Store') {
+        $code = Invoke-StoreBaseline
+        exit $code
+    }
+    else {
+        $code = Invoke-ComparePerf
+        exit $code
+    }
 }
-else {
-    $code = Invoke-ComparePerf
-    exit $code
+catch {
+    Write-Error -ErrorRecord $_ -ErrorAction Continue
+    exit 3
 }
