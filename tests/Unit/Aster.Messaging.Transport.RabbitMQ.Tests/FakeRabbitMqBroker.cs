@@ -81,8 +81,21 @@ internal sealed class FakeRabbitMqConnection : IConnection
     public event AsyncEventHandler<ConsumerTagChangedAfterRecoveryEventArgs>? ConsumerTagChangeAfterRecoveryAsync { add { } remove { } }
     public event AsyncEventHandler<QueueNameChangedAfterRecoveryEventArgs>? QueueNameChangedAfterRecoveryAsync { add { } remove { } }
     public event AsyncEventHandler<RecoveringConsumerEventArgs>? RecoveringConsumerAsync { add { } remove { } }
-    public event AsyncEventHandler<ConnectionBlockedEventArgs>? ConnectionBlockedAsync;
+    public event AsyncEventHandler<ConnectionBlockedEventArgs>? ConnectionBlockedAsync
+    {
+        add
+        {
+            _connectionBlockedAsync += value;
+            OnConnectionBlockedSubscribed?.Invoke(this);
+        }
+        remove => _connectionBlockedAsync -= value;
+    }
+
     public event AsyncEventHandler<AsyncEventArgs>? ConnectionUnblockedAsync;
+
+    private AsyncEventHandler<ConnectionBlockedEventArgs>? _connectionBlockedAsync;
+
+    public Action<FakeRabbitMqConnection>? OnConnectionBlockedSubscribed { get; set; }
 
     public Task<IChannel> CreateChannelAsync(CreateChannelOptions? options = null, CancellationToken cancellationToken = default)
     {
@@ -168,7 +181,7 @@ internal sealed class FakeRabbitMqConnection : IConnection
         AsyncEventHandler<ConnectionBlockedEventArgs>? handler;
         lock (_gate)
         {
-            handler = ConnectionBlockedAsync;
+            handler = _connectionBlockedAsync;
         }
 
         if (handler is not null)
@@ -242,6 +255,7 @@ internal sealed class FakeRabbitMqBroker
     public bool AutoRouteDefaultExchangeSends { get; set; }
     public Exception? DeadLetterPublishException { get; set; }
     public Func<Task>? BeforeDeadLetterPublishAsync { get; set; }
+    public Func<string, string, CancellationToken, Task>? BeforeBasicPublishAsync { get; set; }
 
     public IReadOnlyList<DeadLetterPublishRecord> DeadLetters
     {
@@ -689,6 +703,11 @@ internal sealed class FakeRabbitMqChannel : IChannel
             EnsureOpenLocked();
         }
 
+        if (_broker.BeforeBasicPublishAsync is { } beforePub)
+        {
+            await beforePub(exchange, routingKey, cancellationToken).ConfigureAwait(false);
+        }
+
         var bodyBytes = body.ToArray();
         _broker.RecordPublished(OwnerConnection?.ClientProvidedName, exchange, routingKey, basicProperties, bodyBytes);
 
@@ -877,13 +896,35 @@ internal sealed class FakeRabbitMqChannel : IChannel
                 }
 
                 tag = ++_nextDeliveryTag;
-                var redelivered = msg.DeliveryAttempts > 0;
-                msg = msg with { DeliveryAttempts = msg.DeliveryAttempts + 1 };
+                var priorAttempts = msg.DeliveryAttempts;
+                var redelivered = priorAttempts > 0;
+                msg = msg with { DeliveryAttempts = priorAttempts + 1 };
                 _unacked[tag] = msg;
                 _activeDispatches++;
                 consumer = _consumer;
                 ctag = _consumerTag!;
                 queue = ConsumedQueue;
+
+                var capturedProps = new BasicProperties
+                {
+                    MessageId = msg.Properties.MessageId,
+                    Type = msg.Properties.Type,
+                    ContentType = msg.Properties.ContentType,
+                    CorrelationId = msg.Properties.CorrelationId,
+                    DeliveryMode = msg.Properties.DeliveryMode,
+                    Headers = msg.Properties.Headers is null
+                        ? null
+                        : new Dictionary<string, object?>(msg.Properties.Headers, StringComparer.Ordinal),
+                };
+                if (msg.Properties.IsTimestampPresent())
+                {
+                    capturedProps.Timestamp = msg.Properties.Timestamp;
+                }
+                if (priorAttempts > 0)
+                {
+                    capturedProps.Headers ??= new Dictionary<string, object?>(StringComparer.Ordinal);
+                    capturedProps.Headers["x-delivery-count"] = (long)priorAttempts;
+                }
 
                 var capturedMsg = msg;
                 var capturedTag = tag;
@@ -898,7 +939,7 @@ internal sealed class FakeRabbitMqChannel : IChannel
                             capturedRedelivered,
                             exchange: string.Empty,
                             routingKey: queue,
-                            capturedMsg.Properties,
+                            capturedProps,
                             capturedMsg.Body,
                             CancellationToken.None).ConfigureAwait(false);
                     }

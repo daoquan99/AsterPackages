@@ -872,12 +872,16 @@ internal sealed class ChannelAckBatcher : IAsyncDisposable
         }
         catch (Exception ackEx)
         {
-            RabbitMqTransportLog.MessageAckFailed(
-                _logger,
-                _transportName,
-                _endpointName,
-                messageId,
-                ackEx.GetType().FullName ?? ackEx.GetType().Name);
+            if (_logger.IsEnabled(LogLevel.Warning))
+            {
+                var safeMessageId = RabbitMqTransportLog.SanitizeForLog(messageId);
+                RabbitMqTransportLog.MessageAckFailed(
+                    _logger,
+                    _transportName,
+                    _endpointName,
+                    safeMessageId,
+                    ackEx.GetType().FullName ?? ackEx.GetType().Name);
+            }
         }
         finally
         {

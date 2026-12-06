@@ -35,7 +35,9 @@ namespace Aster.Messaging.Transport.RabbitMQ;
 /// without requeue so the broker dead-letter exchange moves the original message intact to the endpoint's dead-letter queue
 /// (the reason is available in the broker <c>x-death</c> header). Automatic default prefetch (when
 /// <see cref="EndpointDefinition.PrefetchCount"/> is <see langword="null"/>) is capped by
-/// <see cref="ConsumerPrefetchMemoryBudgetBytes"/> (default 256 MiB) divided by <see cref="MaxMessageSizeBytes"/>.
+/// <see cref="ConsumerPrefetchMemoryBudgetBytes"/> (default 256 MiB) divided by <see cref="MaxMessageSizeBytes"/>,
+/// with a floor of <see cref="EndpointDefinition.ConcurrentMessageLimit"/> so concurrency slots are never starved
+/// (worst-case client buffer per endpoint is <c>max(budget, concurrency * MaxMessageSizeBytes)</c>).
 /// </para>
 /// </summary>
 public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRedeliveryScheduler, IDeadLetterQueueAdmin, ITransportHealthProbe
@@ -58,12 +60,17 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
     private const int MinConsumerAckBatchSize = 1;
     private const int MaxConsumerAckBatchSize = 4096;
     private const long DefaultConsumerPrefetchMemoryBudgetBytes = 256L * 1024 * 1024;
+    internal const string PublishConfirmTimeoutMessage = "RabbitMQ publish confirm timed out.";
 
     private static readonly TimeSpan MaxConnectRetryDelay = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan MaxConsumerAckFlushInterval = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan InitialProvisionRetryDelay = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan ChannelCloseTimeout = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan ConnectionCloseTimeout = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan DefaultMinimumConsumerPauseDuration = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan DefaultMaximumConsumerPauseDuration = TimeSpan.FromSeconds(8);
+    private static readonly TimeSpan DefaultFlapResetWindow = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan RecentUnavailableWindow = TimeSpan.FromSeconds(5);
 
     private readonly ILogger<RabbitMqTransport> _logger;
     private readonly object _gate = new();
@@ -108,7 +115,17 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
     private long _consumerIndividualAckCount;
     private int _consumerUnexpectedShutdownCount;
     private int _consumerRecoveryCount;
+    private int _pausedDurableConsumerCount;
     private bool _publishConnectionBlocked;
+    private bool _inUnavailableEpisode;
+    private long _publishConfirmUnavailableStartTimestamp;
+    private TimeSpan _publishConfirmUnavailableDuration;
+    private long _consumerPauseHoldStartTimestamp;
+    private TimeSpan _consumerPauseHoldDuration;
+    private int _consumerPauseFlapStreak;
+    private long _lastPublishUnavailableTimestamp;
+    private long _lastPublishRecoveredTimestamp;
+    private ITimer? _consumerResumeTimer;
     private CancellationTokenSource? _publishBlockedCts;
     private TaskCompletionSource? _inFlightPublishesDrainedTcs;
 
@@ -445,12 +462,18 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
     /// <see cref="EndpointDefinition.PrefetchCount"/> is <see langword="null"/>. Defaults to 256 MiB
     /// (<c>268,435,456</c> bytes).
     /// <para>
-    /// When set, automatic default prefetch uses the quorum formula
-    /// <c>Math.Clamp(Math.Max(256, concurrency * 64), 1, 1024)</c> for durable queues or
-    /// <c>Math.Clamp(Math.Max(16, concurrency * 4), 1, 64)</c> for temporary exclusive reply queues, and caps that
-    /// value at <c>Math.Max(1, (int)(budget / MaxMessageSizeBytes))</c> so per-endpoint client buffering remains bounded
-    /// without ever emitting AMQP <c>prefetchCount: 0</c> (unbounded). Set to <see langword="null"/> to disable the memory
-    /// budget cap, or specify <see cref="EndpointDefinition.PrefetchCount"/> explicitly (which is always honored verbatim).
+    /// When <see cref="EndpointDefinition.PrefetchCount"/> is <see langword="null"/>, automatic default prefetch
+    /// starts from <c>Math.Clamp(Math.Max(256, concurrency * 64), 1, 1024)</c> for durable queues or
+    /// <c>Math.Clamp(Math.Max(16, concurrency * 4), 1, 64)</c> for temporary exclusive reply queues, caps that
+    /// value at <c>(int)Math.Clamp(budget / MaxMessageSizeBytes, 1L, (long)ushort.MaxValue)</c> when set, and
+    /// preserves a floor of <c>concurrency</c> (<c>Math.Clamp(Math.Max(capped, concurrency), 1, ushort.MaxValue)</c>)
+    /// in both budgeted and uncapped (<see langword="null"/>) modes so
+    /// <see cref="EndpointDefinition.ConcurrentMessageLimit"/> is never starved and AMQP <c>prefetchCount: 0</c>
+    /// (unbounded) is never emitted. Worst-case per-endpoint client buffering when a budget is configured is
+    /// therefore bounded by <c>Math.Max(budget, concurrency * MaxMessageSizeBytes)</c> (e.g., 256 MiB at default
+    /// 16 MiB max message size for <c>concurrency &lt;= 16</c>, or 512 MiB for <c>concurrency = 32</c>, down from
+    /// 16 GiB at 1024 prefetch). Set to <see langword="null"/> to disable the memory budget cap, or specify
+    /// <see cref="EndpointDefinition.PrefetchCount"/> explicitly (which is always honored verbatim).
     /// </para>
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException">Assigned value is less than or equal to 0.</exception>
@@ -507,6 +530,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
             desired = Math.Min(desired, memoryCapped);
         }
 
+        desired = Math.Max(desired, concurrency);
         return (ushort)Math.Clamp(desired, 1, ushort.MaxValue);
     }
 
@@ -542,6 +566,14 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
 
     internal TimeProvider TimeProvider { get; set; } = TimeProvider.System;
 
+    internal TimeSpan MinimumConsumerPauseDuration { get; set; } = DefaultMinimumConsumerPauseDuration;
+
+    internal TimeSpan MaximumConsumerPauseDuration { get; set; } = DefaultMaximumConsumerPauseDuration;
+
+    internal TimeSpan FlapResetWindow { get; set; } = DefaultFlapResetWindow;
+
+    internal void DurableConsumerPauseChanged(int delta) => Interlocked.Add(ref _pausedDurableConsumerCount, delta);
+
     internal bool IsFaulted
     {
         get
@@ -559,11 +591,64 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         {
             lock (_gate)
             {
-                return _state == TransportState.Started
-                    && _connection is { IsOpen: true }
-                    && !_publishConnectionBlocked;
+                return IsPublishConnectionOperationalLocked();
             }
         }
+    }
+
+    internal bool WasPublishUnavailableRecently()
+    {
+        lock (_gate)
+        {
+            if (!IsPublishConnectionOperationalLocked())
+            {
+                return true;
+            }
+
+            var now = TimeProvider.GetTimestamp();
+            if (_lastPublishUnavailableTimestamp != 0
+                && TimeProvider.GetElapsedTime(_lastPublishUnavailableTimestamp, now) <= RecentUnavailableWindow)
+            {
+                return true;
+            }
+
+            if (_lastPublishRecoveredTimestamp != 0
+                && TimeProvider.GetElapsedTime(_lastPublishRecoveredTimestamp, now) <= RecentUnavailableWindow)
+            {
+                return true;
+            }
+
+            return false;
+        }
+    }
+
+    private bool IsPublishConnectionOperationalLocked()
+    {
+        if (_state != TransportState.Started
+            || _connection is not { IsOpen: true }
+            || _publishConnectionBlocked)
+        {
+            return false;
+        }
+
+        var now = TimeProvider.GetTimestamp();
+        if (GetRemainingConfirmUnavailableLocked(now) > TimeSpan.Zero)
+        {
+            return false;
+        }
+
+        _publishConfirmUnavailableStartTimestamp = 0;
+        _publishConfirmUnavailableDuration = TimeSpan.Zero;
+
+        if (GetRemainingHoldDwellLocked(now) > TimeSpan.Zero)
+        {
+            return false;
+        }
+
+        _consumerPauseHoldStartTimestamp = 0;
+        _consumerPauseHoldDuration = TimeSpan.Zero;
+
+        return true;
     }
 
     private bool IsPublishConnectionBlocked
@@ -577,35 +662,230 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         }
     }
 
-    private CancellationToken GetPublishBlockedTokenOrThrow(string operation, bool allowWhenStopping = false)
+    private TimeSpan GetRemainingConfirmUnavailableLocked(long nowTimestamp)
     {
-        lock (_gate)
+        if (_publishConfirmUnavailableDuration <= TimeSpan.Zero || _publishConfirmUnavailableStartTimestamp == 0)
         {
-            if (allowWhenStopping && _state == TransportState.Stopping)
+            return TimeSpan.Zero;
+        }
+
+        var elapsed = TimeProvider.GetElapsedTime(_publishConfirmUnavailableStartTimestamp, nowTimestamp);
+        var remaining = _publishConfirmUnavailableDuration - elapsed;
+        return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
+    }
+
+    private TimeSpan GetRemainingHoldDwellLocked(long nowTimestamp)
+    {
+        if (_consumerPauseHoldDuration <= TimeSpan.Zero || _consumerPauseHoldStartTimestamp == 0)
+        {
+            return TimeSpan.Zero;
+        }
+
+        var elapsed = TimeProvider.GetElapsedTime(_consumerPauseHoldStartTimestamp, nowTimestamp);
+        var remaining = _consumerPauseHoldDuration - elapsed;
+        return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
+    }
+
+    private TimeSpan RecordConsumerPauseWindowLocked(long now, bool startConfirmUnavailable)
+    {
+        var minDwell = MinimumConsumerPauseDuration;
+        var maxDwell = MaximumConsumerPauseDuration < minDwell ? minDwell : MaximumConsumerPauseDuration;
+
+        if (!_inUnavailableEpisode)
+        {
+            if (_lastPublishUnavailableTimestamp != 0
+                && TimeProvider.GetElapsedTime(_lastPublishUnavailableTimestamp, now) <= FlapResetWindow)
             {
-                if (_connection is not { IsOpen: true })
-                {
-                    throw new InvalidOperationException("RabbitMqTransport is stopping or stopped.");
-                }
+                _consumerPauseFlapStreak = Math.Min(_consumerPauseFlapStreak + 1, 10);
             }
             else
             {
-                EnsureOperationalLocked();
+                _consumerPauseFlapStreak = 0;
             }
 
+            _inUnavailableEpisode = true;
+        }
+
+        _lastPublishUnavailableTimestamp = now;
+
+        var multiplier = 1L << Math.Min(_consumerPauseFlapStreak, 10);
+        long dwellTicks;
+        if (minDwell.Ticks > 0 && multiplier > maxDwell.Ticks / Math.Max(1L, minDwell.Ticks))
+        {
+            dwellTicks = maxDwell.Ticks;
+        }
+        else
+        {
+            dwellTicks = Math.Min(minDwell.Ticks * multiplier, maxDwell.Ticks);
+        }
+
+        var dwell = TimeSpan.FromTicks(Math.Max(0L, dwellTicks));
+        var remainingHold = GetRemainingHoldDwellLocked(now);
+        if (dwell > remainingHold)
+        {
+            _consumerPauseHoldStartTimestamp = now;
+            _consumerPauseHoldDuration = dwell;
+        }
+
+        if (startConfirmUnavailable && dwell > TimeSpan.Zero)
+        {
+            var remainingConfirm = GetRemainingConfirmUnavailableLocked(now);
+            if (dwell > remainingConfirm)
+            {
+                _publishConfirmUnavailableStartTimestamp = now;
+                _publishConfirmUnavailableDuration = dwell;
+            }
+        }
+
+        return dwell > remainingHold ? dwell : remainingHold;
+    }
+
+    private void ArmConsumerResumeTimerLocked(TimeSpan dueTime)
+    {
+        if (_state != TransportState.Started)
+        {
+            return;
+        }
+
+        if (dueTime <= TimeSpan.Zero)
+        {
+            dueTime = TimeSpan.FromMilliseconds(1);
+        }
+
+        if (_consumerResumeTimer is null)
+        {
+            _consumerResumeTimer = TimeProvider.CreateTimer(
+                static state => ((RabbitMqTransport)state!).OnConsumerResumeTimerFired(),
+                this,
+                dueTime,
+                Timeout.InfiniteTimeSpan);
+        }
+        else
+        {
+            _consumerResumeTimer.Change(dueTime, Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    private void DisarmConsumerResumeTimerLocked()
+    {
+        _consumerResumeTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+    }
+
+    private void OnConsumerResumeTimerFired()
+    {
+        RabbitMqTransportConsumer[]? durableConsumers = null;
+        lock (_gate)
+        {
+            if (_state != TransportState.Started || _connection is not { IsOpen: true } || _publishConnectionBlocked)
+            {
+                return;
+            }
+
+            var now = TimeProvider.GetTimestamp();
+            var remainingConfirm = GetRemainingConfirmUnavailableLocked(now);
+            var remainingHold = GetRemainingHoldDwellLocked(now);
+            var remaining = remainingConfirm > remainingHold ? remainingConfirm : remainingHold;
+            if (remaining > TimeSpan.Zero)
+            {
+                ArmConsumerResumeTimerLocked(remaining);
+                return;
+            }
+
+            _publishConfirmUnavailableStartTimestamp = 0;
+            _publishConfirmUnavailableDuration = TimeSpan.Zero;
+            _consumerPauseHoldStartTimestamp = 0;
+            _consumerPauseHoldDuration = TimeSpan.Zero;
+            _inUnavailableEpisode = false;
+            _lastPublishRecoveredTimestamp = now;
+            durableConsumers = _consumers.Where(static c => !c.Endpoint.Temporary).ToArray();
+        }
+
+        if (durableConsumers is not null)
+        {
+            foreach (var consumer in durableConsumers)
+            {
+                consumer.OnPublishConnectionAvailable();
+            }
+        }
+    }
+
+    private void RecordPublishConfirmTimeout()
+    {
+        RabbitMqTransportConsumer[]? durableConsumers = null;
+        lock (_gate)
+        {
+            if (_state != TransportState.Started)
+            {
+                return;
+            }
+
+            var now = TimeProvider.GetTimestamp();
+            var holdDwell = RecordConsumerPauseWindowLocked(now, startConfirmUnavailable: true);
+            if (!_publishConnectionBlocked && holdDwell > TimeSpan.Zero)
+            {
+                ArmConsumerResumeTimerLocked(holdDwell);
+            }
+
+            durableConsumers = _consumers.Where(static c => !c.Endpoint.Temporary).ToArray();
+        }
+
+        if (durableConsumers is not null)
+        {
+            foreach (var consumer in durableConsumers)
+            {
+                consumer.OnPublishConnectionUnavailable("publish-confirm-timeout");
+            }
+        }
+    }
+
+    private void EnsurePublishOperationalOrThrow(string operation, bool allowWhenStopping = false)
+    {
+        lock (_gate)
+        {
+            ValidatePublishReadyLocked(operation, allowWhenStopping);
+        }
+    }
+
+    private CancellationTokenSource CreatePublishTimeoutCtsOrThrow(
+        string operation,
+        CancellationToken callerToken,
+        out CancellationToken blockedToken,
+        bool allowWhenStopping = false)
+    {
+        lock (_gate)
+        {
+            ValidatePublishReadyLocked(operation, allowWhenStopping);
+            _publishBlockedCts ??= new CancellationTokenSource();
+            blockedToken = _publishBlockedCts.Token;
+            var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(callerToken, blockedToken);
+            timeoutCts.CancelAfter(_publishTimeout);
+            return timeoutCts;
+        }
+    }
+
+    private void ValidatePublishReadyLocked(string operation, bool allowWhenStopping)
+    {
+        if (allowWhenStopping && _state == TransportState.Stopping)
+        {
             if (_connection is not { IsOpen: true })
             {
-                throw new TransportUnavailableException("RabbitMQ transport is not currently connected to the broker.");
+                throw new InvalidOperationException("RabbitMqTransport is stopping or stopped.");
             }
+        }
+        else
+        {
+            EnsureOperationalLocked();
+        }
 
-            if (_publishConnectionBlocked)
-            {
-                throw new TransportUnavailableException(
-                    $"RabbitMQ publish connection is blocked by the broker; cannot execute {operation}.");
-            }
+        if (_connection is not { IsOpen: true })
+        {
+            throw new TransportUnavailableException("RabbitMQ transport is not currently connected to the broker.");
+        }
 
-            _publishBlockedCts ??= new CancellationTokenSource();
-            return _publishBlockedCts.Token;
+        if (_publishConnectionBlocked)
+        {
+            throw new TransportUnavailableException(
+                $"RabbitMQ publish connection is blocked by the broker; cannot execute {operation}.");
         }
     }
 
@@ -884,11 +1164,37 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                 await AttachConsumerConnectionAsync(consumerConnection, linkedCts.Token).ConfigureAwait(false);
             }
 
+            bool publishClosedAfterStart = false;
+            bool consumerClosedAfterStart = false;
+            IConnection? pubConnSnapshot = null;
+            IConnection? conConnSnapshot = null;
             lock (_gate)
             {
                 if (_state == TransportState.Starting)
                 {
                     _state = TransportState.Started;
+                    pubConnSnapshot = _connection;
+                    conConnSnapshot = _consumerConnection;
+                    publishClosedAfterStart = pubConnSnapshot is not null && !pubConnSnapshot.IsOpen;
+                    consumerClosedAfterStart = conConnSnapshot is not null && !conConnSnapshot.IsOpen;
+                }
+            }
+
+            if (publishClosedAfterStart && pubConnSnapshot is not null)
+            {
+                var reason = pubConnSnapshot.CloseReason ?? new ShutdownEventArgs(ShutdownInitiator.Library, 0, "Connection closed during transport startup.");
+                if (reason.Initiator != ShutdownInitiator.Application)
+                {
+                    await HandleConnectionShutdownAsync(pubConnSnapshot, reason, isConsumer: false).ConfigureAwait(false);
+                }
+            }
+
+            if (consumerClosedAfterStart && conConnSnapshot is not null)
+            {
+                var reason = conConnSnapshot.CloseReason ?? new ShutdownEventArgs(ShutdownInitiator.Library, 0, "Consumer connection closed during transport startup.");
+                if (reason.Initiator != ShutdownInitiator.Application)
+                {
+                    await HandleConnectionShutdownAsync(conConnSnapshot, reason, isConsumer: true).ConfigureAwait(false);
                 }
             }
         }
@@ -1640,15 +1946,8 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         AsyncEventHandler<AsyncEventArgs> recoveryHandler,
         CancellationToken cancellationToken)
     {
-        connection.ConnectionShutdownAsync += shutdownHandler;
-        connection.RecoverySucceededAsync += recoveryHandler;
-        if (!isConsumer)
-        {
-            connection.ConnectionBlockedAsync += OnConnectionBlockedAsync;
-            connection.ConnectionUnblockedAsync += OnConnectionUnblockedAsync;
-        }
-
         bool keep;
+        CancellationTokenSource? previousBlockedCts = null;
         lock (_gate)
         {
             keep = _state is TransportState.Starting or TransportState.Started;
@@ -1664,12 +1963,36 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                     Interlocked.Increment(ref _connectionEpoch);
                     _connection = connection;
                     _publishConnectionBlocked = false;
+                    _publishConfirmUnavailableStartTimestamp = 0;
+                    _publishConfirmUnavailableDuration = TimeSpan.Zero;
+                    _consumerPauseHoldStartTimestamp = 0;
+                    _consumerPauseHoldDuration = TimeSpan.Zero;
+                    _inUnavailableEpisode = false;
+                    previousBlockedCts = _publishBlockedCts;
                     _publishBlockedCts = new CancellationTokenSource();
                 }
             }
         }
 
+        previousBlockedCts?.Dispose();
+
         if (!keep)
+        {
+            await CloseConnectionSafeAsync(connection).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            return;
+        }
+
+        // Assign _connection / _consumerConnection under _gate BEFORE subscribing so early events (e.g. connection.blocked) are observed.
+        connection.ConnectionShutdownAsync += shutdownHandler;
+        connection.RecoverySucceededAsync += recoveryHandler;
+        if (!isConsumer)
+        {
+            connection.ConnectionBlockedAsync += OnConnectionBlockedAsync;
+            connection.ConnectionUnblockedAsync += OnConnectionUnblockedAsync;
+        }
+
+        if (IsStoppingOrStopped())
         {
             connection.ConnectionShutdownAsync -= shutdownHandler;
             connection.RecoverySucceededAsync -= recoveryHandler;
@@ -1681,6 +2004,16 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
 
             await CloseConnectionSafeAsync(connection).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
+            return;
+        }
+
+        if (!connection.IsOpen)
+        {
+            var reason = connection.CloseReason ?? new ShutdownEventArgs(ShutdownInitiator.Library, 0, "Connection closed before event subscription.");
+            if (reason.Initiator != ShutdownInitiator.Application)
+            {
+                await HandleConnectionShutdownAsync(connection, reason, isConsumer).ConfigureAwait(false);
+            }
         }
     }
 
@@ -1724,6 +2057,13 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
             {
                 Interlocked.Increment(ref _connectionEpoch);
                 _publishConnectionBlocked = false;
+                _publishConfirmUnavailableStartTimestamp = 0;
+                _publishConfirmUnavailableDuration = TimeSpan.Zero;
+                _consumerPauseHoldStartTimestamp = 0;
+                _consumerPauseHoldDuration = TimeSpan.Zero;
+                _inUnavailableEpisode = false;
+                _lastPublishUnavailableTimestamp = TimeProvider.GetTimestamp();
+                DisarmConsumerResumeTimerLocked();
             }
 
             if (!_automaticRecovery)
@@ -1775,9 +2115,11 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         _declaredExchanges.Clear();
 
         bool separate;
+        bool publishOperational;
         List<string>? nonTempKeys = null;
         RabbitMqTransportConsumer[]? consumers = null;
         RabbitMqTransportConsumer[]? durableConsumersToResume = null;
+        CancellationTokenSource? previousBlockedCts;
         lock (_gate)
         {
             if (_connection is null || _state != TransportState.Started)
@@ -1786,8 +2128,18 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
             }
 
             _publishConnectionBlocked = false;
+            _publishConfirmUnavailableStartTimestamp = 0;
+            _publishConfirmUnavailableDuration = TimeSpan.Zero;
+            _consumerPauseHoldStartTimestamp = 0;
+            _consumerPauseHoldDuration = TimeSpan.Zero;
+            _inUnavailableEpisode = false;
+            _consumerPauseFlapStreak = 0;
+            _lastPublishRecoveredTimestamp = TimeProvider.GetTimestamp();
+            DisarmConsumerResumeTimerLocked();
+            previousBlockedCts = _publishBlockedCts;
             _publishBlockedCts = new CancellationTokenSource();
 
+            publishOperational = _connection is { IsOpen: true } && !_publishConnectionBlocked;
             separate = _separateConsumerConnection;
             if (!separate)
             {
@@ -1799,9 +2151,13 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                     .Where(static r => !r.Definition.Temporary)
                     .Select(static r => r.Definition.Name)
                     .ToList();
-                durableConsumersToResume = _consumers.Where(static c => !c.Endpoint.Temporary).ToArray();
+                durableConsumersToResume = publishOperational
+                    ? _consumers.Where(static c => !c.Endpoint.Temporary).ToArray()
+                    : null;
             }
         }
+
+        previousBlockedCts?.Dispose();
 
         if (!separate)
         {
@@ -1809,7 +2165,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
             var epoch = Volatile.Read(ref _connectionEpoch);
             foreach (var consumer in consumers!)
             {
-                consumer.OnConnectionRecovered(epoch);
+                consumer.OnConnectionRecovered(epoch, allowResumePaused: publishOperational);
             }
         }
         else
@@ -1848,6 +2204,8 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
             }
 
             _publishConnectionBlocked = true;
+            RecordConsumerPauseWindowLocked(TimeProvider.GetTimestamp(), startConfirmUnavailable: false);
+            DisarmConsumerResumeTimerLocked();
             ctsToCancel = _publishBlockedCts;
             _publishBlockedCts = null;
             durableConsumers = _consumers.Where(static c => !c.Endpoint.Temporary).ToArray();
@@ -1864,6 +2222,10 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
             catch (ObjectDisposedException)
             {
             }
+            finally
+            {
+                ctsToCancel.Dispose();
+            }
         }
 
         foreach (var consumer in durableConsumers)
@@ -1877,6 +2239,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
     private Task OnConnectionUnblockedAsync(object sender, AsyncEventArgs e)
     {
         RabbitMqTransportConsumer[]? durableConsumers = null;
+        CancellationTokenSource? previousBlockedCts;
 
         lock (_gate)
         {
@@ -1887,14 +2250,37 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
             }
 
             _publishConnectionBlocked = false;
+            _publishConfirmUnavailableStartTimestamp = 0;
+            _publishConfirmUnavailableDuration = TimeSpan.Zero;
+            _inUnavailableEpisode = false;
+            previousBlockedCts = _publishBlockedCts;
             _publishBlockedCts = new CancellationTokenSource();
 
             if (_state == TransportState.Started && _connection is { IsOpen: true })
             {
-                durableConsumers = _consumers.Where(static c => !c.Endpoint.Temporary).ToArray();
+                var now = TimeProvider.GetTimestamp();
+                var remainingHold = GetRemainingHoldDwellLocked(now);
+                if (remainingHold > TimeSpan.Zero)
+                {
+                    ArmConsumerResumeTimerLocked(remainingHold);
+                }
+                else
+                {
+                    _consumerPauseHoldStartTimestamp = 0;
+                    _consumerPauseHoldDuration = TimeSpan.Zero;
+                    _lastPublishRecoveredTimestamp = now;
+                    durableConsumers = _consumers.Where(static c => !c.Endpoint.Temporary).ToArray();
+                }
+            }
+            else if (_state == TransportState.Starting)
+            {
+                // No consumers have started yet; clear hold dwell so post-Start consumers do not stall without an armed timer.
+                _consumerPauseHoldStartTimestamp = 0;
+                _consumerPauseHoldDuration = TimeSpan.Zero;
             }
         }
 
+        previousBlockedCts?.Dispose();
         RabbitMqTransportLog.PublishConnectionUnblocked(_logger, _transportName);
 
         if (durableConsumers is not null)
@@ -2026,10 +2412,8 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         EnterInFlightPublish();
         try
         {
-            var blockedToken = GetPublishBlockedTokenOrThrow("publish");
+            using var timeoutCts = CreatePublishTimeoutCtsOrThrow("publish", cancellationToken, out var blockedToken);
             var slot = SelectIdleFirstSlot(_publisherSlots, ref _nextPublisherSlot, "publisher");
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, blockedToken);
-            timeoutCts.CancelAfter(_publishTimeout);
             var ct = timeoutCts.Token;
 
             for (var attempt = 0; attempt < 2; attempt++)
@@ -2096,9 +2480,9 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
                 {
+                    await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
                     if (IsPublishConnectionBlocked)
                     {
-                        await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
                         throw new TransportUnavailableException("RabbitMQ publish connection is blocked by the broker.");
                     }
 
@@ -2233,10 +2617,8 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         EnterInFlightPublish();
         try
         {
-            var blockedToken = GetPublishBlockedTokenOrThrow("send");
+            using var timeoutCts = CreatePublishTimeoutCtsOrThrow("send", cancellationToken, out var blockedToken);
             var slot = SelectIdleFirstSlot(_publisherSlots, ref _nextPublisherSlot, "publisher");
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, blockedToken);
-            timeoutCts.CancelAfter(_publishTimeout);
             var ct = timeoutCts.Token;
 
             for (var attempt = 0; attempt < 2; attempt++)
@@ -2288,9 +2670,9 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
             {
+                await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
                 if (IsPublishConnectionBlocked)
                 {
-                    await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
                     throw new TransportUnavailableException("RabbitMQ publish connection is blocked by the broker.");
                 }
 
@@ -2392,7 +2774,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         EnterInFlightPublish();
         try
         {
-            var blockedToken = GetPublishBlockedTokenOrThrow("publish batch");
+            EnsurePublishOperationalOrThrow("publish batch");
 
             var count = items.Count;
             var results = new TransportBatchResult?[count];
@@ -2444,9 +2826,8 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                 }
             }
 
+            using var timeoutCts = CreatePublishTimeoutCtsOrThrow("publish batch", cancellationToken, out var blockedToken);
             var slot = SelectIdleFirstSlot(_publisherSlots, ref _nextPublisherSlot, "publisher");
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, blockedToken);
-            timeoutCts.CancelAfter(_publishTimeout);
             var ct = timeoutCts.Token;
 
             try
@@ -3039,11 +3420,17 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         return code == 0 || code == Constants.ConnectionForced || code >= 500;
     }
 
-    private static MessagingException CreatePublishTimeoutException() =>
-        new("RabbitMQ publish confirm timed out.", new TimeoutException("RabbitMQ publish confirm timed out."));
+    private MessagingException CreatePublishTimeoutException()
+    {
+        RecordPublishConfirmTimeout();
+        return new(PublishConfirmTimeoutMessage, new TimeoutException(PublishConfirmTimeoutMessage));
+    }
 
-    private static TransportUnavailableException CreateBatchTimeoutException() =>
-        new("RabbitMQ publish confirm timed out.", new TimeoutException("RabbitMQ publish confirm timed out."));
+    private TransportUnavailableException CreateBatchTimeoutException()
+    {
+        RecordPublishConfirmTimeout();
+        return new(PublishConfirmTimeoutMessage, new TimeoutException(PublishConfirmTimeoutMessage));
+    }
 
     private void EnterInFlightPublish()
     {
@@ -3100,6 +3487,8 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         PublisherChannelSlot[] dlqSlots;
         IConnection? connection;
         IConnection? consumerConnection;
+        ITimer? resumeTimer;
+        CancellationTokenSource? publishBlockedCts;
 
         lock (_gate)
         {
@@ -3109,7 +3498,18 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
             consumerConnection = _consumerConnection;
             _connection = null;
             _consumerConnection = null;
+            resumeTimer = _consumerResumeTimer;
+            _consumerResumeTimer = null;
+            publishBlockedCts = _publishBlockedCts;
+            _publishBlockedCts = null;
         }
+
+        if (resumeTimer is not null)
+        {
+            await resumeTimer.DisposeAsync().ConfigureAwait(false);
+        }
+
+        publishBlockedCts?.Dispose();
 
         var totalSlots = slots.Length + dlqSlots.Length;
         if (totalSlots > 0)

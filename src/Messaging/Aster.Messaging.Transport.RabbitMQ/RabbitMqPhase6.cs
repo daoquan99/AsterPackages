@@ -51,6 +51,11 @@ public sealed partial class RabbitMqTransport
                 return new(TransportHealthStatus.Degraded, "publish-connection-blocked");
             }
 
+            if (Volatile.Read(ref _pausedDurableConsumerCount) > 0)
+            {
+                return new(TransportHealthStatus.Degraded, "durable-consumer-paused");
+            }
+
             if (Volatile.Read(ref _attachedReplyConsumerCount) < _temporaryEndpointCount)
             {
                 return new(TransportHealthStatus.Degraded, "reply-endpoint-detached");
@@ -469,7 +474,7 @@ public sealed partial class RabbitMqTransport
     /// </summary>
     private async Task PublishConfirmedCopyAsync(string exchange, string destination, BasicProperties properties, ReadOnlyMemory<byte> body, CancellationToken ct)
     {
-        var blockedToken = GetPublishBlockedTokenOrThrow("dead-letter or redelivery publish", allowWhenStopping: true);
+        using var timeout = CreatePublishTimeoutCtsOrThrow("dead-letter or redelivery publish", ct, out var blockedToken, allowWhenStopping: true);
 
         PublisherChannelSlot[] slots;
         lock (_gate)
@@ -479,8 +484,6 @@ public sealed partial class RabbitMqTransport
 
         var slot = SelectIdleFirstSlot(slots, ref _nextDeadLetterSlot, "dead-letter");
         properties.DeliveryMode = DeliveryModes.Persistent;
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct, blockedToken);
-        timeout.CancelAfter(_publishTimeout);
         var token = timeout.Token;
         var acquired = false;
         try
@@ -542,7 +545,7 @@ public sealed partial class RabbitMqTransport
                 throw new TransportUnavailableException("RabbitMQ publish connection is blocked by the broker.");
             }
 
-            throw new MessagingException("RabbitMQ publish confirm timed out.");
+            throw CreatePublishTimeoutException();
         }
         catch (OperationCanceledException)
         {

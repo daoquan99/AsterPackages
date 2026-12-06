@@ -49,6 +49,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
     private Task? _recoveryTask;
 
     private int _attached;
+    private int _reportedPaused;
     private long _attachedAtEpoch;
 
     private void SetAttached(bool attached)
@@ -56,6 +57,32 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         var value = attached ? 1 : 0;
         var previous = Interlocked.Exchange(ref _attached, value);
         if (Endpoint.Temporary && previous != value) _transport.ReplyConsumerAttachmentChanged(value - previous);
+    }
+
+    private void SetPausedForPublishUnavailableLocked(bool paused)
+    {
+        if (Endpoint.Temporary)
+        {
+            return;
+        }
+
+        _pausedForPublishUnavailable = paused;
+        SyncPausedReportLocked();
+    }
+
+    private void SyncPausedReportLocked()
+    {
+        if (Endpoint.Temporary)
+        {
+            return;
+        }
+
+        var shouldReport = _state == ConsumerState.Started && _pausedForPublishUnavailable ? 1 : 0;
+        var prev = Interlocked.Exchange(ref _reportedPaused, shouldReport);
+        if (prev != shouldReport)
+        {
+            _transport.DurableConsumerPauseChanged(shouldReport - prev);
+        }
     }
 
     public RabbitMqTransportConsumer(
@@ -86,26 +113,20 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             }
 
             _state = ConsumerState.Started;
-        }
+            _pausedForPublishUnavailable = false;
 
-        // In StartupConnectMode.Background, the broker consumer connection may not be ready yet;
-        // OnConnectionReadyAsync will attach the consumer once connected.
-        if (_transport.TryGetOpenConsumerConnection() is null)
-        {
-            return;
-        }
-
-        if (!Endpoint.Temporary && !_transport.IsPublishConnectionOperational)
-        {
-            lock (_gate)
+            // In StartupConnectMode.Background, the broker consumer connection may not be ready yet;
+            // OnConnectionReadyAsync will attach the consumer once connected.
+            if (_transport.TryGetOpenConsumerConnection() is null)
             {
-                if (_state == ConsumerState.Started)
-                {
-                    _pausedForPublishUnavailable = true;
-                }
+                return;
             }
 
-            return;
+            if (!Endpoint.Temporary && !_transport.IsPublishConnectionOperational)
+            {
+                SetPausedForPublishUnavailableLocked(true);
+                return;
+            }
         }
 
         try
@@ -120,6 +141,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                 if (_state == ConsumerState.Started)
                 {
                     _state = ConsumerState.Stopped;
+                    SyncPausedReportLocked();
                 }
             }
 
@@ -138,6 +160,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                 if (_state == ConsumerState.Started)
                 {
                     _state = ConsumerState.Stopped;
+                    SyncPausedReportLocked();
                 }
             }
 
@@ -158,12 +181,19 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             {
                 _state = ConsumerState.Stopping;
             }
+
+            SyncPausedReportLocked();
         }
     }
 
     internal void OnTransportFaulted()
     {
         SetAttached(false);
+        lock (_gate)
+        {
+            SetPausedForPublishUnavailableLocked(false);
+        }
+
         CancelRecovery();
     }
 
@@ -186,7 +216,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
 
             if (!Endpoint.Temporary && (_pausedForPublishUnavailable || !_transport.IsPublishConnectionOperational))
             {
-                _pausedForPublishUnavailable = true;
+                SetPausedForPublishUnavailableLocked(true);
                 return;
             }
 
@@ -217,15 +247,22 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         }
     }
 
-    internal void OnConnectionRecovered(long currentConnectionEpoch)
+    internal void OnConnectionRecovered(long currentConnectionEpoch, bool allowResumePaused = false)
     {
         bool needsRecovery;
+        bool logResumed = false;
         string? trigger = null;
         lock (_gate)
         {
-            if (!Endpoint.Temporary && (_pausedForPublishUnavailable || !_transport.IsPublishConnectionOperational))
+            if (_state != ConsumerState.Started || _transport.IsFaulted)
             {
-                _pausedForPublishUnavailable = true;
+                return;
+            }
+
+            var publishOperational = _transport.IsPublishConnectionOperational;
+            if (!Endpoint.Temporary && (!publishOperational || (_pausedForPublishUnavailable && !allowResumePaused)))
+            {
+                SetPausedForPublishUnavailableLocked(true);
                 needsRecovery = _state == ConsumerState.Started
                     && !_transport.IsFaulted
                     && _channel is not null;
@@ -233,18 +270,28 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             }
             else
             {
+                var wasPaused = false;
                 if (!Endpoint.Temporary)
                 {
-                    _pausedForPublishUnavailable = false;
+                    wasPaused = _pausedForPublishUnavailable;
+                    SetPausedForPublishUnavailableLocked(false);
                 }
 
                 // ADR-035 N1: recreate consumer IChannel + ChannelAckBatcher after any connection recovery
                 // (including non-temporary endpoints whose AutorecoveringChannel stayed open in permanent individual-ack mode).
                 needsRecovery = _state == ConsumerState.Started
                     && !_transport.IsFaulted
-                    && (_attachedAtEpoch < currentConnectionEpoch || _channel is null || !_channel.IsOpen);
-                trigger = "connection-recovered-recreate-channel";
+                    && (wasPaused || _attachedAtEpoch < currentConnectionEpoch || _channel is null || !_channel.IsOpen);
+                logResumed = wasPaused && needsRecovery;
+                trigger = wasPaused
+                    ? "publish-connection-available-after-recovery"
+                    : "connection-recovered-recreate-channel";
             }
+        }
+
+        if (logResumed)
+        {
+            RabbitMqTransportLog.DurableConsumerResumedAfterPublishAvailable(_logger, _transport.TransportName, Endpoint.Name);
         }
 
         if (needsRecovery)
@@ -253,31 +300,37 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         }
     }
 
-    internal void OnPublishConnectionUnavailable(string reason)
+    internal bool OnPublishConnectionUnavailable(string reason)
     {
         if (Endpoint.Temporary)
         {
-            return;
+            return false;
         }
 
         lock (_gate)
         {
             if (_state != ConsumerState.Started || _transport.IsFaulted)
             {
-                return;
+                return false;
             }
 
-            _pausedForPublishUnavailable = true;
+            if (!_pausedForPublishUnavailable && _transport.IsPublishConnectionOperational)
+            {
+                return false;
+            }
+
+            SetPausedForPublishUnavailableLocked(true);
             if (_recovering)
             {
                 _recoveryPending = true;
-                return;
+                return true;
             }
 
             _recovering = true;
             _recoveryPending = false;
             RabbitMqTransportLog.DurableConsumerPausedForPublishUnavailable(_logger, _transport.TransportName, Endpoint.Name);
             _recoveryTask = Task.Run(RecoverConsumerLoopAsync, CancellationToken.None);
+            return true;
         }
     }
 
@@ -290,20 +343,32 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
 
         lock (_gate)
         {
-            _pausedForPublishUnavailable = false;
-            if (_state != ConsumerState.Started || _transport.IsFaulted)
+            if (_state != ConsumerState.Started || _transport.IsFaulted || !_transport.IsPublishConnectionOperational)
+            {
+                return;
+            }
+
+            var wasPaused = _pausedForPublishUnavailable;
+            SetPausedForPublishUnavailableLocked(false);
+
+            if (!wasPaused && _channel is { IsOpen: true } && !string.IsNullOrEmpty(_consumerTag))
+            {
+                return;
+            }
+
+            if (!wasPaused && !_recovering)
             {
                 return;
             }
 
             if (_recovering)
             {
-                _recoveryPending = true;
-                return;
-            }
+                if (wasPaused)
+                {
+                    RabbitMqTransportLog.DurableConsumerResumedAfterPublishAvailable(_logger, _transport.TransportName, Endpoint.Name);
+                }
 
-            if (_channel is { IsOpen: true } && !string.IsNullOrEmpty(_consumerTag))
-            {
+                _recoveryPending = true;
                 return;
             }
 
@@ -324,9 +389,6 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             }
         }
     }
-
-    private bool IsPublishUnavailableForDurableEndpoint() =>
-        !Endpoint.Temporary && (IsPausedForPublishUnavailable || !_transport.IsPublishConnectionOperational);
 
     public async Task Stop(CancellationToken cancellationToken = default)
     {
@@ -366,6 +428,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             else
             {
                 _state = ConsumerState.Stopping;
+                SyncPausedReportLocked();
                 recoveryTask = _recoveryTask;
 
                 if (_inFlightCount > 0)
@@ -434,6 +497,8 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             {
                 _state = ConsumerState.Stopped;
             }
+
+            SyncPausedReportLocked();
         }
     }
 
@@ -453,6 +518,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             shouldTearDown = _state is ConsumerState.Started or ConsumerState.Stopping
                 || (_state == ConsumerState.Stopped && _inFlightCount > 0);
             _state = ConsumerState.Disposed;
+            SyncPausedReportLocked();
             recoveryTask = _recoveryTask;
 
             if (_inFlightCount > 0)
@@ -541,7 +607,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
 
                 if (!Endpoint.Temporary && (_pausedForPublishUnavailable || !_transport.IsPublishConnectionOperational))
                 {
-                    _pausedForPublishUnavailable = true;
+                    SetPausedForPublishUnavailableLocked(true);
                     return false;
                 }
 
@@ -739,12 +805,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             // Do NOT nack: while the broker subscription may still be alive a nack(requeue) would be redelivered straight back
             // (hot loop, burning quorum delivery-limit). Leave the delivery unacked; the broker grants no credit beyond prefetch,
             // and closing the channel at the end of Stop/Dispose requeues it exactly once (+1 delivery count).
-            if (_logger.IsEnabled(LogLevel.Information))
-            {
-                var abandonedId = RabbitMqTransportLog.SanitizeForLog(ea.BasicProperties.MessageId);
-                var abandonedType = RabbitMqTransportLog.SanitizeForLog(ea.BasicProperties.Type);
-                RabbitMqTransportLog.MessageAbandoned(_logger, _transport.TransportName, Endpoint.Name, abandonedId, abandonedType);
-            }
+            LogMessageAbandoned(ea.BasicProperties.MessageId, ea.BasicProperties.Type);
 
             return;
         }
@@ -798,10 +859,9 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             }
             catch (MessageRejectedException ex)
             {
-                if (IsPublishUnavailableForDurableEndpoint())
+                if (!Endpoint.Temporary && OnPublishConnectionUnavailable("in-flight-publish-unavailable"))
                 {
                     batcher?.MarkLeftUnacked(ea.DeliveryTag, deliveryGen);
-                    OnPublishConnectionUnavailable("in-flight-publish-unavailable");
                     settled = true;
                     return;
                 }
@@ -815,12 +875,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             {
                 batcher?.MarkLeftUnacked(ea.DeliveryTag, deliveryGen);
                 settled = true;
-                RabbitMqTransportLog.MessageAbandoned(
-                    _logger,
-                    _transport.TransportName,
-                    Endpoint.Name,
-                    transportMessage.Envelope.MessageId,
-                    transportMessage.Envelope.MessageType);
+                LogMessageAbandoned(transportMessage.Envelope.MessageId, transportMessage.Envelope.MessageType);
                 return;
             }
 
@@ -850,12 +905,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             }
             catch (OperationCanceledException) when (_inFlightToken.IsCancellationRequested)
             {
-                RabbitMqTransportLog.MessageAbandoned(
-                    _logger,
-                    _transport.TransportName,
-                    Endpoint.Name,
-                    transportMessage.Envelope.MessageId,
-                    transportMessage.Envelope.MessageType);
+                LogMessageAbandoned(transportMessage.Envelope.MessageId, transportMessage.Envelope.MessageType);
 
                 var nacked = (batcher is null || batcher.IsGenerationActive(deliveryGen))
                     && await BasicNackSafeAsync(channel, batcher, deliveryGen, ea.DeliveryTag, requeue: true).ConfigureAwait(false);
@@ -870,31 +920,37 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
 
                 settled = true;
             }
-            catch (MessageRejectedException ex) when (!IsPublishUnavailableForDurableEndpoint())
+            catch (Exception ex)
             {
-                await DeadLetterAndAckAsync(
-                    channel, batcher, deliveryGen, ea, bodyCopy, "rejected", ex.GetType().FullName,
-                    transportMessage.Envelope.MessageId, transportMessage.Envelope.MessageType).ConfigureAwait(false);
-                settled = true;
-            }
-            catch (Exception ex) when (!IsPublishUnavailableForDurableEndpoint())
-            {
-                await DeadLetterAndAckAsync(
-                    channel, batcher, deliveryGen, ea, bodyCopy, "consumer-faulted", ex.GetType().FullName,
-                    transportMessage.Envelope.MessageId, transportMessage.Envelope.MessageType).ConfigureAwait(false);
-                settled = true;
-            }
-            catch (Exception)
-            {
-                batcher?.MarkLeftUnacked(ea.DeliveryTag, deliveryGen);
-                OnPublishConnectionUnavailable("in-flight-publish-unavailable");
-                settled = true;
-                RabbitMqTransportLog.MessageAbandoned(
-                    _logger,
-                    _transport.TransportName,
-                    Endpoint.Name,
-                    transportMessage.Envelope.MessageId,
-                    transportMessage.Envelope.MessageType);
+                if (!Endpoint.Temporary && OnPublishConnectionUnavailable("in-flight-publish-unavailable"))
+                {
+                    batcher?.MarkLeftUnacked(ea.DeliveryTag, deliveryGen);
+                    settled = true;
+                    LogMessageAbandoned(transportMessage.Envelope.MessageId, transportMessage.Envelope.MessageType);
+                }
+                else if (!Endpoint.Temporary && IsTransientPublishFailureException(ex) && _transport.WasPublishUnavailableRecently())
+                {
+                    var nacked = (batcher is null || batcher.IsGenerationActive(deliveryGen))
+                        && await BasicNackSafeAsync(channel, batcher, deliveryGen, ea.DeliveryTag, requeue: true).ConfigureAwait(false);
+                    if (nacked)
+                    {
+                        batcher?.MarkSettledNonAck(ea.DeliveryTag, deliveryGen);
+                    }
+                    else
+                    {
+                        batcher?.MarkLeftUnacked(ea.DeliveryTag, deliveryGen);
+                    }
+
+                    settled = true;
+                }
+                else
+                {
+                    var dlqReason = ex is MessageRejectedException ? "rejected" : "consumer-faulted";
+                    await DeadLetterAndAckAsync(
+                        channel, batcher, deliveryGen, ea, bodyCopy, dlqReason, ex.GetType().FullName,
+                        transportMessage.Envelope.MessageId, transportMessage.Envelope.MessageType).ConfigureAwait(false);
+                    settled = true;
+                }
             }
 
             // Phase 2: Separate ACK from handler try/catch (C3/N2): handler succeeded -> ACK failure logs Warning and NEVER dead-letters.
@@ -930,12 +986,16 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                 {
                     batcher?.MarkLeftUnacked(ea.DeliveryTag, deliveryGen);
                     settled = true;
-                    RabbitMqTransportLog.MessageAckFailed(
-                        _logger,
-                        _transport.TransportName,
-                        Endpoint.Name,
-                        transportMessage.Envelope.MessageId,
-                        ackEx.GetType().FullName ?? ackEx.GetType().Name);
+                    if (_logger.IsEnabled(LogLevel.Warning))
+                    {
+                        var safeMessageId = RabbitMqTransportLog.SanitizeForLog(transportMessage.Envelope.MessageId);
+                        RabbitMqTransportLog.MessageAckFailed(
+                            _logger,
+                            _transport.TransportName,
+                            Endpoint.Name,
+                            safeMessageId,
+                            ackEx.GetType().FullName ?? ackEx.GetType().Name);
+                    }
                 }
             }
         }
@@ -951,11 +1011,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                 _inFlightCount--;
                 if (_inFlightCount == 0)
                 {
-                    if (_pausedForPublishUnavailable || _state is ConsumerState.Stopping or ConsumerState.Stopped or ConsumerState.Disposed)
-                    {
-                        _drainedTcs?.TrySetResult();
-                    }
-
+                    _drainedTcs?.TrySetResult();
                     _drainedTcs = null;
                 }
             }
@@ -980,21 +1036,25 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             return;
         }
 
-        if (IsPublishUnavailableForDurableEndpoint())
+        if (!Endpoint.Temporary && OnPublishConnectionUnavailable("dlq-publish-unavailable"))
         {
             batcher?.MarkLeftUnacked(ea.DeliveryTag, deliveryGen);
-            OnPublishConnectionUnavailable("dlq-publish-unavailable");
             return;
         }
 
-        RabbitMqTransportLog.MessageDeadLettered(
-            _logger,
-            _transport.TransportName,
-            Endpoint.Name,
-            messageId ?? RabbitMqTransportLog.SanitizeForLog(ea.BasicProperties.MessageId),
-            messageType ?? RabbitMqTransportLog.SanitizeForLog(ea.BasicProperties.Type),
-            reason,
-            exceptionType);
+        if (_logger.IsEnabled(LogLevel.Warning))
+        {
+            var safeMessageId = RabbitMqTransportLog.SanitizeForLog(messageId ?? ea.BasicProperties.MessageId);
+            var safeMessageType = RabbitMqTransportLog.SanitizeForLog(messageType ?? ea.BasicProperties.Type);
+            RabbitMqTransportLog.MessageDeadLettered(
+                _logger,
+                _transport.TransportName,
+                Endpoint.Name,
+                safeMessageId,
+                safeMessageType,
+                reason,
+                exceptionType);
+        }
 
         if (Endpoint.Temporary)
         {
@@ -1039,10 +1099,9 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         }
         catch (Exception dlqEx)
         {
-            if (IsPublishUnavailableForDurableEndpoint())
+            if (!Endpoint.Temporary && OnPublishConnectionUnavailable("dlq-publish-unavailable"))
             {
                 batcher?.MarkLeftUnacked(ea.DeliveryTag, deliveryGen);
-                OnPublishConnectionUnavailable("dlq-publish-unavailable");
                 return;
             }
 
@@ -1148,8 +1207,13 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         }
     }
 
+    private static bool IsTransientPublishFailureException(Exception ex) =>
+        ex is TransportUnavailableException
+        || (ex is MessagingException && ex.InnerException is TimeoutException && ex.Message == RabbitMqTransport.PublishConfirmTimeoutMessage);
+
     private async Task RecoverConsumerLoopAsync()
     {
+        var terminalExit = false;
         try
         {
             while (true)
@@ -1171,12 +1235,13 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                 {
                     if (_state != ConsumerState.Started || _transport.IsFaulted || _recoveryToken.IsCancellationRequested)
                     {
+                        terminalExit = true;
                         return;
                     }
 
                     if (!Endpoint.Temporary && (_pausedForPublishUnavailable || !_transport.IsPublishConnectionOperational))
                     {
-                        _pausedForPublishUnavailable = true;
+                        SetPausedForPublishUnavailableLocked(true);
                         if (_recoveryPending)
                         {
                             _recoveryPending = false;
@@ -1184,7 +1249,6 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                         }
                         else
                         {
-                            _recovering = false;
                             return;
                         }
                     }
@@ -1202,12 +1266,13 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                     {
                         if (_state != ConsumerState.Started || _transport.IsFaulted)
                         {
+                            terminalExit = true;
                             return;
                         }
 
                         if (!Endpoint.Temporary && (_pausedForPublishUnavailable || !_transport.IsPublishConnectionOperational))
                         {
-                            _pausedForPublishUnavailable = true;
+                            SetPausedForPublishUnavailableLocked(true);
                             break;
                         }
 
@@ -1241,11 +1306,13 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                     }
                     catch (MessagingConfigurationException)
                     {
+                        terminalExit = true;
                         RabbitMqTransportLog.EndpointConfigurationError(_logger, _transport.TransportName, Endpoint.Name);
                         return;
                     }
                     catch (OperationCanceledException) when (_recoveryToken.IsCancellationRequested)
                     {
+                        terminalExit = true;
                         return;
                     }
                     catch (Exception ex)
@@ -1264,6 +1331,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                         }
                         catch (OperationCanceledException)
                         {
+                            terminalExit = true;
                             return;
                         }
 
@@ -1281,8 +1349,6 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
 
                     if (!recovered || !_recoveryPending)
                     {
-                        _recovering = false;
-                        _recoveryPending = false;
                         return;
                     }
                 }
@@ -1292,8 +1358,20 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         {
             lock (_gate)
             {
-                _recovering = false;
-                _recoveryPending = false;
+                if (!terminalExit
+                    && _recoveryPending
+                    && _state == ConsumerState.Started
+                    && !_transport.IsFaulted
+                    && !_recoveryToken.IsCancellationRequested)
+                {
+                    _recoveryPending = false;
+                    _recoveryTask = Task.Run(RecoverConsumerLoopAsync, CancellationToken.None);
+                }
+                else
+                {
+                    _recovering = false;
+                    _recoveryPending = false;
+                }
             }
         }
     }
@@ -1710,5 +1788,17 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         catch (ObjectDisposedException)
         {
         }
+    }
+
+    private void LogMessageAbandoned(string? messageId, string? messageType)
+    {
+        if (!_logger.IsEnabled(LogLevel.Information))
+        {
+            return;
+        }
+
+        var abandonedId = RabbitMqTransportLog.SanitizeForLog(messageId);
+        var abandonedType = RabbitMqTransportLog.SanitizeForLog(messageType);
+        RabbitMqTransportLog.MessageAbandoned(_logger, _transport.TransportName, Endpoint.Name, abandonedId, abandonedType);
     }
 }

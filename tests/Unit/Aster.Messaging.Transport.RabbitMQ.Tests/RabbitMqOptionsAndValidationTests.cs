@@ -127,10 +127,96 @@ public sealed class RabbitMqOptionsAndValidationTests
     }
 
     [Theory]
+    [InlineData(true, 128, 128)]
+    [InlineData(false, 2048, 2048)]
+    public async Task AttachConsumer_NullMemoryBudget_WithHighConcurrency_NeverStarvesConcurrency(
+        bool temporary,
+        int concurrency,
+        ushort expectedPrefetch)
+    {
+        var connection = new FakeRabbitMqConnection();
+        await using var transport = new RabbitMqTransport
+        {
+            ConsumerPrefetchMemoryBudgetBytes = null,
+        }.ConnectionString("amqp://guest:guest@localhost:5672/");
+        transport.TestHooks = new RabbitMqTestHooks
+        {
+            CreateConnectionOverride = (_, _) => Task.FromResult<global::RabbitMQ.Client.IConnection>(connection),
+        };
+
+        await transport.Start("rmq");
+
+        var ep = new EndpointDefinition(
+            temporary ? "orders.reply" : "orders",
+            "rmq",
+            temporary ? [] : [new MessageContractId("orders.created", 1)],
+            PrefetchCount: null,
+            ConcurrentMessageLimit: concurrency,
+            Durable: !temporary)
+        {
+            Temporary = temporary,
+        };
+        await transport.Provisioner.Provision(ep);
+
+        await using var consumer = transport.CreateConsumer(ep, (_, _) => Task.CompletedTask);
+        await consumer.Start();
+
+        var ch = connection.LatestConsumerChannel;
+        Assert.NotNull(ch);
+        Assert.Equal(expectedPrefetch, ch!.PrefetchCount);
+        Assert.Equal((ushort)concurrency, ch.DispatchConcurrency);
+
+        await consumer.Stop();
+        await transport.Stop();
+    }
+
+    [Theory]
+    [InlineData(1, 4)]
+    [InlineData(8, 8)]
+    public async Task AttachConsumer_CustomPositiveMemoryBudget_AppliesBudgetWithConcurrencyFloor(
+        int concurrency,
+        ushort expectedPrefetch)
+    {
+        var connection = new FakeRabbitMqConnection();
+        await using var transport = new RabbitMqTransport
+        {
+            ConsumerPrefetchMemoryBudgetBytes = 64L * 1024 * 1024,
+            MaxMessageSizeBytes = 16 * 1024 * 1024,
+        }.ConnectionString("amqp://guest:guest@localhost:5672/");
+        transport.TestHooks = new RabbitMqTestHooks
+        {
+            CreateConnectionOverride = (_, _) => Task.FromResult<global::RabbitMQ.Client.IConnection>(connection),
+        };
+
+        await transport.Start("rmq");
+
+        var ep = new EndpointDefinition(
+            "orders",
+            "rmq",
+            [new MessageContractId("orders.created", 1)],
+            PrefetchCount: null,
+            ConcurrentMessageLimit: concurrency,
+            Durable: true);
+        await transport.Provisioner.Provision(ep);
+
+        await using var consumer = transport.CreateConsumer(ep, (_, _) => Task.CompletedTask);
+        await consumer.Start();
+
+        var ch = connection.LatestConsumerChannel;
+        Assert.NotNull(ch);
+        Assert.Equal(expectedPrefetch, ch!.PrefetchCount);
+
+        await consumer.Stop();
+        await transport.Stop();
+    }
+
+    [Theory]
     [InlineData(16 * 1024 * 1024, false, null, null, 16, 1)]
     [InlineData(16 * 1024 * 1024, false, null, 16, 16, 16)]
-    [InlineData(16 * 1024 * 1024, false, null, 32, 16, 32)]
-    [InlineData(512 * 1024 * 1024, false, null, 8, 1, 8)]
+    [InlineData(16 * 1024 * 1024, false, null, 32, 32, 32)]
+    [InlineData(512 * 1024 * 1024, false, null, 8, 8, 8)]
+    [InlineData(16 * 1024 * 1024, true, null, 32, 32, 32)]
+    [InlineData(16 * 1024 * 1024, true, null, 128, 128, 128)]
     [InlineData(256 * 1024, false, null, null, 256, 1)]
     [InlineData(256 * 1024, false, null, 4, 256, 4)]
     [InlineData(256 * 1024, false, null, 16, 1024, 16)]
