@@ -15,6 +15,7 @@ messaging.AddTransport<RabbitMqTransport>("rabbit", t =>
     t.InitialConnectRetryDelay = TimeSpan.FromSeconds(1);    // doubles up to 30 s
     t.PublishTimeout = TimeSpan.FromSeconds(30);
     t.PublisherChannelCount = Math.Clamp(Environment.ProcessorCount, 1, 16); // configurable 1..128 (R11-03); check broker channel_max
+    t.MaxInFlightPublishesPerChannel = 128;                  // configurable 1..4096, default 128 (ADR-040 confirm pipelining)
     t.ConsumerAckBatchSize = 32;                             // 1..4096, default 32 (ADR-035)
     t.ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(5); // >0..30 s, default 5 ms
     t.ConsumerPrefetchMemoryBudgetBytes = 256L * 1024 * 1024; // default 256 MiB per endpoint (null = uncapped)
@@ -64,8 +65,9 @@ During endpoint provisioning, RabbitMQ declares:
 - **Queue collision rule:** Registering an endpoint named `<x>.dead-letter` when endpoint `<x>` already exists (or `<x>.retry.<ms>`) is rejected with `MessagingConfigurationException` because `<x>` reserves those queue names.
 - Pre-existing queues/exchanges with incompatible arguments trigger `406 PRECONDITION_FAILED` surfaced as `MessagingConfigurationException`.
 
-## Connection Isolation & Consumer Ack Batching (ADR-035, ADR-038)
+## Connection Isolation, Publisher Pipelining & Consumer Ack Batching (ADR-035, ADR-038, ADR-040)
 
+- **Publisher confirm pipelining (`MaxInFlightPublishesPerChannel = 128` by default; ADR-040):** Each pooled publisher and dead-letter channel pipelines up to `MaxInFlightPublishesPerChannel` (`1..4096`, default `128`) concurrent `BasicPublishAsync` confirmations across `Publish`, `Send`, `PublishBatch`, and confirmed DLQ/redelivery copies (`PublishDeadLetterAsync`, `ScheduleRedelivery`, `IDeadLetterQueueAdmin`), serializing only channel setup/exchange declaration/frame writes via a short write gate without holding a lock across broker confirm RTT. Set `MaxInFlightPublishesPerChannel = 1` to restore strict one-in-flight-per-channel serialization. Client-side queue waits on `InFlightGate`/`WriteGate` or local channel teardown before any broker RPC/confirm wait starts do not trigger confirm-timeout consumer pauses; channel/connection drops while confirms are pending fail all affected in-flight callers with `TransportUnavailableException` (no silent internal duplicate retries after wire dispatch, preserving at-least-once semantics—not exactly-once); single-message broker nacks/returns affect only that message without resetting the channel; and on channel-level `403`/`404`/`406` refusals after dispatch, only publishes whose close reason provably targets that publish's exchange reset `_declaredExchanges` and retry once, while already-dispatched sibling publishes fail with `TransportUnavailableException` instead of duplicating.
 - **Separate publish and consume connections (`SeparateConsumerConnection = true` by default):** Following RabbitMQ's official connection-isolation recommendation, `RabbitMqTransport` opens **2** independent connections per instance (both with `AutomaticRecoveryEnabled` and `TopologyRecoveryEnabled` governed by `AutomaticRecovery`):
   - `<baseName>-publish`: serves publisher channels, `IDeadLetterQueueAdmin`, delayed redelivery, and consumer dead-letter republishes (where `<baseName>` is `ClientProvidedName` or `aster-<transportName>`; URIs/secrets are never included).
   - `<baseName>-consume`: serves all consumer channels and exclusive temporary reply endpoints (`Temporary = true`).
@@ -77,7 +79,7 @@ During endpoint provisioning, RabbitMQ declares:
 
 ## Delivery, Channel Refusals, and Quorum `delivery-limit`
 
-- **Channel-level refusals (`403 ACCESS_REFUSED`, `404 NOT_FOUND`, `406 PRECONDITION_FAILED`):** When the connection remains open (`IsChannelLevelRefusal`), publish/send/redelivery/admin resets the channel once, retries once, and if still refused throws `MessagingException` (never `TransportUnavailableException`), allowing the outbox dispatcher to dead-letter the delivery after `MaxAttempts`.
+- **Channel-level refusals (`403 ACCESS_REFUSED`, `404 NOT_FOUND`, `406 PRECONDITION_FAILED`):** When the connection remains open (`IsChannelLevelRefusal`), pre-dispatch operations and post-dispatch operations whose close reason provably attributes the refusal to that operation's target exchange reset the channel once, retry once, and if still refused throw `MessagingException` (allowing the outbox dispatcher to dead-letter the delivery after `MaxAttempts`); innocent already-dispatched sibling operations sharing the pipelined channel fail with `TransportUnavailableException` without duplicate retry.
 - **Oversized messages:** Deliveries exceeding `MaxMessageSizeBytes` are rejected with `basic.reject(requeue: false)` without copying the body into memory so the broker DLX moves the original message intact to `<endpoint>.dead-letter` (reason recorded in broker `x-death`).
 - **Quorum `delivery-limit` (default 20):** RabbitMQ 4.x quorum queues default to a `delivery-limit` of 20. Repeated broker-side requeues (from shutdown abandons, unacked handler crashes, or failed DLQ rotation fallbacks) increment `x-delivery-count`. Note that delayed redelivery republishes a fresh message to `<endpoint>.retry.<ms>`, so it does not consume the main queue's `x-delivery-count`.
 - **Shutdown:** `basic.cancel` waits up to 2 s per consumer; channel close continues in the background after `Stop` returns. Unstarted prefetched messages and cancelled in-flight deliveries are returned to the broker for redelivery.
