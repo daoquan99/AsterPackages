@@ -1,7 +1,39 @@
 # Aster.Messaging.Persistence.Dapper.PostgreSql
 
-PostgreSQL Dapper persistence store for ASTER Messaging (`IOutboxStore`, `IOutboxBatchStore`, `IOutboxAdmin`, `IMessagingCleanupStore`, `ISagaCleanupStore`, `ISagaStore`, `IDapperOutboxPublisher`, `IDapperOutboxBatchPublisher`, `IDapperConsumeSession`, inbox middleware, and opt-in `IDapperMessagingSchemaInitializer`), with zero Entity Framework Core, SQL Server driver, or commercial Dapper Plus dependencies.
+PostgreSQL Dapper persistence store for ASTER Messaging (`IOutboxStore`, `IOutboxBatchStore`, `IOutboxAdmin`, `IMessagingCleanupStore`, `ISagaCleanupStore`, `ISagaStore`, `IDapperOutboxPublisher`, `IDapperOutboxBatchPublisher`, `IDapperConsumeSession`, inbox middleware, and opt-in `IDapperMessagingSchemaInitializer`), with zero Entity Framework Core, SQL Server driver, or commercial Dapper Plus dependencies. Enforces `Include Error Detail=false` and `Enlist=false` on store connection strings, uses `FOR UPDATE OF d SKIP LOCKED` claim ordering (`NextAttemptAtUtc, CreatedAtUtc, Sequence, Id`), chunked `unnest` completion marking, `NpgsqlBinaryImporter` (`COPY ... (FORMAT BINARY)`) batch enqueue at `>= BulkInsertThreshold` (`32`), `ON CONFLICT DO NOTHING RETURNING 1` inbox deduplication, 16-byte `bytea` saga optimistic concurrency, `40P01`/`40001` retries, and full schema interoperability with `Aster.Messaging.Persistence.PostgreSql`. Delivery guarantees are **at-least-once** (not **exactly-once**).
 
-- **Registration:** Call `services.AddAsterDapperPostgreSql(connectionString, ...)` plus optional `AddAsterDapperInbox`, `AddAsterDapperSagaStore`, `AddAsterDapperMessagingCleanup`, and `AddAsterOutboxDispatcher`.
-- **Execution model:** Enforces `Include Error Detail=false` and `Enlist=false` on store connection strings (`3704` warning if omitted), `FOR UPDATE OF d SKIP LOCKED` claim ordering (`NextAttemptAtUtc, CreatedAtUtc, Sequence, Id`), chunked `unnest` completion marking, dual `NpgsqlBinaryImporter` (`COPY ... (FORMAT BINARY)`) batch enqueue at `>= BulkInsertThreshold` (`32`), `ON CONFLICT DO NOTHING RETURNING 1` inbox deduplication (`23505` fallback), 16-byte `bytea` saga optimistic concurrency, `40P01`/`40001` retries, and full schema interoperability with `Aster.Messaging.Persistence.PostgreSql`.
-- **Delivery guarantee:** ASTER provides **at-least-once** delivery and does not guarantee **exactly-once** semantics.
+## Installation
+
+```bash
+dotnet add package Aster.Messaging --prerelease
+dotnet add package Aster.Messaging.Persistence --prerelease
+dotnet add package Aster.Messaging.Persistence.Dapper.PostgreSql --prerelease
+```
+
+## Quick Start
+
+```csharp
+using Aster.Messaging.Persistence;
+using Aster.Messaging.Persistence.Dapper;
+using Microsoft.Extensions.DependencyInjection;
+
+services.AddAsterDapperPostgreSql(postgresConnectionString, o =>
+{
+    o.DefaultTransport = "rabbit";
+    o.BulkInsertThreshold = 32;
+});
+services.AddAsterDapperInbox(o =>
+{
+    o.DuplicateCheck = InboxDuplicateCheck.InsertFirst;
+    o.Consumers.Add(typeof(OrderCreatedConsumer));
+});
+services.AddAsterOutboxDispatcher(o => o.BatchSize = 100);
+
+// Optional opt-in DDL initializer when not using EF Core migrations:
+// await sp.GetRequiredService<IDapperMessagingSchemaInitializer>().EnsureSchemaAsync(ct);
+```
+
+## Documentation
+
+- [Dapper Persistence Guide](../../../docs/site/articles/persistence-dapper.md)
+- [Delivery Semantics](../../../docs/site/articles/delivery-semantics.md)

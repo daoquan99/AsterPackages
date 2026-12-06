@@ -11,7 +11,7 @@ Tài liệu này hướng dẫn quy trình đánh version, kiểm soát Public A
 
 ### Versioning (`Directory.Build.props`)
 
-Phiên bản chung của toàn solution đặt tại `<Version>` trong [`Directory.Build.props`](../../Directory.Build.props) (hiện là `1.0.0-rc.1`). Quy trình release yêu cầu chuỗi **SemVer 2.0** chặt chẽ (không dùng `01.0.0`, không dùng `+build`, khớp regex của `release.yml`):
+Phiên bản chung của toàn solution đặt tại `<Version>` trong [`Directory.Build.props`](../../Directory.Build.props) (hiện đang chuẩn bị phát hành `1.0.0-rc.4`). Quy trình release yêu cầu chuỗi **SemVer 2.0** chặt chẽ (không dùng `01.0.0`, không dùng `+build`, khớp regex của `release.yml`):
 
 ```text
 ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$
@@ -19,7 +19,7 @@ Phiên bản chung của toàn solution đặt tại `<Version>` trong [`Directo
 
 ### Quy trình `PublicAPI.Unshipped.txt` → `PublicAPI.Shipped.txt`
 
-Mỗi thư viện runtime trong `src/` (13 project) có cặp file `PublicAPI.Shipped.txt` và `PublicAPI.Unshipped.txt` được kiểm tra liên tục bởi `Microsoft.CodeAnalysis.PublicApiAnalyzers` (warning = error).
+Mỗi thư viện runtime trong `src/` (21 project) có cặp file `PublicAPI.Shipped.txt` và `PublicAPI.Unshipped.txt` được kiểm tra liên tục bởi `Microsoft.CodeAnalysis.PublicApiAnalyzers` (warning = error).
 
 1. **Khi đang phát triển API mới:** thêm chữ ký public API mới vào `PublicAPI.Unshipped.txt` của package tương ứng.
 2. **Khi chuẩn bị release (bỏ hậu tố `-preview`):**
@@ -36,15 +36,15 @@ Mỗi thư viện runtime trong `src/` (13 project) có cặp file `PublicAPI.Sh
 
 ## 2. Pack, kiểm tra `.nupkg`/`.snupkg`, SBOM và Package Smoke
 
-### Bước 1 — Pack toàn bộ 15 package
+### Bước 1 — Pack toàn bộ 23 package
 
 ```powershell
 dotnet pack Aster.slnx -c Release -p:AsterReleaseBuild=true -o artifacts
 ```
 
 Kiểm tra nhanh danh sách đầu ra trong `artifacts/`:
-- Phải có đúng **15 file `.nupkg`** (chỉ từ `src/**`; không có test/sample/benchmark nhờ `<IsPackable>false</IsPackable>` ở root).
-- Phải có **13 file `.snupkg`** (portable PDB symbols cho 13 runtime library; 2 gói `*.SourceGenerator` tắt `IncludeSymbols`).
+- Phải có đúng **23 file `.nupkg`** (chỉ từ `src/**`; không có test/sample/benchmark nhờ `<IsPackable>false</IsPackable>` ở root).
+- Phải có **21 file `.snupkg`** (portable PDB symbols cho 21 runtime library; 2 gói `*.SourceGenerator` tắt `IncludeSymbols`).
 - Dùng công cụ giải nén ZIP (hoặc PowerShell `[System.IO.Compression.ZipFile]`) kiểm tra file `.nuspec` bên trong `.nupkg`:
   - Đúng `<id>`, `<version>`, `<license type="expression">Apache-2.0</license>`.
   - Gói runtime có `lib/net8.0/`, `lib/net10.0/`, `lib/net11.0/` kèm `.xml` doc, `README.md`, `LICENSE`, `NOTICE`.
@@ -142,7 +142,7 @@ Workflow [`.github/workflows/release.yml`](../../.github/workflows/release.yml) 
 
 1. **Chạy thử (`dry_run = true`):**
    - Vào tab **Actions → `release` → Run workflow**.
-   - Nhập `version` (ví dụ `1.0.0-rc.1` hoặc `1.0.0`) và giữ nguyên **`dry_run = true`**.
+   - Nhập `version` (ví dụ `1.0.0-rc.4` hoặc `1.0.0`) và giữ nguyên **`dry_run = true`**.
    - Xác nhận toàn bộ `build-test`, `pack`, `sbom`, `sign` đều xanh; kiểm tra artifact `release-packages` và `release-sbom`.
 2. **Chạy phát hành thật (`dry_run = false`):**
    - Chạy lại `workflow_dispatch` **trên nhánh `main`**, nhập `version`, đặt **`dry_run = false`**.

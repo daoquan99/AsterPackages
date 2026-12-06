@@ -11,12 +11,12 @@
 ```xml
 <ItemGroup>
   <!-- Runtime lõi (tự kéo Aster.Messaging.Abstractions và Aster.Messaging.Transport.Abstractions) -->
-  <PackageReference Include="Aster.Messaging" Version="1.0.0-rc.1" />
+  <PackageReference Include="Aster.Messaging" Version="1.0.0-rc.4" />
 
   <!-- Chọn 1 hoặc nhiều transport bạn cần -->
-  <PackageReference Include="Aster.Messaging.Transport.InMemory" Version="1.0.0-rc.1" />
-  <PackageReference Include="Aster.Messaging.Transport.RabbitMQ" Version="1.0.0-rc.1" />
-  <PackageReference Include="Aster.Messaging.Transport.Kafka" Version="1.0.0-rc.1" />
+  <PackageReference Include="Aster.Messaging.Transport.InMemory" Version="1.0.0-rc.4" />
+  <PackageReference Include="Aster.Messaging.Transport.RabbitMQ" Version="1.0.0-rc.4" />
+  <PackageReference Include="Aster.Messaging.Transport.Kafka" Version="1.0.0-rc.4" />
 </ItemGroup>
 ```
 
@@ -369,7 +369,8 @@ public sealed class ConsoleDeadLetterObserver(ILogger<ConsoleDeadLetterObserver>
   - `ConsumerAckBatchSize`: `1..4096` *(mặc định `32`; ngưỡng hiệu dụng chặn theo `Math.Max(1, prefetch / 2)`)* và `ConsumerAckFlushInterval`: `> 0..30 s` *(mặc định `5 ms`)*.
   - `ConsumerPrefetchMemoryBudgetBytes`: `long?`, mặc định **`256 MiB`** (`null` để tắt giới hạn ngân sách) — khi `Endpoint.PrefetchCount == null`, quorum queue hướng tới `256..1024` và temporary reply queue `16..64`, chặn bởi `(int)Math.Clamp(budget / MaxMessageSizeBytes, 1L, ushort.MaxValue)` (nếu đặt ngân sách), và luôn giữ sàn `ConcurrentMessageLimit` (`Math.Clamp(Math.Max(..., concurrency), 1, ushort.MaxValue)`) ở cả hai chế độ có và không có ngân sách (`null`); bộ nhớ tệ nhất/endpoint `max(budget, concurrency * MaxMessageSizeBytes)`.
   - `StartupConnectMode`: `Block` *(mặc định)* hoặc `Background` (khởi động host ngay và retry kết nối nền; publish lúc chưa kết nối ném `TransportUnavailableException`).
-  - `PublisherChannelCount`: `1..128` *(mặc định `Math.Clamp(Environment.ProcessorCount, 1, 16)`, `R11-03` — tăng lên `32`/`64` cho workload multi-hop hoặc publish đơn đồng thời cao; đảm bảo `channel_max` của broker > `PublisherChannelCount + 2` kênh DLQ + `1` kênh admin/provision; `Start` ghi Warning `4020` nếu vượt `IConnection.ChannelMax`)*.
+  - `PublisherChannelCount`: `1..128` *(mặc định `Math.Clamp(Environment.ProcessorCount, 1, 16)` — tăng lên `32`/`64` cho workload multi-hop hoặc publish đơn đồng thời cao; đảm bảo `channel_max` của broker > `PublisherChannelCount + 2` kênh DLQ + `1` kênh admin/provision; `Start` ghi Warning `4020` nếu vượt `IConnection.ChannelMax`)*.
+  - `MaxInFlightPublishesPerChannel`: `1..4096` *(mặc định `128`, ADR-040 — số lượng `BasicPublishAsync` confirm đang bay đồng thời tối đa trên mỗi kênh publisher và kênh DLQ; đặt `1` nếu muốn khóa tuần tự 1-in-flight/kênh; ném `ArgumentOutOfRangeException` nếu ngoài `1..4096` và bất biến sau `Start()`)*.
   - `MaxMessageSizeBytes`: mặc định `16 * 1024 * 1024` (16 MiB). Delivery vượt ngưỡng bị `basic.reject(requeue: false)` đưa nguyên vẹn sang DLQ.
   - **TLS 1.2+:** dùng `t.ConfigureTls(tls => ...)` với URI `amqps://`:
     ```csharp

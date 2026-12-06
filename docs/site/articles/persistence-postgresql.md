@@ -6,10 +6,10 @@
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="Aster.Messaging" Version="1.0.0-rc.2" />
-  <PackageReference Include="Aster.Messaging.Persistence" Version="1.0.0-rc.2" />
-  <PackageReference Include="Aster.Messaging.Persistence.EFCore" Version="1.0.0-rc.2" />
-  <PackageReference Include="Aster.Messaging.Persistence.PostgreSql" Version="1.0.0-rc.2" />
+  <PackageReference Include="Aster.Messaging" Version="1.0.0-rc.4" />
+  <PackageReference Include="Aster.Messaging.Persistence" Version="1.0.0-rc.4" />
+  <PackageReference Include="Aster.Messaging.Persistence.EFCore" Version="1.0.0-rc.4" />
+  <PackageReference Include="Aster.Messaging.Persistence.PostgreSql" Version="1.0.0-rc.4" />
   <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.4" />
 </ItemGroup>
 ```

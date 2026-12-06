@@ -1,4 +1,4 @@
-# ADR-034: Outbox Native-Batch Chunking & Kafka Drain Throughput
+# ADR-041: Outbox Native-Batch Chunking & Kafka Drain Throughput
 
 **Status:** Accepted (2026-12-03, Phase 10 W5)
 

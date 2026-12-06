@@ -11,16 +11,16 @@ Chỉ cài package provider đúng hệ cơ sở dữ liệu bạn dùng:
 ```xml
 <!-- SQL Server (không kéo EF Core hay Npgsql) -->
 <ItemGroup>
-  <PackageReference Include="Aster.Messaging" Version="1.0.0-rc.3" />
-  <PackageReference Include="Aster.Messaging.Persistence" Version="1.0.0-rc.3" />
-  <PackageReference Include="Aster.Messaging.Persistence.Dapper.SqlServer" Version="1.0.0-rc.3" />
+  <PackageReference Include="Aster.Messaging" Version="1.0.0-rc.4" />
+  <PackageReference Include="Aster.Messaging.Persistence" Version="1.0.0-rc.4" />
+  <PackageReference Include="Aster.Messaging.Persistence.Dapper.SqlServer" Version="1.0.0-rc.4" />
 </ItemGroup>
 
 <!-- PostgreSQL (không kéo EF Core hay Microsoft.Data.SqlClient) -->
 <ItemGroup>
-  <PackageReference Include="Aster.Messaging" Version="1.0.0-rc.3" />
-  <PackageReference Include="Aster.Messaging.Persistence" Version="1.0.0-rc.3" />
-  <PackageReference Include="Aster.Messaging.Persistence.Dapper.PostgreSql" Version="1.0.0-rc.3" />
+  <PackageReference Include="Aster.Messaging" Version="1.0.0-rc.4" />
+  <PackageReference Include="Aster.Messaging.Persistence" Version="1.0.0-rc.4" />
+  <PackageReference Include="Aster.Messaging.Persistence.Dapper.PostgreSql" Version="1.0.0-rc.4" />
 </ItemGroup>
 ```
 

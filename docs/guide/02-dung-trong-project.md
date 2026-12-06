@@ -14,17 +14,17 @@ Khi dùng ASTER từ mã nguồn vừa build (trước hoặc ngoài NuGet.org),
 
 ## Cách 1: Feed NuGet cục bộ (Khuyến nghị)
 
-### Bước 1 — Pack toàn bộ 16 package ra thư mục cục bộ
+### Bước 1 — Pack toàn bộ 23 package ra thư mục cục bộ
 
 Mở terminal tại thư mục gốc của repo ASTER và chạy:
 
 ```powershell
-# Đóng gói toàn bộ 14 runtime package + 2 source generator vào D:\LocalNuGet
+# Đóng gói toàn bộ 21 runtime package + 2 source generator vào D:\LocalNuGet
 dotnet pack Aster.slnx -c Release -o D:\LocalNuGet
 ```
 
 > **Cạm bẫy cache cùng version (rất hay gặp):**
-> Khi bạn giữ nguyên `<Version>1.0.0-rc.1</Version>` và `dotnet pack` lại sau khi sửa code, NuGet sẽ đọc bản cũ đang nằm trong cache toàn cục (`%USERPROFILE%\.nuget\packages` trên Windows hoặc `~/.nuget/packages` trên Linux/macOS) thay vì nạp `.nupkg` mới từ `D:\LocalNuGet`!
+> Khi bạn giữ nguyên `<Version>1.0.0-rc.4</Version>` và `dotnet pack` lại sau khi sửa code, NuGet sẽ đọc bản cũ đang nằm trong cache toàn cục (`%USERPROFILE%\.nuget\packages` trên Windows hoặc `~/.nuget/packages` trên Linux/macOS) thay vì nạp `.nupkg` mới từ `D:\LocalNuGet`!
 >
 > Có **2 cách tránh**:
 > 1. **Tăng suffix local mỗi lần pack (khuyến nghị):**
@@ -88,13 +88,18 @@ Chỉ cài những package mà ứng dụng thực sự dùng. Hai gói `*.Sourc
     <PackageReference Include="Aster.Messaging.Transport.InMemory" Version="1.0.0-local.1" />
     <PackageReference Include="Aster.Messaging.Transport.RabbitMQ" Version="1.0.0-local.1" />
     <PackageReference Include="Aster.Messaging.Transport.Kafka" Version="1.0.0-local.1" />
+    <PackageReference Include="Aster.Messaging.Transport.Redis" Version="1.0.0-local.1" />
 
-    <!-- Persistence (OutboxDispatcher, EF Core, SQL Server) -->
+    <!-- Persistence (OutboxDispatcher, EF Core, Dapper hoặc MongoDB) -->
     <PackageReference Include="Aster.Messaging.Persistence" Version="1.0.0-local.1" />
     <PackageReference Include="Aster.Messaging.Persistence.EFCore" Version="1.0.0-local.1" />
     <PackageReference Include="Aster.Messaging.Persistence.SqlServer" Version="1.0.0-local.1" />
+    <!-- Hoặc PostgreSQL (EF Core): Aster.Messaging.Persistence.PostgreSql -->
+    <!-- Hoặc Dapper (không EF Core): Aster.Messaging.Persistence.Dapper.SqlServer / .Dapper.PostgreSql -->
+    <!-- Hoặc MongoDB (không EF Core): Aster.Messaging.Persistence.MongoDb -->
 
-    <!-- Observability & Health Checks -->
+    <!-- Legacy Serialization (tùy chọn), Observability & Health Checks -->
+    <!-- <PackageReference Include="Aster.Messaging.Serialization.NewtonsoftJson" Version="1.0.0-local.1" /> -->
     <PackageReference Include="Aster.Messaging.OpenTelemetry" Version="1.0.0-local.1" />
     <PackageReference Include="Aster.Messaging.HealthChecks" Version="1.0.0-local.1" />
   </ItemGroup>
@@ -120,9 +125,16 @@ Nếu solution của bạn bật Central Package Management (CPM), đặt versio
     <PackageVersion Include="Aster.Messaging.Transport.InMemory" Version="1.0.0-local.1" />
     <PackageVersion Include="Aster.Messaging.Transport.RabbitMQ" Version="1.0.0-local.1" />
     <PackageVersion Include="Aster.Messaging.Transport.Kafka" Version="1.0.0-local.1" />
+    <PackageVersion Include="Aster.Messaging.Transport.Redis" Version="1.0.0-local.1" />
     <PackageVersion Include="Aster.Messaging.Persistence" Version="1.0.0-local.1" />
     <PackageVersion Include="Aster.Messaging.Persistence.EFCore" Version="1.0.0-local.1" />
     <PackageVersion Include="Aster.Messaging.Persistence.SqlServer" Version="1.0.0-local.1" />
+    <PackageVersion Include="Aster.Messaging.Persistence.PostgreSql" Version="1.0.0-local.1" />
+    <PackageVersion Include="Aster.Messaging.Persistence.Dapper" Version="1.0.0-local.1" />
+    <PackageVersion Include="Aster.Messaging.Persistence.Dapper.SqlServer" Version="1.0.0-local.1" />
+    <PackageVersion Include="Aster.Messaging.Persistence.Dapper.PostgreSql" Version="1.0.0-local.1" />
+    <PackageVersion Include="Aster.Messaging.Persistence.MongoDb" Version="1.0.0-local.1" />
+    <PackageVersion Include="Aster.Messaging.Serialization.NewtonsoftJson" Version="1.0.0-local.1" />
     <PackageVersion Include="Aster.Messaging.OpenTelemetry" Version="1.0.0-local.1" />
     <PackageVersion Include="Aster.Messaging.HealthChecks" Version="1.0.0-local.1" />
   </ItemGroup>
@@ -218,10 +230,17 @@ Giả sử TFM của app bạn là `<tfm>` (`net10.0`, `net8.0` hoặc `net11.0`
 | `Aster.Messaging.Transport.InMemory.dll` | `Aster.Messaging.Abstractions.dll`, `Aster.Messaging.Transport.Abstractions.dll`, `Microsoft.Extensions.Logging.Abstractions` |
 | `Aster.Messaging.Transport.RabbitMQ.dll` | `Aster.Messaging.Abstractions.dll`, `Aster.Messaging.Transport.Abstractions.dll`, `Microsoft.Extensions.Logging.Abstractions`, **`RabbitMQ.Client` (`7.3.0`)** |
 | `Aster.Messaging.Transport.Kafka.dll` | `Aster.Messaging.Abstractions.dll`, `Aster.Messaging.Transport.Abstractions.dll`, `Microsoft.Extensions.Logging.Abstractions`, **`Confluent.Kafka` (`2.16.0`)** |
+| `Aster.Messaging.Transport.Redis.dll` | `Aster.Messaging.Abstractions.dll`, `Aster.Messaging.Transport.Abstractions.dll`, `Microsoft.Extensions.Logging.Abstractions`, **`StackExchange.Redis` (`3.4.35`)** |
 | `Aster.Messaging.Persistence.Abstractions.dll` | `Aster.Messaging.Abstractions.dll` |
 | `Aster.Messaging.Persistence.dll` | `Aster.Messaging.Abstractions.dll`, `Aster.Messaging.Transport.Abstractions.dll`, `Aster.Messaging.dll`, `Aster.Messaging.Persistence.Abstractions.dll`, `Microsoft.Extensions.{DependencyInjection,Hosting,Logging}.Abstractions`, `Microsoft.Extensions.Options` |
 | `Aster.Messaging.Persistence.EFCore.dll` | `Aster.Messaging.Abstractions.dll`, `Aster.Messaging.Transport.Abstractions.dll`, `Aster.Messaging.dll`, `Aster.Messaging.Persistence.Abstractions.dll`, `Aster.Messaging.Persistence.dll`, **`Microsoft.EntityFrameworkCore.Relational`**, `Microsoft.Extensions.{DependencyInjection,Hosting,Logging}.Abstractions`, `Microsoft.Extensions.Options` |
 | `Aster.Messaging.Persistence.SqlServer.dll` | `Aster.Messaging.Abstractions.dll`, `Aster.Messaging.Persistence.Abstractions.dll`, `Aster.Messaging.Persistence.EFCore.dll`, **`Microsoft.EntityFrameworkCore.SqlServer`** |
+| `Aster.Messaging.Persistence.PostgreSql.dll` | `Aster.Messaging.Abstractions.dll`, `Aster.Messaging.Persistence.Abstractions.dll`, `Aster.Messaging.Persistence.EFCore.dll`, **`Npgsql.EntityFrameworkCore.PostgreSQL`** |
+| `Aster.Messaging.Persistence.Dapper.dll` | `Aster.Messaging.Abstractions.dll`, `Aster.Messaging.Transport.Abstractions.dll`, `Aster.Messaging.dll`, `Aster.Messaging.Persistence.Abstractions.dll`, `Aster.Messaging.Persistence.dll`, **`Dapper` (`2.1.100`)**, `Microsoft.Extensions.{DependencyInjection,Hosting,Logging}.Abstractions`, `Microsoft.Extensions.Options` |
+| `Aster.Messaging.Persistence.Dapper.SqlServer.dll` | `Aster.Messaging.Abstractions.dll`, `Aster.Messaging.dll`, `Aster.Messaging.Persistence.Abstractions.dll`, `Aster.Messaging.Persistence.dll`, `Aster.Messaging.Persistence.Dapper.dll`, **`Microsoft.Data.SqlClient`**, `Microsoft.Extensions.{DependencyInjection,Logging}.Abstractions`, `Microsoft.Extensions.Options` |
+| `Aster.Messaging.Persistence.Dapper.PostgreSql.dll` | `Aster.Messaging.Abstractions.dll`, `Aster.Messaging.dll`, `Aster.Messaging.Persistence.Abstractions.dll`, `Aster.Messaging.Persistence.dll`, `Aster.Messaging.Persistence.Dapper.dll`, **`Npgsql`**, `Microsoft.Extensions.{DependencyInjection,Logging}.Abstractions`, `Microsoft.Extensions.Options` |
+| `Aster.Messaging.Persistence.MongoDb.dll` | `Aster.Messaging.Abstractions.dll`, `Aster.Messaging.dll`, `Aster.Messaging.Persistence.Abstractions.dll`, `Aster.Messaging.Persistence.dll`, **`MongoDB.Driver` (`3.14.1`)**, `Microsoft.Extensions.{Hosting,Logging}.Abstractions`, `Microsoft.Extensions.Options` |
+| `Aster.Messaging.Serialization.NewtonsoftJson.dll` | `Aster.Messaging.dll`, **`Newtonsoft.Json` (`13.0.4`)** |
 | `Aster.Messaging.OpenTelemetry.dll` | `Aster.Messaging.dll`, **`OpenTelemetry.Api` (`1.20.1`)** |
 | `Aster.Messaging.HealthChecks.dll` | `Aster.Messaging.dll`, `Aster.Messaging.Transport.Abstractions.dll`, `Aster.Messaging.Persistence.Abstractions.dll`, **`Microsoft.Extensions.Diagnostics.HealthChecks`** |
 

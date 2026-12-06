@@ -98,7 +98,7 @@ Tóm tắt từ [`docs/site/articles/known-limitations.md`](../site/articles/kno
   - `OutboxDispatcher` kiểm tra `PublisherConfirms == true` trên **mọi** transport trong topology (fail-closed).
   - Migration chỉ hỗ trợ schema `"messaging"`. Trên EF Core 8 (`net8.0`), `MigrateAsync` chưa tự tuần tự hóa giữa nhiều replica — phải chạy từ 1 process đơn lẻ.
   - `RuntimeConfigurationInspector` dùng reflection kiểm tra execution strategy retry (Warning `3005`), có thể fail-open nếu publish với `TrimMode=full`.
-  - Lưu ý trạng thái nhánh hiện tại: `AddAsterSagaStore<TDbContext>`, `ConfigureAsterSagaEntities` và migration `20261130224344_AddSagaStates` **đã được hợp nhất** trên nhánh này (`1.0.0-rc.1`).
+  - Lưu ý: `AddAsterSagaStore<TDbContext>`, `ConfigureAsterSagaEntities` và migration `20261130224344_AddSagaStates` đã được hỗ trợ đầy đủ từ bản `1.0.0-rc.1` trở đi (cùng với Dapper và MongoDB saga stores).
   - `NotBefore` phụ thuộc đồng bộ đồng hồ giữa node ứng dụng (`TimeProvider`) và SQL Server.
 - **Source Generators & Mapping:**
   - Yêu cầu tối thiểu Roslyn `4.14` (`.NET SDK 9.0.300+` / VS `17.14+`).
@@ -119,7 +119,7 @@ Tóm tắt từ [`docs/site/articles/known-limitations.md`](../site/articles/kno
    - Giữ mặc định inline nested map (bật mặc định ở `MappingConfiguration`) và giữ `MaxDepth` vừa đủ độ sâu thực tế (mặc định `64`, giới hạn `1..1024`).
 3. **RabbitMQ (`Aster.Messaging.Transport.RabbitMQ`):**
    - Tăng `ep.PrefetchCount` (trong `1..65535`) và `ep.ConcurrentMessageLimit` (trong `1..65535`) trên `ConfigureEndpoint<TConsumer>` phù hợp với số luồng I/O/DB của worker thay vì xử lý từng 1 message.
-   - Tinh chỉnh `t.PublisherChannelCount` (`1..128`, mặc định `Math.Clamp(Environment.ProcessorCount, 1, 16)` theo `R11-03`) khi nhiều luồng publisher (>16 caller đồng thời / multi-hop) hoặc `OutboxDispatcher` đẩy đồng thời.
+   - Tinh chỉnh `t.PublisherChannelCount` (`1..128`, mặc định `Math.Clamp(Environment.ProcessorCount, 1, 16)`) và `t.MaxInFlightPublishesPerChannel` (`1..4096`, mặc định `128`) khi nhiều luồng publisher (>16 caller đồng thời / multi-hop) hoặc `OutboxDispatcher` đẩy đồng thời.
 4. **Kafka (`Aster.Messaging.Transport.Kafka`):**
    - Luôn gán `PartitionKey` có độ phân tán tốt trên `PublishOptions` / `SendOptions` / `OutboxPublishOptions` để thông điệp trải đều nhiều partition mà vẫn giữ thứ tự theo từng thực thể/khóa.
    - Đặt `t.DefaultPartitionCount` (1..1000, mặc định `3`) phù hợp với số consumer replica và tăng `ep.ConcurrentMessageLimit` (1..1024) để xử lý song song nhiều partition trong một worker (mỗi partition vẫn xử lý tuần tự).

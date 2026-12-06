@@ -1,8 +1,6 @@
 # Stateful Sagas (`Aster.Messaging.Sagas`)
 
-ASTER provides a lightweight stateful saga state machine (`Aster.Messaging.Sagas` in `Aster.Messaging`) and a process-local `InMemorySagaStore` for testing and single-process scenarios.
-
-> **Branch status note:** On this branch, `AddAsterInMemorySagaStore` and the saga runtime in `Aster.Messaging` are fully implemented. The EF Core / SQL Server saga store APIs (`AddAsterSagaStore<TDbContext>` and `ConfigureAsterSagaEntities` in `Aster.Messaging.Persistence.EFCore`) remain declared stubs throwing `NotImplementedException("Planned: w3-saga-store")` until the `w3-saga-store` lane merges.
+ASTER provides a lightweight stateful saga state machine (`Aster.Messaging.Sagas` in `Aster.Messaging`) with a process-local `InMemorySagaStore` for testing and single-process scenarios, plus durable saga stores in EF Core (`AddAsterSagaStore<TDbContext>` for SQL Server and PostgreSQL), Dapper (`AddAsterDapperSagaStore`), and MongoDB (`AddAsterMongoSagaStore`).
 
 ## Defining and Registering a Saga
 
@@ -87,4 +85,4 @@ For each incoming message:
 
 ## Completed Saga Cleanup Note
 
-When a completed saga instance is later removed by persistence cleanup (once `ISagaCleanupStore` and `AddAsterSagaStore<TDbContext>` are enabled with `CompletedSagaRetention`), any late message arriving afterward with `StartsSaga()` will create a fresh saga instance for that correlation ID because no prior row remains.
+When a completed saga instance is later removed by persistence cleanup (when `ISagaCleanupStore` or MongoDB TTL cleanup is enabled with `CompletedSagaRetention`), any late message arriving afterward with `StartsSaga()` will create a fresh saga instance for that correlation ID because no prior row remains.

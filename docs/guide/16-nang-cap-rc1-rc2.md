@@ -136,11 +136,11 @@ Consumer RabbitMQ sử dụng `ChannelAckBatcher` để gộp `BasicAckAsync(mul
 
 ---
 
-## 6. `OutboxDispatcher`: Native-Batch Chunking & `PublishTimeout` (ADR-034)
+## 6. `OutboxDispatcher`: Native-Batch Chunking & `PublishTimeout` (ADR-041)
 
 Trong `Aster.Messaging.Persistence`, `OutboxDispatcher.RunNativeBatchTransportAsync` không còn cắt kích thước chunk theo `Math.Min(MaxPublishConcurrency, TransportBatch.MaxItems)` mà dùng trọn **`TransportBatch.MaxItems` (`1000`)**, trong khi `MaxPublishConcurrency` dùng để giới hạn số permit semaphore (`Math.Min(chunk.Count, MaxPublishConcurrency)`). Các chunk trên cùng transport vẫn chạy tuần tự.
 
 ### Hành vi người dùng cần lưu ý
 
 1. **`PublishTimeout` áp dụng cho cả chunk:** Một deadline `PublishTimeout` giờ bao phủ toàn bộ native-batch chunk (tối đa `min(BatchSize, 1000)` message thay vì từng lô `<= MaxPublishConcurrency`). Cần bảo đảm `(BatchSize × kích thước payload trung bình) / băng thông khả dụng < PublishTimeout` (và vẫn giữ `PublishTimeout * 2 < LeaseDuration`).
-2. **Phạm vi ảnh hưởng khi lỗi giữa chunk (`R10-1`):** Nếu một item gặp lỗi retryable/reschedule ở giữa chunk, các item cùng `PartitionKey` đứng sau nó **trong cùng chunk** vẫn có thể được gửi đi trong lần `PublishBatch` đó; các chunk tiếp theo trong pass sẽ bỏ qua và nhả lease toàn bộ item còn lại cùng `PartitionKey` mà không tăng `AttemptCount`.
+2. **Phạm vi ảnh hưởng khi lỗi giữa chunk:** Nếu một item gặp lỗi retryable/reschedule ở giữa chunk, các item cùng `PartitionKey` đứng sau nó **trong cùng chunk** vẫn có thể được gửi đi trong lần `PublishBatch` đó; các chunk tiếp theo trong pass sẽ bỏ qua và nhả lease toàn bộ item còn lại cùng `PartitionKey` mà không tăng `AttemptCount`.

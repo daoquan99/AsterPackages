@@ -1,7 +1,37 @@
 # Aster.Messaging.Serialization.NewtonsoftJson
 
-Optional `Newtonsoft.Json` serializer adapter (`IMessageSerializer`) for ASTER Messaging.
+Optional `Newtonsoft.Json` (`13.0.4`) serializer adapter (`IMessageSerializer`) for ASTER Messaging that preserves legacy `DefaultContractResolver` (PascalCase), `[JsonProperty]`, and custom `JsonConverter`s without adding `Newtonsoft.Json` to core `Aster.Messaging`. Denies `$type` resolution by default unless a custom non-default `ISerializationBinder` (such as `AllowListSerializationBinder`) is configured, enforces a default `MaxDepth` of `64`, rejects trailing content and invalid UTF-8, and throws `MessageRejectedException` without leaking payloads.
 
-- Preserves default `Newtonsoft.Json` behavior (`DefaultContractResolver` / PascalCase, `[JsonProperty]`, `[JsonConverter]`) for legacy wire compatibility.
-- Denies all `$type` resolution by default (whether triggered by settings, `[JsonProperty]`/`[JsonObject]` attributes, or custom `IContractResolver`), requiring an explicit custom non-default `ISerializationBinder` (such as `AllowListSerializationBinder`) to resolve polymorphic types.
-- Enforces a default `MaxDepth` of `64`, strict UTF-8 decoding, rejects trailing content, and throws a fixed `MessageRejectedException` without leaking payloads.
+## Installation
+
+```bash
+dotnet add package Aster.Messaging --prerelease
+dotnet add package Aster.Messaging.Serialization.NewtonsoftJson --prerelease
+```
+
+## Quick Start
+
+```csharp
+using Aster.Messaging;
+using Aster.Messaging.Serialization.NewtonsoftJson;
+using Microsoft.Extensions.DependencyInjection;
+using Newtonsoft.Json;
+
+services.AddAsterMessaging(m =>
+{
+    m.UseNewtonsoftJson(settings =>
+    {
+        settings.TypeNameHandling = TypeNameHandling.Auto;
+        settings.SerializationBinder = new AllowListSerializationBinder(
+        [
+            typeof(OrderCreated),
+        ]);
+    });
+    m.AddConsumer<OrderCreatedConsumer>();
+});
+```
+
+## Documentation
+
+- [Newtonsoft.Json Serialization Guide](../../../docs/site/articles/serialization-newtonsoft.md)
+- [Messaging Runtime Guide](../../../docs/site/articles/messaging.md)
