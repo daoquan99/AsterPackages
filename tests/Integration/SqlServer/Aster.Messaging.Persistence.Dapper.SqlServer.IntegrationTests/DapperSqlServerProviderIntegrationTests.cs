@@ -461,4 +461,118 @@ public sealed class DapperSqlServerProviderIntegrationTests(DapperSqlServerConta
             await host.StopAsync();
         }
     }
+
+    [Fact]
+    public async Task SagaStore_Update_Rejects_OverlengthToken_WithMatching8BytePrefix_And_EnforcesTenantIsolation()
+    {
+        await using var db = await fixture.CreateDatabaseAsync(initializeDapperSchema: true);
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddAsterMessaging(m => m.AddTransport<InMemoryTransport>("mem"));
+        services.AddAsterDapperSqlServer(db.ConnectionString, o => o.DefaultTransport = "mem");
+        services.AddAsterDapperSagaStore(o => o.Sagas.Add(typeof(TestSagaState)));
+        await using var sp = services.BuildServiceProvider();
+
+        var sagaStore = sp.GetServices<ISagaStore>().Single();
+        await sagaStore.Insert(
+            new SagaInstance<TestSagaState>(
+                "dapper-sql-saga",
+                "corr-ver-len",
+                "active",
+                new TestSagaState { OrderNumber = "ORD-1", Confirmed = false },
+                completedAtUtc: null,
+                concurrencyToken: null,
+                tenantId: "Tenant-Secret-A"),
+            CancellationToken.None);
+
+        var loaded = await sagaStore.Load<TestSagaState>("dapper-sql-saga", "corr-ver-len", CancellationToken.None);
+        Assert.NotNull(loaded);
+        var actualVersion = Assert.IsType<byte[]>(loaded.ConcurrencyToken);
+        Assert.Equal(8, actualVersion.Length);
+
+        // Cross-tenant (including case-only difference under CI collation) must reject without leaking tenant.
+        var caseMismatch = new SagaInstance<TestSagaState>(
+            loaded.SagaName,
+            loaded.CorrelationId,
+            "done",
+            loaded.Data,
+            null,
+            actualVersion,
+            tenantId: "tenant-secret-a");
+        var tenantEx = await Assert.ThrowsAsync<MessageRejectedException>(() => sagaStore.Update(caseMismatch, CancellationToken.None));
+        Assert.DoesNotContain("Tenant-Secret-A", tenantEx.ToString(), StringComparison.OrdinalIgnoreCase);
+
+        // Overlength 16-byte token sharing the exact 8-byte prefix must NOT truncate to match rowversion.
+        var padded16 = new byte[16];
+        actualVersion.CopyTo(padded16, 0);
+        padded16[8] = 0xAA;
+        var badTokenInstance = new SagaInstance<TestSagaState>(
+            loaded.SagaName,
+            loaded.CorrelationId,
+            "done",
+            loaded.Data,
+            null,
+            padded16,
+            tenantId: "Tenant-Secret-A");
+        await Assert.ThrowsAsync<SagaConcurrencyException>(() => sagaStore.Update(badTokenInstance, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task CancelScheduled_Over128_And_EnlistFalse_AmbientTransactionScopeRollback()
+    {
+        await using var db = await fixture.CreateDatabaseAsync(initializeDapperSchema: true);
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddAsterMessaging(m =>
+        {
+            m.AddTransport<InMemoryTransport>("mem");
+            m.AddMessageContract<DapperSqlOrderCreated>();
+        });
+        services.AddAsterDapperSqlServer(db.ConnectionString, o => o.DefaultTransport = "mem");
+        await using var sp = services.BuildServiceProvider();
+
+        var publisher = sp.GetRequiredService<IDapperOutboxPublisher>();
+        var store = sp.GetRequiredService<IOutboxStore>();
+        var admin = sp.GetRequiredService<IOutboxAdmin>();
+
+        var prefix128 = new string('s', 96) + Guid.NewGuid().ToString("N");
+        await using (var conn = new SqlConnection(db.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var tx = await conn.BeginTransactionAsync();
+            await publisher.EnqueueAsync(
+                conn,
+                tx,
+                new DapperSqlOrderCreated(Guid.NewGuid(), "SCHED-128", 10m),
+                new DapperOutboxPublishOptions { MessageId = prefix128, NotBefore = DateTimeOffset.UtcNow.AddHours(1) });
+            await tx.CommitAsync();
+        }
+
+        Assert.False(await admin.CancelScheduled(prefix128 + "x"));
+        Assert.True(await admin.CancelScheduled(prefix128));
+        Assert.False(await admin.CancelScheduled(prefix128));
+
+        // Store connections force Enlist=false so ambient TransactionScope rollback does not undo store marks.
+        await using (var conn = new SqlConnection(db.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var tx = await conn.BeginTransactionAsync();
+            await publisher.EnqueueAsync(
+                conn,
+                tx,
+                new DapperSqlOrderCreated(Guid.NewGuid(), "ENLIST-1", 11m),
+                new DapperOutboxPublishOptions { MessageId = "enlist-sql-1" });
+            await tx.CommitAsync();
+        }
+
+        using (var scope = new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled))
+        {
+            var claimed = Assert.Single(await store.Claim(1, TimeSpan.FromMinutes(1), ["mem"]));
+            Assert.True(await store.MarkPublished(claimed.DeliveryId, claimed.LeaseToken));
+        }
+
+        Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM [messaging].[OutboxDeliveries] WHERE Status = 2;"));
+    }
 }

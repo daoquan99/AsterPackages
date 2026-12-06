@@ -1474,10 +1474,11 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
                 "Version" = @newVersion
             WHERE "SagaName" = @sagaName
               AND "CorrelationId" = @correlationId
-              AND "Version" = @expectedVersion;
+              AND "Version" = @expectedVersion
+            RETURNING 1;
             """;
 
-        var affected = await connection.ExecuteAsync(new CommandDefinition(
+        var scalar = await connection.ExecuteScalarAsync<int?>(new CommandDefinition(
             updateSql,
             new
             {
@@ -1494,7 +1495,7 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
             timeoutSec,
             cancellationToken: cancellationToken)).ConfigureAwait(false);
 
-        return affected == 1 ? SagaUpdateOutcome.Updated : SagaUpdateOutcome.ConcurrencyConflict;
+        return scalar.HasValue ? SagaUpdateOutcome.Updated : SagaUpdateOutcome.ConcurrencyConflict;
     }
 
     private static Task WriteNullableAsync(

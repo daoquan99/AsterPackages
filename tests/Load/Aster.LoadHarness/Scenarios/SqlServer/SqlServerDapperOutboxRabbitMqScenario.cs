@@ -203,6 +203,7 @@ public sealed class SqlServerDapperOutboxRabbitMqScenario : ILoadScenario
             {
                 t.ConnectionString(rabbitConnectionString);
                 t.PublisherConfirms = true;
+                LoadCapabilities.ApplyRabbitMqOptions(t, options);
             });
             m.AddConsumer<LoadTestConsumer>();
             m.ConfigureEndpoint<LoadTestConsumer>(e =>
@@ -210,7 +211,7 @@ public sealed class SqlServerDapperOutboxRabbitMqScenario : ILoadScenario
                 e.Name = endpointName;
                 e.Transport = "rabbit";
                 e.ConcurrentMessageLimit = options.ConsumerConcurrency;
-                e.PrefetchCount = options.Prefetch;
+                e.PrefetchCount = options.ResolveRabbitPrefetch(options.Prefetch);
             });
         });
         services.AddAsterDapperSqlServer(dbConnectionString, o => o.DefaultTransport = "rabbit");

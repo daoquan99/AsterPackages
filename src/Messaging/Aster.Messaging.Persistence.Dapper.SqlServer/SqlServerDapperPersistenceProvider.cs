@@ -1260,6 +1260,7 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
             OUTPUT INSERTED.[Version] INTO @out ([Version])
             WHERE [SagaName] = @sagaName
               AND [CorrelationId] = @correlationId
+              AND DATALENGTH(@expectedVersion) = 8
               AND [Version] = @expectedVersion;
 
             IF @@ROWCOUNT = 0
@@ -1279,7 +1280,7 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         dp.Add("@data", record.DataJson, DbType.String, size: -1);
         dp.Add("@completedAtUtc", record.CompletedAtUtc, DbType.DateTime2);
         dp.Add("@utcNow", record.UtcNow, DbType.DateTime2);
-        dp.Add("@expectedVersion", record.ExpectedVersion, DbType.Binary, size: 8);
+        dp.Add("@expectedVersion", record.ExpectedVersion, DbType.Binary, size: Math.Max(8, record.ExpectedVersion.Length));
 
         var code = await connection.ExecuteScalarAsync<int>(new CommandDefinition(
             sql,

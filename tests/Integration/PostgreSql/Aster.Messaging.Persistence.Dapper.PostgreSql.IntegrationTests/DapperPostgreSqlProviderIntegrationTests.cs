@@ -417,6 +417,124 @@ public sealed class DapperPostgreSqlProviderIntegrationTests(DapperPostgreSqlCon
         Assert.DoesNotContain(loggerProvider.Logs, static l => l.Message.Contains("AsterPg!Passw0rd2026", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public async Task SagaStore_VersionRotatesEachUpdate_EnforcesTenantIsolation_And_RejectsStaleToken()
+    {
+        await using var db = await fixture.CreateDatabaseAsync(initializeDapperSchema: true);
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddAsterMessaging(m => m.AddTransport<InMemoryTransport>("mem"));
+        services.AddAsterDapperPostgreSql(db.ConnectionString, o => o.DefaultTransport = "mem");
+        services.AddAsterDapperSagaStore(o => o.Sagas.Add(typeof(TestPgSagaState)));
+        await using var sp = services.BuildServiceProvider();
+
+        var sagaStore = sp.GetServices<ISagaStore>().Single();
+        await sagaStore.Insert(
+            new SagaInstance<TestPgSagaState>(
+                "dapper-pg-saga",
+                "corr-pg-rot",
+                "active",
+                new TestPgSagaState { OrderNumber = "ORD-PG-1", Confirmed = false },
+                completedAtUtc: null,
+                concurrencyToken: null,
+                tenantId: "Tenant-PG-Secret"),
+            CancellationToken.None);
+
+        var loaded1 = await sagaStore.Load<TestPgSagaState>("dapper-pg-saga", "corr-pg-rot", CancellationToken.None);
+        Assert.NotNull(loaded1);
+        var v1 = Assert.IsType<byte[]>(loaded1.ConcurrencyToken);
+        Assert.Equal(16, v1.Length);
+
+        var crossTenant = new SagaInstance<TestPgSagaState>(
+            loaded1.SagaName,
+            loaded1.CorrelationId,
+            "done",
+            loaded1.Data,
+            null,
+            v1,
+            tenantId: "tenant-pg-other");
+        var tenantEx = await Assert.ThrowsAsync<MessageRejectedException>(() => sagaStore.Update(crossTenant, CancellationToken.None));
+        Assert.DoesNotContain("Tenant-PG-Secret", tenantEx.ToString(), StringComparison.OrdinalIgnoreCase);
+
+        loaded1.State = "step-2";
+        loaded1.Data.Confirmed = true;
+        await sagaStore.Update(loaded1, CancellationToken.None);
+
+        var loaded2 = await sagaStore.Load<TestPgSagaState>("dapper-pg-saga", "corr-pg-rot", CancellationToken.None);
+        Assert.NotNull(loaded2);
+        var v2 = Assert.IsType<byte[]>(loaded2.ConcurrencyToken);
+        Assert.Equal(16, v2.Length);
+        Assert.False(v1.AsSpan().SequenceEqual(v2));
+
+        var stale = new SagaInstance<TestPgSagaState>(
+            loaded2.SagaName,
+            loaded2.CorrelationId,
+            "done",
+            loaded2.Data,
+            DateTimeOffset.UtcNow,
+            v1,
+            tenantId: "Tenant-PG-Secret");
+        await Assert.ThrowsAsync<SagaConcurrencyException>(() => sagaStore.Update(stale, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task CancelScheduled_Over128_And_EnlistFalse_AmbientTransactionScopeRollback()
+    {
+        await using var db = await fixture.CreateDatabaseAsync(initializeDapperSchema: true);
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddAsterMessaging(m =>
+        {
+            m.AddTransport<InMemoryTransport>("mem");
+            m.AddMessageContract<DapperPgOrderCreated>();
+        });
+        services.AddAsterDapperPostgreSql(db.ConnectionString, o => o.DefaultTransport = "mem");
+        await using var sp = services.BuildServiceProvider();
+
+        var publisher = sp.GetRequiredService<IDapperOutboxPublisher>();
+        var store = sp.GetRequiredService<IOutboxStore>();
+        var admin = sp.GetRequiredService<IOutboxAdmin>();
+
+        var prefix128 = new string('p', 96) + Guid.NewGuid().ToString("N");
+        await using (var conn = new NpgsqlConnection(db.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var tx = await conn.BeginTransactionAsync();
+            await publisher.EnqueueAsync(
+                conn,
+                tx,
+                new DapperPgOrderCreated(Guid.NewGuid(), "PG-SCHED-128", 10m),
+                new DapperOutboxPublishOptions { MessageId = prefix128, NotBefore = DateTimeOffset.UtcNow.AddHours(1) });
+            await tx.CommitAsync();
+        }
+
+        Assert.False(await admin.CancelScheduled(prefix128 + "x"));
+        Assert.True(await admin.CancelScheduled(prefix128));
+        Assert.False(await admin.CancelScheduled(prefix128));
+
+        await using (var conn = new NpgsqlConnection(db.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var tx = await conn.BeginTransactionAsync();
+            await publisher.EnqueueAsync(
+                conn,
+                tx,
+                new DapperPgOrderCreated(Guid.NewGuid(), "PG-ENLIST-1", 11m),
+                new DapperOutboxPublishOptions { MessageId = "enlist-pg-1" });
+            await tx.CommitAsync();
+        }
+
+        using (var scope = new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled))
+        {
+            var claimed = Assert.Single(await store.Claim(1, TimeSpan.FromMinutes(1), ["mem"]));
+            Assert.True(await store.MarkPublished(claimed.DeliveryId, claimed.LeaseToken));
+        }
+
+        Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM \"messaging\".\"OutboxDeliveries\" WHERE \"Status\" = 2;"));
+    }
+
     private sealed class CapturingLoggerProvider : ILoggerProvider
     {
         public List<(int EventId, LogLevel Level, string Message)> Logs { get; } = [];

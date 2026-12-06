@@ -32,6 +32,29 @@ internal static class DapperAotQueries
     [DapperAot(true)]
     public static int EnqueueSingleAot(BenchDbConnection conn, string sql, Guid id, string messageId, string messageType, int schemaVersion, string contentType, string payload, string headers, DateTime createdAtUtc) =>
         SqlMapper.Execute(conn, sql, new { id, messageId, messageType, schemaVersion, contentType, payload, headers, createdAtUtc });
+
+    [DapperAot(true)]
+    public static int EnqueueBatch64Aot(BenchDbConnection conn, string sql, OutboxMessage[] batch)
+    {
+        var count = 0;
+        for (var i = 0; i < batch.Length; i++)
+        {
+            var m = batch[i];
+            count += SqlMapper.Execute(conn, sql, new
+            {
+                id = m.Id,
+                messageId = m.MessageId,
+                messageType = m.MessageType,
+                schemaVersion = m.SchemaVersion,
+                contentType = m.ContentType,
+                payload = m.Payload,
+                headers = m.Headers,
+                createdAtUtc = m.CreatedAtUtc,
+            });
+        }
+
+        return count;
+    }
 }
 
 [MemoryDiagnoser]
@@ -238,11 +261,19 @@ public class PersistenceStoreBenchmarks : IDisposable
         _efContext.Set<InboxMessage>().AsNoTracking().Any(x => x.ConsumerName == "ep" && x.TransportName == "rabbit" && x.MessageId == "m1");
 
     [Benchmark]
+    public bool InboxCheck_EfCore_Tracking()
+    {
+        _efContext.ChangeTracker.Clear();
+        return _efContext.Set<InboxMessage>().FirstOrDefault(x => x.ConsumerName == "ep" && x.TransportName == "rabbit" && x.MessageId == "m1") is not null;
+    }
+
+    [Benchmark]
     public int InboxInsert_HandWritten_AdoNet()
     {
         using var cmd = _conn.CreateCommand();
         cmd.CommandText = InboxInsertSql;
         AddInboxKeyParams(cmd);
+        AddInboxValueParams(cmd);
         return Convert.ToInt32(cmd.ExecuteScalar() ?? 0, System.Globalization.CultureInfo.InvariantCulture);
     }
 
@@ -257,14 +288,26 @@ public class PersistenceStoreBenchmarks : IDisposable
         DapperAotQueries.InsertInboxAot(_conn, InboxInsertSql, "ep", "rabbit", "m1", "bench.order", DateTime.UtcNow);
 
     [Benchmark]
+    public int InboxInsert_EfCore_SaveChanges()
+    {
+        _efContext.ChangeTracker.Clear();
+        _efContext.Set<InboxMessage>().Add(new InboxMessage
+        {
+            ConsumerName = "ep",
+            TransportName = "rabbit",
+            MessageId = "m1",
+            MessageType = "bench.order",
+            ProcessedAtUtc = DateTime.UtcNow,
+        });
+        return _efContext.SaveChanges();
+    }
+
+    [Benchmark]
     public int EnqueueSingle_HandWritten_AdoNet()
     {
         using var cmd = _conn.CreateCommand();
         cmd.CommandText = EnqueueSingleSql;
-        var p = cmd.CreateParameter();
-        p.ParameterName = "@id";
-        p.Value = Guid.NewGuid();
-        cmd.Parameters.Add(p);
+        AddEnqueueParams(cmd, _efBatch[0]);
         return cmd.ExecuteNonQuery();
     }
 
@@ -299,16 +342,116 @@ public class PersistenceStoreBenchmarks : IDisposable
             DateTime.UtcNow);
 
     [Benchmark]
-    public int EnqueueBatch64_Dapper_CommandDefinition()
+    public int EnqueueSingle_EfCore_SaveChanges()
     {
-        var dp = new DynamicParameters();
-        for (var i = 0; i < 64; i++)
+        _efContext.ChangeTracker.Clear();
+        var src = _efBatch[0];
+        _efContext.Set<OutboxMessage>().Add(new OutboxMessage
         {
-            dp.Add($"@id{i}", _efBatch[i].Id, DbType.Guid);
-            dp.Add($"@m{i}", _efBatch[i].MessageId, DbType.String, size: 128);
+            Id = Guid.NewGuid(),
+            MessageId = src.MessageId,
+            MessageType = src.MessageType,
+            SchemaVersion = src.SchemaVersion,
+            ContentType = src.ContentType,
+            Payload = src.Payload,
+            Headers = src.Headers,
+            CreatedAtUtc = src.CreatedAtUtc,
+        });
+        return _efContext.SaveChanges();
+    }
+
+    [Benchmark]
+    public int EnqueueBatch64_HandWritten_AdoNet()
+    {
+        using var cmd = _conn.CreateCommand();
+        var sb = new System.Text.StringBuilder(4096);
+        sb.Append("INSERT INTO [messaging].[OutboxMessages] ([Id], [MessageId], [MessageType], [SchemaVersion], [ContentType], [Payload], [Headers], [CreatedAtUtc]) VALUES ");
+        for (var i = 0; i < _efBatch.Length; i++)
+        {
+            if (i > 0) sb.Append(',');
+            var suffix = i.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            sb.Append("(@id").Append(suffix)
+                .Append(",@mid").Append(suffix)
+                .Append(",@mty").Append(suffix)
+                .Append(",@sv").Append(suffix)
+                .Append(",@ct").Append(suffix)
+                .Append(",@pl").Append(suffix)
+                .Append(",@hd").Append(suffix)
+                .Append(",@ca").Append(suffix).Append(')');
+
+            var m = _efBatch[i];
+            AddParam(cmd, "@id" + suffix, DbType.Guid, m.Id);
+            AddParam(cmd, "@mid" + suffix, DbType.String, m.MessageId);
+            AddParam(cmd, "@mty" + suffix, DbType.String, m.MessageType);
+            AddParam(cmd, "@sv" + suffix, DbType.Int32, m.SchemaVersion);
+            AddParam(cmd, "@ct" + suffix, DbType.String, m.ContentType);
+            AddParam(cmd, "@pl" + suffix, DbType.String, m.Payload);
+            AddParam(cmd, "@hd" + suffix, DbType.String, m.Headers);
+            AddParam(cmd, "@ca" + suffix, DbType.DateTime2, m.CreatedAtUtc);
         }
 
-        return _conn.Execute(new CommandDefinition(EnqueueSingleSql, dp));
+        cmd.CommandText = sb.Append(';').ToString();
+        return cmd.ExecuteNonQuery();
+    }
+
+    [Benchmark]
+    public int EnqueueBatch64_Dapper_CommandDefinition()
+    {
+        var sb = new System.Text.StringBuilder(4096);
+        sb.Append("INSERT INTO [messaging].[OutboxMessages] ([Id], [MessageId], [MessageType], [SchemaVersion], [ContentType], [Payload], [Headers], [CreatedAtUtc]) VALUES ");
+        var dp = new DynamicParameters();
+        for (var i = 0; i < _efBatch.Length; i++)
+        {
+            if (i > 0) sb.Append(',');
+            var suffix = i.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            sb.Append("(@id").Append(suffix)
+                .Append(",@mid").Append(suffix)
+                .Append(",@mty").Append(suffix)
+                .Append(",@sv").Append(suffix)
+                .Append(",@ct").Append(suffix)
+                .Append(",@pl").Append(suffix)
+                .Append(",@hd").Append(suffix)
+                .Append(",@ca").Append(suffix).Append(')');
+
+            var m = _efBatch[i];
+            dp.Add("@id" + suffix, m.Id, DbType.Guid);
+            dp.Add("@mid" + suffix, m.MessageId, DbType.String, size: 128);
+            dp.Add("@mty" + suffix, m.MessageType, DbType.String, size: 256);
+            dp.Add("@sv" + suffix, m.SchemaVersion, DbType.Int32);
+            dp.Add("@ct" + suffix, m.ContentType, DbType.String, size: 128);
+            dp.Add("@pl" + suffix, m.Payload, DbType.String, size: -1);
+            dp.Add("@hd" + suffix, m.Headers, DbType.String, size: -1);
+            dp.Add("@ca" + suffix, m.CreatedAtUtc, DbType.DateTime2);
+        }
+
+        return _conn.Execute(new CommandDefinition(sb.Append(';').ToString(), dp));
+    }
+
+    [Benchmark]
+    public int EnqueueBatch64_DapperAot() =>
+        DapperAotQueries.EnqueueBatch64Aot(_conn, EnqueueSingleSql, _efBatch);
+
+    [Benchmark]
+    public int EnqueueBatch64_EfCore_SaveChanges()
+    {
+        _efContext.ChangeTracker.Clear();
+        for (var i = 0; i < _efBatch.Length; i++)
+        {
+            var src = _efBatch[i];
+            _efContext.Set<OutboxMessage>().Add(new OutboxMessage
+            {
+                Id = Guid.NewGuid(),
+                MessageId = src.MessageId,
+                MessageType = src.MessageType,
+                SchemaVersion = src.SchemaVersion,
+                ContentType = src.ContentType,
+                Payload = src.Payload,
+                Headers = src.Headers,
+                CreatedAtUtc = src.CreatedAtUtc,
+            });
+        }
+
+        return _efContext.SaveChanges();
     }
 
     internal static void VerifyParity()
@@ -336,20 +479,27 @@ public class PersistenceStoreBenchmarks : IDisposable
             }
 
             if (b.InboxCheck_HandWritten_AdoNet() || b.InboxCheck_Dapper() || b.InboxCheck_DapperAot()
-                || b.InboxCheck_EfCore_CompiledQuery() || b.InboxCheck_EfCore_NoTracking())
+                || b.InboxCheck_EfCore_CompiledQuery() || b.InboxCheck_EfCore_NoTracking() || b.InboxCheck_EfCore_Tracking())
             {
                 throw new InvalidOperationException("InboxCheck parity mismatch.");
             }
 
-            if (b.InboxInsert_HandWritten_AdoNet() != 1 || b.InboxInsert_Dapper() != 1 || b.InboxInsert_DapperAot() != 1)
+            if (b.InboxInsert_HandWritten_AdoNet() != 1 || b.InboxInsert_Dapper() != 1
+                || b.InboxInsert_DapperAot() != 1 || b.InboxInsert_EfCore_SaveChanges() != 1)
             {
                 throw new InvalidOperationException("InboxInsert parity mismatch.");
             }
 
             if (b.EnqueueSingle_HandWritten_AdoNet() != 1 || b.EnqueueSingle_Dapper() != 1
-                || b.EnqueueSingle_DapperAot() != 1 || b.EnqueueBatch64_Dapper_CommandDefinition() != 1)
+                || b.EnqueueSingle_DapperAot() != 1 || b.EnqueueSingle_EfCore_SaveChanges() != 1)
             {
-                throw new InvalidOperationException("Enqueue parity mismatch.");
+                throw new InvalidOperationException("EnqueueSingle parity mismatch.");
+            }
+
+            if (b.EnqueueBatch64_HandWritten_AdoNet() != 64 || b.EnqueueBatch64_Dapper_CommandDefinition() != 64
+                || b.EnqueueBatch64_DapperAot() != 64 || b.EnqueueBatch64_EfCore_SaveChanges() != 64)
+            {
+                throw new InvalidOperationException("EnqueueBatch64 parity mismatch.");
             }
         }
         finally
@@ -360,17 +510,35 @@ public class PersistenceStoreBenchmarks : IDisposable
 
     private static void AddInboxKeyParams(System.Data.Common.DbCommand cmd)
     {
-        var p1 = cmd.CreateParameter();
-        p1.ParameterName = "@consumerName";
-        p1.Value = "ep";
-        cmd.Parameters.Add(p1);
-        var p2 = cmd.CreateParameter();
-        p2.ParameterName = "@transportName";
-        p2.Value = "rabbit";
-        cmd.Parameters.Add(p2);
-        var p3 = cmd.CreateParameter();
-        p3.ParameterName = "@messageId";
-        p3.Value = "m1";
-        cmd.Parameters.Add(p3);
+        AddParam(cmd, "@consumerName", DbType.String, "ep");
+        AddParam(cmd, "@transportName", DbType.String, "rabbit");
+        AddParam(cmd, "@messageId", DbType.String, "m1");
+    }
+
+    private static void AddInboxValueParams(System.Data.Common.DbCommand cmd)
+    {
+        AddParam(cmd, "@messageType", DbType.String, "bench.order");
+        AddParam(cmd, "@processedAtUtc", DbType.DateTime2, DateTime.UtcNow);
+    }
+
+    private static void AddEnqueueParams(System.Data.Common.DbCommand cmd, OutboxMessage m)
+    {
+        AddParam(cmd, "@id", DbType.Guid, m.Id);
+        AddParam(cmd, "@messageId", DbType.String, m.MessageId);
+        AddParam(cmd, "@messageType", DbType.String, m.MessageType);
+        AddParam(cmd, "@schemaVersion", DbType.Int32, m.SchemaVersion);
+        AddParam(cmd, "@contentType", DbType.String, m.ContentType);
+        AddParam(cmd, "@payload", DbType.String, m.Payload);
+        AddParam(cmd, "@headers", DbType.String, m.Headers);
+        AddParam(cmd, "@createdAtUtc", DbType.DateTime2, m.CreatedAtUtc);
+    }
+
+    private static void AddParam(System.Data.Common.DbCommand cmd, string name, DbType dbType, object value)
+    {
+        var p = cmd.CreateParameter();
+        p.ParameterName = name;
+        p.DbType = dbType;
+        p.Value = value;
+        cmd.Parameters.Add(p);
     }
 }
