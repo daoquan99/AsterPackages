@@ -256,6 +256,9 @@ internal sealed class FakeRabbitMqBroker
     public Exception? DeadLetterPublishException { get; set; }
     public Func<Task>? BeforeDeadLetterPublishAsync { get; set; }
     public Func<string, string, CancellationToken, Task>? BeforeBasicPublishAsync { get; set; }
+    public Func<string, string, IReadOnlyBasicProperties, ulong, CancellationToken, Task>? BasicPublishConfirmAsync { get; set; }
+    public Func<string, CancellationToken, Task>? BeforeExchangeDeclareAsync { get; set; }
+    public Func<string, CancellationToken, Task>? BeforeBasicCancelAsync { get; set; }
 
     public IReadOnlyList<DeadLetterPublishRecord> DeadLetters
     {
@@ -397,14 +400,17 @@ internal sealed class FakeRabbitMqChannel : IChannel
     private readonly List<NackRecord> _nacks = [];
     private readonly List<RejectRecord> _rejects = [];
     private readonly List<string> _opsOrder = [];
+    private readonly Dictionary<ulong, TaskCompletionSource> _pendingPublishConfirms = new();
     private IAsyncBasicConsumer? _consumer;
     private string? _consumerTag;
     private bool _cancelled;
     private int _isOpen = 1;
     private ulong _nextDeliveryTag;
+    private ulong _nextPublishSeqNo;
     private int _activeDispatches;
     private ushort _prefetchCount;
     private ushort _dispatchConcurrency;
+    private int _exchangeDeclareCount;
 
     public FakeRabbitMqChannel(int channelNumber, CreateChannelOptions? options, FakeRabbitMqBroker broker, FakeRabbitMqConnection? ownerConnection = null)
     {
@@ -451,6 +457,8 @@ internal sealed class FakeRabbitMqChannel : IChannel
     public IReadOnlyList<RejectRecord> Rejects { get { lock (_gate) return _rejects.ToArray(); } }
     public IReadOnlyList<string> OpsOrder { get { lock (_gate) return _opsOrder.ToArray(); } }
     public int UnackedCount { get { lock (_gate) return _unacked.Count; } }
+    public int ExchangeDeclareCount => Volatile.Read(ref _exchangeDeclareCount);
+    public int PendingPublishConfirmCount { get { lock (_gate) return _pendingPublishConfirms.Count; } }
 
     public bool IsTagUnacked(ulong deliveryTag)
     {
@@ -480,7 +488,13 @@ internal sealed class FakeRabbitMqChannel : IChannel
     public event AsyncEventHandler<FlowControlEventArgs>? FlowControlAsync { add { } remove { } }
     public event AsyncEventHandler<ShutdownEventArgs>? ChannelShutdownAsync;
 
-    public ValueTask<ulong> GetNextPublishSequenceNumberAsync(CancellationToken cancellationToken = default) => ValueTask.FromResult(1UL);
+    public ValueTask<ulong> GetNextPublishSequenceNumberAsync(CancellationToken cancellationToken = default)
+    {
+        lock (_gate)
+        {
+            return ValueTask.FromResult(_nextPublishSeqNo + 1UL);
+        }
+    }
 
     public Task BasicQosAsync(uint prefetchSize, ushort prefetchCount, bool global, CancellationToken cancellationToken = default)
     {
@@ -519,8 +533,13 @@ internal sealed class FakeRabbitMqChannel : IChannel
         return Task.FromResult(tag);
     }
 
-    public Task BasicCancelAsync(string consumerTag, bool noWait = false, CancellationToken cancellationToken = default)
+    public async Task BasicCancelAsync(string consumerTag, bool noWait = false, CancellationToken cancellationToken = default)
     {
+        if (_broker.BeforeBasicCancelAsync is { } hook)
+        {
+            await hook(consumerTag, cancellationToken).ConfigureAwait(false);
+        }
+
         lock (_gate)
         {
             _cancelled = true;
@@ -528,7 +547,6 @@ internal sealed class FakeRabbitMqChannel : IChannel
         }
 
         _broker.UnregisterConsumerChannel(this);
-        return Task.CompletedTask;
     }
 
     public ValueTask BasicAckAsync(ulong deliveryTag, bool multiple, CancellationToken cancellationToken = default)
@@ -700,18 +718,89 @@ internal sealed class FakeRabbitMqChannel : IChannel
     {
         cancellationToken.ThrowIfCancellationRequested();
 
+        if (_broker.BeforeBasicPublishAsync is null && _broker.BasicPublishConfirmAsync is null)
+        {
+            lock (_gate)
+            {
+                EnsureOpenLocked();
+                _nextPublishSeqNo++;
+            }
+
+            await FinalizeFakePublishAsync(exchange, routingKey, basicProperties, body).ConfigureAwait(false);
+            return;
+        }
+
+        ulong seqNo;
+        TaskCompletionSource confirmTcs;
         lock (_gate)
         {
             EnsureOpenLocked();
+            seqNo = ++_nextPublishSeqNo;
+            confirmTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _pendingPublishConfirms[seqNo] = confirmTcs;
         }
 
-        if (_broker.BeforeBasicPublishAsync is { } beforePub)
+        using var ctr = cancellationToken.Register(static state =>
         {
-            await beforePub(exchange, routingKey, cancellationToken).ConfigureAwait(false);
+            var (ch, id, tcs, ct) = ((FakeRabbitMqChannel, ulong, TaskCompletionSource, CancellationToken))state!;
+            ch.RemovePendingPublishConfirm(id);
+            tcs.TrySetCanceled(ct);
+        }, (this, seqNo, confirmTcs, cancellationToken));
+
+        _ = RunConfirmFlowAsync(seqNo, confirmTcs, exchange, routingKey, basicProperties, body, cancellationToken);
+        await confirmTcs.Task.ConfigureAwait(false);
+    }
+
+    private async Task RunConfirmFlowAsync<TProperties>(
+        ulong seqNo,
+        TaskCompletionSource confirmTcs,
+        string exchange,
+        string routingKey,
+        TProperties basicProperties,
+        ReadOnlyMemory<byte> body,
+        CancellationToken cancellationToken) where TProperties : IReadOnlyBasicProperties, IAmqpHeader
+    {
+        try
+        {
+            if (_broker.BeforeBasicPublishAsync is { } beforePub)
+            {
+                await beforePub(exchange, routingKey, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (_broker.BasicPublishConfirmAsync is { } confirmHook)
+            {
+                await confirmHook(exchange, routingKey, basicProperties, seqNo, cancellationToken).ConfigureAwait(false);
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            lock (_gate)
+            {
+                EnsureOpenLocked();
+                _pendingPublishConfirms.Remove(seqNo);
+            }
+
+            await FinalizeFakePublishAsync(exchange, routingKey, basicProperties, body).ConfigureAwait(false);
+            confirmTcs.TrySetResult();
         }
+        catch (OperationCanceledException oce)
+        {
+            RemovePendingPublishConfirm(seqNo);
+            confirmTcs.TrySetCanceled(oce.CancellationToken.CanBeCanceled ? oce.CancellationToken : cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            RemovePendingPublishConfirm(seqNo);
+            confirmTcs.TrySetException(ex);
+        }
+    }
 
-        cancellationToken.ThrowIfCancellationRequested();
-
+    private async ValueTask FinalizeFakePublishAsync<TProperties>(
+        string exchange,
+        string routingKey,
+        TProperties basicProperties,
+        ReadOnlyMemory<byte> body) where TProperties : IReadOnlyBasicProperties, IAmqpHeader
+    {
         var bodyBytes = body.ToArray();
         _broker.RecordPublished(OwnerConnection?.ClientProvidedName, exchange, routingKey, basicProperties, bodyBytes);
 
@@ -750,6 +839,14 @@ internal sealed class FakeRabbitMqChannel : IChannel
         }
     }
 
+    private void RemovePendingPublishConfirm(ulong seqNo)
+    {
+        lock (_gate)
+        {
+            _pendingPublishConfirms.Remove(seqNo);
+        }
+    }
+
     public ValueTask BasicPublishAsync<TProperties>(string exchange, string routingKey, bool mandatory, TProperties basicProperties, ReadOnlyMemory<byte> body, IDisposable? propertiesLifetime, CancellationToken cancellationToken = default) where TProperties : IReadOnlyBasicProperties, IAmqpHeader
         => BasicPublishAsync(exchange, routingKey, mandatory, basicProperties, body, cancellationToken);
 
@@ -768,8 +865,14 @@ internal sealed class FakeRabbitMqChannel : IChannel
     public Task<BasicGetResult?> BasicGetAsync(string queue, bool autoAck, CancellationToken cancellationToken = default)
         => Task.FromResult<BasicGetResult?>(null);
 
-    public Task ExchangeDeclareAsync(string exchange, string type, bool durable, bool autoDelete, IDictionary<string, object?>? arguments = null, bool passive = false, bool noWait = false, CancellationToken cancellationToken = default)
-        => Task.CompletedTask;
+    public async Task ExchangeDeclareAsync(string exchange, string type, bool durable, bool autoDelete, IDictionary<string, object?>? arguments = null, bool passive = false, bool noWait = false, CancellationToken cancellationToken = default)
+    {
+        Interlocked.Increment(ref _exchangeDeclareCount);
+        if (_broker.BeforeExchangeDeclareAsync is { } hook)
+        {
+            await hook(exchange, cancellationToken).ConfigureAwait(false);
+        }
+    }
 
     public Task ExchangeDeclarePassiveAsync(string exchange, CancellationToken cancellationToken = default) => Task.CompletedTask;
     public Task ExchangeDeleteAsync(string exchange, bool ifUnused = false, bool noWait = false, CancellationToken cancellationToken = default) => Task.CompletedTask;
@@ -829,6 +932,7 @@ internal sealed class FakeRabbitMqChannel : IChannel
     private async Task CloseCoreAsync(ShutdownEventArgs args)
     {
         List<BrokerQueuedMessage> toRequeue;
+        List<TaskCompletionSource> pendingConfirms;
         string? queue;
         AsyncEventHandler<ShutdownEventArgs>? shutdownHandler;
         lock (_gate)
@@ -844,7 +948,18 @@ internal sealed class FakeRabbitMqChannel : IChannel
             queue = ConsumedQueue;
             toRequeue = _unacked.OrderByDescending(kv => kv.Key).Select(kv => kv.Value).ToList();
             _unacked.Clear();
+            pendingConfirms = _pendingPublishConfirms.Values.ToList();
+            _pendingPublishConfirms.Clear();
             shutdownHandler = ChannelShutdownAsync;
+        }
+
+        if (pendingConfirms.Count > 0)
+        {
+            var closedEx = new AlreadyClosedException(args);
+            foreach (var pending in pendingConfirms)
+            {
+                pending.TrySetException(closedEx);
+            }
         }
 
         _broker.UnregisterConsumerChannel(this);

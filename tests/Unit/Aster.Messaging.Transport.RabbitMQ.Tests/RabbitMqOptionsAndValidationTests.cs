@@ -64,8 +64,26 @@ public sealed class RabbitMqOptionsAndValidationTests
         Assert.Throws<InvalidOperationException>(() => transport.ConsumerAckBatchSize = 16);
         Assert.Throws<InvalidOperationException>(() => transport.ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(10));
         Assert.Throws<InvalidOperationException>(() => transport.ConsumerPrefetchMemoryBudgetBytes = 64L * 1024 * 1024);
+        Assert.Throws<InvalidOperationException>(() => transport.MaxInFlightPublishesPerChannel = 32);
 
         await transport.Stop();
+    }
+
+    [Fact]
+    public void MaxInFlightPublishesPerChannel_DefaultAndValidation()
+    {
+        var transport = new RabbitMqTransport();
+        Assert.Equal(128, transport.MaxInFlightPublishesPerChannel);
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => transport.MaxInFlightPublishesPerChannel = 0);
+        Assert.Throws<ArgumentOutOfRangeException>(() => transport.MaxInFlightPublishesPerChannel = -1);
+        Assert.Throws<ArgumentOutOfRangeException>(() => transport.MaxInFlightPublishesPerChannel = 4097);
+
+        foreach (var valid in new[] { 1, 64, 128, 4096 })
+        {
+            transport.MaxInFlightPublishesPerChannel = valid;
+            Assert.Equal(valid, transport.MaxInFlightPublishesPerChannel);
+        }
     }
 
     [Fact]

@@ -4,6 +4,7 @@ using System.IO;
 using System.Net.Sockets;
 using System.Text;
 using RabbitMQ.Client;
+using RabbitMQ.Client.Events;
 using RabbitMQ.Client.Exceptions;
 
 namespace Aster.Messaging.Transport.RabbitMQ;
@@ -485,31 +486,74 @@ public sealed partial class RabbitMqTransport
         var slot = SelectIdleFirstSlot(slots, ref _nextDeadLetterSlot, "dead-letter");
         properties.DeliveryMode = DeliveryModes.Persistent;
         var token = timeout.Token;
-        var acquired = false;
+        var permitAcquired = false;
+        var enteredBrokerSection = false;
+        IChannel? channel = null;
+
         try
         {
-            await slot.Gate.WaitAsync(token).ConfigureAwait(false);
-            acquired = true;
+            if (IsDisposeRequested() && !ct.IsCancellationRequested)
+            {
+                throw new InvalidOperationException("RabbitMqTransport is stopping or stopped.");
+            }
+
+            if (!slot.InFlightGate.Wait(0, CancellationToken.None))
+            {
+                await slot.InFlightGate.WaitAsync(token).ConfigureAwait(false);
+            }
+
+            permitAcquired = true;
+
             for (var attempt = 0; ; attempt++)
             {
+                enteredBrokerSection = false;
+                channel = null;
+                var basicPublishInvoked = false;
                 try
                 {
-                    using var guard = slot.Guard.Enter();
-                    var channel = await slot.GetOrCreateChannelAsync(this, token).ConfigureAwait(false);
-                    await channel.BasicPublishAsync(exchange, destination, mandatory: true, properties, body, token).ConfigureAwait(false);
+                    if (!slot.WriteGate.Wait(0, CancellationToken.None))
+                    {
+                        await slot.WriteGate.WaitAsync(token).ConfigureAwait(false);
+                    }
+
+                    Task publishTask;
+                    try
+                    {
+                        enteredBrokerSection = true;
+                        using var guard = slot.Guard.Enter();
+                        channel = await slot.GetOrCreateChannelLockedAsync(this, token).ConfigureAwait(false);
+                        if (!channel.IsOpen)
+                        {
+                            throw new AlreadyClosedException(new ShutdownEventArgs(ShutdownInitiator.Peer, 200, "RabbitMQ channel closed before dead-letter dispatch."));
+                        }
+
+                        basicPublishInvoked = true;
+                        publishTask = channel.BasicPublishAsync(exchange, destination, mandatory: true, properties, body, token).AsTask();
+                    }
+                    catch (Exception ex) when (ex is not PublishException)
+                    {
+                        await slot.ResetChannelCoreAsync(channel).ConfigureAwait(false);
+                        throw;
+                    }
+                    finally
+                    {
+                        slot.ReleaseWriteGate();
+                    }
+
+                    await publishTask.ConfigureAwait(false);
                     return;
                 }
                 catch (OperationInterruptedException ex)
                 {
                     var connection = TryGetOpenConnection();
-                    await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
+                    await slot.ResetChannelIfCurrentAsync(channel, GetSafeDisposeToken()).ConfigureAwait(false);
                     if (IsStoppingOrStopped())
                     {
                         throw new InvalidOperationException("RabbitMqTransport is stopping or stopped.");
                     }
 
                     var refusal = IsChannelLevelRefusal(ex, connection);
-                    if (attempt == 0 && (ex is AlreadyClosedException || refusal))
+                    if (attempt == 0 && ((!basicPublishInvoked && ex is AlreadyClosedException) || refusal))
                     {
                         continue;
                     }
@@ -523,21 +567,30 @@ public sealed partial class RabbitMqTransport
                 }
             }
         }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && IsDisposeRequested())
+        {
+            if (enteredBrokerSection)
+            {
+                await slot.ResetChannelIfCurrentAsync(channel, GetSafeDisposeToken()).ConfigureAwait(false);
+            }
+
+            throw new InvalidOperationException("RabbitMqTransport is stopping or stopped.");
+        }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested && blockedToken.IsCancellationRequested && !IsStoppingOrStopped())
         {
-            if (acquired)
+            if (enteredBrokerSection)
             {
-                await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
+                await slot.ResetChannelIfCurrentAsync(channel, GetSafeDisposeToken()).ConfigureAwait(false);
             }
 
             throw CreatePublishBlockedException();
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            if (acquired)
+            if (enteredBrokerSection)
             {
                 // An abandoned confirm leaves the channel state unknown: never reuse it.
-                await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
+                await slot.ResetChannelIfCurrentAsync(channel, GetSafeDisposeToken()).ConfigureAwait(false);
             }
 
             if (IsPublishConnectionBlocked)
@@ -545,13 +598,13 @@ public sealed partial class RabbitMqTransport
                 throw CreatePublishBlockedException();
             }
 
-            throw CreatePublishTimeoutException(recordConfirmTimeout: acquired);
+            throw CreatePublishTimeoutException(recordConfirmTimeout: enteredBrokerSection);
         }
         catch (OperationCanceledException)
         {
-            if (acquired)
+            if (enteredBrokerSection)
             {
-                await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
+                await slot.ResetChannelIfCurrentAsync(channel, GetSafeDisposeToken()).ConfigureAwait(false);
             }
 
             throw;
@@ -569,15 +622,15 @@ public sealed partial class RabbitMqTransport
 
             throw CreatePublishUnavailableException("RabbitMQ channel could not be allocated.");
         }
-        catch (ObjectDisposedException) when (IsStoppingOrStopped())
+        catch (ObjectDisposedException) when (IsDisposeRequested() || IsStoppingOrStopped())
         {
             throw new InvalidOperationException("RabbitMqTransport is stopping or stopped.");
         }
         catch (Exception ex) when (ex is IOException or SocketException or BrokerUnreachableException or ConnectFailureException)
         {
-            if (acquired)
+            if (enteredBrokerSection)
             {
-                await slot.ResetChannelAsync(CancellationToken.None).ConfigureAwait(false);
+                await slot.ResetChannelIfCurrentAsync(channel, GetSafeDisposeToken()).ConfigureAwait(false);
             }
 
             if (IsStoppingOrStopped())
@@ -589,15 +642,9 @@ public sealed partial class RabbitMqTransport
         }
         finally
         {
-            if (acquired)
+            if (permitAcquired)
             {
-                try
-                {
-                    slot.Gate.Release();
-                }
-                catch (ObjectDisposedException) when (IsStoppingOrStopped())
-                {
-                }
+                slot.ReleaseInFlightPermit();
             }
         }
     }

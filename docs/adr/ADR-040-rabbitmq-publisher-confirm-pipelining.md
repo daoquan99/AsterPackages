@@ -1,0 +1,35 @@
+# ADR-040: RabbitMQ Single-Channel Publisher Confirm Pipelining
+
+**Status:** Accepted (2026-12-06, Phase 12 Wave B1)
+
+## Context & Problem
+
+In `1.0.0-rc.3`, `RabbitMqTransport` pooled `PublisherChannelCount` channels (`_publisherSlots`, default `Math.Clamp(Environment.ProcessorCount, 1, 16)`, max `128`) and `DeadLetterChannelCount = 2` dead-letter/redelivery channels (`_deadLetterSlots`). Each `PublisherChannelSlot` guarded its `IChannel` with a single `SemaphoreSlim(1, 1)` held across the entire `BasicPublishAsync` call—including awaiting the broker's publisher confirm (`basic.ack` / `basic.nack`).
+
+Phase 11 comparison analysis (`docs/specs/aster/tasks.md` Phase 11 Continuation Point 2 & Point 3) showed:
+- `RabbitMQ.Client` 7.3.0 (`Channel.BasicPublishCoreAsync`) already protects sequence-number allocation and frame transmission with an internal `_confirmSemaphore` (`SemaphoreSlim(1, 1)`), releases that semaphore before awaiting the per-sequence `TaskCompletionSource` in `_confirmsTaskCompletionSources`, and fails all pending confirmations with `AlreadyClosedException` / `OperationInterruptedException` on channel shutdown.
+- Holding `slot.Gate` (`SemaphoreSlim(1, 1)`) across the confirm RTT restricted each channel to 1 in-flight publish at a time, causing high-concurrency multi-hop single-publish workloads (e.g., C2 `compare.rabbitmq.mediator.aster`, 32+ concurrent single-publishers) to queue behind confirm latency on each channel (~4k msg/s ceiling at default `PublisherChannelCount = 16`, or ~1× confirm-RTT rate per slot).
+
+## Decision
+
+1. **Split per-slot concurrency control into bounded pipeline permits (`InFlightGate`) + short frame-write serialization (`WriteGate`):**
+   - Each `PublisherChannelSlot` maintains:
+     - `InFlightGate` (`SemaphoreSlim(maxInFlight, maxInFlight)`): bounds concurrent unconfirmed publishes awaiting broker confirms on that channel (`MaxInFlightPublishesPerChannel`).
+     - `WriteGate` (`SemaphoreSlim(1, 1)` + `ChannelGuard`): serializes ONLY channel creation/recreation (`GetOrCreateChannelLockedAsync`, `ResetChannelCoreAsync`), missing-exchange declarations (`DeclareExchangeAndRebindEndpointsAsync`), and initiating `IChannel.BasicPublishAsync(...)` (frame write). `WriteGate` and `ChannelGuard` are released **before** awaiting the returned confirmation `Task`, preserving single-writer channel usage (`MaxObservedConcurrentChannelUsage == 1`) while allowing up to `MaxInFlightPublishesPerChannel` confirmations to await concurrently on one `IChannel`.
+   - Applied uniformly across all four publish paths: `PublishCore`, `SendCore`, `PublishBatchCore` (per-item sliding window inside `WriteGate` chunks without holding `WriteGate` while awaiting `InFlightGate` when `items.Count > MaxInFlightPublishesPerChannel`), and `PublishConfirmedCopyAsync` (`DeadLetterSlots` for consumer dead-lettering, delayed redelivery, and DLQ `Inspect`/`Requeue`).
+
+2. **Public option & defaults (`RabbitMqTransport.MaxInFlightPublishesPerChannel`):**
+   - Added `public int MaxInFlightPublishesPerChannel { get; set; }` on `RabbitMqTransport` (immutable after `Start()`, validated range **`1..4096`**, `ArgumentOutOfRangeException` outside range).
+   - **Default: `128`** — aligned with `RabbitMQ.Client` 7.x's built-in `ThrottlingRateLimiter` concurrency default (`128`), providing sufficient pipeline depth per channel to overlap Raft quorum commit ticks (~25k–64k+ msg/s theoretical ceiling on a single channel at 2–5 ms confirm RTT) while bounding total confirm-tracking memory across `PublisherChannelCount = 16` (`16 × 128 = 2,048` pending `TaskCompletionSource` entries; message bodies are already written to the transport stream and are not retained by the channel). Setting `MaxInFlightPublishesPerChannel = 1` restores strict 1-in-flight-per-channel serialization.
+
+3. **Safety invariants across channel resets, nacks, timeouts, and cache eviction:**
+   - **Generation/instance-safe channel reset (`ResetChannelIfCurrentAsync`):** Resets compare `ReferenceEquals(_channel, targetChannel)` via `Interlocked.CompareExchange` before closing the failed `IChannel` once (`PublisherChannelResetCount`), preventing concurrent failing confirmations from an old channel from tearing down a freshly recreated replacement channel.
+   - **No silent duplicate retry after wire dispatch on non-refusal channel closes:** Once a publish frame has been dispatched onto the wire (`dispatched == true`), non-refusal `AlreadyClosedException` (such as broker channel/connection kill or another caller's timeout-triggered `ResetChannel`) fails immediately with `TransportUnavailableException` rather than retrying internally, avoiding library-caused duplicates while preserving at-least-once semantics for caller/outbox retries. Channel-level refusals (`403`/`404`/`406`, e.g., out-of-band exchange deletion) still evict `_declaredExchanges`, reset the channel once, and retry once (`attempt == 0 -> 1`), as do pre-dispatch channel failures (`!dispatched`).
+   - **Selective broker nack/return:** `PublishException` affects only the specific sequence number nacked or returned by the broker; sibling pipelined confirms on the same channel succeed and the channel remains open (`PublisherChannelResetCount` unchanged).
+   - **Wave A hardening preserved:** `InFlightGate` and `WriteGate` wait timeouts (before entering broker RPC/dispatch) pass `recordConfirmTimeout: false` so client-side queueing never triggers spurious durable consumer pauses (`P2-B`); `TransportUnavailableException` and broker confirm timeouts retain the instance `_publishFailureOriginToken` (`P2-A`); `ConnectionBlocked` / `Shutdown` / `Starting` reconciliation (`P2-C`) and `_declaredExchanges` eviction on unexpected channel shutdown (Phase 10 P1) remain intact.
+
+## Consequences & Trade-offs
+
+- **At-least-once delivery preserved (not exactly-once):** If a channel or connection drops while multiple confirms are pending, all in-flight publishes whose confirms had not yet arrived fail with `TransportUnavailableException`; callers (such as `OutboxDispatcher`) retry unconfirmed messages, which may produce duplicates if the broker already routed a message before the drop.
+- **Batch chunking when `items.Count > MaxInFlightPublishesPerChannel`:** `PublishBatch` streams items in strict index order up to `MaxInFlightPublishesPerChannel` concurrent confirmations per channel, releasing each permit individually on confirmation so large batches (`up to TransportBatch.MaxItems = 1000`) never self-deadlock even when `MaxInFlightPublishesPerChannel` is small (e.g., `1` or `4`). If an earlier channel closes mid-batch before all items are emitted, emission stops cleanly so out-of-order partial sending on a replacement channel does not occur.
+- **Timeout blast radius on shared channel:** When any single in-flight publish on a channel hits `PublishTimeout`, `ResetChannelIfCurrentAsync` closes that `IChannel` so its abandoned sequence state is never reused; any sibling in-flight confirms still pending on that channel fail fast with `TransportUnavailableException` and release their `InFlightGate` permits immediately.

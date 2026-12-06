@@ -15,6 +15,7 @@ messaging.AddTransport<RabbitMqTransport>("rabbit", t =>
     t.InitialConnectRetryDelay = TimeSpan.FromSeconds(1);    // doubles up to 30 s
     t.PublishTimeout = TimeSpan.FromSeconds(30);
     t.PublisherChannelCount = Math.Clamp(Environment.ProcessorCount, 1, 16); // configurable 1..128 (R11-03); check broker channel_max
+    t.MaxInFlightPublishesPerChannel = 128;                  // configurable 1..4096, default 128 (ADR-040 confirm pipelining)
     t.ConsumerAckBatchSize = 32;                             // 1..4096, default 32 (ADR-035)
     t.ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(5); // >0..30 s, default 5 ms
     t.ConsumerPrefetchMemoryBudgetBytes = 256L * 1024 * 1024; // default 256 MiB per endpoint (null = uncapped)
@@ -64,8 +65,9 @@ During endpoint provisioning, RabbitMQ declares:
 - **Queue collision rule:** Registering an endpoint named `<x>.dead-letter` when endpoint `<x>` already exists (or `<x>.retry.<ms>`) is rejected with `MessagingConfigurationException` because `<x>` reserves those queue names.
 - Pre-existing queues/exchanges with incompatible arguments trigger `406 PRECONDITION_FAILED` surfaced as `MessagingConfigurationException`.
 
-## Connection Isolation & Consumer Ack Batching (ADR-035, ADR-038)
+## Connection Isolation, Publisher Pipelining & Consumer Ack Batching (ADR-035, ADR-038, ADR-040)
 
+- **Publisher confirm pipelining (`MaxInFlightPublishesPerChannel = 128` by default; ADR-040):** Each pooled publisher and dead-letter channel pipelines up to `MaxInFlightPublishesPerChannel` (`1..4096`, default `128`) concurrent `BasicPublishAsync` confirmations across `Publish`, `Send`, `PublishBatch`, and confirmed DLQ/redelivery copies (`PublishDeadLetterAsync`, `ScheduleRedelivery`, `IDeadLetterQueueAdmin`), serializing only channel setup/exchange declaration/frame writes via a short write gate without holding a lock across broker confirm RTT. Set `MaxInFlightPublishesPerChannel = 1` to restore strict one-in-flight-per-channel serialization. Client-side queue waits on `InFlightGate` or `WriteGate` do not trigger false confirm-timeout consumer pauses; channel/connection drops while confirms are pending fail all affected in-flight callers with `TransportUnavailableException` (no silent internal duplicate retries after wire dispatch, preserving at-least-once semantics—not exactly-once); single-message broker nacks/returns affect only that message without resetting the channel; and channel-level `403`/`404`/`406` refusals evict `_declaredExchanges`, reset the channel once, and retry cleanly.
 - **Separate publish and consume connections (`SeparateConsumerConnection = true` by default):** Following RabbitMQ's official connection-isolation recommendation, `RabbitMqTransport` opens **2** independent connections per instance (both with `AutomaticRecoveryEnabled` and `TopologyRecoveryEnabled` governed by `AutomaticRecovery`):
   - `<baseName>-publish`: serves publisher channels, `IDeadLetterQueueAdmin`, delayed redelivery, and consumer dead-letter republishes (where `<baseName>` is `ClientProvidedName` or `aster-<transportName>`; URIs/secrets are never included).
   - `<baseName>-consume`: serves all consumer channels and exclusive temporary reply endpoints (`Temporary = true`).
