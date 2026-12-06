@@ -464,3 +464,22 @@ Coordinator: Claude. Builders: agy → codex (fallback). Reviewers: codex, agy. 
   - Performance P2-D: at low concurrency the default prefetch is below rc.3's (budget 256 MiB / max message 16 MiB, so prefetch is 16 when concurrency ≤ 16). To be decided in the Phase 12 measurement window (rabbitmq.e2e 5x).
   - Soak/chaos NITs: no latency-drift gate; `ChaosMaxDuplicateRatio` default 0.50 should be ≤ 0.05; chaos runner failure paths lack tests; chaos event notes are not masked.
   - The 1h soak and full chaos matrix have not been run yet (measurement window).
+
+### 2026-12-06 — Phase 12 — Wave B3 merged (`p12-perf-baseline`)
+- **Scope:** `eng/scripts/perf-compare.ps1`, `.github/workflows/perf.yml` (file only, not pushed), `docs/benchmarks/README.md`, `PerfCompareScriptTests`. No changes to `src/` or to frozen tests.
+- **Rules:** a regression requires that the min–max ranges do not overlap AND that the median delta exceeds the threshold (5% micro / 10% load). If `Baseline_StjDirect` drifts more than ±20%, the result is INVALID.
+- **Exit codes:**
+
+  | Exit | Meaning | Includes |
+  |---|---|---|
+  | 0 | PASS | |
+  | 1 | REGRESSION | |
+  | 2 | INVALID | benchmark or scenario missing from the candidate (unless `-AllowMissing`); load status outside the allowlist |
+  | 3 | tooling error | binding or input errors |
+
+  The workflow never promotes the baseline on exit 2 or 3, and a scheduled run never auto-bootstraps a baseline.
+- **Review history:**
+  - Review 1: BLOCKED by P1, because a missing benchmark or scenario produced PASS.
+  - fix1 (65f9ba3): re-review APPROVED, but raised P2s: a bind error exited 1 and could promote the baseline; a threshold of `5,5` was parsed as 55.
+  - fix2 (ce7ebb8): Coordinator verified that `abc`, `5000`, `5,5` and `-Action Foo` all exit 3. LoadHarness.Tests: 173/173.
+- **Deferred NIT:** a scheduled run with no baseline only emits a warning and stays green.

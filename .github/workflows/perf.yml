@@ -1,0 +1,405 @@
+# Performance regression check workflow (Phase 12 Wave B3).
+# Runs a reduced BDN + LoadHarness suite on a fixed self-hosted Linux runner,
+# compares against the stored baseline artifact, and uploads comparison results.
+
+name: perf
+
+on:
+  workflow_dispatch:
+    inputs:
+      job:
+        description: 'BenchmarkDotNet job preset for microbenchmarks'
+        required: false
+        default: 'short'
+        type: choice
+        options:
+          - short
+          - default
+      repeat:
+        description: 'Number of isolated repeat runs per benchmark class / load scenario'
+        required: false
+        default: '3'
+        type: string
+      run_load:
+        description: 'Also run the reduced Docker LoadHarness scenario (rabbitmq.e2e)'
+        required: false
+        default: true
+        type: boolean
+      micro_threshold_pct:
+        description: 'Microbenchmark median slowdown regression threshold (%)'
+        required: false
+        default: '5'
+        type: string
+      load_threshold_pct:
+        description: 'LoadHarness throughput drop regression threshold (%)'
+        required: false
+        default: '10'
+        type: string
+      update_baseline:
+        description: 'Publish current run as the stored perf-baseline-linux-x64 artifact'
+        required: false
+        default: false
+        type: boolean
+      bootstrap_baseline:
+        description: 'Allow seeding initial perf-baseline-linux-x64 when no baseline artifact exists'
+        required: false
+        default: false
+        type: boolean
+  schedule:
+    - cron: '0 2 * * *'
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: perf-self-hosted-linux
+  cancel-in-progress: false
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+
+jobs:
+  perf:
+    runs-on: [self-hosted, linux, x64, aster-perf]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+            11.0.x
+
+      - name: Validate workflow_dispatch inputs
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        shell: pwsh
+        env:
+          PERF_REPEAT: ${{ inputs.repeat || '3' }}
+          MICRO_THRESHOLD_PCT: ${{ inputs.micro_threshold_pct || '5' }}
+          LOAD_THRESHOLD_PCT: ${{ inputs.load_threshold_pct || '10' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $inv = [System.Globalization.CultureInfo]::InvariantCulture
+          if ($env:PERF_REPEAT -notmatch '\A\d+\z') {
+            Write-Error "Invalid workflow_dispatch input repeat='$($env:PERF_REPEAT)': expected an integer between 1 and 100." -ErrorAction Continue
+            exit 3
+          }
+          $repeatInt = 0
+          if (-not [int]::TryParse($env:PERF_REPEAT, [System.Globalization.NumberStyles]::None, $inv, [ref]$repeatInt) -or $repeatInt -lt 1 -or $repeatInt -gt 100) {
+            Write-Error "Invalid workflow_dispatch input repeat='$($env:PERF_REPEAT)': must be between 1 and 100." -ErrorAction Continue
+            exit 3
+          }
+          foreach ($entry in @(
+            @{ Name = 'micro_threshold_pct'; Value = $env:MICRO_THRESHOLD_PCT },
+            @{ Name = 'load_threshold_pct'; Value = $env:LOAD_THRESHOLD_PCT }
+          )) {
+            $raw = $entry.Value
+            if ($raw -notmatch '^\d+(\.\d+)?$' -or $raw -notmatch '\A\d+(\.\d+)?\z') {
+              Write-Error "Invalid workflow_dispatch input $($entry.Name)='$raw': expected a number matching '^\d+(\.\d+)?$' between 0 and 1000." -ErrorAction Continue
+              exit 3
+            }
+            $parsed = 0.0
+            if (-not [double]::TryParse($raw, [System.Globalization.NumberStyles]::AllowDecimalPoint, $inv, [ref]$parsed) -or $parsed -lt 0.0 -or $parsed -gt 1000.0) {
+              Write-Error "Invalid workflow_dispatch input $($entry.Name)='$raw': must be between 0 and 1000." -ErrorAction Continue
+              exit 3
+            }
+          }
+
+      - name: Shut down dotnet build servers before measurement
+        shell: pwsh
+        run: |
+          dotnet build-server shutdown
+
+      - name: Run reduced microbenchmark suite (A1-A4, includes Baseline_StjDirect)
+        shell: pwsh
+        env:
+          PERF_JOB: ${{ inputs.job || 'short' }}
+          PERF_REPEAT: ${{ inputs.repeat || '3' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repeatInt = [int]$env:PERF_REPEAT
+          pwsh eng/scripts/bench.ps1 `
+            -Project Aster.Benchmarks.Messaging `
+            -Job $env:PERF_JOB `
+            -Filter '*.A?Aster*' `
+            -Label perf `
+            -Affinity auto `
+            -Repeat $repeatInt
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+      - name: Run reduced LoadHarness suite (rabbitmq.e2e)
+        if: ${{ github.event_name == 'schedule' || inputs.run_load }}
+        shell: pwsh
+        env:
+          PERF_REPEAT: ${{ inputs.repeat || '3' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repeatInt = [int]$env:PERF_REPEAT
+          pwsh eng/scripts/load.ps1 `
+            -Scenario rabbitmq.e2e `
+            -Label perf `
+            -Messages 20000 `
+            -Warmup 2000 `
+            -PayloadBytes 512 `
+            -Producers 8 `
+            -ConsumerConcurrency 8 `
+            -Prefetch 256 `
+            -Repeat $repeatInt `
+            -MaxDuration 300s `
+            -Affinity auto `
+            -ArtifactsDir artifacts/load/perf-current `
+            -OutputPath artifacts/load/perf-current/load-perf.md
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+      - name: Stage current run baseline bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sha = (git rev-parse --short=7 HEAD).Trim()
+          $microDir = "artifacts/bench/perf-$sha"
+          $storeArgs = @(
+            '-NoProfile', '-File', 'eng/scripts/perf-compare.ps1',
+            '-Action', 'Store',
+            '-MicroPath', $microDir,
+            '-Commit', $sha,
+            '-Label', 'perf',
+            '-BaselineDir', 'artifacts/perf-current'
+          )
+          if (Test-Path 'artifacts/load/perf-current/summary.json') {
+            $storeArgs += @('-LoadPath', 'artifacts/load/perf-current/summary.json')
+          }
+          & pwsh @storeArgs
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+      - name: Upload current run artifact
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: perf-run-${{ github.run_number }}
+          path: |
+            artifacts/perf-current/
+            artifacts/bench/perf-*/environment.md
+            artifacts/bench/perf-*/summary.*
+            artifacts/load/perf-current/load-perf.md
+            artifacts/load/perf-current/summary.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Locate latest stored baseline artifact
+        id: find_baseline
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $artifactLines = & gh api --paginate "repos/$($env:GITHUB_REPO)/actions/artifacts?name=perf-baseline-linux-x64&per_page=100" --jq '.artifacts[] | @json'
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Failed to query stored perf-baseline-linux-x64 artifacts." -ErrorAction Continue
+            exit 1
+          }
+          $candidates = @(
+            $artifactLines |
+              Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+              ForEach-Object { $_ | ConvertFrom-Json } |
+              Where-Object {
+                -not $_.expired -and
+                $null -ne $_.workflow_run -and
+                $_.workflow_run.head_branch -eq 'main'
+              } |
+              Sort-Object -Property created_at -Descending
+          )
+          $foundRunId = ''
+          $sawRunQueryError = $false
+          foreach ($art in $candidates) {
+            $runJson = & gh api "repos/$($env:GITHUB_REPO)/actions/runs/$($art.workflow_run.id)"
+            if ($LASTEXITCODE -ne 0) {
+              $sawRunQueryError = $true
+              Write-Warning "Skipping baseline artifact $($art.id): failed to query workflow run $($art.workflow_run.id)."
+              continue
+            }
+            $runObj = $runJson | ConvertFrom-Json
+            if ($runObj.status -eq 'completed' -and $runObj.conclusion -eq 'success' -and $runObj.path -eq '.github/workflows/perf.yml') {
+              $foundRunId = [string]$art.workflow_run.id
+              break
+            }
+          }
+          if ([string]::IsNullOrEmpty($foundRunId) -and $sawRunQueryError) {
+            Write-Error "Failed to verify candidate baseline workflow run(s); aborting to avoid overwriting baseline." -ErrorAction Continue
+            exit 1
+          }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "run_id=$foundRunId"
+
+      - name: Download stored baseline artifact
+        if: ${{ steps.find_baseline.outputs.run_id != '' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: perf-baseline-linux-x64
+          run-id: ${{ steps.find_baseline.outputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: artifacts/perf-baseline-download
+
+      - name: Compare current run against stored baseline
+        id: compare
+        shell: pwsh
+        env:
+          HAS_BASELINE: ${{ steps.find_baseline.outputs.run_id != '' }}
+          MICRO_THRESHOLD_PCT: ${{ inputs.micro_threshold_pct || '5' }}
+          LOAD_THRESHOLD_PCT: ${{ inputs.load_threshold_pct || '10' }}
+          UPDATE_BASELINE: ${{ inputs.update_baseline }}
+          BOOTSTRAP_BASELINE: ${{ inputs.bootstrap_baseline }}
+          RUN_LOAD: ${{ github.event_name == 'schedule' || inputs.run_load }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $inv = [System.Globalization.CultureInfo]::InvariantCulture
+          foreach ($entry in @(
+            @{ Name = 'micro_threshold_pct'; Value = $env:MICRO_THRESHOLD_PCT },
+            @{ Name = 'load_threshold_pct'; Value = $env:LOAD_THRESHOLD_PCT }
+          )) {
+            $raw = $entry.Value
+            if ($raw -notmatch '^\d+(\.\d+)?$' -or $raw -notmatch '\A\d+(\.\d+)?\z') {
+              Add-Content -Path $env:GITHUB_OUTPUT -Value "status=TOOLING_ERROR"
+              Write-Error "Invalid $($entry.Name)='$raw': expected a number matching '^\d+(\.\d+)?$' between 0 and 1000." -ErrorAction Continue
+              exit 3
+            }
+            $parsed = 0.0
+            if (-not [double]::TryParse($raw, [System.Globalization.NumberStyles]::AllowDecimalPoint, $inv, [ref]$parsed) -or $parsed -lt 0.0 -or $parsed -gt 1000.0) {
+              Add-Content -Path $env:GITHUB_OUTPUT -Value "status=TOOLING_ERROR"
+              Write-Error "Invalid $($entry.Name)='$raw': must be between 0 and 1000." -ErrorAction Continue
+              exit 3
+            }
+          }
+          if ($env:UPDATE_BASELINE -eq 'true' -and $env:GITHUB_REF -ne 'refs/heads/main') {
+            Write-Error "Cannot promote perf-baseline-linux-x64 from ref '$($env:GITHUB_REF)'; baseline promotion is restricted to 'refs/heads/main'." -ErrorAction Continue
+            exit 1
+          }
+          if ($env:UPDATE_BASELINE -eq 'true' -and $env:RUN_LOAD -ne 'true') {
+            Write-Error "Cannot promote perf-baseline-linux-x64 with run_load=false because it would overwrite the combined baseline without LoadHarness data." -ErrorAction Continue
+            exit 1
+          }
+          if ($env:BOOTSTRAP_BASELINE -eq 'true' -and $env:GITHUB_REF -ne 'refs/heads/main') {
+            Write-Error "Cannot bootstrap perf-baseline-linux-x64 from ref '$($env:GITHUB_REF)'; baseline bootstrap is restricted to 'refs/heads/main'." -ErrorAction Continue
+            exit 1
+          }
+          if ($env:BOOTSTRAP_BASELINE -eq 'true' -and $env:RUN_LOAD -ne 'true') {
+            Write-Error "Cannot bootstrap perf-baseline-linux-x64 with run_load=false because initial baseline requires LoadHarness data." -ErrorAction Continue
+            exit 1
+          }
+          $sha = (git rev-parse --short=7 HEAD).Trim()
+          $candDir = "artifacts/perf-current/$sha"
+          if ($env:HAS_BASELINE -ne 'true') {
+            $canBootstrap = ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') -and ($env:BOOTSTRAP_BASELINE -eq 'true') -and ($env:GITHUB_REF -eq 'refs/heads/main') -and ($env:RUN_LOAD -eq 'true')
+            $willPromote = ($env:UPDATE_BASELINE -eq 'true') -and ($env:GITHUB_REF -eq 'refs/heads/main') -and ($env:RUN_LOAD -eq 'true')
+            if ($env:GITHUB_EVENT_NAME -eq 'schedule') {
+              Write-Host "::warning::No stored baseline artifact (perf-baseline-linux-x64) found on scheduled run (it may have expired after 90-day retention). Auto-bootstrap is disabled; run workflow_dispatch on main with bootstrap_baseline=true to seed a new baseline."
+            }
+            elseif ($willPromote) {
+              Write-Host "::notice::No stored baseline artifact (perf-baseline-linux-x64) found; publishing current run as baseline because update_baseline=true on main."
+            }
+            elseif ($canBootstrap) {
+              Write-Host "::notice::No stored baseline artifact (perf-baseline-linux-x64) found; bootstrapping initial baseline from this workflow_dispatch run on main."
+            }
+            else {
+              Write-Host "::warning::No stored baseline artifact (perf-baseline-linux-x64) found; skipping comparison and baseline bootstrap."
+            }
+            if ($env:GITHUB_STEP_SUMMARY) {
+              $seedNote = if ($willPromote) {
+                'This run on `main` with `update_baseline=true` will publish the current run as the stored baseline.'
+              }
+              elseif ($canBootstrap) {
+                'This `workflow_dispatch` run on `main` with `bootstrap_baseline=true` will seed the baseline.'
+              }
+              else {
+                'Auto-bootstrap is disabled; trigger `workflow_dispatch` on `main` with `bootstrap_baseline=true` and `run_load=true` to seed the baseline.'
+              }
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "## Performance Comparison`n`nNo stored ``perf-baseline-linux-x64`` baseline artifact found. $seedNote"
+            }
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "status=NO_BASELINE"
+            exit 0
+          }
+
+          $baselineSubDirs = @(Get-ChildItem -Path 'artifacts/perf-baseline-download' -Directory)
+          $baseDir = if ($baselineSubDirs.Count -eq 1 -and ((Test-Path (Join-Path $baselineSubDirs[0].FullName 'micro')) -or (Test-Path (Join-Path $baselineSubDirs[0].FullName 'load')))) {
+            $baselineSubDirs[0].FullName
+          }
+          else {
+            'artifacts/perf-baseline-download'
+          }
+
+          $compareArgs = @(
+            '-NoProfile', '-File', 'eng/scripts/perf-compare.ps1',
+            '-Action', 'Compare',
+            '-MicroThresholdPct', $env:MICRO_THRESHOLD_PCT,
+            '-LoadThresholdPct', $env:LOAD_THRESHOLD_PCT,
+            '-RequireControl',
+            '-OutDir', 'artifacts/perf-compare'
+          )
+          if ($env:RUN_LOAD -eq 'true') {
+            $compareArgs += @('-Baseline', $baseDir, '-Candidate', $candDir)
+          }
+          else {
+            $compareArgs += @('-MicroBaseline', $baseDir, '-MicroCandidate', $candDir)
+          }
+          & pwsh @compareArgs
+          $exitCode = $LASTEXITCODE
+
+          if ((Test-Path 'artifacts/perf-compare/perf-compare.md') -and $env:GITHUB_STEP_SUMMARY) {
+            Get-Content 'artifacts/perf-compare/perf-compare.md' -Raw | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          }
+
+          if ($exitCode -eq 2) {
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "status=INVALID"
+            Write-Warning "Performance comparison marked INVALID (noisy machine, missing baseline items, or environment mismatch). Baseline will not be promoted."
+            exit 2
+          }
+          if ($exitCode -eq 3) {
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "status=TOOLING_ERROR"
+            Write-Error "Performance comparison tooling/invocation error (exit code 3). Baseline will not be promoted." -ErrorAction Continue
+            exit 3
+          }
+          if ($exitCode -eq 1) {
+            if ($env:UPDATE_BASELINE -eq 'true' -and $env:GITHUB_REF -eq 'refs/heads/main') {
+              Add-Content -Path $env:GITHUB_OUTPUT -Value "status=REGRESSION_PROMOTED"
+              Write-Warning "Performance regression detected (exit code 1), continuing because update_baseline=true."
+              exit 0
+            }
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "status=REGRESSION"
+            Write-Error "Performance regression detected (exit code 1)." -ErrorAction Continue
+            exit 1
+          }
+          if ($exitCode -ne 0) {
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "status=TOOLING_ERROR"
+            Write-Error "Unexpected perf-compare exit code $exitCode. Baseline will not be promoted." -ErrorAction Continue
+            exit $exitCode
+          }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "status=PASS"
+
+      - name: Upload comparison report
+        if: ${{ always() && hashFiles('artifacts/perf-compare/perf-compare.*') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: perf-compare-${{ github.run_number }}
+          path: artifacts/perf-compare/
+          retention-days: 30
+
+      - name: Update stored baseline artifact (manual promotion or explicit bootstrap)
+        if: ${{ success() && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.run_load) && (inputs.update_baseline || (github.event_name == 'workflow_dispatch' && inputs.bootstrap_baseline && steps.find_baseline.outputs.run_id == '')) }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: perf-baseline-linux-x64
+          path: artifacts/perf-current/
+          retention-days: 90
