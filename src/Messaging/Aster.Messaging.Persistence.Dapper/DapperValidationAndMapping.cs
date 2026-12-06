@@ -1,0 +1,260 @@
+using System.Buffers;
+using System.Collections.Frozen;
+using System.Data;
+using System.Data.Common;
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using Microsoft.Extensions.Logging;
+
+namespace Aster.Messaging.Persistence.Dapper;
+
+internal static class DapperSchemaValidation
+{
+    public const int SqlServerMaxIdentifierChars = 128;
+    public const int PostgreSqlMaxIdentifierUtf8Bytes = 63;
+
+    private static readonly SearchValues<char> ControlChars = SearchValues.Create(
+        "\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\u0008\u0009\u000A\u000B\u000C\u000D\u000E\u000F" +
+        "\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001A\u001B\u001C\u001D\u001E\u001F\u007F");
+
+    public static void ValidateCommonSchema(string? schema, string dialectName, List<string> errors)
+    {
+        if (string.IsNullOrWhiteSpace(schema))
+        {
+            errors.Add($"Dapper {dialectName} schema name cannot be null, empty, or whitespace.");
+            return;
+        }
+
+        if (!string.Equals(schema, schema.Trim(), StringComparison.Ordinal))
+        {
+            errors.Add($"Dapper {dialectName} schema name cannot start or end with whitespace.");
+        }
+
+        if (schema.AsSpan().IndexOfAny(ControlChars) >= 0)
+        {
+            errors.Add($"Dapper {dialectName} schema name contains control characters.");
+        }
+    }
+
+    public static void ValidateMessagingOptions(
+        AsterDapperMessagingOptions options,
+        IDapperPersistenceProvider provider,
+        List<string> errors)
+    {
+        provider.ValidateSchemaName(options.Schema, errors);
+
+        if (string.IsNullOrWhiteSpace(options.ConnectionString) && options.ConnectionFactory is null)
+        {
+            errors.Add($"Dapper {provider.ProviderName} requires either ConnectionString or ConnectionFactory.");
+        }
+
+        if (options.BulkInsertThreshold < 1)
+        {
+            errors.Add($"BulkInsertThreshold must be at least 1 (actual: {options.BulkInsertThreshold}).");
+        }
+
+        if (options.CommandTimeout <= TimeSpan.Zero)
+        {
+            errors.Add($"CommandTimeout must be greater than zero (actual: {options.CommandTimeout}).");
+        }
+
+        if (options.DefaultTransport is not null && string.IsNullOrWhiteSpace(options.DefaultTransport))
+        {
+            errors.Add("DefaultTransport cannot be empty or whitespace when specified.");
+        }
+    }
+
+    public static void ValidateInboxOptions(AsterDapperInboxOptions options, List<string> errors)
+    {
+        if (options.Consumers.Count == 0)
+        {
+            errors.Add("AddAsterDapperInbox requires at least one consumer registered in Consumers.");
+        }
+    }
+
+    public static void ValidateSagaStoreOptions(AsterDapperSagaStoreOptions options, List<string> errors)
+    {
+        if (options.Sagas.Count == 0)
+        {
+            errors.Add("AddAsterDapperSagaStore requires at least one saga data CLR type registered in Sagas.");
+        }
+    }
+
+    public static void ValidateCleanupOptions(AsterDapperCleanupOptions options, List<string> errors)
+    {
+        if (options.Interval <= TimeSpan.Zero)
+        {
+            errors.Add($"AsterDapperCleanupOptions.Interval must be greater than zero (actual: {options.Interval}).");
+        }
+
+        if (options.PublishedOutboxRetention <= TimeSpan.Zero)
+        {
+            errors.Add($"AsterDapperCleanupOptions.PublishedOutboxRetention must be greater than zero (actual: {options.PublishedOutboxRetention}).");
+        }
+
+        if (options.ProcessedInboxRetention <= TimeSpan.Zero)
+        {
+            errors.Add($"AsterDapperCleanupOptions.ProcessedInboxRetention must be greater than zero (actual: {options.ProcessedInboxRetention}).");
+        }
+
+        if (options.CompletedSagaRetention.HasValue && options.CompletedSagaRetention.Value <= TimeSpan.Zero)
+        {
+            errors.Add($"AsterDapperCleanupOptions.CompletedSagaRetention must be greater than zero when specified (actual: {options.CompletedSagaRetention}).");
+        }
+
+        if (options.ReplayHorizon < TimeSpan.Zero)
+        {
+            errors.Add($"AsterDapperCleanupOptions.ReplayHorizon cannot be negative (actual: {options.ReplayHorizon}).");
+        }
+
+        if (options.PublishedOutboxRetention < options.ReplayHorizon)
+        {
+            errors.Add($"AsterDapperCleanupOptions.PublishedOutboxRetention ({options.PublishedOutboxRetention}) must be greater than or equal to ReplayHorizon ({options.ReplayHorizon}).");
+        }
+
+        if (options.BatchSize is <= 0 or > 50_000)
+        {
+            errors.Add($"AsterDapperCleanupOptions.BatchSize must be between 1 and 50,000 (actual: {options.BatchSize}).");
+        }
+
+        if (options.MaxBatchesPerRun is <= 0 or > 1_000)
+        {
+            errors.Add($"AsterDapperCleanupOptions.MaxBatchesPerRun must be between 1 and 1,000 (actual: {options.MaxBatchesPerRun}).");
+        }
+    }
+
+    public static void ThrowIfErrors(List<string> errors)
+    {
+        if (errors.Count > 0)
+        {
+            throw new MessagingConfigurationException(errors);
+        }
+    }
+}
+
+internal static class DapperGuidGenerator
+{
+    public static Guid NewSequentialId(TimeProvider timeProvider)
+    {
+#if NET9_0_OR_GREATER
+        return Guid.CreateVersion7(timeProvider.GetUtcNow());
+#else
+        return Guid.NewGuid();
+#endif
+    }
+}
+
+internal static class DapperEnvelopeMapper
+{
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+
+    public static string SerializeHeaders(IReadOnlyDictionary<string, string> headers)
+    {
+        if (headers.Count == 0)
+        {
+            return "{}";
+        }
+
+        return JsonSerializer.Serialize(headers, JsonOptions);
+    }
+
+    public static IReadOnlyDictionary<string, string> DeserializeHeaders(string headersJson)
+    {
+        if (string.IsNullOrEmpty(headersJson) || string.Equals(headersJson, "{}", StringComparison.Ordinal))
+        {
+            return FrozenDictionary<string, string>.Empty;
+        }
+
+        var parsed = JsonSerializer.Deserialize<Dictionary<string, string>>(headersJson, JsonOptions);
+        if (parsed is null || parsed.Count == 0)
+        {
+            return FrozenDictionary<string, string>.Empty;
+        }
+
+        return parsed.ToFrozenDictionary(StringComparer.Ordinal);
+    }
+
+    public static string EncodePayload(ReadOnlyMemory<byte> body) =>
+        Encoding.UTF8.GetString(body.Span);
+
+    public static ReadOnlyMemory<byte> DecodePayload(string payload) =>
+        Encoding.UTF8.GetBytes(payload);
+
+    public static DateTime EnsureUtc(DateTime value) =>
+        value.Kind switch
+        {
+            DateTimeKind.Utc => value,
+            DateTimeKind.Unspecified => DateTime.SpecifyKind(value, DateTimeKind.Utc),
+            _ => value.ToUniversalTime(),
+        };
+
+    public static DateTimeOffset EnsureUtcOffset(DateTime value) =>
+        new(EnsureUtc(value), TimeSpan.Zero);
+
+    public static string TruncateError(string error, int maxLength = 4000)
+    {
+        if (string.IsNullOrEmpty(error))
+        {
+            return "Unknown error.";
+        }
+
+        return error.Length <= maxLength ? error : error[..maxLength];
+    }
+}
+
+internal static class DapperConflictRetry
+{
+    /// <summary>Must match <c>MessagingCleanupService.DeadlockRetryExhaustedDataKey</c>.</summary>
+    internal const string DeadlockRetryExhaustedDataKey = "Aster.Messaging.Persistence.DeadlockRetryExhausted";
+
+    private const int MaxAttempts = 4; // 1 initial + 3 retries
+
+    public static bool IsDeadlockRetryExhausted(Exception exception) =>
+        exception is MessagingException && exception.Data[DeadlockRetryExhaustedDataKey] is true;
+
+    public static MessagingException CreateDeadlockRetryExhaustedException(string providerName, string operation, Exception innerException)
+    {
+        var ex = new MessagingException(
+            $"Dapper {providerName} outbox store '{operation}' failed after exhausting deadlock retries.",
+            innerException);
+        ex.Data[DeadlockRetryExhaustedDataKey] = true;
+        return ex;
+    }
+
+    public static async Task<T> ExecuteAsync<T>(
+        IDapperPersistenceProvider provider,
+        string operation,
+        TimeProvider timeProvider,
+        ILogger logger,
+        Func<CancellationToken, Task<T>> action,
+        CancellationToken cancellationToken)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            try
+            {
+                return await action(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (provider.IsTransientConflict(ex))
+            {
+                if (attempt >= MaxAttempts)
+                {
+                    DapperLog.TransientConflictExhausted(logger, provider.ProviderName, operation, attempt);
+                    throw CreateDeadlockRetryExhaustedException(provider.ProviderName, operation, ex);
+                }
+
+                var delayMs = attempt switch
+                {
+                    1 => 5,
+                    2 => 15,
+                    _ => 35,
+                };
+                DapperLog.TransientConflictRetried(logger, provider.ProviderName, operation, attempt, delayMs);
+                await Task.Delay(TimeSpan.FromMilliseconds(delayMs), timeProvider, cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+}

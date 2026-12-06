@@ -22,6 +22,9 @@
     <Project Path="src/Messaging/Aster.Messaging.Persistence.SqlServer/Aster.Messaging.Persistence.SqlServer.csproj" />
     <Project Path="src/Messaging/Aster.Messaging.Persistence.PostgreSql/Aster.Messaging.Persistence.PostgreSql.csproj" />
     <Project Path="src/Messaging/Aster.Messaging.Persistence.MongoDb/Aster.Messaging.Persistence.MongoDb.csproj" />
+    <Project Path="src/Messaging/Aster.Messaging.Persistence.Dapper/Aster.Messaging.Persistence.Dapper.csproj" />
+    <Project Path="src/Messaging/Aster.Messaging.Persistence.Dapper.SqlServer/Aster.Messaging.Persistence.Dapper.SqlServer.csproj" />
+    <Project Path="src/Messaging/Aster.Messaging.Persistence.Dapper.PostgreSql/Aster.Messaging.Persistence.Dapper.PostgreSql.csproj" />
     <Project Path="src/Messaging/Aster.Messaging.Transport.Redis/Aster.Messaging.Transport.Redis.csproj" />
     <Project Path="src/Messaging/Aster.Messaging.Serialization.NewtonsoftJson/Aster.Messaging.Serialization.NewtonsoftJson.csproj" />
   </Folder>
@@ -38,6 +41,7 @@
     <Project Path="tests/Unit/Aster.Messaging.Persistence.EFCore.Tests/Aster.Messaging.Persistence.EFCore.Tests.csproj" />
     <Project Path="tests/Unit/Aster.Messaging.Persistence.PostgreSql.Tests/Aster.Messaging.Persistence.PostgreSql.Tests.csproj" />
     <Project Path="tests/Unit/Aster.Messaging.Persistence.MongoDb.Tests/Aster.Messaging.Persistence.MongoDb.Tests.csproj" />
+    <Project Path="tests/Unit/Aster.Messaging.Persistence.Dapper.Tests/Aster.Messaging.Persistence.Dapper.Tests.csproj" />
     <Project Path="tests/Unit/Aster.Messaging.Transport.Redis.Tests/Aster.Messaging.Transport.Redis.Tests.csproj" />
     <Project Path="tests/Unit/Aster.Messaging.Serialization.NewtonsoftJson.Tests/Aster.Messaging.Serialization.NewtonsoftJson.Tests.csproj" />
   </Folder>
@@ -54,7 +58,9 @@
     <Project Path="tests/Integration/RabbitMQ/Aster.Messaging.Transport.RabbitMQ.IntegrationTests/Aster.Messaging.Transport.RabbitMQ.IntegrationTests.csproj" />
     <Project Path="tests/Integration/Kafka/Aster.Messaging.Transport.Kafka.IntegrationTests/Aster.Messaging.Transport.Kafka.IntegrationTests.csproj" />
     <Project Path="tests/Integration/SqlServer/Aster.Messaging.Persistence.SqlServer.IntegrationTests/Aster.Messaging.Persistence.SqlServer.IntegrationTests.csproj" />
+    <Project Path="tests/Integration/SqlServer/Aster.Messaging.Persistence.Dapper.SqlServer.IntegrationTests/Aster.Messaging.Persistence.Dapper.SqlServer.IntegrationTests.csproj" />
     <Project Path="tests/Integration/PostgreSql/Aster.Messaging.Persistence.PostgreSql.IntegrationTests/Aster.Messaging.Persistence.PostgreSql.IntegrationTests.csproj" />
+    <Project Path="tests/Integration/PostgreSql/Aster.Messaging.Persistence.Dapper.PostgreSql.IntegrationTests/Aster.Messaging.Persistence.Dapper.PostgreSql.IntegrationTests.csproj" />
     <Project Path="tests/Integration/MongoDb/Aster.Messaging.Persistence.MongoDb.IntegrationTests/Aster.Messaging.Persistence.MongoDb.IntegrationTests.csproj" />
     <Project Path="tests/Integration/Redis/Aster.Messaging.Transport.Redis.IntegrationTests/Aster.Messaging.Transport.Redis.IntegrationTests.csproj" />
   </Folder>

@@ -12,7 +12,7 @@ public sealed class PackageBoundaryTests
     [
         "RabbitMQ", "Microsoft.EntityFrameworkCore", "Microsoft.Data.SqlClient", "Autofac",
         "Confluent", "OpenTelemetry", "Microsoft.Extensions.Diagnostics.HealthChecks", "Microsoft.CodeAnalysis",
-        "Npgsql", "MongoDB", "StackExchange.Redis", "Newtonsoft.Json",
+        "Npgsql", "MongoDB", "StackExchange.Redis", "Newtonsoft.Json", "Dapper",
     ];
 
     /// <summary>Allowed Aster.* references per assembly: derived from the single source of truth in <see cref="ProjectDependencyTests.Allowed"/>.</summary>
@@ -40,6 +40,11 @@ public sealed class PackageBoundaryTests
 
         // Optional Newtonsoft.Json serializer adapter (ADR-031): exposes JsonSerializerSettings and ISerializationBinder for legacy interop.
         ["Aster.Messaging.Serialization.NewtonsoftJson"] = (["Newtonsoft.Json"], ["Newtonsoft.Json"]),
+
+        // Phase 12 Wave B2 (ADR-039): Dapper adapters reference Dapper and the DB driver internally but must never expose them on public APIs.
+        ["Aster.Messaging.Persistence.Dapper"] = (["Dapper"], []),
+        ["Aster.Messaging.Persistence.Dapper.SqlServer"] = (["Dapper", "Microsoft.Data.SqlClient"], []),
+        ["Aster.Messaging.Persistence.Dapper.PostgreSql"] = (["Dapper", "Npgsql"], []),
     };
 
     private static string[] ForbiddenReferencesFor(string assembly) =>

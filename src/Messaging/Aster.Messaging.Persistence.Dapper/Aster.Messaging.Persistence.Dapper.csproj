@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageId>Aster.Messaging.Persistence.Dapper</PackageId>
+    <RootNamespace>Aster.Messaging.Persistence.Dapper</RootNamespace>
+    <Description>Lightweight Dapper persistence core for ASTER Messaging: shared outbox publisher, inbox idempotency middleware, saga store, cleanup service and schema initializer contracts.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Aster.Messaging.Abstractions\Aster.Messaging.Abstractions.csproj" />
+    <ProjectReference Include="..\Aster.Messaging\Aster.Messaging.csproj" />
+    <ProjectReference Include="..\Aster.Messaging.Persistence.Abstractions\Aster.Messaging.Persistence.Abstractions.csproj" />
+    <ProjectReference Include="..\Aster.Messaging.Persistence\Aster.Messaging.Persistence.csproj" />
+    <PackageReference Include="Dapper" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.Options" />
+    <InternalsVisibleTo Include="Aster.Messaging.Persistence.Dapper.SqlServer" />
+    <InternalsVisibleTo Include="Aster.Messaging.Persistence.Dapper.PostgreSql" />
+    <InternalsVisibleTo Include="Aster.Messaging.Persistence.Dapper.Tests" />
+    <InternalsVisibleTo Include="Aster.Messaging.Persistence.Dapper.SqlServer.IntegrationTests" />
+    <InternalsVisibleTo Include="Aster.Messaging.Persistence.Dapper.PostgreSql.IntegrationTests" />
+  </ItemGroup>
+</Project>
