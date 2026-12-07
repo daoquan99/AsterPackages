@@ -67,11 +67,11 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
   - Tightened `MongoOutboxStore` Step 1 claim filtering to always require `_id: { $type: "binData" }` and tightened `TryBsonToGuid` to require exact 16-byte binary UUIDs.
 
 ### Performance
-- **Phase 12 summary (measured results: see report in `docs/benchmarks/report-p12.md` once coordinator measurements are published; benchmark index at [docs/benchmarks/README.md](docs/benchmarks/README.md)):**
+- **Phase 12 summary (measured results: see [docs/benchmarks/report-p12.md](docs/benchmarks/report-p12.md); benchmark index at [docs/benchmarks/README.md](docs/benchmarks/README.md)):**
   - **RabbitMQ confirm pipelining & prefetch default (`ADR-040`, `ADR-035`):** Pipelined concurrent `BasicPublishAsync` confirmations up to `MaxInFlightPublishesPerChannel` (`128` default) per pooled channel without holding locks across broker RTT, and restored `ConsumerPrefetchMemoryBudgetBytes = null` (opt-in) so automatic durable prefetch retains `1.0.0-rc.3` pipeline saturation.
   - **Dapper persistence & query/plan-cache optimization (`ADR-039`):** Eliminated EF Core change tracking on Dapper workloads with `SqlBulkCopy` / `COPY BINARY` bulk inserts, O(n) `SqlParameterList`/`NpgsqlParameterList`, constant SQL command text for SQL Server query-plan reuse, plain `DbCommand` savepoints preventing Dapper static query-cache growth, and merged multi-row savepoint batches (`BulkInsertThreshold = 32`).
   - **SQL Server outbox clustered-index & dispatcher throughput (`ADR-041`):** Switched SQL Server outbox IDs to internal `SqlGuid`-monotonic keys (avoiding random clustered PK page splits and cleanup deadlocks), added bounded transient `MarkPublished`/`MarkPublishedBatch` retries, and released `InFlightPermits` prior to database completion I/O.
-  - **Verification & regression gating:** Added `Aster.Benchmarks.Persistence`, `Aster.LoadHarness` soak/chaos scenarios, and `eng/scripts/perf-compare.ps1` / `.github/workflows/perf.yml`; measured Phase 12 benchmark and load-harness results are pending before `1.0.0` GA in `docs/benchmarks/report-p12.md` (see report once published; index at [docs/benchmarks/README.md](docs/benchmarks/README.md)).
+  - **Verification & regression gating:** Added `Aster.Benchmarks.Persistence`, `Aster.LoadHarness` soak/chaos scenarios, and `eng/scripts/perf-compare.ps1` / `.github/workflows/perf.yml`; measured Phase 12 benchmark and load-harness results are in [docs/benchmarks/report-p12.md](docs/benchmarks/report-p12.md) (index at [docs/benchmarks/README.md](docs/benchmarks/README.md)).
 
 ## [1.0.0-rc.3] — 2026-12-03
 
