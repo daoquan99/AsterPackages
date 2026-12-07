@@ -465,17 +465,17 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
                 qSchema,
                 deliveries,
                 timeoutSec,
-                appendReleaseSavepoint: largeSavepointName,
                 cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (!largeSavepointSent && ex is OperationCanceledException && !ContainsPostgresException(ex))
         {
-            if (await IsPostgresTransactionAbortedAsync(connection, transaction, timeoutSec).ConfigureAwait(false))
-            {
-                await TryRollbackAndReleaseSavepointAsync(connection, transaction, largeSavepointName, timeoutSec)
-                    .ConfigureAwait(false);
-            }
-
+            await RecoverUnconfirmedMultiChunkSavepointAsync(
+                connection,
+                transaction,
+                qSchema,
+                message.Id,
+                largeSavepointName,
+                timeoutSec).ConfigureAwait(false);
             throw;
         }
         catch
@@ -484,6 +484,14 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
                 .ConfigureAwait(false);
             throw;
         }
+
+        await ExecutePlainNonQueryAsync(
+            connection,
+            transaction,
+            $"RELEASE SAVEPOINT {largeSavepointName};",
+            parameters: null,
+            timeoutSec,
+            CancellationToken.None).ConfigureAwait(false);
     }
 
     public async Task EnqueueBatchMultiRowAsync(
@@ -518,15 +526,31 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
                     qSchema,
                     deliveries,
                     timeoutSec,
-                    appendReleaseSavepoint: null,
                     cancellationToken),
+                cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        if (messages.Count <= EnqueueMessagesChunkSize && deliveries.Count == 0)
+        {
+            var (singleChunkSql, singleChunkParams) = BuildBatchMessagesCommand(
+                qSchema,
+                messages,
+                offset: 0,
+                count: messages.Count,
+                leadingSavepointName: null);
+            await ExecuteCommandInSavepointAsync(
+                connection,
+                transaction,
+                singleChunkSql,
+                singleChunkParams,
+                timeoutSec,
                 cancellationToken).ConfigureAwait(false);
             return;
         }
 
         cancellationToken.ThrowIfCancellationRequested();
         var savepointName = DapperGuidGenerator.CreateSavepointName();
-        var hasDeliveries = deliveries.Count > 0;
         var savepointSent = false;
 
         try
@@ -534,69 +558,19 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
             for (var offset = 0; offset < messages.Count; offset += EnqueueMessagesChunkSize)
             {
                 var count = Math.Min(EnqueueMessagesChunkSize, messages.Count - offset);
-                var isFirstChunk = offset == 0;
-                var isLastCommand = !hasDeliveries && offset + count >= messages.Count;
+                var (sql, dp) = BuildBatchMessagesCommand(
+                    qSchema,
+                    messages,
+                    offset,
+                    count,
+                    leadingSavepointName: offset == 0 ? savepointName : null);
 
-                var sb = new StringBuilder(count * 120 + 320);
-                if (isFirstChunk)
-                {
-                    sb.Append("SAVEPOINT ").Append(savepointName).Append("; ");
-                }
-
-                sb.Append("INSERT INTO ").Append(qSchema).Append(".\"OutboxMessages\" ")
-                    .Append("(\"Id\", \"MessageId\", \"MessageType\", \"SchemaVersion\", \"ContentType\", \"Payload\", \"Headers\", \"CreatedAtUtc\", \"CorrelationId\", \"CausationId\", \"TraceParent\", \"TenantId\", \"PartitionKey\") VALUES ");
-
-                var dp = new NpgsqlParameterList(count * 13);
-                for (var i = 0; i < count; i++)
-                {
-                    if (i > 0)
-                    {
-                        sb.Append(',');
-                    }
-
-                    var suffix = Suffixes[i];
-                    sb.Append("(@id").Append(suffix)
-                        .Append(",@mid").Append(suffix)
-                        .Append(",@mty").Append(suffix)
-                        .Append(",@sv").Append(suffix)
-                        .Append(",@ct").Append(suffix)
-                        .Append(",@pl").Append(suffix)
-                        .Append(",@hd").Append(suffix)
-                        .Append(",@ca").Append(suffix)
-                        .Append(",@cid").Append(suffix)
-                        .Append(",@cau").Append(suffix)
-                        .Append(",@tp").Append(suffix)
-                        .Append(",@tid").Append(suffix)
-                        .Append(",@pk").Append(suffix).Append(')');
-
-                    var m = messages[offset + i];
-                    dp.AddUuid(IdParamNames[i], m.Id);
-                    dp.AddText(MidParamNames[i], m.MessageId);
-                    dp.AddText(MtyParamNames[i], m.MessageType);
-                    dp.AddInteger(SvParamNames[i], m.SchemaVersion);
-                    dp.AddText(CtParamNames[i], m.ContentType);
-                    dp.AddText(PlParamNames[i], m.PayloadText);
-                    dp.AddText(HdParamNames[i], m.HeadersJson);
-                    dp.AddTimestampTz(CaParamNames[i], DapperEnvelopeMapper.EnsureUtc(m.CreatedAtUtc));
-                    dp.AddText(CidParamNames[i], m.CorrelationId);
-                    dp.AddText(CauParamNames[i], m.CausationId);
-                    dp.AddText(TpParamNames[i], m.TraceParent);
-                    dp.AddText(TidParamNames[i], m.TenantId);
-                    dp.AddText(PkParamNames[i], m.PartitionKey);
-                }
-
-                sb.Append(';');
-                if (isLastCommand)
-                {
-                    sb.Append(" RELEASE SAVEPOINT ").Append(savepointName).Append(';');
-                }
-
-                await ExecutePlainNonQueryAsync(connection, transaction, sb.ToString(), dp, timeoutSec, cancellationToken)
+                await ExecutePlainNonQueryAsync(connection, transaction, sql, dp, timeoutSec, cancellationToken)
                     .ConfigureAwait(false);
                 savepointSent = true;
             }
 
-            if (hasDeliveries)
+            if (deliveries.Count > 0)
             {
                 await EnqueueDeliveriesMultiRowCoreAsync(
                     connection,
@@ -604,18 +578,18 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
                     qSchema,
                     deliveries,
                     timeoutSec,
-                    appendReleaseSavepoint: savepointName,
                     cancellationToken).ConfigureAwait(false);
             }
         }
         catch (Exception ex) when (!savepointSent && ex is OperationCanceledException && !ContainsPostgresException(ex))
         {
-            if (await IsPostgresTransactionAbortedAsync(connection, transaction, timeoutSec).ConfigureAwait(false))
-            {
-                await TryRollbackAndReleaseSavepointAsync(connection, transaction, savepointName, timeoutSec)
-                    .ConfigureAwait(false);
-            }
-
+            await RecoverUnconfirmedMultiChunkSavepointAsync(
+                connection,
+                transaction,
+                qSchema,
+                messages[0].Id,
+                savepointName,
+                timeoutSec).ConfigureAwait(false);
             throw;
         }
         catch
@@ -624,6 +598,75 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
                 .ConfigureAwait(false);
             throw;
         }
+
+        // Send RELEASE SAVEPOINT separately on multi-chunk paths with CancellationToken.None so a late
+        // OperationCanceledException after the final chunk executes cannot trigger ROLLBACK TO on a released savepoint.
+        await ExecutePlainNonQueryAsync(
+            connection,
+            transaction,
+            $"RELEASE SAVEPOINT {savepointName};",
+            parameters: null,
+            timeoutSec,
+            CancellationToken.None).ConfigureAwait(false);
+    }
+
+    private static (string Sql, NpgsqlParameterList Parameters) BuildBatchMessagesCommand(
+        string qSchema,
+        IReadOnlyList<OutboxMessageRecord> messages,
+        int offset,
+        int count,
+        string? leadingSavepointName)
+    {
+        var sb = new StringBuilder(count * 120 + 320);
+        if (leadingSavepointName is not null)
+        {
+            sb.Append("SAVEPOINT ").Append(leadingSavepointName).Append("; ");
+        }
+
+        sb.Append("INSERT INTO ").Append(qSchema).Append(".\"OutboxMessages\" ")
+            .Append("(\"Id\", \"MessageId\", \"MessageType\", \"SchemaVersion\", \"ContentType\", \"Payload\", \"Headers\", \"CreatedAtUtc\", \"CorrelationId\", \"CausationId\", \"TraceParent\", \"TenantId\", \"PartitionKey\") VALUES ");
+
+        var dp = new NpgsqlParameterList(count * 13);
+        for (var i = 0; i < count; i++)
+        {
+            if (i > 0)
+            {
+                sb.Append(',');
+            }
+
+            var suffix = Suffixes[i];
+            sb.Append("(@id").Append(suffix)
+                .Append(",@mid").Append(suffix)
+                .Append(",@mty").Append(suffix)
+                .Append(",@sv").Append(suffix)
+                .Append(",@ct").Append(suffix)
+                .Append(",@pl").Append(suffix)
+                .Append(",@hd").Append(suffix)
+                .Append(",@ca").Append(suffix)
+                .Append(",@cid").Append(suffix)
+                .Append(",@cau").Append(suffix)
+                .Append(",@tp").Append(suffix)
+                .Append(",@tid").Append(suffix)
+                .Append(",@pk").Append(suffix).Append(')');
+
+            var m = messages[offset + i];
+            dp.AddUuid(IdParamNames[i], m.Id);
+            dp.AddText(MidParamNames[i], m.MessageId);
+            dp.AddText(MtyParamNames[i], m.MessageType);
+            dp.AddInteger(SvParamNames[i], m.SchemaVersion);
+            dp.AddText(CtParamNames[i], m.ContentType);
+            dp.AddText(PlParamNames[i], m.PayloadText);
+            dp.AddText(HdParamNames[i], m.HeadersJson);
+            dp.AddTimestampTz(CaParamNames[i], DapperEnvelopeMapper.EnsureUtc(m.CreatedAtUtc));
+            dp.AddText(CidParamNames[i], m.CorrelationId);
+            dp.AddText(CauParamNames[i], m.CausationId);
+            dp.AddText(TpParamNames[i], m.TraceParent);
+            dp.AddText(TidParamNames[i], m.TenantId);
+            dp.AddText(PkParamNames[i], m.PartitionKey);
+        }
+
+        sb.Append(';');
+        return (sb.ToString(), dp);
     }
 
     private static async Task EnqueueDeliveriesMultiRowCoreAsync(
@@ -632,21 +675,14 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
         string qSchema,
         IReadOnlyList<OutboxDeliveryRecord> deliveries,
         int timeoutSec,
-        string? appendReleaseSavepoint,
         CancellationToken cancellationToken)
     {
         for (var offset = 0; offset < deliveries.Count; offset += EnqueueDeliveriesChunkSize)
         {
             var count = Math.Min(EnqueueDeliveriesChunkSize, deliveries.Count - offset);
-            var isLastChunk = offset + count >= deliveries.Count;
             var sb = new StringBuilder(count * 100 + 260);
             var dp = new NpgsqlParameterList(count * 8);
             AppendDeliveriesInsertSql(sb, dp, qSchema, deliveries, offset, count, messageIdSourceExpr: null, crossJoinInsMsg: false);
-
-            if (isLastChunk && appendReleaseSavepoint is not null)
-            {
-                sb.Append(" RELEASE SAVEPOINT ").Append(appendReleaseSavepoint).Append(';');
-            }
 
             await ExecutePlainNonQueryAsync(connection, transaction, sb.ToString(), dp, timeoutSec, cancellationToken)
                 .ConfigureAwait(false);
@@ -1898,7 +1934,6 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
         CancellationToken cancellationToken)
     {
         var savepointName = DapperGuidGenerator.CreateSavepointName();
-        var savepointCreated = false;
 
         await ExecutePlainNonQueryAsync(
             connection,
@@ -1907,7 +1942,6 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
             parameters: null,
             timeoutSec,
             cancellationToken).ConfigureAwait(false);
-        savepointCreated = true;
 
         try
         {
@@ -1915,12 +1949,8 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
         }
         catch
         {
-            if (savepointCreated)
-            {
-                await TryRollbackAndReleaseSavepointAsync(connection, transaction, savepointName, timeoutSec)
-                    .ConfigureAwait(false);
-            }
-
+            await TryRollbackAndReleaseSavepointAsync(connection, transaction, savepointName, timeoutSec)
+                .ConfigureAwait(false);
             throw;
         }
 
@@ -1952,6 +1982,60 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
         catch
         {
             // Best-effort savepoint rollback; let original exception propagate.
+        }
+    }
+
+    private static async Task RecoverUnconfirmedMultiChunkSavepointAsync(
+        DbConnection connection,
+        DbTransaction transaction,
+        string qSchema,
+        Guid firstMessageId,
+        string savepointName,
+        int timeoutSec)
+    {
+        // When an unconfirmed OperationCanceledException (without PostgresException) occurs on Chunk 0,
+        // roll back the savepoint only if the transaction entered 25P02 or Chunk 0 already inserted its
+        // OutboxMessages row on the server (avoiding 3B001 on pre-send cancel and preventing orphaned rows).
+        if (await IsPostgresTransactionAbortedAsync(connection, transaction, timeoutSec).ConfigureAwait(false)
+            || await IsOutboxMessagePresentAsync(connection, transaction, qSchema, firstMessageId, timeoutSec).ConfigureAwait(false))
+        {
+            await TryRollbackAndReleaseSavepointAsync(connection, transaction, savepointName, timeoutSec)
+                .ConfigureAwait(false);
+        }
+    }
+
+    private static async Task<bool> IsOutboxMessagePresentAsync(
+        DbConnection connection,
+        DbTransaction transaction,
+        string qSchema,
+        Guid messageId,
+        int timeoutSec)
+    {
+        try
+        {
+            var cmd = connection.CreateCommand();
+            await using (cmd.ConfigureAwait(false))
+            {
+                cmd.Transaction = transaction;
+                cmd.CommandTimeout = timeoutSec;
+                cmd.CommandText = $"""SELECT 1 FROM {qSchema}."OutboxMessages" WHERE "Id" = @id LIMIT 1;""";
+                var param = cmd.CreateParameter();
+                param.ParameterName = "@id";
+                param.DbType = DbType.Guid;
+                param.Value = messageId;
+                cmd.Parameters.Add(param);
+
+                var result = await cmd.ExecuteScalarAsync(CancellationToken.None).ConfigureAwait(false);
+                return result is not null and not DBNull;
+            }
+        }
+        catch (PostgresException ex) when (string.Equals(ex.SqlState, "25P02", StringComparison.Ordinal))
+        {
+            return true;
+        }
+        catch
+        {
+            return false;
         }
     }
 

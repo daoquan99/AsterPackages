@@ -122,19 +122,206 @@ public sealed class DapperOutboxPerformanceTests
         var (batchMsgs, batchDels) = CreateBatch(16, createdUtc, startOrdinal: 50);
         await provider.EnqueueBatchMultiRowAsync(conn, tx, isolatedSchema, batchMsgs, batchDels, TimeSpan.FromSeconds(30), CancellationToken.None);
 
-        // Merged SAVEPOINT into first INSERT and RELEASE SAVEPOINT into last INSERT => 2 commands for batch.
-        Assert.Equal(2, conn.RecordedCommands.Count - singleCount);
+        // Multi-chunk path: merged SAVEPOINT into first INSERT, separate OutboxDeliveries INSERT, separate RELEASE SAVEPOINT => 3 commands.
+        Assert.Equal(3, conn.RecordedCommands.Count - singleCount);
         Assert.StartsWith("SAVEPOINT aster_", conn.RecordedCommands[singleCount].CommandText, StringComparison.Ordinal);
         Assert.Contains($"INSERT INTO \"{isolatedSchema}\".\"OutboxMessages\"", conn.RecordedCommands[singleCount].CommandText, StringComparison.Ordinal);
         Assert.Contains($"INSERT INTO \"{isolatedSchema}\".\"OutboxDeliveries\"", conn.RecordedCommands[singleCount + 1].CommandText, StringComparison.Ordinal);
-        Assert.EndsWith(";", conn.RecordedCommands[singleCount + 1].CommandText, StringComparison.Ordinal);
-        Assert.Contains("RELEASE SAVEPOINT aster_", conn.RecordedCommands[singleCount + 1].CommandText, StringComparison.Ordinal);
+        Assert.DoesNotContain("RELEASE SAVEPOINT", conn.RecordedCommands[singleCount + 1].CommandText, StringComparison.Ordinal);
+        Assert.StartsWith("RELEASE SAVEPOINT aster_", conn.RecordedCommands[singleCount + 2].CommandText, StringComparison.Ordinal);
+
+        // Single-command batch path (<=500 messages, 0 deliveries): merges both SAVEPOINT and RELEASE SAVEPOINT => 1 command.
+        var beforeSingleChunkBatch = conn.RecordedCommands.Count;
+        await provider.EnqueueBatchMultiRowAsync(conn, tx, isolatedSchema, batchMsgs, [], TimeSpan.FromSeconds(30), CancellationToken.None);
+        Assert.Equal(1, conn.RecordedCommands.Count - beforeSingleChunkBatch);
+        Assert.StartsWith("SAVEPOINT aster_", conn.RecordedCommands[beforeSingleChunkBatch].CommandText, StringComparison.Ordinal);
+        Assert.Contains($"INSERT INTO \"{isolatedSchema}\".\"OutboxMessages\"", conn.RecordedCommands[beforeSingleChunkBatch].CommandText, StringComparison.Ordinal);
+        Assert.Contains("RELEASE SAVEPOINT aster_", conn.RecordedCommands[beforeSingleChunkBatch].CommandText, StringComparison.Ordinal);
 
         // Verify Dapper's static query cache did NOT accumulate any unique savepoint SQL strings for this schema.
         var cachedForSchema = SqlMapper.GetCachedSQL()
             .Where(t => t.Item2.Contains(isolatedSchema, StringComparison.Ordinal))
             .ToArray();
         Assert.Empty(cachedForSchema);
+    }
+
+    [Fact]
+    public async Task SqlServer_SaveCarryingFirstChunk_PreCancelledRunsZeroCommands_And_Chunk0LateOceRollsBack()
+    {
+        using var innerConn = new InspectingDbConnection(useSqlParams: true);
+        innerConn.Open();
+        using var innerTx = innerConn.BeginTransaction();
+        var provider = new SqlServerDapperPersistenceProvider();
+
+        var createdUtc = new DateTime(2026, 12, 7, 8, 0, 0, DateTimeKind.Utc);
+        var (msgs, dels) = CreateBatch(4, createdUtc, startOrdinal: 0);
+
+        using var preCancelled = new CancellationTokenSource();
+        preCancelled.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            provider.EnqueueBatchMultiRowAsync(innerConn, innerTx, "messaging", msgs, dels, TimeSpan.FromSeconds(30), preCancelled.Token));
+
+        Assert.Empty(innerConn.RecordedCommands);
+
+        var singleMsg = CreateMessage(999, createdUtc);
+        var largeDels = Enumerable.Range(0, 205)
+            .Select(i => CreateDelivery(singleMsg.Id, i, scheduledUtc: null, routingKey: null))
+            .ToArray();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            provider.EnqueueSingleAsync(innerConn, innerTx, "messaging", singleMsg, largeDels, TimeSpan.FromSeconds(30), preCancelled.Token));
+
+        Assert.Empty(innerConn.RecordedCommands);
+
+        // Chunk-0 late OCE after OutboxMessages executes on EnqueueBatchMultiRowAsync must still invoke TryRollbackSavepointAsync
+        // (scoped SET XACT_ABORT OFF + ROLLBACK TRANSACTION @sp) so chunk-0 OutboxMessages are never orphaned.
+        await using var hookConn1 = new HookedInspectingDbConnection(
+            innerConn,
+            shouldThrowOceAfterNonQuery: sql => sql.Contains("[OutboxMessages]", StringComparison.Ordinal));
+        await using var hookTx1 = hookConn1.WrapExistingTransaction(innerTx);
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            provider.EnqueueBatchMultiRowAsync(hookConn1, hookTx1, "messaging", msgs, dels, TimeSpan.FromSeconds(30), CancellationToken.None));
+
+        Assert.Equal(2, innerConn.RecordedCommands.Count);
+        var batchSp = Assert.IsType<string>(Assert.Single(innerConn.RecordedCommands[0].Parameters, p => p.ParameterName == "@savepointName").Value);
+        Assert.Contains("SET XACT_ABORT OFF;", innerConn.RecordedCommands[1].CommandText, StringComparison.Ordinal);
+        Assert.Contains("ROLLBACK TRANSACTION @sp;", innerConn.RecordedCommands[1].CommandText, StringComparison.Ordinal);
+        Assert.Equal(batchSp, Assert.Single(innerConn.RecordedCommands[1].Parameters, p => p.ParameterName == "@savepointName").Value);
+
+        // Chunk-0 late OCE after OutboxMessages executes on >200-delivery EnqueueSingleAsync must also invoke TryRollbackSavepointAsync.
+        innerConn.RecordedCommands.Clear();
+        await using var hookConn2 = new HookedInspectingDbConnection(
+            innerConn,
+            shouldThrowOceAfterNonQuery: sql => sql.Contains("[OutboxMessages]", StringComparison.Ordinal));
+        await using var hookTx2 = hookConn2.WrapExistingTransaction(innerTx);
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            provider.EnqueueSingleAsync(hookConn2, hookTx2, "messaging", singleMsg, largeDels, TimeSpan.FromSeconds(30), CancellationToken.None));
+
+        Assert.Equal(2, innerConn.RecordedCommands.Count);
+        var largeSp = Assert.IsType<string>(Assert.Single(innerConn.RecordedCommands[0].Parameters, p => p.ParameterName == "@savepointName").Value);
+        Assert.Contains("SET XACT_ABORT OFF;", innerConn.RecordedCommands[1].CommandText, StringComparison.Ordinal);
+        Assert.Contains("ROLLBACK TRANSACTION @sp;", innerConn.RecordedCommands[1].CommandText, StringComparison.Ordinal);
+        Assert.Equal(largeSp, Assert.Single(innerConn.RecordedCommands[1].Parameters, p => p.ParameterName == "@savepointName").Value);
+    }
+
+    [Fact]
+    public async Task PostgreSql_LateOceAfterLastChunkExecutes_RollsBackToActiveSavepoint_OnMultiChunk_AndSkipsRollbackOnSingleCommand()
+    {
+        using var innerConn = new InspectingDbConnection(useSqlParams: false);
+        innerConn.Open();
+        using var innerTx = innerConn.BeginTransaction();
+        var provider = new PostgreSqlDapperPersistenceProvider(
+            Options.Create(new AsterDapperMessagingOptions { ConnectionString = "Host=localhost;Database=UnitTest;Include Error Detail=false" }),
+            NullLogger<PostgreSqlDapperPersistenceProvider>.Instance);
+
+        var createdUtc = new DateTime(2026, 12, 7, 8, 0, 0, DateTimeKind.Utc);
+        var (msgs, dels) = CreateBatch(4, createdUtc, startOrdinal: 0);
+
+        // Multi-chunk batch: late OCE after OutboxDeliveries executes -> RELEASE was NOT merged, so ROLLBACK TO + RELEASE runs safely.
+        await using var hookConn1 = new HookedInspectingDbConnection(
+            innerConn,
+            shouldThrowOceAfterNonQuery: sql => sql.Contains("\"OutboxDeliveries\"", StringComparison.Ordinal));
+        await using var hookTx1 = hookConn1.WrapExistingTransaction(innerTx);
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            provider.EnqueueBatchMultiRowAsync(hookConn1, hookTx1, "messaging", msgs, dels, TimeSpan.FromSeconds(30), CancellationToken.None));
+
+        Assert.Equal(3, innerConn.RecordedCommands.Count);
+        Assert.DoesNotContain("RELEASE SAVEPOINT", innerConn.RecordedCommands[1].CommandText, StringComparison.Ordinal);
+        Assert.StartsWith("ROLLBACK TO SAVEPOINT aster_", innerConn.RecordedCommands[2].CommandText, StringComparison.Ordinal);
+        Assert.Contains("; RELEASE SAVEPOINT aster_", innerConn.RecordedCommands[2].CommandText, StringComparison.Ordinal);
+
+        // Single-command enqueue: late OCE after single combined command executes -> SELECT 1 probe succeeds -> NO ROLLBACK TO issued.
+        innerConn.RecordedCommands.Clear();
+        var singleMsg = CreateMessage(500, createdUtc);
+        var singleDel = new[] { CreateDelivery(singleMsg.Id, 0, scheduledUtc: null, routingKey: null) };
+        await using var hookConn2 = new HookedInspectingDbConnection(
+            innerConn,
+            shouldThrowOceAfterNonQuery: sql => sql.Contains("WITH ins_msg AS", StringComparison.Ordinal));
+        await using var hookTx2 = hookConn2.WrapExistingTransaction(innerTx);
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            provider.EnqueueSingleAsync(hookConn2, hookTx2, "messaging", singleMsg, singleDel, TimeSpan.FromSeconds(30), CancellationToken.None));
+
+        Assert.Equal(2, innerConn.RecordedCommands.Count);
+        Assert.Equal("SELECT 1;", innerConn.RecordedCommands[1].CommandText);
+        Assert.DoesNotContain(innerConn.RecordedCommands, c => c.CommandText.Contains("ROLLBACK TO SAVEPOINT", StringComparison.Ordinal));
+
+        // Large >500-delivery single enqueue (multi-chunk): late OCE after last deliveries chunk -> RELEASE was NOT merged, so ROLLBACK TO + RELEASE runs safely.
+        innerConn.RecordedCommands.Clear();
+        var largeDels = Enumerable.Range(0, 505)
+            .Select(i => CreateDelivery(singleMsg.Id, i, scheduledUtc: null, routingKey: null))
+            .ToArray();
+        await using var hookConn3 = new HookedInspectingDbConnection(
+            innerConn,
+            shouldThrowOceAfterNonQuery: sql => sql.Contains("\"OutboxDeliveries\"", StringComparison.Ordinal) && innerConn.RecordedCommands.Count >= 3);
+        await using var hookTx3 = hookConn3.WrapExistingTransaction(innerTx);
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            provider.EnqueueSingleAsync(hookConn3, hookTx3, "messaging", singleMsg, largeDels, TimeSpan.FromSeconds(30), CancellationToken.None));
+
+        Assert.Equal(4, innerConn.RecordedCommands.Count);
+        Assert.DoesNotContain("RELEASE SAVEPOINT", innerConn.RecordedCommands[2].CommandText, StringComparison.Ordinal);
+        Assert.StartsWith("ROLLBACK TO SAVEPOINT aster_", innerConn.RecordedCommands[3].CommandText, StringComparison.Ordinal);
+        Assert.Contains("; RELEASE SAVEPOINT aster_", innerConn.RecordedCommands[3].CommandText, StringComparison.Ordinal);
+
+        // Chunk-0 late OCE after OutboxMessages executes on EnqueueBatchMultiRowAsync -> SELECT 1 is clean,
+        // so OutboxMessages presence probe detects chunk 0 ran and rolls back savepoint to prevent orphaned OutboxMessages.
+        innerConn.RecordedCommands.Clear();
+        innerConn.ScalarHandlers.Enqueue(_ => 1);
+        innerConn.ScalarHandlers.Enqueue(_ => 1);
+        await using var hookConn4 = new HookedInspectingDbConnection(
+            innerConn,
+            shouldThrowOceAfterNonQuery: sql => sql.Contains("\"OutboxMessages\"", StringComparison.Ordinal));
+        await using var hookTx4 = hookConn4.WrapExistingTransaction(innerTx);
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            provider.EnqueueBatchMultiRowAsync(hookConn4, hookTx4, "messaging", msgs, dels, TimeSpan.FromSeconds(30), CancellationToken.None));
+
+        Assert.Equal(4, innerConn.RecordedCommands.Count);
+        Assert.StartsWith("SAVEPOINT aster_", innerConn.RecordedCommands[0].CommandText, StringComparison.Ordinal);
+        Assert.Equal("SELECT 1;", innerConn.RecordedCommands[1].CommandText);
+        Assert.Contains("\"OutboxMessages\"", innerConn.RecordedCommands[2].CommandText, StringComparison.Ordinal);
+        var chunk0Sp1 = innerConn.RecordedCommands[0].CommandText.Split(';', 2)[0]["SAVEPOINT ".Length..];
+        Assert.Equal($"ROLLBACK TO SAVEPOINT {chunk0Sp1}; RELEASE SAVEPOINT {chunk0Sp1};", innerConn.RecordedCommands[3].CommandText);
+
+        // Chunk-0 late OCE after OutboxMessages executes on >500-delivery EnqueueSingleAsync -> OutboxMessages probe detects chunk 0 ran and rolls back.
+        innerConn.RecordedCommands.Clear();
+        innerConn.ScalarHandlers.Enqueue(_ => 1);
+        innerConn.ScalarHandlers.Enqueue(_ => 1);
+        await using var hookConn5 = new HookedInspectingDbConnection(
+            innerConn,
+            shouldThrowOceAfterNonQuery: sql => sql.Contains("\"OutboxMessages\"", StringComparison.Ordinal));
+        await using var hookTx5 = hookConn5.WrapExistingTransaction(innerTx);
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            provider.EnqueueSingleAsync(hookConn5, hookTx5, "messaging", singleMsg, largeDels, TimeSpan.FromSeconds(30), CancellationToken.None));
+
+        Assert.Equal(4, innerConn.RecordedCommands.Count);
+        Assert.StartsWith("SAVEPOINT aster_", innerConn.RecordedCommands[0].CommandText, StringComparison.Ordinal);
+        Assert.Equal("SELECT 1;", innerConn.RecordedCommands[1].CommandText);
+        Assert.Contains("\"OutboxMessages\"", innerConn.RecordedCommands[2].CommandText, StringComparison.Ordinal);
+        var chunk0Sp2 = innerConn.RecordedCommands[0].CommandText.Split(';', 2)[0]["SAVEPOINT ".Length..];
+        Assert.Equal($"ROLLBACK TO SAVEPOINT {chunk0Sp2}; RELEASE SAVEPOINT {chunk0Sp2};", innerConn.RecordedCommands[3].CommandText);
+
+        // Pre-send cancel before Chunk 0 executes -> OutboxMessages probe returns null, so ROLLBACK TO SAVEPOINT is NOT attempted (avoids 3B001 -> 25P02).
+        innerConn.RecordedCommands.Clear();
+        innerConn.ScalarHandlers.Enqueue(_ => 1);
+        innerConn.ScalarHandlers.Enqueue(_ => null);
+        using var cts6 = new CancellationTokenSource();
+        await using var hookConn6 = new HookedInspectingDbConnection(innerConn, beforeNonQuery: () => cts6.Cancel());
+        await using var hookTx6 = hookConn6.WrapExistingTransaction(innerTx);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            provider.EnqueueBatchMultiRowAsync(hookConn6, hookTx6, "messaging", msgs, dels, TimeSpan.FromSeconds(30), cts6.Token));
+
+        Assert.Equal(2, innerConn.RecordedCommands.Count);
+        Assert.Equal("SELECT 1;", innerConn.RecordedCommands[0].CommandText);
+        Assert.Contains("\"OutboxMessages\"", innerConn.RecordedCommands[1].CommandText, StringComparison.Ordinal);
+        Assert.DoesNotContain(innerConn.RecordedCommands, c => c.CommandText.Contains("ROLLBACK TO SAVEPOINT", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -429,6 +616,7 @@ public sealed class DapperOutboxPerformanceTests
         private string _connectionString = string.Empty;
 
         public List<CapturedCommand> RecordedCommands { get; } = [];
+        public Queue<Func<string, object?>> ScalarHandlers { get; } = new();
         public int TotalStringLookupCount { get; private set; }
         internal void IncrementLookupCount() => TotalStringLookupCount++;
 
@@ -504,7 +692,7 @@ public sealed class DapperOutboxPerformanceTests
         public override object? ExecuteScalar()
         {
             Capture();
-            return 1;
+            return owner.ScalarHandlers.TryDequeue(out var handler) ? handler(_commandText) : 1;
         }
 
         public override Task<object?> ExecuteScalarAsync(CancellationToken cancellationToken)
@@ -563,5 +751,90 @@ public sealed class DapperOutboxPerformanceTests
         protected override DbParameter GetParameter(string parameterName) => _items[IndexOfCore(parameterName)];
         protected override void SetParameter(int index, DbParameter value) => _items[index] = value;
         protected override void SetParameter(string parameterName, DbParameter value) => _items[IndexOfCore(parameterName)] = value;
+    }
+
+    private sealed class HookedInspectingDbConnection(
+        InspectingDbConnection inner,
+        Action? beforeNonQuery = null,
+        Func<string, bool>? shouldThrowOceAfterNonQuery = null) : DbConnection
+    {
+        [AllowNull]
+        public override string ConnectionString { get => inner.ConnectionString; set => inner.ConnectionString = value ?? string.Empty; }
+        public override string Database => inner.Database;
+        public override string DataSource => inner.DataSource;
+        public override string ServerVersion => inner.ServerVersion;
+        public override ConnectionState State => inner.State;
+        public override void ChangeDatabase(string databaseName) => inner.ChangeDatabase(databaseName);
+        public override void Close() => inner.Close();
+        public override void Open() => inner.Open();
+        public DbTransaction WrapExistingTransaction(DbTransaction tx) => new HookedTx(this, tx);
+        protected override DbTransaction BeginDbTransaction(IsolationLevel isolationLevel) => new HookedTx(this, inner.BeginTransaction(isolationLevel));
+        protected override DbCommand CreateDbCommand() => new HookedCmd(this, inner.CreateCommand(), beforeNonQuery, shouldThrowOceAfterNonQuery);
+
+        private sealed class HookedTx(HookedInspectingDbConnection conn, DbTransaction innerTx) : DbTransaction
+        {
+            internal DbTransaction Inner => innerTx;
+            public override IsolationLevel IsolationLevel => innerTx.IsolationLevel;
+            protected override DbConnection DbConnection => conn;
+            public override void Commit() => innerTx.Commit();
+            public override void Rollback() => innerTx.Rollback();
+        }
+
+        private sealed class HookedCmd(
+            HookedInspectingDbConnection conn,
+            DbCommand innerCmd,
+            Action? beforeNonQuery,
+            Func<string, bool>? shouldThrowOceAfterNonQuery) : DbCommand
+        {
+            private DbConnection? _conn = conn;
+            private DbTransaction? _tx;
+            [AllowNull]
+            public override string CommandText { get => innerCmd.CommandText; set => innerCmd.CommandText = value ?? string.Empty; }
+            public override int CommandTimeout { get => innerCmd.CommandTimeout; set => innerCmd.CommandTimeout = value; }
+            public override CommandType CommandType { get => innerCmd.CommandType; set => innerCmd.CommandType = value; }
+            public override bool DesignTimeVisible { get => innerCmd.DesignTimeVisible; set => innerCmd.DesignTimeVisible = value; }
+            public override UpdateRowSource UpdatedRowSource { get => innerCmd.UpdatedRowSource; set => innerCmd.UpdatedRowSource = value; }
+            protected override DbConnection? DbConnection { get => _conn; set => _conn = value; }
+            protected override DbParameterCollection DbParameterCollection => innerCmd.Parameters;
+            protected override DbTransaction? DbTransaction
+            {
+                get => _tx;
+                set { _tx = value; innerCmd.Transaction = value is HookedTx ht ? ht.Inner : value; }
+            }
+            public override void Cancel() => innerCmd.Cancel();
+            public override void Prepare() => innerCmd.Prepare();
+            public override int ExecuteNonQuery()
+            {
+                beforeNonQuery?.Invoke();
+                var res = innerCmd.ExecuteNonQuery();
+                if (shouldThrowOceAfterNonQuery?.Invoke(innerCmd.CommandText) == true)
+                {
+                    throw new OperationCanceledException("Simulated late OCE after command execution.");
+                }
+
+                return res;
+            }
+            public override async Task<int> ExecuteNonQueryAsync(CancellationToken cancellationToken)
+            {
+                beforeNonQuery?.Invoke();
+                var res = await innerCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                if (shouldThrowOceAfterNonQuery?.Invoke(innerCmd.CommandText) == true)
+                {
+                    throw new OperationCanceledException("Simulated late OCE after command execution.");
+                }
+
+                return res;
+            }
+            public override object? ExecuteScalar() => innerCmd.ExecuteScalar();
+            public override Task<object?> ExecuteScalarAsync(CancellationToken cancellationToken) => innerCmd.ExecuteScalarAsync(cancellationToken);
+            protected override DbDataReader ExecuteDbDataReader(CommandBehavior behavior) => innerCmd.ExecuteReader(behavior);
+            protected override Task<DbDataReader> ExecuteDbDataReaderAsync(CommandBehavior behavior, CancellationToken cancellationToken) => innerCmd.ExecuteReaderAsync(behavior, cancellationToken);
+            protected override DbParameter CreateDbParameter() => innerCmd.CreateParameter();
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing) innerCmd.Dispose();
+                base.Dispose(disposing);
+            }
+        }
     }
 }
