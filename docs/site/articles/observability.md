@@ -51,6 +51,7 @@ All metric tag keys belong to a fixed allow-list (`messaging.system`, `aster.tra
 - `aster.endpoint.name`: configured endpoint name, `"aster.reply"` for temporary reply endpoints, or `"_other"`.
 - `aster.message.type`: registered `<name>/v<version>`, or `"_unknown"` for forged/unregistered incoming types.
 - `messaging.destination.name`: configured endpoint/request-client destination, registered contract, or `"_other"`.
+- `outcome` (for `aster.messaging.outbox.dispatched`): `"published"`, `"rescheduled"`, `"dead_lettered"`, `"lease_lost"`, `"mark_outcome_unknown"`, or `"released"`.
 - `error.type`: exception `FullName` (truncated to 256 chars) if in `System.*`, `Microsoft.*`, `Aster.*`, or a registered consumer assembly; otherwise `"_OTHER"`.
 
 | Instrument | Type | Unit | Source |
@@ -67,7 +68,7 @@ All metric tag keys belong to a fixed allow-list (`messaging.system`, `aster.tra
 | `aster.messaging.request.reply_failures` | `Counter<long>` | `{message}` | `Aster.Messaging` |
 | `aster.messaging.saga.transitions` | `Counter<long>` | `{transition}` | `Aster.Messaging` |
 | `aster.messaging.inbox.duplicates` | `Counter<long>` | `{message}` | `Aster.Messaging.Persistence` (via consumer runtime / inbox) |
-| `aster.messaging.outbox.dispatched` | `Counter<long>` | `{delivery}` | `Aster.Messaging.Persistence` |
+| `aster.messaging.outbox.dispatched` | `Counter<long>` (tag `outcome` = `published\|rescheduled\|dead_lettered\|lease_lost\|mark_outcome_unknown\|released`) | `{delivery}` | `Aster.Messaging.Persistence` |
 | `aster.messaging.outbox.pending` | `ObservableGauge<long>` | `{delivery}` | `Aster.Messaging.Persistence` (cached snapshot) |
 | `aster.messaging.outbox.oldest_pending_age` | `ObservableGauge<double>` | `s` | `Aster.Messaging.Persistence` (cached snapshot) |
 | `aster.messaging.cleanup.deleted` | `Counter<long>` | `{row}` | `Aster.Messaging.Persistence` |

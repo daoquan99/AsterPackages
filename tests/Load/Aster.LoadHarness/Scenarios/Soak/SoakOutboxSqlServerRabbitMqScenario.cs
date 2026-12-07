@@ -35,7 +35,8 @@ public sealed class SoakOutboxSqlServerRabbitMqScenario : ILoadScenario
 
         var idModeRaw = Environment.GetEnvironmentVariable("ASTER_LOAD_OUTBOX_ID_MODE");
         var useLegacyUuidV7 = string.Equals(idModeRaw, "legacy-uuidv7", StringComparison.OrdinalIgnoreCase);
-        Console.WriteLine($"[soak-id-mode] mode={(useLegacyUuidV7 ? "legacy-uuidv7" : "sqlserver-monotonic")}");
+        var outboxIdMode = useLegacyUuidV7 ? "legacy-uuidv7" : "sqlserver-monotonic";
+        Console.WriteLine($"[soak-id-mode] mode={outboxIdMode}");
 
         var sqlContainer = LoadContainerHelpers.BuildSqlServerContainer(
             sqlMemoryMb: options.ResolveSqlMemoryMb(),
@@ -130,6 +131,7 @@ public sealed class SoakOutboxSqlServerRabbitMqScenario : ILoadScenario
                 o.PublishTimeout = TimeSpan.FromSeconds(10);
                 o.StatisticsInterval = TimeSpan.Zero;
             });
+            services.AddSingleton(new MessagingCleanupShortRetentionOverride { AllowShortRetention = true });
             services.AddAsterMessagingCleanup(o =>
             {
                 o.Enabled = true;
@@ -139,7 +141,6 @@ public sealed class SoakOutboxSqlServerRabbitMqScenario : ILoadScenario
                 o.ReplayHorizon = TimeSpan.Zero;
                 o.BatchSize = 5_000;
                 o.MaxBatchesPerRun = 100;
-                o.AllowShortRetentionForTesting = true;
             });
 
             provider = services.BuildServiceProvider();
@@ -226,7 +227,7 @@ public sealed class SoakOutboxSqlServerRabbitMqScenario : ILoadScenario
 
                 await measuredTracker.WaitForAllPublishedReceivedAsync(mCount, TimeSpan.FromMinutes(5), cancellationToken).ConfigureAwait(false);
                 await WaitForNoPendingDeliveriesAsync(db, TimeSpan.FromMinutes(3), cancellationToken).ConfigureAwait(false);
-                await LogEndOfRunDiagnosticsAsync(db, warningLoggerProvider, cancellationToken).ConfigureAwait(false);
+                var indexStats = await CollectAndLogEndOfRunDiagnosticsAsync(db, warningLoggerProvider, cancellationToken).ConfigureAwait(false);
 
                 var delta = LoadRunContext.EndMeasurement(snapshot, mCount);
                 await monitor.StopAsync().ConfigureAwait(false);
@@ -252,7 +253,19 @@ public sealed class SoakOutboxSqlServerRabbitMqScenario : ILoadScenario
                     extraConditionPassed: verdict.Passed,
                     extraFailureReason: verdict.FailureReason);
 
-                return result with { Soak = verdict.Summary };
+                return result with
+                {
+                    Soak = verdict.Summary with
+                    {
+                        OutboxIdMode = outboxIdMode,
+                        CleanupDeadlockCount = warningLoggerProvider.CleanupDeadlockCount,
+                        BatchMarkFailedCount = warningLoggerProvider.BatchMarkFailedCount,
+                        MarkPublishedFailedCount = warningLoggerProvider.MarkPublishedFailedCount,
+                        LeaseLostCount = warningLoggerProvider.LeaseLostCount,
+                        TotalWarningCount = warningLoggerProvider.TotalWarningCount,
+                        OutboxIndexStats = indexStats,
+                    },
+                };
             }
             finally
             {
@@ -407,7 +420,7 @@ public sealed class SoakOutboxSqlServerRabbitMqScenario : ILoadScenario
             try
             {
                 await Task.Delay(SoakOrdersPruneInterval, cancellationToken).ConfigureAwait(false);
-                var cutoffId = SqlServerOutboxIdGenerator.CreateLowerBound(DateTimeOffset.UtcNow - SoakOrdersRetention);
+                var cutoffId = CreateSqlSequentialLowerBound(DateTimeOffset.UtcNow - SoakOrdersRetention);
                 await using var conn = new SqlConnection(db.ConnectionString);
                 await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
 
@@ -435,11 +448,33 @@ public sealed class SoakOutboxSqlServerRabbitMqScenario : ILoadScenario
         }
     }
 
-    private static async Task LogEndOfRunDiagnosticsAsync(
+    /// <summary>
+    /// Creates the minimum <see cref="Guid"/> boundary for <paramref name="cutoffUtc"/> under SQL Server
+    /// <c>uniqueidentifier</c> sorting, matching <see cref="SqlServerOutboxIdGenerator"/> layout for range pruning
+    /// (<c>WHERE [Id] &lt; @cutoffId</c>).
+    /// </summary>
+    internal static Guid CreateSqlSequentialLowerBound(DateTimeOffset cutoffUtc)
+    {
+        const long maxTimestampMs = (1L << 48) - 1;
+        var ms = Math.Clamp(cutoffUtc.ToUnixTimeMilliseconds(), 0L, maxTimestampMs);
+        Span<byte> bytes = stackalloc byte[16];
+        bytes.Clear();
+        bytes[8] = 0x80;
+        bytes[10] = (byte)(ms >> 40);
+        bytes[11] = (byte)(ms >> 32);
+        bytes[12] = (byte)(ms >> 24);
+        bytes[13] = (byte)(ms >> 16);
+        bytes[14] = (byte)(ms >> 8);
+        bytes[15] = (byte)ms;
+        return new Guid(bytes, bigEndian: true);
+    }
+
+    private static async Task<IReadOnlyList<SoakOutboxIndexStats>> CollectAndLogEndOfRunDiagnosticsAsync(
         SqlServerLoadDatabase db,
         SoakWarningLoggerProvider warningLoggerProvider,
         CancellationToken cancellationToken)
     {
+        var indexStats = new List<SoakOutboxIndexStats>();
         try
         {
             await using var conn = new SqlConnection(db.ConnectionString);
@@ -452,7 +487,7 @@ public sealed class SoakOutboxSqlServerRabbitMqScenario : ILoadScenario
                     CAST(ips.avg_fragmentation_in_percent AS float) AS AvgFragPct,
                     CAST(ips.avg_page_space_used_in_percent AS float) AS AvgPageSpaceUsedPct,
                     CAST(ips.page_count AS bigint) AS PageCnt,
-                    CAST(ISNULL(ios.leaf_allocation_count, 0) AS bigint) AS LeafSplits,
+                    CAST(ISNULL(ios.leaf_allocation_count, 0) AS bigint) AS LeafAllocations,
                     CAST(ISNULL(ios.leaf_insert_count, 0) AS bigint) AS LeafInserts
                 FROM sys.indexes AS i
                 CROSS APPLY sys.dm_db_index_physical_stats(DB_ID(), i.object_id, i.index_id, NULL, 'SAMPLED') AS ips
@@ -466,9 +501,18 @@ public sealed class SoakOutboxSqlServerRabbitMqScenario : ILoadScenario
             await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
+                var stat = new SoakOutboxIndexStats(
+                    TableName: reader.GetString(0),
+                    IndexName: reader.GetString(1),
+                    AvgFragmentationPercent: reader.GetDouble(2),
+                    AvgPageSpaceUsedPercent: reader.GetDouble(3),
+                    PageCount: reader.GetInt64(4),
+                    LeafAllocationCount: reader.GetInt64(5),
+                    LeafInsertCount: reader.GetInt64(6));
+                indexStats.Add(stat);
                 Console.WriteLine(string.Create(
                     CultureInfo.InvariantCulture,
-                    $"[soak-dmv] {reader.GetString(0)}.{reader.GetString(1)} frag={reader.GetDouble(2):F2}% spaceUsed={reader.GetDouble(3):F2}% pages={reader.GetInt64(4)} leafSplits={reader.GetInt64(5)} leafInserts={reader.GetInt64(6)}"));
+                    $"[soak-dmv] {stat.TableName}.{stat.IndexName} frag={stat.AvgFragmentationPercent:F2}% spaceUsed={stat.AvgPageSpaceUsedPercent:F2}% pages={stat.PageCount} leafAllocations={stat.LeafAllocationCount} leafInserts={stat.LeafInsertCount}"));
             }
         }
         catch (Exception ex)
@@ -478,7 +522,8 @@ public sealed class SoakOutboxSqlServerRabbitMqScenario : ILoadScenario
 
         Console.WriteLine(string.Create(
             CultureInfo.InvariantCulture,
-            $"[soak-logs] BatchMarkFailed={warningLoggerProvider.BatchMarkFailedCount} MarkPublishedFailed={warningLoggerProvider.MarkPublishedFailedCount} LeaseLost={warningLoggerProvider.LeaseLostCount} TotalWarnings={warningLoggerProvider.TotalWarningCount}"));
+            $"[soak-logs] CleanupDeadlocks={warningLoggerProvider.CleanupDeadlockCount} BatchMarkFailed={warningLoggerProvider.BatchMarkFailedCount} MarkPublishedFailed={warningLoggerProvider.MarkPublishedFailedCount} LeaseLost={warningLoggerProvider.LeaseLostCount} TotalWarnings={warningLoggerProvider.TotalWarningCount}"));
+        return indexStats;
     }
 
     private static Task WaitForNoPendingDeliveriesAsync(
@@ -499,11 +544,13 @@ public sealed class SoakOutboxSqlServerRabbitMqScenario : ILoadScenario
 
     private sealed class SoakWarningLoggerProvider : ILoggerProvider
     {
+        private int _cleanupDeadlockCount;
         private int _batchMarkFailedCount;
         private int _markPublishedFailedCount;
         private int _leaseLostCount;
         private int _totalWarningCount;
 
+        public int CleanupDeadlockCount => Volatile.Read(ref _cleanupDeadlockCount);
         public int BatchMarkFailedCount => Volatile.Read(ref _batchMarkFailedCount);
         public int MarkPublishedFailedCount => Volatile.Read(ref _markPublishedFailedCount);
         public int LeaseLostCount => Volatile.Read(ref _leaseLostCount);
@@ -522,7 +569,11 @@ public sealed class SoakOutboxSqlServerRabbitMqScenario : ILoadScenario
                 Interlocked.Increment(ref _totalWarningCount);
             }
 
-            if (eventId.Id == 3061)
+            if (eventId.Id == 3202)
+            {
+                Interlocked.Increment(ref _cleanupDeadlockCount);
+            }
+            else if (eventId.Id == 3061)
             {
                 Interlocked.Increment(ref _batchMarkFailedCount);
             }

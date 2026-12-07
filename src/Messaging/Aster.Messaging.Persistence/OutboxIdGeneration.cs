@@ -61,25 +61,6 @@ internal sealed class SqlServerOutboxIdGenerator : IOutboxIdGenerator
         return CreateGuidFromStamp(ReserveStamp(batchTimestamp.ToUnixTimeMilliseconds()));
     }
 
-    /// <summary>
-    /// Creates the minimum <see cref="Guid"/> boundary for <paramref name="cutoffUtc"/> under SQL Server
-    /// <c>uniqueidentifier</c> sorting, suitable for clustered primary-key range pruning (<c>WHERE [Id] &lt; @cutoffId</c>).
-    /// </summary>
-    internal static Guid CreateLowerBound(DateTimeOffset cutoffUtc)
-    {
-        var ms = Math.Clamp(cutoffUtc.ToUnixTimeMilliseconds(), 0L, MaxTimestampMs);
-        Span<byte> bytes = stackalloc byte[16];
-        bytes.Clear();
-        bytes[8] = 0x80;
-        bytes[10] = (byte)(ms >> 40);
-        bytes[11] = (byte)(ms >> 32);
-        bytes[12] = (byte)(ms >> 24);
-        bytes[13] = (byte)(ms >> 16);
-        bytes[14] = (byte)(ms >> 8);
-        bytes[15] = (byte)ms;
-        return new Guid(bytes, bigEndian: true);
-    }
-
     private long ReserveStamp(long unixMs)
     {
         var clampedMs = Math.Clamp(unixMs, 0L, MaxTimestampMs);

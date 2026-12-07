@@ -96,6 +96,19 @@ public sealed class OutboxDispatcherOptions
     /// subsequent items with that <c>PartitionKey</c> without attempt penalty, while items with the same key already
     /// submitted in the same chunk may still publish (blast radius up to the chunk size rather than <c>C - 1</c>).
     /// </para>
+    /// <para>
+    /// <b>Permit release &amp; mark completion trade-offs:</b> Publish concurrency permits (<c>C</c>) are released
+    /// <i>before</i> executing database completion I/O (<c>MarkPublishedBatch</c>, <c>Reschedule</c>, or
+    /// <c>MarkDeadLettered</c>) so slow or retrying SQL operations on one transport or lane do not stall unrelated
+    /// transports/lanes. The trade-off under flaky SQL is that unrelated lanes keep acquiring permits and publishing
+    /// (increasing the window of potential at-least-once duplicates if mark persistence fails and leases expire), and
+    /// concurrent database mark operations are bounded by the active dispatcher worker count (key-lane workers plus
+    /// native-batch transport workers and final buffer flush) rather than strictly <c>C</c>. Additionally, when a
+    /// mark retry returns not-found after an earlier timed-out or interrupted attempt, the dispatcher emits
+    /// <c>mark_outcome_unknown</c> at <c>Information</c> (EventIds 3066/3067) instead of <c>lease_lost</c> (<c>Warning</c>),
+    /// avoiding false-alarm warnings when the timed-out attempt committed server-side at the cost of potentially
+    /// masking a real lease loss after a timed-out attempt.
+    /// </para>
     /// </remarks>
     public int MaxPublishConcurrency { get; set; } = 1;
 }

@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Collections.Frozen;
 using System.Data.Common;
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Net.Sockets;
 using System.Reflection;
@@ -20,6 +21,8 @@ internal sealed class OutboxDispatcherTestHooks
     public Func<IReadOnlyList<OutboxLeaseRef>, Task>? BeforeBatchMark { get; set; }
 
     public Action<Guid>? OnItemStarted { get; set; }
+
+    public Func<ClaimedOutboxDelivery, CancellationToken, Task>? BeforePermitAcquire { get; set; }
 }
 
 internal sealed class OutboxDispatcher : BackgroundService
@@ -713,6 +716,18 @@ internal sealed class OutboxDispatcher : BackgroundService
                     continue;
                 }
 
+                if (_testHooks?.BeforePermitAcquire is { } beforeAcquire)
+                {
+                    try
+                    {
+                        await beforeAcquire(chunk[0].Delivery, ctx.HaltCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (ctx.HaltCts.IsCancellationRequested)
+                    {
+                        break;
+                    }
+                }
+
                 var permitsNeeded = Math.Min(chunk.Count, ctx.Concurrency);
                 var permitsAcquired = await TryAcquirePermitsAsync(permitsNeeded, ctx.PermitReservationGate, ctx.InFlightPermits, ctx.HaltCts.Token).ConfigureAwait(false);
                 if (permitsAcquired == 0)
@@ -957,10 +972,9 @@ internal sealed class OutboxDispatcher : BackgroundService
 
                     if (pendingFailures is not null)
                     {
-                        for (var f = 0; f < pendingFailures.Count; f++)
-                        {
-                            await ExecuteDeferredFailureAsync(pendingFailures[f], ctx).ConfigureAwait(false);
-                        }
+                        var failuresToRun = pendingFailures;
+                        pendingFailures = null;
+                        await FlushPendingFailuresAsync(failuresToRun, ctx).ConfigureAwait(false);
                     }
                 }
                 finally
@@ -975,6 +989,13 @@ internal sealed class OutboxDispatcher : BackgroundService
                     if (pendingFlushes is not null)
                     {
                         await FlushPendingMarkBatchesAsync(ctx.BatchStore, pendingFlushes, ctx).ConfigureAwait(false);
+                    }
+
+                    // Ensure already-attempted failed items in the same chunk still record their failure
+                    // (Reschedule / MarkDeadLettered) rather than falling back to ReleaseLease without attempt accounting.
+                    if (pendingFailures is not null && !ctx.HostCancellationToken.IsCancellationRequested)
+                    {
+                        await FlushPendingFailuresAsync(pendingFailures, ctx).ConfigureAwait(false);
                     }
                 }
             }
@@ -995,6 +1016,18 @@ internal sealed class OutboxDispatcher : BackgroundService
                 if (ctx.HaltCts.IsCancellationRequested)
                 {
                     break;
+                }
+
+                if (_testHooks?.BeforePermitAcquire is { } beforeAcquire)
+                {
+                    try
+                    {
+                        await beforeAcquire(lane[i].Delivery, ctx.HaltCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (ctx.HaltCts.IsCancellationRequested)
+                    {
+                        break;
+                    }
                 }
 
                 var permitsAcquired = await TryAcquirePermitsAsync(1, ctx.PermitReservationGate, ctx.InFlightPermits, ctx.HaltCts.Token).ConfigureAwait(false);
@@ -1183,6 +1216,10 @@ internal sealed class OutboxDispatcher : BackgroundService
                 return new ClassifiedOutcome(KeepGoing: false);
             }
 
+            // Mark state = 1 immediately upon classifying a definitive failure so already-attempted deliveries
+            // are never passed to ReleaseLease (which decrements AttemptCount), even if a later item throws
+            // or a deferred DB completion fails.
+            ctx.ItemStates[entry.Index] = 1;
             OutboxDispatcherTelemetry.SetError(scope.Activity, error);
             RecordFailedKey(failedKeys, delivery);
 
@@ -1222,6 +1259,7 @@ internal sealed class OutboxDispatcher : BackgroundService
             return new ClassifiedOutcome(KeepGoing: true, PendingFlush: toFlush);
         }
 
+        ctx.ItemStates[entry.Index] = 1;
         OutboxDispatcherTelemetry.SetError(scope.Activity);
         RecordFailedKey(failedKeys, delivery);
 
@@ -1233,12 +1271,16 @@ internal sealed class OutboxDispatcher : BackgroundService
             Failure: new DeferredFailureAction(DeferredFailureKind.RescheduleOrMaxAttempts, entry, reason, null));
     }
 
+    private async Task FlushPendingFailuresAsync(List<DeferredFailureAction> pendingFailures, ConcurrentRunContext ctx)
+    {
+        for (var f = 0; f < pendingFailures.Count; f++)
+        {
+            await ExecuteDeferredFailureAsync(pendingFailures[f], ctx).ConfigureAwait(false);
+        }
+    }
+
     private async Task ExecuteDeferredFailureAsync(DeferredFailureAction action, ConcurrentRunContext ctx)
     {
-        // Mark state = 1 only as DB persistence begins so any prior chunk exception leaves
-        // unexecuted items eligible for shutdown/halt lease release without attempt penalty.
-        ctx.ItemStates[action.Entry.Index] = 1;
-
         if (action.Kind == DeferredFailureKind.DeadLetter)
         {
             var deadLettered = await MarkDeadLetteredSafeAsync(action.Entry.Delivery, action.ErrorCode).ConfigureAwait(false);
@@ -1453,7 +1495,6 @@ internal sealed class OutboxDispatcher : BackgroundService
     }
 
     private static readonly ConcurrentDictionary<Type, PropertyInfo?> SqlNumberPropertyCache = new();
-    private static readonly ConcurrentDictionary<Type, PropertyInfo?> PgSqlStatePropertyCache = new();
 
     // Bare IOException (with no transient inner exception) is intentionally NOT matched directly so
     // the frozen Phase 3-5 contract (OutboxDispatcherTests.Dispatcher_MarkPublishedThrows_LeavesRowLeasedAndDoesNotReschedule)
@@ -1508,7 +1549,7 @@ internal sealed class OutboxDispatcher : BackgroundService
                     return true;
                 }
 
-                if (TryGetPostgresSqlState(dbEx, out var sqlState)
+                if (dbEx.SqlState is { Length: > 0 } sqlState
                     && (string.Equals(sqlState, "57014", StringComparison.Ordinal)
                         || sqlState.StartsWith("08", StringComparison.Ordinal)))
                 {
@@ -1569,10 +1610,15 @@ internal sealed class OutboxDispatcher : BackgroundService
         && number is -2 or -1 or 233 or 1205 or 1222 or 3960 or 4221 or 10053 or 10054 or 10060 or 40197 or 40501 or 40540 or 40613 or 49918 or 49919 or 49920;
 
     private static bool IsKnownTransientPostgresException(DbException dbEx) =>
-        TryGetPostgresSqlState(dbEx, out var sqlState)
-        && sqlState is "40001" or "40P01" or "55P03" or "57P01" or "57P02" or "57P03" or "57014" or "53300" or "53400"
+        dbEx.SqlState is "40001" or "40P01" or "55P03" or "57P01" or "57P02" or "57P03" or "57014" or "53300" or "53400"
             or "08000" or "08001" or "08003" or "08004" or "08006" or "08007" or "08P01";
 
+    [DynamicDependency(DynamicallyAccessedMemberTypes.PublicProperties, "Microsoft.Data.SqlClient.SqlException", "Microsoft.Data.SqlClient")]
+    [DynamicDependency(DynamicallyAccessedMemberTypes.PublicProperties, "System.Data.SqlClient.SqlException", "System.Data.SqlClient")]
+    [UnconditionalSuppressMessage(
+        "Trimming",
+        "IL2075:Target method argument does not satisfy 'DynamicallyAccessedMembersAttribute' requirements",
+        Justification = "SqlException.Number is preserved via DynamicDependency when SqlClient is linked; falls back gracefully to DbException.IsTransient if unavailable.")]
     private static bool TryGetSqlExceptionNumber(DbException dbEx, out int number)
     {
         var type = dbEx.GetType();
@@ -1589,25 +1635,6 @@ internal sealed class OutboxDispatcher : BackgroundService
         }
 
         number = 0;
-        return false;
-    }
-
-    private static bool TryGetPostgresSqlState(DbException dbEx, out string sqlState)
-    {
-        var type = dbEx.GetType();
-        if (type.FullName is "Npgsql.PostgresException" or "Npgsql.NpgsqlException")
-        {
-            var prop = PgSqlStatePropertyCache.GetOrAdd(
-                type,
-                static t => t.GetProperty("SqlState", BindingFlags.Instance | BindingFlags.Public));
-            if (prop?.GetValue(dbEx) is string value && !string.IsNullOrEmpty(value))
-            {
-                sqlState = value;
-                return true;
-            }
-        }
-
-        sqlState = string.Empty;
         return false;
     }
 

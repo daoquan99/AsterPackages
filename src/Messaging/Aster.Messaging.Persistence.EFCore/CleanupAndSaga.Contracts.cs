@@ -45,11 +45,6 @@ public sealed class MessagingCleanupOptions
     /// Gets or sets the maximum number of delete batches executed per entity type per sweep (1 to 1,000). Defaults to 20.
     /// </summary>
     public int MaxBatchesPerRun { get; set; } = 20;
-
-    /// <summary>
-    /// Internal harness-only override allowing retention windows shorter than 1 hour (must still be positive).
-    /// </summary>
-    internal bool AllowShortRetentionForTesting { get; set; }
 }
 
 /// <summary>

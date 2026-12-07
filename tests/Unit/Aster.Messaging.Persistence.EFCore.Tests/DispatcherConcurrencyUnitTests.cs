@@ -1882,35 +1882,50 @@ public sealed class DispatcherConcurrencyUnitTests
         store.OnClaim = (_, _, _, _) => Task.FromResult<IReadOnlyList<ClaimedOutboxDelivery>>(claimed);
 
         var t1MarkEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var t2PublishedDuringMarkFlush = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowT1MarkFinish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var t2AllPublishedDuringMarkFlush = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var t1MarkExited = 0;
+        var t2PublishedCount = 0;
 
         store.OnMarkPublishedBatch = async (refs, ct) =>
         {
             if (refs.Count == 100)
             {
                 t1MarkEntered.TrySetResult();
-                await t2PublishedDuringMarkFlush.Task.WaitAsync(TimeSpan.FromSeconds(1), ct).ConfigureAwait(false);
+                await allowT1MarkFinish.Task.WaitAsync(ct).ConfigureAwait(false);
                 Volatile.Write(ref t1MarkExited, 1);
             }
 
             return [];
         };
 
-        var pub = new FakePublisher();
-        pub.NativeTransports.Add("t1");
-        pub.OnPublish = async (_, _, _) =>
+        var hooks = new OutboxDispatcherTestHooks
         {
-            await Task.Yield();
-            if (t1MarkEntered.Task.IsCompleted && Volatile.Read(ref t1MarkExited) == 0)
+            BeforePermitAcquire = async (delivery, ct) =>
             {
-                t2PublishedDuringMarkFlush.TrySetResult();
-            }
-
-            return new TransportPublishResult(true, true);
+                if (string.Equals(delivery.TransportName, "t2", StringComparison.Ordinal))
+                {
+                    // Deterministically hold t2 before permit acquisition until t1 is blocked inside MarkPublishedBatch.
+                    await t1MarkEntered.Task.WaitAsync(ct).ConfigureAwait(false);
+                }
+            },
         };
 
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var pub = new FakePublisher();
+        pub.NativeTransports.Add("t1");
+        pub.OnPublish = (_, _, _) =>
+        {
+            Assert.True(t1MarkEntered.Task.IsCompleted);
+            Assert.Equal(0, Volatile.Read(ref t1MarkExited));
+            if (Interlocked.Increment(ref t2PublishedCount) == 4)
+            {
+                t2AllPublishedDuringMarkFlush.TrySetResult();
+            }
+
+            return Task.FromResult(new TransportPublishResult(true, true));
+        };
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         using var dispatcher = new OutboxDispatcher(
             store,
             pub,
@@ -1918,17 +1933,122 @@ public sealed class DispatcherConcurrencyUnitTests
             new SimpleBusState(nativeBatch: true),
             Options.Create(new OutboxDispatcherOptions
             {
-                LeaseDuration = TimeSpan.FromSeconds(5),
+                LeaseDuration = TimeSpan.FromSeconds(10),
                 PublishTimeout = TimeSpan.FromSeconds(2),
                 MaxPublishConcurrency = 2,
             }),
             new CapturingLogger<OutboxDispatcher>(),
-            new FakeTimeProvider());
+            new FakeTimeProvider(),
+            testHooks: hooks);
 
-        var processed = await dispatcher.RunOnceAsync(cts.Token).WaitAsync(TimeSpan.FromSeconds(5));
+        var runTask = dispatcher.RunOnceAsync(cts.Token);
+        await t2AllPublishedDuringMarkFlush.Task.WaitAsync(cts.Token);
+        Assert.Equal(0, Volatile.Read(ref t1MarkExited));
+
+        allowT1MarkFinish.TrySetResult();
+        var processed = await runTask.WaitAsync(cts.Token);
 
         Assert.Equal(104, processed);
-        Assert.True(t2PublishedDuringMarkFlush.Task.IsCompletedSuccessfully);
+        Assert.Equal(4, Volatile.Read(ref t2PublishedCount));
+    }
+
+    [Fact]
+    public async Task Dispatcher_KeyLane_ReleasesPermitBeforeBatchMarkFlush_OtherLaneDoesNotStall()
+    {
+        var store = new BatchCapableFakeStore();
+        var claimed = new List<ClaimedOutboxDelivery>(102);
+        for (var i = 0; i < 100; i++)
+        {
+            claimed.Add(MakeDelivery($"k1-{i}", transport: "t1", partitionKey: "k1"));
+        }
+
+        // Second lane on t1 holds the remaining permit while k1 enters MarkPublishedBatch(100),
+        // so "other" on t2 can acquire a permit only if k1 released its permit before ExecuteBatchMarkFlushAsync.
+        claimed.Add(MakeDelivery("k2-hold", transport: "t1", partitionKey: "k2"));
+        claimed.Add(MakeDelivery("other-0", transport: "t2", partitionKey: "other"));
+
+        store.OnClaim = (_, _, _, _) => Task.FromResult<IReadOnlyList<ClaimedOutboxDelivery>>(claimed);
+
+        var k2HoldingPermit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var k1MarkEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var otherPublishedDuringMarkFlush = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowK1MarkFinish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var k1MarkExited = 0;
+
+        store.OnMarkPublishedBatch = async (refs, ct) =>
+        {
+            if (refs.Count == 100)
+            {
+                k1MarkEntered.TrySetResult();
+                await allowK1MarkFinish.Task.WaitAsync(ct).ConfigureAwait(false);
+                Volatile.Write(ref k1MarkExited, 1);
+            }
+
+            return [];
+        };
+
+        var hooks = new OutboxDispatcherTestHooks
+        {
+            BeforePermitAcquire = async (delivery, ct) =>
+            {
+                if (string.Equals(delivery.TransportName, "t2", StringComparison.Ordinal))
+                {
+                    await k1MarkEntered.Task.WaitAsync(ct).ConfigureAwait(false);
+                }
+                else if (string.Equals(delivery.Envelope.PartitionKey, "k1", StringComparison.Ordinal)
+                    && delivery.Envelope.MessageId == "k1-0")
+                {
+                    // Ensure k2 already acquired and holds one of the two permits before k1 starts.
+                    await k2HoldingPermit.Task.WaitAsync(ct).ConfigureAwait(false);
+                }
+            },
+        };
+
+        var pub = new FakePublisher
+        {
+            OnPublish = async (_, env, ct) =>
+            {
+                if (env.MessageId == "k2-hold")
+                {
+                    k2HoldingPermit.TrySetResult();
+                    await otherPublishedDuringMarkFlush.Task.WaitAsync(ct).ConfigureAwait(false);
+                }
+                else if (env.MessageId == "other-0")
+                {
+                    Assert.True(k1MarkEntered.Task.IsCompleted);
+                    Assert.Equal(0, Volatile.Read(ref k1MarkExited));
+                    otherPublishedDuringMarkFlush.TrySetResult();
+                }
+
+                return new TransportPublishResult(true, true);
+            },
+        };
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var dispatcher = new OutboxDispatcher(
+            store,
+            pub,
+            new SimpleTopology("t1", "t2"),
+            new SimpleBusState(nativeBatch: false),
+            Options.Create(new OutboxDispatcherOptions
+            {
+                LeaseDuration = TimeSpan.FromSeconds(10),
+                PublishTimeout = TimeSpan.FromSeconds(2),
+                MaxPublishConcurrency = 2,
+            }),
+            new CapturingLogger<OutboxDispatcher>(),
+            new FakeTimeProvider(),
+            testHooks: hooks);
+
+        var runTask = dispatcher.RunOnceAsync(cts.Token);
+        await otherPublishedDuringMarkFlush.Task.WaitAsync(cts.Token);
+        Assert.Equal(0, Volatile.Read(ref k1MarkExited));
+
+        allowK1MarkFinish.TrySetResult();
+        var processed = await runTask.WaitAsync(cts.Token);
+
+        Assert.Equal(102, processed);
+        Assert.True(otherPublishedDuringMarkFlush.Task.IsCompletedSuccessfully);
     }
 
     [Fact]
@@ -2081,6 +2201,91 @@ public sealed class DispatcherConcurrencyUnitTests
         Assert.Equal(3, processed);
         Assert.Equal(3, store.DeadLetters.Count);
         Assert.Empty(store.Reschedules);
+        Assert.Empty(store.Releases);
+    }
+
+    [Fact]
+    public async Task Dispatcher_NativeBatch_DeferredFailurePreservesAttemptAccountingWhenLaterItemThrows()
+    {
+        var store = new BatchCapableFakeStore();
+        var failedItem = MakeDelivery("df-fail-0", transport: "t1", attemptCount: 1);
+        var throwingItem = MakeDelivery("df-throw-1", transport: "t1", attemptCount: 1);
+        store.OnClaim = (_, _, _, _) => Task.FromResult<IReadOnlyList<ClaimedOutboxDelivery>>([failedItem, throwingItem]);
+
+        var pub = new FakePublisher();
+        pub.NativeTransports.Add("t1");
+        pub.OnPublishBatch = (_, _, _) => Task.FromResult<IReadOnlyList<TransportBatchResult>>(
+        [
+            new TransportBatchResult(new TransportPublishResult(true, false, "unroutable")),
+            new TransportBatchResult(new TransportPublishResult(true, true)),
+        ]);
+
+        using var dispatcher = new OutboxDispatcher(
+            store,
+            pub,
+            new SimpleTopology("t1"),
+            new SimpleBusState(nativeBatch: true),
+            Options.Create(new OutboxDispatcherOptions
+            {
+                LeaseDuration = TimeSpan.FromSeconds(10),
+                PublishTimeout = TimeSpan.FromSeconds(2),
+                MaxPublishConcurrency = 4,
+            }),
+            new CapturingLogger<OutboxDispatcher>(),
+            new FakeTimeProvider());
+
+        dispatcher.BeforeMarkPublished = (delivery, _) =>
+        {
+            if (delivery.DeliveryId == throwingItem.DeliveryId)
+            {
+                throw new InvalidOperationException("Simulated crash on item 1");
+            }
+
+            return Task.CompletedTask;
+        };
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => dispatcher.RunOnceAsync(CancellationToken.None));
+
+        var rescheduled = Assert.Single(store.Reschedules);
+        Assert.Equal(failedItem.DeliveryId, rescheduled.Id);
+        Assert.DoesNotContain(store.Releases, r => r.Id == failedItem.DeliveryId);
+    }
+
+    [Fact]
+    public async Task Dispatcher_NativeBatch_MultipleDeferredFailures_DoNotReleaseLeaseWhenRescheduleThrows()
+    {
+        var store = new BatchCapableFakeStore();
+        var fail0 = MakeDelivery("df-multi-0", transport: "t1", attemptCount: 1);
+        var fail1 = MakeDelivery("df-multi-1", transport: "t1", attemptCount: 1);
+        store.OnClaim = (_, _, _, _) => Task.FromResult<IReadOnlyList<ClaimedOutboxDelivery>>([fail0, fail1]);
+        store.OnReschedule = (_, _, _, _, _) => throw new InvalidOperationException("Simulated DB error during Reschedule");
+
+        var pub = new FakePublisher();
+        pub.NativeTransports.Add("t1");
+        pub.OnPublishBatch = (_, _, _) => Task.FromResult<IReadOnlyList<TransportBatchResult>>(
+        [
+            new TransportBatchResult(new TransportPublishResult(true, false, "unroutable-0")),
+            new TransportBatchResult(new TransportPublishResult(true, false, "unroutable-1")),
+        ]);
+
+        using var dispatcher = new OutboxDispatcher(
+            store,
+            pub,
+            new SimpleTopology("t1"),
+            new SimpleBusState(nativeBatch: true),
+            Options.Create(new OutboxDispatcherOptions
+            {
+                LeaseDuration = TimeSpan.FromSeconds(10),
+                PublishTimeout = TimeSpan.FromSeconds(2),
+                MaxPublishConcurrency = 4,
+            }),
+            new CapturingLogger<OutboxDispatcher>(),
+            new FakeTimeProvider());
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => dispatcher.RunOnceAsync(CancellationToken.None));
+
+        // Neither failed delivery should fall back to ReleaseLease (which decrements AttemptCount);
+        // their leases remain held until expiry so AttemptCount preserves the attempted failure.
         Assert.Empty(store.Releases);
     }
 

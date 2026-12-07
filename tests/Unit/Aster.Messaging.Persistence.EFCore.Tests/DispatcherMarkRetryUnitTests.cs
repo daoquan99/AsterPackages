@@ -1082,6 +1082,154 @@ public sealed class DispatcherMarkRetryUnitTests
         Assert.Contains("non_transient_error", deepLog.Message, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public async Task Dispatcher_Mark_PostgresSqlState_ClassifiedWithoutReflectionViaDbExceptionSqlState(int concurrency)
+    {
+        // Case 1: PG 57014 (query_canceled / statement timeout) with IsTransient=false -> retries and emits mark_outcome_unknown on lost lease.
+        var fakeTime = new FakeTimeProvider(new DateTimeOffset(2026, 12, 7, 10, 50, 0, TimeSpan.Zero));
+        var store1 = new RetryStubOutboxStore(fakeTime);
+        store1.EnqueuePending("msg-pg-57014");
+
+        var attempts1 = 0;
+        store1.OnMarkPublished = (_, _, _) =>
+        {
+            if (Interlocked.Increment(ref attempts1) == 1)
+            {
+                throw new FakePostgresDbException("canceling statement due to statement timeout", "57014");
+            }
+
+            return Task.FromResult(false);
+        };
+        store1.OnMarkPublishedBatch = (refs, _) =>
+        {
+            if (Interlocked.Increment(ref attempts1) == 1)
+            {
+                throw new FakePostgresDbException("canceling statement due to statement timeout", "57014");
+            }
+
+            return Task.FromResult<IReadOnlyList<Guid>>(refs.Select(static r => r.DeliveryId).ToArray());
+        };
+
+        var logger1 = new TestLogger<OutboxDispatcher>();
+        using (var dispatcher1 = new OutboxDispatcher(
+            store1,
+            new StubTransportPublisher(),
+            new StubTopology(),
+            new StartedBusState(),
+            Options.Create(new OutboxDispatcherOptions
+            {
+                BatchSize = 10,
+                LeaseDuration = TimeSpan.FromSeconds(30),
+                PublishTimeout = TimeSpan.FromSeconds(5),
+                MaxPublishConcurrency = concurrency,
+            }),
+            logger1,
+            fakeTime))
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var t1 = dispatcher1.RunOnceAsync(cts.Token);
+            await DriveFakeTimeUntilAsync(fakeTime, t1, TimeSpan.FromMilliseconds(150), cts.Token);
+            Assert.Equal(1, await t1);
+        }
+
+        Assert.Equal(2, attempts1);
+        var unknownEventId = concurrency == 1 ? 3066 : 3067;
+        Assert.Single(logger1.Entries, e => e.EventId.Id == unknownEventId && e.Level == LogLevel.Information);
+
+        // Case 2: PG 40001 (serialization_failure) with IsTransient=false -> retries, and if lease lost afterward, still emits lease_lost (not mark_outcome_unknown).
+        var store2 = new RetryStubOutboxStore(fakeTime);
+        store2.EnqueuePending("msg-pg-40001");
+
+        var attempts2 = 0;
+        store2.OnMarkPublished = (_, _, _) =>
+        {
+            if (Interlocked.Increment(ref attempts2) == 1)
+            {
+                throw new FakePostgresDbException("could not serialize access due to concurrent update", "40001");
+            }
+
+            return Task.FromResult(false);
+        };
+        store2.OnMarkPublishedBatch = (refs, _) =>
+        {
+            if (Interlocked.Increment(ref attempts2) == 1)
+            {
+                throw new FakePostgresDbException("could not serialize access due to concurrent update", "40001");
+            }
+
+            return Task.FromResult<IReadOnlyList<Guid>>(refs.Select(static r => r.DeliveryId).ToArray());
+        };
+
+        var logger2 = new TestLogger<OutboxDispatcher>();
+        using (var dispatcher2 = new OutboxDispatcher(
+            store2,
+            new StubTransportPublisher(),
+            new StubTopology(),
+            new StartedBusState(),
+            Options.Create(new OutboxDispatcherOptions
+            {
+                BatchSize = 10,
+                LeaseDuration = TimeSpan.FromSeconds(30),
+                PublishTimeout = TimeSpan.FromSeconds(5),
+                MaxPublishConcurrency = concurrency,
+            }),
+            logger2,
+            fakeTime))
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var t2 = dispatcher2.RunOnceAsync(cts.Token);
+            await DriveFakeTimeUntilAsync(fakeTime, t2, TimeSpan.FromMilliseconds(150), cts.Token);
+            Assert.Equal(1, await t2);
+        }
+
+        Assert.Equal(2, attempts2);
+        var leaseLostEventId = concurrency == 1 ? 2001 : 3062;
+        Assert.Single(logger2.Entries, e => e.EventId.Id == leaseLostEventId && e.Level == LogLevel.Warning);
+        Assert.DoesNotContain(logger2.Entries, e => e.EventId.Id is 3066 or 3067);
+
+        // Case 3: PG 42P01 (undefined_table) -> non-transient, no retry.
+        var store3 = new RetryStubOutboxStore(fakeTime);
+        store3.EnqueuePending("msg-pg-42P01");
+
+        var attempts3 = 0;
+        store3.OnMarkPublished = (_, _, _) =>
+        {
+            Interlocked.Increment(ref attempts3);
+            throw new FakePostgresDbException("relation does not exist", "42P01");
+        };
+        store3.OnMarkPublishedBatch = (_, _) =>
+        {
+            Interlocked.Increment(ref attempts3);
+            throw new FakePostgresDbException("relation does not exist", "42P01");
+        };
+
+        var logger3 = new TestLogger<OutboxDispatcher>();
+        using (var dispatcher3 = new OutboxDispatcher(
+            store3,
+            new StubTransportPublisher(),
+            new StubTopology(),
+            new StartedBusState(),
+            Options.Create(new OutboxDispatcherOptions
+            {
+                BatchSize = 10,
+                LeaseDuration = TimeSpan.FromSeconds(30),
+                PublishTimeout = TimeSpan.FromSeconds(5),
+                MaxPublishConcurrency = concurrency,
+            }),
+            logger3,
+            fakeTime))
+        {
+            Assert.Equal(1, await dispatcher3.RunOnceAsync(CancellationToken.None));
+        }
+
+        Assert.Equal(1, attempts3);
+        var permanentEventId = concurrency == 1 ? 2002 : 3061;
+        var permanentLog = Assert.Single(logger3.Entries, e => e.EventId.Id == permanentEventId);
+        Assert.Contains("non_transient_error", permanentLog.Message, StringComparison.Ordinal);
+    }
+
     private static async Task DriveFakeTimeUntilAsync(
         FakeTimeProvider fakeTime,
         Task targetTask,
@@ -1099,6 +1247,13 @@ public sealed class DispatcherMarkRetryUnitTests
     private sealed class FakeTransientDbException(string message, bool isTransient = true, Exception? inner = null)
         : DbException(message, inner)
     {
+        public override bool IsTransient { get; } = isTransient;
+    }
+
+    private sealed class FakePostgresDbException(string message, string sqlState, bool isTransient = false)
+        : DbException(message)
+    {
+        public override string? SqlState { get; } = sqlState;
         public override bool IsTransient { get; } = isTransient;
     }
 
