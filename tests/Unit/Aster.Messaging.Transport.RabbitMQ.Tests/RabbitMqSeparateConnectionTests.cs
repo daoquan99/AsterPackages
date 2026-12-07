@@ -822,8 +822,8 @@ public sealed class RabbitMqSeparateConnectionTests
     }
 
     [Theory]
-    [InlineData(16 * 1024 * 1024, false, 1, null, 16)]
-    [InlineData(16 * 1024 * 1024, false, 16, null, 16)]
+    [InlineData(16 * 1024 * 1024, false, 1, null, 256)]
+    [InlineData(16 * 1024 * 1024, false, 16, null, 1024)]
     [InlineData(256 * 1024, false, 1, null, 256)]
     [InlineData(256 * 1024, false, 16, null, 1024)]
     [InlineData(256 * 1024, true, 4, null, 16)]

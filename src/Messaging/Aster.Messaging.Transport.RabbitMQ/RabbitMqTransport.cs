@@ -31,13 +31,19 @@ namespace Aster.Messaging.Transport.RabbitMQ;
 /// expected shutdown abandons and crash redeliveries.
 /// </para>
 /// <para>
-/// <b>Oversized messages &amp; prefetch memory budget:</b> a delivery larger than <see cref="MaxMessageSizeBytes"/> is never copied into memory; it is rejected
-/// without requeue so the broker dead-letter exchange moves the original message intact to the endpoint's dead-letter queue
-/// (the reason is available in the broker <c>x-death</c> header). Automatic default prefetch (when
-/// <see cref="EndpointDefinition.PrefetchCount"/> is <see langword="null"/>) is capped by
-/// <see cref="ConsumerPrefetchMemoryBudgetBytes"/> (default 256 MiB) divided by <see cref="MaxMessageSizeBytes"/>,
-/// with a floor of <see cref="EndpointDefinition.ConcurrentMessageLimit"/> so concurrency slots are never starved
-/// (worst-case client buffer per endpoint is <c>max(budget, concurrency * MaxMessageSizeBytes)</c>).
+/// <b>Oversized messages &amp; prefetch memory planning:</b> <c>RabbitMQ.Client</c> 7.x assembles and buffers whole
+/// message bodies in an unbounded client dispatcher queue before ASTER checks <see cref="MaxMessageSizeBytes"/>; once
+/// delivered to ASTER, a message larger than <see cref="MaxMessageSizeBytes"/> is not copied again and is rejected
+/// without requeue so the broker dead-letter exchange routes the original payload intact to the endpoint's dead-letter queue
+/// (reason recorded in broker <c>x-death</c>). Because <see cref="MaxMessageSizeBytes"/> does not bound pre-handler
+/// client buffering, automatic prefetch (<see cref="EndpointDefinition.PrefetchCount"/> == <see langword="null"/>) is
+/// count-bounded by default (like the ASTER-managed part of Kafka and Redis; note <c>librdkafka</c> also enforces its own
+/// <c>queued.max.messages.kbytes</c> byte cap) with <see cref="ConsumerPrefetchMemoryBudgetBytes"/> defaulting to
+/// <see langword="null"/> (disabled). Worst-case client buffering per endpoint is approximately
+/// <c>effectivePrefetch * min(broker max_message_size, actual message size)</c> — up to <c>1024 * broker max_message_size</c>
+/// at defaults (e.g., 16 GiB/endpoint at RabbitMQ 4.x's 16 MiB <c>max_message_size</c>). To cap buffering, set an explicit
+/// <see cref="EndpointDefinition.PrefetchCount"/> or opt into <see cref="ConsumerPrefetchMemoryBudgetBytes"/> (which acts as
+/// a hard byte bound only when the broker's <c>max_message_size &lt;= MaxMessageSizeBytes</c>).
 /// </para>
 /// </summary>
 public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRedeliveryScheduler, IDeadLetterQueueAdmin, ITransportHealthProbe
@@ -62,7 +68,9 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
     private const int DeadLetterChannelCount = 2;
     private const int MinConsumerAckBatchSize = 1;
     private const int MaxConsumerAckBatchSize = 4096;
-    private const long DefaultConsumerPrefetchMemoryBudgetBytes = 256L * 1024 * 1024;
+    private const string PrefetchSourceExplicit = "Explicit";
+    private const string PrefetchSourceAuto = "Auto";
+    private const string PrefetchSourceAutoBudgetCapped = "AutoBudgetCapped";
     internal const string PublishConfirmTimeoutMessage = "RabbitMQ publish confirm timed out.";
 
     private static readonly TimeSpan MaxConnectRetryDelay = TimeSpan.FromSeconds(30);
@@ -87,6 +95,10 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
     private readonly ConcurrentDictionary<string, byte> _declaredExchanges = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _declaredEndpoints = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _retryingEndpoints = new(StringComparer.Ordinal);
+    // Guard set only grows for the lifetime of this transport instance; this is acceptable because
+    // provisioned endpoint names per transport instance are bounded (static durable topology plus at most one
+    // temporary reply endpoint per RequestReplyCoordinator lifecycle), and avoids re-logging EventId 4024 on reconnects.
+    private readonly ConcurrentDictionary<string, byte> _loggedPrefetchBudgetCapEndpoints = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _topologyGate = new(1, 1);
 
     private TransportState _state = TransportState.Created;
@@ -105,7 +117,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
     private int _maxMessageSizeBytes = 16 * 1024 * 1024;
     private int _consumerAckBatchSize = 32;
     private TimeSpan _consumerAckFlushInterval = TimeSpan.FromMilliseconds(5);
-    private long? _consumerPrefetchMemoryBudgetBytes = DefaultConsumerPrefetchMemoryBudgetBytes;
+    private long? _consumerPrefetchMemoryBudgetBytes;
     private bool _separateConsumerConnection = true;
     private TransportCapabilities? _frozenCapabilities;
 
@@ -507,22 +519,33 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
     }
 
     /// <summary>
-    /// Gets or sets the per-consumer client memory budget in bytes used to cap automatic default prefetch when
-    /// <see cref="EndpointDefinition.PrefetchCount"/> is <see langword="null"/>. Defaults to 256 MiB
-    /// (<c>268,435,456</c> bytes).
+    /// Gets or sets an optional per-consumer client memory budget in bytes used to cap automatic default prefetch when
+    /// <see cref="EndpointDefinition.PrefetchCount"/> is <see langword="null"/>. Defaults to <see langword="null"/> (disabled,
+    /// opt-in), keeping automatic prefetch count-bounded like the ASTER-managed part of Kafka and Redis (note <c>librdkafka</c>
+    /// enforces its own <c>queued.max.messages.kbytes</c> byte bound).
     /// <para>
     /// When <see cref="EndpointDefinition.PrefetchCount"/> is <see langword="null"/>, automatic default prefetch
     /// starts from <c>Math.Clamp(Math.Max(256, concurrency * 64), 1, 1024)</c> for durable queues or
-    /// <c>Math.Clamp(Math.Max(16, concurrency * 4), 1, 64)</c> for temporary exclusive reply queues, caps that
-    /// value at <c>(int)Math.Clamp(budget / MaxMessageSizeBytes, 1L, (long)ushort.MaxValue)</c> when set, and
-    /// preserves a floor of <c>concurrency</c> (<c>Math.Clamp(Math.Max(capped, concurrency), 1, ushort.MaxValue)</c>)
-    /// in both budgeted and uncapped (<see langword="null"/>) modes so
+    /// <c>Math.Clamp(Math.Max(16, concurrency * 4), 1, 64)</c> for temporary exclusive reply queues. When this property
+    /// is set to a positive value, that target is capped at
+    /// <c>(int)Math.Clamp(budget / MaxMessageSizeBytes, 1L, (long)ushort.MaxValue)</c>; both budgeted and uncapped
+    /// (<see langword="null"/>) modes preserve a floor of <c>concurrency</c>
+    /// (<c>Math.Clamp(Math.Max(capped, concurrency), 1, ushort.MaxValue)</c>) so
     /// <see cref="EndpointDefinition.ConcurrentMessageLimit"/> is never starved and AMQP <c>prefetchCount: 0</c>
-    /// (unbounded) is never emitted. Worst-case per-endpoint client buffering when a budget is configured is
-    /// therefore bounded by <c>Math.Max(budget, concurrency * MaxMessageSizeBytes)</c> (e.g., 256 MiB at default
-    /// 16 MiB max message size for <c>concurrency &lt;= 16</c>, or 512 MiB for <c>concurrency = 32</c>, down from
-    /// 16 GiB at 1024 prefetch). Set to <see langword="null"/> to disable the memory budget cap, or specify
-    /// <see cref="EndpointDefinition.PrefetchCount"/> explicitly (which is always honored verbatim).
+    /// (unbounded) is never emitted. When the budget lowers the automatic prefetch target, the transport logs
+    /// EventId <c>4024</c> (<c>Information</c>) once per endpoint per transport instance. Explicit
+    /// <see cref="EndpointDefinition.PrefetchCount"/> values are always honored verbatim without applying the budget.
+    /// </para>
+    /// <para>
+    /// <b>Worst-case client buffering caveat:</b> <c>RabbitMQ.Client</c> 7.x assembles and buffers whole message bodies in
+    /// an unbounded dispatcher queue before ASTER checks <see cref="MaxMessageSizeBytes"/>, so
+    /// <see cref="MaxMessageSizeBytes"/> alone does not bound client buffering; the real per-message ceiling is the broker's
+    /// <c>max_message_size</c>. Worst-case client buffering per endpoint is approximately
+    /// <c>effectivePrefetch * min(broker max_message_size, actual message size)</c> (default worst case =
+    /// <c>1024 * broker max_message_size</c>, e.g., 16 GiB/endpoint on RabbitMQ 4.x's 16 MiB default). This budget acts as a
+    /// hard byte bound only when the broker's <c>max_message_size &lt;= MaxMessageSizeBytes</c> (and <c>concurrency</c> does
+    /// not exceed the cap); configure broker <c>max_message_size</c> accordingly and cap buffering via explicit
+    /// <see cref="EndpointDefinition.PrefetchCount"/> or <see cref="ConsumerPrefetchMemoryBudgetBytes"/>.
     /// </para>
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException">Assigned value is less than or equal to 0.</exception>
@@ -553,11 +576,29 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         }
     }
 
-    internal ushort ComputeEffectivePrefetch(EndpointDefinition endpoint)
+    internal readonly record struct EffectivePrefetchInfo(
+        ushort EffectivePrefetch,
+        int DesiredPrefetch,
+        long? BudgetBytes,
+        int MaxMessageSizeBytes,
+        string Source,
+        bool IsBudgetCapped);
+
+    internal ushort ComputeEffectivePrefetch(EndpointDefinition endpoint) =>
+        ComputeEffectivePrefetchInfo(endpoint).EffectivePrefetch;
+
+    internal EffectivePrefetchInfo ComputeEffectivePrefetchInfo(EndpointDefinition endpoint)
     {
         if (endpoint.PrefetchCount is { } explicitPrefetch)
         {
-            return (ushort)Math.Clamp(explicitPrefetch, 1, ushort.MaxValue);
+            var clampedExplicit = (ushort)Math.Clamp(explicitPrefetch, 1, ushort.MaxValue);
+            return new EffectivePrefetchInfo(
+                EffectivePrefetch: clampedExplicit,
+                DesiredPrefetch: clampedExplicit,
+                BudgetBytes: null,
+                MaxMessageSizeBytes: 0,
+                Source: PrefetchSourceExplicit,
+                IsBudgetCapped: false);
         }
 
         var concurrency = (int)(endpoint.ConcurrentMessageLimit ?? 1);
@@ -573,15 +614,29 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
             maxMessageSize = _maxMessageSizeBytes;
         }
 
+        var uncappedEffective = (ushort)Math.Clamp(Math.Max(desired, concurrency), 1, ushort.MaxValue);
+        var effectiveInt = desired;
         if (budget is { } budgetBytes)
         {
             var memoryCapped = (int)Math.Clamp(budgetBytes / maxMessageSize, 1L, (long)ushort.MaxValue);
-            desired = Math.Min(desired, memoryCapped);
+            effectiveInt = Math.Min(effectiveInt, memoryCapped);
         }
 
-        desired = Math.Max(desired, concurrency);
-        return (ushort)Math.Clamp(desired, 1, ushort.MaxValue);
+        effectiveInt = Math.Max(effectiveInt, concurrency);
+        var effective = (ushort)Math.Clamp(effectiveInt, 1, ushort.MaxValue);
+        var isBudgetCapped = budget.HasValue && effective < uncappedEffective;
+
+        return new EffectivePrefetchInfo(
+            EffectivePrefetch: effective,
+            DesiredPrefetch: desired,
+            BudgetBytes: budget,
+            MaxMessageSizeBytes: maxMessageSize,
+            Source: isBudgetCapped ? PrefetchSourceAutoBudgetCapped : PrefetchSourceAuto,
+            IsBudgetCapped: isBudgetCapped);
     }
+
+    internal bool TryMarkPrefetchBudgetCapLogged(string endpointName) =>
+        _loggedPrefetchBudgetCapEndpoints.TryAdd(endpointName, 0);
 
     internal RabbitMqTestHooks? TestHooks { get; set; }
 

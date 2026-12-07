@@ -622,7 +622,8 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             var connectEpoch = _transport.ConsumerConnectionEpoch;
 
             ushort concurrency = (ushort)(Endpoint.ConcurrentMessageLimit ?? 1);
-            ushort prefetch = _transport.ComputeEffectivePrefetch(Endpoint);
+            var prefetchInfo = _transport.ComputeEffectivePrefetchInfo(Endpoint);
+            ushort prefetch = prefetchInfo.EffectivePrefetch;
 
             var options = new CreateChannelOptions(
                 publisherConfirmationsEnabled: false,
@@ -714,6 +715,30 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                 }
                 else
                 {
+                    if (prefetchInfo.IsBudgetCapped
+                        && _logger.IsEnabled(LogLevel.Information)
+                        && _transport.TryMarkPrefetchBudgetCapLogged(Endpoint.Name))
+                    {
+                        RabbitMqTransportLog.ConsumerPrefetchCappedByMemoryBudget(
+                            _logger,
+                            _transport.TransportName,
+                            Endpoint.Name,
+                            prefetchInfo.DesiredPrefetch,
+                            prefetchInfo.EffectivePrefetch,
+                            prefetchInfo.BudgetBytes!.Value,
+                            prefetchInfo.MaxMessageSizeBytes);
+                    }
+
+                    if (_logger.IsEnabled(LogLevel.Debug))
+                    {
+                        RabbitMqTransportLog.ConsumerEffectivePrefetch(
+                            _logger,
+                            _transport.TransportName,
+                            Endpoint.Name,
+                            prefetchInfo.EffectivePrefetch,
+                            prefetchInfo.Source);
+                    }
+
                     if (Endpoint.Temporary) _transport.TestHooks?.OnReplyConsumerAttached?.Invoke();
                     if (_transport.TestHooks?.AfterBasicConsume is { } afterBasicConsume)
                         await afterBasicConsume(Endpoint.Name).ConfigureAwait(false);
