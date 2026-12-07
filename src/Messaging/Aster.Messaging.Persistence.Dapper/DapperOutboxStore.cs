@@ -34,23 +34,45 @@ internal sealed class DapperOutboxStore(
             return [];
         }
 
-        var comparer = string.Equals(provider.ProviderName, "PostgreSql", StringComparison.Ordinal)
-            ? StringComparer.Ordinal
-            : StringComparer.OrdinalIgnoreCase;
-
-        var deduplicated = new List<string>(transportNames.Count);
-        var seen = new HashSet<string>(comparer);
-        foreach (var t in transportNames)
+        IReadOnlyList<string> deduplicated;
+        if (transportNames.Count == 1)
         {
-            if (string.IsNullOrWhiteSpace(t) || t.Length > 128)
+            string? single = null;
+            foreach (var t in transportNames)
+            {
+                single = t;
+                break;
+            }
+
+            if (string.IsNullOrWhiteSpace(single) || single.Length > 128)
             {
                 throw new ArgumentException("Transport names must be 1 to 128 non-whitespace characters.", nameof(transportNames));
             }
 
-            if (seen.Add(t))
+            deduplicated = [single];
+        }
+        else
+        {
+            var comparer = string.Equals(provider.ProviderName, "PostgreSql", StringComparison.Ordinal)
+                ? StringComparer.Ordinal
+                : StringComparer.OrdinalIgnoreCase;
+
+            var list = new List<string>(transportNames.Count);
+            var seen = new HashSet<string>(comparer);
+            foreach (var t in transportNames)
             {
-                deduplicated.Add(t);
+                if (string.IsNullOrWhiteSpace(t) || t.Length > 128)
+                {
+                    throw new ArgumentException("Transport names must be 1 to 128 non-whitespace characters.", nameof(transportNames));
+                }
+
+                if (seen.Add(t))
+                {
+                    list.Add(t);
+                }
             }
+
+            deduplicated = list;
         }
 
         return await ExecuteWithRetryAsync(

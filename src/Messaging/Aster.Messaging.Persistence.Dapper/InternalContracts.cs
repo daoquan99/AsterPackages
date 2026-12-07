@@ -33,6 +33,16 @@ internal interface IDapperPersistenceProvider
         TimeSpan commandTimeout,
         CancellationToken cancellationToken);
 
+    Task EnqueueSingleDeliveryAsync(
+        DbConnection connection,
+        DbTransaction transaction,
+        string schema,
+        OutboxMessageRecord message,
+        OutboxDeliveryRecord delivery,
+        TimeSpan commandTimeout,
+        CancellationToken cancellationToken) =>
+        EnqueueSingleAsync(connection, transaction, schema, message, [delivery], commandTimeout, cancellationToken);
+
     Task EnqueueBatchMultiRowAsync(
         DbConnection connection,
         DbTransaction transaction,

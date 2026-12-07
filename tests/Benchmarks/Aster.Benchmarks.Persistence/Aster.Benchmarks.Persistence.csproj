@@ -5,6 +5,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.Persistence.Dapper\Aster.Messaging.Persistence.Dapper.csproj" />
     <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.Persistence.Dapper.SqlServer\Aster.Messaging.Persistence.Dapper.SqlServer.csproj" />
+    <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.Persistence.Dapper.PostgreSql\Aster.Messaging.Persistence.Dapper.PostgreSql.csproj" />
     <ProjectReference Include="..\..\..\src\Messaging\Aster.Messaging.Persistence.EFCore\Aster.Messaging.Persistence.EFCore.csproj" />
     <PackageReference Include="BenchmarkDotNet" />
     <PackageReference Include="Dapper" />

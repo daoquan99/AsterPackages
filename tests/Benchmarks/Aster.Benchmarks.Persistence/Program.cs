@@ -10,6 +10,7 @@ internal static class Program
         if (args is ["--verify-parity"])
         {
             PersistenceStoreBenchmarks.VerifyParity();
+            DapperCandidateBenchmarks.VerifyParity();
             Console.WriteLine("All persistence benchmark parity checks passed. (Dapper Plus: Not run (license))");
             return 0;
         }

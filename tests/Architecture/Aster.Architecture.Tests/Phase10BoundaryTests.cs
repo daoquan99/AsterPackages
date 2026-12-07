@@ -581,6 +581,7 @@ public sealed class Phase10BoundaryTests
                         or "Aster.Messaging.Persistence.Dapper.Tests"
                         or "Aster.Messaging.Persistence.Dapper.PostgreSql.IntegrationTests"
                         or "Aster.Messaging.Migrations.Design"
+                        or "Aster.Benchmarks.Persistence"
                         || isLoadHarness))
                 {
                     offenders.Add($"{name}: {id}");

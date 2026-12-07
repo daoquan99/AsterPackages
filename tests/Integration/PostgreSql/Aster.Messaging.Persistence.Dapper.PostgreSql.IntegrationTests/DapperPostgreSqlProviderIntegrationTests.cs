@@ -1215,6 +1215,321 @@ public sealed class DapperPostgreSqlProviderIntegrationTests(DapperPostgreSqlCon
         Assert.Equal(deliveriesBeforeCase3, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM \"messaging\".\"OutboxDeliveries\";"));
     }
 
+    [Fact]
+    public async Task SingleEnqueue_DoubleFault_DoesNotReuseStaleSavepoint_OrSilentlyDiscardCallerWork()
+    {
+        await using var db = await fixture.CreateDatabaseAsync(initializeDapperSchema: true);
+        await db.EnsureBusinessTablesAsync();
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddAsterMessaging(m =>
+        {
+            m.AddTransport<InMemoryTransport>("mem");
+            m.AddMessageContract<DapperPgOrderCreated>();
+        });
+        services.AddAsterDapperPostgreSql(db.ConnectionString, o => o.DefaultTransport = "mem");
+        await using var sp = services.BuildServiceProvider();
+
+        var publisher = sp.GetRequiredService<IDapperOutboxPublisher>();
+
+        // Seed duplicate MessageId row so subsequent enqueues trigger real PG 23505 unique constraint violation.
+        await using (var seedConn = new NpgsqlConnection(db.ConnectionString))
+        {
+            await seedConn.OpenAsync();
+            await using var seedTx = await seedConn.BeginTransactionAsync();
+            await publisher.EnqueueAsync(
+                seedConn,
+                seedTx,
+                new DapperPgOrderCreated(Guid.NewGuid(), "PG-DF-SEED", 10m),
+                new DapperOutboxPublishOptions { MessageId = "pg-df-dup-id" });
+            await seedTx.CommitAsync();
+        }
+
+        // Case A: Enqueue #1 fails with 23505 AND its ROLLBACK TO SAVEPOINT fails (swallowed).
+        // After 63 unrelated enqueues (which wrapped the old 64-slot ring), Enqueue #2 on the same tx
+        // must NOT match Enqueue #1's stale savepoint to clear 25P02 aborted state.
+        await using (var conn = new NpgsqlConnection(db.ConnectionString))
+        await using (var otherConn = new NpgsqlConnection(db.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await otherConn.OpenAsync();
+            await using var tx = await conn.BeginTransactionAsync();
+
+            await conn.ExecuteAsync(
+                "INSERT INTO \"orders\".\"OrderRecords\" (\"Id\", \"OrderNumber\", \"Amount\") VALUES (@Id, @OrderNumber, @Amount);",
+                new { Id = Guid.NewGuid(), OrderNumber = "PG-DF-BEFORE", Amount = 20m },
+                tx);
+
+            await using var hookConn = new PassThroughDbConnection(
+                conn,
+                ownsInner: false,
+                beforeNonQueryCommand: cmd =>
+                {
+                    if (cmd.CommandText.StartsWith("ROLLBACK TO SAVEPOINT", StringComparison.Ordinal))
+                    {
+                        throw new InvalidOperationException("Simulated rollback failure.");
+                    }
+                });
+            await using var hookTx = hookConn.WrapExistingTransaction(tx);
+
+            var ex1 = await Assert.ThrowsAsync<PostgresException>(() =>
+                publisher.EnqueueAsync(
+                    hookConn,
+                    hookTx,
+                    new DapperPgOrderCreated(Guid.NewGuid(), "PG-DF-FAIL-1", 21m),
+                    new DapperOutboxPublishOptions { MessageId = "pg-df-dup-id" }));
+            Assert.Equal("23505", ex1.SqlState);
+
+            // Advance 63 enqueues on a separate connection/transaction (covers any 64-slot global ring).
+            await using (var otherTx = await otherConn.BeginTransactionAsync())
+            {
+                for (var i = 0; i < 63; i++)
+                {
+                    await publisher.EnqueueAsync(
+                        otherConn,
+                        otherTx,
+                        new DapperPgOrderCreated(Guid.NewGuid(), $"PG-DF-PAD-A-{i}", 1m),
+                        new DapperOutboxPublishOptions { MessageId = $"pg-df-pad-a-{i}" });
+                }
+
+                await otherTx.RollbackAsync();
+            }
+
+            // Enqueue #2 on the original aborted tx (unwrapped connection, normal rollback enabled).
+            var ex2 = await Assert.ThrowsAsync<PostgresException>(() =>
+                publisher.EnqueueAsync(
+                    conn,
+                    tx,
+                    new DapperPgOrderCreated(Guid.NewGuid(), "PG-DF-FAIL-2", 22m),
+                    new DapperOutboxPublishOptions { MessageId = "pg-df-fresh-2" }));
+            Assert.Equal("25P02", ex2.SqlState);
+
+            // Transaction MUST remain aborted (25P02); old 64-slot ring cleared 25P02 via Enqueue #1's stale savepoint.
+            await using var probeCmd = conn.CreateCommand();
+            probeCmd.Transaction = tx;
+            probeCmd.CommandText = "SELECT 1;";
+            var probeEx = await Assert.ThrowsAsync<PostgresException>(() => probeCmd.ExecuteScalarAsync());
+            Assert.Equal("25P02", probeEx.SqlState);
+        }
+
+        // Case B: Stale open savepoint left by Enqueue #1 + caller work ("PG-DF-BETWEEN") between calls +
+        // tx enters 25P02 + 63 unrelated enqueues + Enqueue #2 -> must NOT match Enqueue #1's stale savepoint
+        // to silently discard "PG-DF-BETWEEN" and clear 25P02 (unique name sp2 fails ROLLBACK TO with 3B001, keeping 25P02).
+        await using (var conn = new NpgsqlConnection(db.ConnectionString))
+        await using (var otherConn = new NpgsqlConnection(db.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await otherConn.OpenAsync();
+            await using var tx = await conn.BeginTransactionAsync();
+
+            await conn.ExecuteAsync(
+                "INSERT INTO \"orders\".\"OrderRecords\" (\"Id\", \"OrderNumber\", \"Amount\") VALUES (@Id, @OrderNumber, @Amount);",
+                new { Id = Guid.NewGuid(), OrderNumber = "PG-DF-BEFORE-2", Amount = 30m },
+                tx);
+
+            await using var openSavepointConn = new PassThroughDbConnection(
+                conn,
+                ownsInner: false,
+                beforeNonQueryCommand: cmd =>
+                {
+                    var marker = "; RELEASE SAVEPOINT ";
+                    var idx = cmd.CommandText.LastIndexOf(marker, StringComparison.Ordinal);
+                    if (idx > 0)
+                    {
+                        cmd.CommandText = cmd.CommandText[..idx] + ";";
+                    }
+                });
+            await using var openSavepointTx = openSavepointConn.WrapExistingTransaction(tx);
+
+            await publisher.EnqueueAsync(
+                openSavepointConn,
+                openSavepointTx,
+                new DapperPgOrderCreated(Guid.NewGuid(), "PG-DF-STALE-1", 31m),
+                new DapperOutboxPublishOptions { MessageId = "pg-df-stale-1" });
+
+            // Caller performs business work AFTER Enqueue #1.
+            await conn.ExecuteAsync(
+                "INSERT INTO \"orders\".\"OrderRecords\" (\"Id\", \"OrderNumber\", \"Amount\") VALUES (@Id, @OrderNumber, @Amount);",
+                new { Id = Guid.NewGuid(), OrderNumber = "PG-DF-BETWEEN", Amount = 32m },
+                tx);
+
+            // Abort tx via an unguarded duplicate insert (23505 -> 25P02) while Enqueue #1's stale savepoint is still open.
+            var abortEx = await Assert.ThrowsAsync<PostgresException>(() =>
+                conn.ExecuteAsync(
+                    "INSERT INTO \"orders\".\"OrderRecords\" (\"Id\", \"OrderNumber\", \"Amount\") VALUES (@Id, @OrderNumber, @Amount);",
+                    new { Id = Guid.NewGuid(), OrderNumber = "PG-DF-BETWEEN", Amount = 32m },
+                    tx));
+            Assert.Equal("23505", abortEx.SqlState);
+
+            await using (var otherTx = await otherConn.BeginTransactionAsync())
+            {
+                for (var i = 0; i < 63; i++)
+                {
+                    await publisher.EnqueueAsync(
+                        otherConn,
+                        otherTx,
+                        new DapperPgOrderCreated(Guid.NewGuid(), $"PG-DF-PAD-B-{i}", 1m),
+                        new DapperOutboxPublishOptions { MessageId = $"pg-df-pad-b-{i}" });
+                }
+
+                await otherTx.RollbackAsync();
+            }
+
+            var exAborted2 = await Assert.ThrowsAsync<PostgresException>(() =>
+                publisher.EnqueueAsync(
+                    conn,
+                    tx,
+                    new DapperPgOrderCreated(Guid.NewGuid(), "PG-DF-FAIL-3", 33m),
+                    new DapperOutboxPublishOptions { MessageId = "pg-df-fresh-3" }));
+            Assert.Equal("25P02", exAborted2.SqlState);
+
+            // Transaction MUST remain in 25P02 (3B001 from ROLLBACK TO unknown sp2 keeps aborted state),
+            // rather than rolling back to Enqueue #1's stale savepoint, wiping PG-DF-BETWEEN, and clearing 25P02.
+            await using var probeCmd = conn.CreateCommand();
+            probeCmd.Transaction = tx;
+            probeCmd.CommandText = "SELECT COUNT(*) FROM \"orders\".\"OrderRecords\" WHERE \"OrderNumber\" = 'PG-DF-BETWEEN';";
+            var probeEx = await Assert.ThrowsAsync<PostgresException>(() => probeCmd.ExecuteScalarAsync());
+            Assert.Equal("25P02", probeEx.SqlState);
+        }
+
+        // Case C: When tx is NOT aborted and Enqueue #1 left a stale savepoint open, Enqueue #2 failing with 23505
+        // rolls back only its own unique savepoint sp2, preserving caller's earlier "PG-DF-BETWEEN-KEEP" work.
+        await using (var conn = new NpgsqlConnection(db.ConnectionString))
+        await using (var otherConn = new NpgsqlConnection(db.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await otherConn.OpenAsync();
+            await using var tx = await conn.BeginTransactionAsync();
+
+            await using var openSavepointConn = new PassThroughDbConnection(
+                conn,
+                ownsInner: false,
+                beforeNonQueryCommand: cmd =>
+                {
+                    var marker = "; RELEASE SAVEPOINT ";
+                    var idx = cmd.CommandText.LastIndexOf(marker, StringComparison.Ordinal);
+                    if (idx > 0)
+                    {
+                        cmd.CommandText = cmd.CommandText[..idx] + ";";
+                    }
+                });
+            await using var openSavepointTx = openSavepointConn.WrapExistingTransaction(tx);
+
+            await publisher.EnqueueAsync(
+                openSavepointConn,
+                openSavepointTx,
+                new DapperPgOrderCreated(Guid.NewGuid(), "PG-DF-STALE-2", 40m),
+                new DapperOutboxPublishOptions { MessageId = "pg-df-stale-2" });
+
+            await conn.ExecuteAsync(
+                "INSERT INTO \"orders\".\"OrderRecords\" (\"Id\", \"OrderNumber\", \"Amount\") VALUES (@Id, @OrderNumber, @Amount);",
+                new { Id = Guid.NewGuid(), OrderNumber = "PG-DF-BETWEEN-KEEP", Amount = 41m },
+                tx);
+
+            await using (var otherTx = await otherConn.BeginTransactionAsync())
+            {
+                for (var i = 0; i < 63; i++)
+                {
+                    await publisher.EnqueueAsync(
+                        otherConn,
+                        otherTx,
+                        new DapperPgOrderCreated(Guid.NewGuid(), $"PG-DF-PAD-C-{i}", 1m),
+                        new DapperOutboxPublishOptions { MessageId = $"pg-df-pad-c-{i}" });
+                }
+
+                await otherTx.RollbackAsync();
+            }
+
+            var exDup = await Assert.ThrowsAsync<PostgresException>(() =>
+                publisher.EnqueueAsync(
+                    conn,
+                    tx,
+                    new DapperPgOrderCreated(Guid.NewGuid(), "PG-DF-FAIL-4", 42m),
+                    new DapperOutboxPublishOptions { MessageId = "pg-df-dup-id" }));
+            Assert.Equal("23505", exDup.SqlState);
+
+            await tx.CommitAsync();
+        }
+
+        Assert.Equal(0, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM \"orders\".\"OrderRecords\" WHERE \"OrderNumber\" IN ('PG-DF-BEFORE', 'PG-DF-BEFORE-2', 'PG-DF-BETWEEN');"));
+        Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM \"orders\".\"OrderRecords\" WHERE \"OrderNumber\" = 'PG-DF-BETWEEN-KEEP';"));
+    }
+
+    [Fact]
+    public async Task PooledParameters_SharedAcrossDistinctNpgsqlDataSources_ExecuteCleanly()
+    {
+        await using var db = await fixture.CreateDatabaseAsync(initializeDapperSchema: true);
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddAsterMessaging(m =>
+        {
+            m.AddTransport<InMemoryTransport>("mem");
+            m.AddMessageContract<DapperPgOrderCreated>();
+        });
+        services.AddAsterDapperPostgreSql(db.ConnectionString, o => o.DefaultTransport = "mem");
+        await using var sp = services.BuildServiceProvider();
+
+        var publisher = sp.GetRequiredService<IDapperOutboxPublisher>();
+        var pgProvider = new PostgreSqlDapperPersistenceProvider(
+            Microsoft.Extensions.Options.Options.Create(new AsterDapperMessagingOptions { ConnectionString = db.ConnectionString }),
+            sp.GetRequiredService<ILogger<PostgreSqlDapperPersistenceProvider>>());
+
+        await using var ds1 = NpgsqlDataSource.Create(db.ConnectionString);
+        await using var ds2 = NpgsqlDataSource.Create(db.ConnectionString);
+
+        // Execute hot paths on ds1 -> populates static NpgsqlParameter[] pools with ds1 PgTypeInfo.
+        await using (var c1 = await ds1.OpenConnectionAsync())
+        await using (var tx1 = await c1.BeginTransactionAsync())
+        {
+            await publisher.EnqueueAsync(c1, tx1, new DapperPgOrderCreated(Guid.NewGuid(), "DS1-1", 10m),
+                new DapperOutboxPublishOptions { MessageId = "ds1-imm", NotBefore = null });
+            await publisher.EnqueueAsync(c1, tx1, new DapperPgOrderCreated(Guid.NewGuid(), "DS1-2", 20m),
+                new DapperOutboxPublishOptions { MessageId = "ds1-sched", NotBefore = DateTimeOffset.UtcNow.AddMinutes(10) });
+            await pgProvider.EnqueueSingleAsync(c1, tx1, "messaging",
+                new OutboxMessageRecord(Guid.NewGuid(), "ds1-zero", "evt", 1, "application/json", DateTime.UtcNow, null, null, null, null, null, "{}", "{}"),
+                [], TimeSpan.FromSeconds(10), CancellationToken.None);
+            Assert.True(await pgProvider.TryInsertInboxFirstAsync(
+                c1, tx1, "messaging", new InboxInsertRecord("c1", "mem", "ds1-inb", "evt", DateTime.UtcNow), TimeSpan.FromSeconds(10), CancellationToken.None));
+            Assert.True(await pgProvider.ExistsInboxAsync(
+                c1, tx1, "messaging", "c1", "mem", "ds1-inb", TimeSpan.FromSeconds(10), CancellationToken.None));
+            await tx1.CommitAsync();
+        }
+
+        // Reuse the same static pools across distinct NpgsqlDataSource ds2 (different PgSerializerOptions).
+        await using (var c2 = await ds2.OpenConnectionAsync())
+        await using (var tx2 = await c2.BeginTransactionAsync())
+        {
+            await publisher.EnqueueAsync(c2, tx2, new DapperPgOrderCreated(Guid.NewGuid(), "DS2-1", 30m),
+                new DapperOutboxPublishOptions { MessageId = "ds2-imm" });
+            await publisher.EnqueueAsync(c2, tx2, new DapperPgOrderCreated(Guid.NewGuid(), "DS2-2", 40m),
+                new DapperOutboxPublishOptions { MessageId = "ds2-sched", NotBefore = DateTimeOffset.UtcNow.AddMinutes(10) });
+            await pgProvider.EnqueueSingleAsync(c2, tx2, "messaging",
+                new OutboxMessageRecord(Guid.NewGuid(), "ds2-zero", "evt", 1, "application/json", DateTime.UtcNow, null, null, null, null, null, "{}", "{}"),
+                [], TimeSpan.FromSeconds(10), CancellationToken.None);
+            Assert.True(await pgProvider.TryInsertInboxFirstAsync(
+                c2, tx2, "messaging", new InboxInsertRecord("c1", "mem", "ds2-inb", "evt", DateTime.UtcNow), TimeSpan.FromSeconds(10), CancellationToken.None));
+            Assert.True(await pgProvider.ExistsInboxAsync(
+                c2, tx2, "messaging", "c1", "mem", "ds2-inb", TimeSpan.FromSeconds(10), CancellationToken.None));
+            await tx2.CommitAsync();
+        }
+
+        // Dispose ds1 and verify ds2 continues cleanly across Claim / Reschedule / MarkPublishedBatch.
+        await ds1.DisposeAsync();
+        await using (var c2 = await ds2.OpenConnectionAsync())
+        {
+            var claimed = await pgProvider.ClaimAsync(c2, "messaging", 10, TimeSpan.FromMinutes(1), ["mem"], TimeSpan.FromSeconds(10), CancellationToken.None);
+            Assert.Equal(2, claimed.Count); // ds1-imm and ds2-imm
+            Assert.True(await pgProvider.RescheduleAsync(c2, "messaging", claimed[0].DeliveryId, claimed[0].LeaseToken, TimeSpan.FromSeconds(1), "retry", TimeSpan.FromSeconds(10), CancellationToken.None));
+            var lost = await pgProvider.MarkPublishedBatchAsync(c2, "messaging", [new OutboxLeaseRef(claimed[1].DeliveryId, claimed[1].LeaseToken)], TimeSpan.FromSeconds(10), CancellationToken.None);
+            Assert.Empty(lost);
+        }
+
+        Assert.Equal(6, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM \"messaging\".\"OutboxMessages\";"));
+        Assert.Equal(2, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM \"messaging\".\"InboxMessages\";"));
+    }
+
     private sealed class CapturingLoggerProvider : ILoggerProvider
     {
         public List<(int EventId, LogLevel Level, string Message)> Logs { get; } = [];
@@ -1236,7 +1551,8 @@ public sealed class DapperPostgreSqlProviderIntegrationTests(DapperPostgreSqlCon
         DbConnection inner,
         bool ownsInner = true,
         Action? beforeNonQuery = null,
-        Action<string>? afterNonQuery = null) : DbConnection
+        Action<string>? afterNonQuery = null,
+        Action<DbCommand>? beforeNonQueryCommand = null) : DbConnection
     {
         [AllowNull]
         public override string ConnectionString { get => inner.ConnectionString; set => inner.ConnectionString = value ?? string.Empty; }
@@ -1253,7 +1569,7 @@ public sealed class DapperPostgreSqlProviderIntegrationTests(DapperPostgreSqlCon
         protected override DbTransaction BeginDbTransaction(IsolationLevel isolationLevel) =>
             new PassThroughDbTransaction(this, inner.BeginTransaction(isolationLevel), ownsInner: true);
         protected override DbCommand CreateDbCommand() =>
-            new PassThroughDbCommand(this, inner.CreateCommand(), beforeNonQuery, afterNonQuery);
+            new PassThroughDbCommand(this, inner.CreateCommand(), beforeNonQuery, afterNonQuery, beforeNonQueryCommand);
         protected override void Dispose(bool disposing)
         {
             if (disposing && ownsInner) inner.Dispose();
@@ -1291,7 +1607,8 @@ public sealed class DapperPostgreSqlProviderIntegrationTests(DapperPostgreSqlCon
         PassThroughDbConnection conn,
         DbCommand inner,
         Action? beforeNonQuery = null,
-        Action<string>? afterNonQuery = null) : DbCommand
+        Action<string>? afterNonQuery = null,
+        Action<DbCommand>? beforeNonQueryCommand = null) : DbCommand
     {
         private DbConnection? _conn = conn;
         private DbTransaction? _tx;
@@ -1319,6 +1636,7 @@ public sealed class DapperPostgreSqlProviderIntegrationTests(DapperPostgreSqlCon
         public override int ExecuteNonQuery()
         {
             beforeNonQuery?.Invoke();
+            beforeNonQueryCommand?.Invoke(inner);
             var result = inner.ExecuteNonQuery();
             afterNonQuery?.Invoke(inner.CommandText);
             return result;
@@ -1327,6 +1645,7 @@ public sealed class DapperPostgreSqlProviderIntegrationTests(DapperPostgreSqlCon
         public override async Task<int> ExecuteNonQueryAsync(CancellationToken cancellationToken)
         {
             beforeNonQuery?.Invoke();
+            beforeNonQueryCommand?.Invoke(inner);
             var result = await inner.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             afterNonQuery?.Invoke(inner.CommandText);
             return result;
