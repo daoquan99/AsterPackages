@@ -373,47 +373,95 @@ internal static class DapperEnvelopeMapper
     /// <summary>
     /// Reads a claimed delivery row from an 18-column projection without intermediate POCO materialization.
     /// </summary>
-    public static ClaimedOutboxDelivery ReadClaimedOutboxDelivery(System.Data.Common.DbDataReader reader) =>
-        new(
-            reader.GetGuid(0),
-            reader.GetGuid(1),
-            reader.GetInt32(2),
-            reader.GetString(3),
-            reader.GetString(4),
-            reader.IsDBNull(5) ? null : reader.GetString(5),
-            BuildEnvelopeFromReader(reader));
-
-    private static MessageEnvelope BuildEnvelopeFromReader(System.Data.Common.DbDataReader reader)
+    public static ClaimedOutboxDelivery ReadClaimedOutboxDelivery(DbDataReader reader)
     {
-        if (reader.IsDBNull(6)
-            || reader.IsDBNull(7)
-            || reader.IsDBNull(8)
-            || reader.IsDBNull(9)
-            || reader.IsDBNull(10)
-            || reader.IsDBNull(11)
-            || reader.IsDBNull(12))
+        // Strictly ascending ordinal access (0 -> 17), safe under CommandBehavior.SequentialAccess.
+        var deliveryId = reader.GetGuid(0);
+        var leaseToken = reader.GetGuid(1);
+        var attemptCount = reader.GetInt32(2);
+        var transportName = reader.GetString(3);
+        var destination = reader.GetString(4);
+        var routingKey = reader.IsDBNull(5) ? null : reader.GetString(5);
+        var envelope = BuildEnvelopeFromReader(reader);
+        return new ClaimedOutboxDelivery(
+            deliveryId,
+            leaseToken,
+            attemptCount,
+            transportName,
+            destination,
+            routingKey,
+            envelope);
+    }
+
+    private static MessageEnvelope BuildEnvelopeFromReader(DbDataReader reader)
+    {
+        // Strictly ascending ordinal access (6 -> 17); IsDBNull(i) precedes Get*(i) before advancing to i + 1.
+        if (reader.IsDBNull(6))
         {
             return InvalidEnvelopeSentinel;
         }
 
-        if (!TryParseHeaders(reader.GetString(11), out var headers))
+        var messageId = reader.GetString(6);
+        if (reader.IsDBNull(7))
+        {
+            return InvalidEnvelopeSentinel;
+        }
+
+        var messageType = reader.GetString(7);
+        if (reader.IsDBNull(8))
+        {
+            return InvalidEnvelopeSentinel;
+        }
+
+        var schemaVersion = reader.GetInt32(8);
+        if (reader.IsDBNull(9))
+        {
+            return InvalidEnvelopeSentinel;
+        }
+
+        var contentType = reader.GetString(9);
+        if (reader.IsDBNull(10))
+        {
+            return InvalidEnvelopeSentinel;
+        }
+
+        var payload = reader.GetString(10);
+        if (reader.IsDBNull(11))
+        {
+            return InvalidEnvelopeSentinel;
+        }
+
+        var headersJson = reader.GetString(11);
+        if (reader.IsDBNull(12))
+        {
+            return InvalidEnvelopeSentinel;
+        }
+
+        var createdAt = reader.GetDateTime(12);
+        var correlationId = reader.IsDBNull(13) ? null : reader.GetString(13);
+        var causationId = reader.IsDBNull(14) ? null : reader.GetString(14);
+        var traceParent = reader.IsDBNull(15) ? null : reader.GetString(15);
+        var tenantId = reader.IsDBNull(16) ? null : reader.GetString(16);
+        var partitionKey = reader.IsDBNull(17) ? null : reader.GetString(17);
+
+        if (!TryParseHeaders(headersJson, out var headers))
         {
             return InvalidEnvelopeSentinel;
         }
 
         return new MessageEnvelope(
-            MessageId: reader.GetString(6),
-            MessageType: reader.GetString(7),
-            SchemaVersion: reader.GetInt32(8),
-            ContentType: reader.GetString(9),
-            CreatedAtUtc: EnsureUtcOffset(reader.GetDateTime(12)),
-            CorrelationId: reader.IsDBNull(13) ? null : reader.GetString(13),
-            CausationId: reader.IsDBNull(14) ? null : reader.GetString(14),
-            TraceParent: reader.IsDBNull(15) ? null : reader.GetString(15),
-            TenantId: reader.IsDBNull(16) ? null : reader.GetString(16),
-            PartitionKey: reader.IsDBNull(17) ? null : reader.GetString(17),
+            MessageId: messageId,
+            MessageType: messageType,
+            SchemaVersion: schemaVersion,
+            ContentType: contentType,
+            CreatedAtUtc: EnsureUtcOffset(createdAt),
+            CorrelationId: correlationId,
+            CausationId: causationId,
+            TraceParent: traceParent,
+            TenantId: tenantId,
+            PartitionKey: partitionKey,
             Headers: headers,
-            Body: DecodePayload(reader.GetString(10)));
+            Body: DecodePayload(payload));
     }
 
     public static bool TryParseHeaders(string headersJson, out IReadOnlyDictionary<string, string> headers)

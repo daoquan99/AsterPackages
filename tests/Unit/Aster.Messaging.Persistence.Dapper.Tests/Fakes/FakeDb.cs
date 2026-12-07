@@ -21,6 +21,7 @@ internal sealed class FakeDbConnection : DbConnection
     public Queue<Func<RecordedCommand, object?>> ScalarHandlers { get; } = new();
     public Queue<Func<RecordedCommand, int>> NonQueryHandlers { get; } = new();
     public Queue<Func<RecordedCommand, DbDataReader>> ReaderHandlers { get; } = new();
+    public List<CommandBehavior> ReaderBehaviors { get; } = [];
     public int OpenCount { get; private set; }
     public int CloseCount { get; private set; }
 
@@ -170,6 +171,7 @@ internal sealed class FakeDbCommand(FakeDbConnection connection) : DbCommand
     protected override DbDataReader ExecuteDbDataReader(CommandBehavior behavior)
     {
         var cmd = Capture();
+        connection.ReaderBehaviors.Add(behavior);
         return connection.ReaderHandlers.TryDequeue(out var handler)
             ? handler(cmd)
             : new EmptyDbDataReader();

@@ -807,6 +807,187 @@ public sealed class DapperOutboxPerformanceTests
     }
 
     [Fact]
+    public void SequentialAccessDbDataReader_RejectsOutOfOrderBackwardAndDuplicateColumnReads()
+    {
+        using var reader = new SequentialAccessDbDataReader(
+        [
+            [Guid.NewGuid(), "alpha", "beta", null],
+        ]);
+        Assert.True(reader.Read());
+
+        Assert.Equal("alpha", reader.GetString(1));
+        Assert.Throws<InvalidOperationException>(() => reader.GetGuid(0));
+        Assert.Throws<InvalidOperationException>(() => reader.IsDBNull(0));
+        Assert.Throws<InvalidOperationException>(() => reader.GetString(1));
+        Assert.Throws<InvalidOperationException>(() => reader.IsDBNull(1));
+
+        Assert.True(reader.IsDBNull(3));
+        Assert.Throws<InvalidOperationException>(() => reader.IsDBNull(3));
+        Assert.Throws<InvalidOperationException>(() => reader.GetString(2));
+        Assert.Throws<InvalidOperationException>(() => reader.IsDBNull(2));
+    }
+
+    [Fact]
+    public async Task ClaimAsync_SequentialAccess_UsesSequentialAccessBehaviorOnSqlServer_AndReadsColumnsStrictlyInOrder()
+    {
+        var sqlProvider = new SqlServerDapperPersistenceProvider();
+        var pgProvider = new PostgreSqlDapperPersistenceProvider(
+            Options.Create(new AsterDapperMessagingOptions { ConnectionString = "Host=localhost;Database=UnitTest;Include Error Detail=false" }),
+            NullLogger<PostgreSqlDapperPersistenceProvider>.Instance);
+
+        var createdUtc = new DateTime(2026, 12, 8, 4, 30, 0, DateTimeKind.Utc);
+        var idFull = Guid.NewGuid();
+        var tokFull = Guid.NewGuid();
+        var idMissingMsg = Guid.NewGuid();
+        var tokMissingMsg = Guid.NewGuid();
+        var idBadHeaders = Guid.NewGuid();
+        var tokBadHeaders = Guid.NewGuid();
+        var idBadHeadersArray = Guid.NewGuid();
+        var tokBadHeadersArray = Guid.NewGuid();
+        var idBadHeadersNonString = Guid.NewGuid();
+        var tokBadHeadersNonString = Guid.NewGuid();
+        var idNullableCols = Guid.NewGuid();
+        var tokNullableCols = Guid.NewGuid();
+        var idPartialNullReq = Guid.NewGuid();
+        var tokPartialNullReq = Guid.NewGuid();
+
+        object?[][] BuildRows() =>
+        [
+            // (a) Full row with all 18 columns populated
+            [
+                idFull, tokFull, 3, "rabbit", "publish:orders.created/v2", "rk.orders",
+                "msg-full", "orders.created", 2, "application/json", """{"orderId":42}""", """{"h1":"v1","h2":"v2"}""", createdUtc,
+                "corr-full", "caus-full", "00-trace-full", "tenant-full", "pk-full",
+            ],
+            // (b) LEFT JOIN miss: message columns 6..17 are all null -> InvalidEnvelopeSentinel
+            [
+                idMissingMsg, tokMissingMsg, 1, "rabbit", "publish:orders.created/v2", "rk.missing",
+                null, null, null, null, null, null, null,
+                null, null, null, null, null,
+            ],
+            // (c1) Malformed Headers JSON -> InvalidEnvelopeSentinel
+            [
+                idBadHeaders, tokBadHeaders, 1, "rabbit", "publish:orders.created/v2", null,
+                "msg-bad-json", "orders.created", 1, "application/json", """{"x":1}""", "{not-json", createdUtc,
+                "corr-ignored", null, null, null, null,
+            ],
+            // (c2) Non-object Headers JSON -> InvalidEnvelopeSentinel
+            [
+                idBadHeadersArray, tokBadHeadersArray, 1, "rabbit", "publish:orders.created/v2", null,
+                "msg-bad-arr", "orders.created", 1, "application/json", """{"x":2}""", "[1,2]", createdUtc,
+                null, null, null, null, null,
+            ],
+            // (c3) Non-string Header value -> InvalidEnvelopeSentinel
+            [
+                idBadHeadersNonString, tokBadHeadersNonString, 1, "rabbit", "publish:orders.created/v2", null,
+                "msg-bad-val", "orders.created", 1, "application/json", """{"x":3}""", """{"n":123}""", createdUtc,
+                null, null, null, null, null,
+            ],
+            // (d) All nullable columns null + empty {} headers (follows sentinel rows cleanly)
+            [
+                idNullableCols, tokNullableCols, 4, "kafka", "send:payments/v1", null,
+                "msg-nulls", "payments.authorized", 1, "application/json", """{"ok":true}""", "{}", createdUtc.AddSeconds(10),
+                null, null, null, null, null,
+            ],
+            // (e) Partial-null required column (CreatedAtUtc is null) -> InvalidEnvelopeSentinel
+            [
+                idPartialNullReq, tokPartialNullReq, 1, "kafka", "send:payments/v1", null,
+                "msg-partial-null", "payments.authorized", 1, "application/json", """{"ok":false}""", "{}", null,
+                "corr-p", null, null, null, null,
+            ],
+        ];
+
+        string[] colNames =
+        [
+            "Id", "LeaseToken", "AttemptCount", "TransportName", "Destination", "RoutingKey",
+            "MessageId", "MessageType", "SchemaVersion", "ContentType", "Payload", "Headers", "CreatedAtUtc",
+            "CorrelationId", "CausationId", "TraceParent", "TenantId", "PartitionKey",
+        ];
+
+        foreach (IDapperPersistenceProvider provider in new IDapperPersistenceProvider[] { sqlProvider, pgProvider })
+        {
+            using var conn = new Fakes.FakeDbConnection();
+            conn.Open();
+            conn.ReaderHandlers.Enqueue(_ => new SequentialAccessDbDataReader(BuildRows(), colNames));
+
+            var claimed = await provider.ClaimAsync(
+                conn, "messaging", 50, TimeSpan.FromSeconds(30), ["rabbit", "kafka"], TimeSpan.FromSeconds(18), CancellationToken.None);
+
+            if (provider is SqlServerDapperPersistenceProvider)
+            {
+                var behavior = Assert.Single(conn.ReaderBehaviors);
+                Assert.True((behavior & CommandBehavior.SequentialAccess) != 0, $"Expected SequentialAccess, got {behavior}.");
+                Assert.True((behavior & CommandBehavior.SingleResult) != 0, $"Expected SingleResult, got {behavior}.");
+            }
+
+            Assert.Equal(7, claimed.Count);
+
+            // (a) Full row
+            var full = claimed[0];
+            Assert.Equal(idFull, full.DeliveryId);
+            Assert.Equal(tokFull, full.LeaseToken);
+            Assert.Equal(3, full.AttemptCount);
+            Assert.Equal("rabbit", full.TransportName);
+            Assert.Equal("publish:orders.created/v2", full.Destination);
+            Assert.Equal("rk.orders", full.RoutingKey);
+            Assert.Equal("msg-full", full.Envelope.MessageId);
+            Assert.Equal("orders.created", full.Envelope.MessageType);
+            Assert.Equal(2, full.Envelope.SchemaVersion);
+            Assert.Equal("application/json", full.Envelope.ContentType);
+            Assert.Equal(new DateTimeOffset(createdUtc, TimeSpan.Zero), full.Envelope.CreatedAtUtc);
+            Assert.Equal("corr-full", full.Envelope.CorrelationId);
+            Assert.Equal("caus-full", full.Envelope.CausationId);
+            Assert.Equal("00-trace-full", full.Envelope.TraceParent);
+            Assert.Equal("tenant-full", full.Envelope.TenantId);
+            Assert.Equal("pk-full", full.Envelope.PartitionKey);
+            Assert.Equal("v1", full.Envelope.Headers["h1"]);
+            Assert.Equal("v2", full.Envelope.Headers["h2"]);
+            Assert.Equal("""{"orderId":42}""", System.Text.Encoding.UTF8.GetString(full.Envelope.Body.Span));
+
+            // (b), (c1), (c2), (c3), (e) -> InvalidEnvelopeSentinel
+            foreach (var sentinelIdx in new[] { 1, 2, 3, 4, 6 })
+            {
+                var item = claimed[sentinelIdx];
+                Assert.Equal(string.Empty, item.Envelope.MessageId);
+                Assert.Equal(string.Empty, item.Envelope.MessageType);
+                Assert.Equal(0, item.Envelope.SchemaVersion);
+                Assert.Equal(string.Empty, item.Envelope.ContentType);
+                Assert.Equal(DateTimeOffset.UnixEpoch, item.Envelope.CreatedAtUtc);
+                Assert.Null(item.Envelope.CorrelationId);
+                Assert.Null(item.Envelope.CausationId);
+                Assert.Null(item.Envelope.TraceParent);
+                Assert.Null(item.Envelope.TenantId);
+                Assert.Null(item.Envelope.PartitionKey);
+                Assert.Empty(item.Envelope.Headers);
+                Assert.True(item.Envelope.Body.IsEmpty);
+            }
+
+            Assert.Equal("rk.missing", claimed[1].RoutingKey);
+
+            // (d) Nullable fields null + empty headers
+            var nullableRow = claimed[5];
+            Assert.Equal(idNullableCols, nullableRow.DeliveryId);
+            Assert.Equal(tokNullableCols, nullableRow.LeaseToken);
+            Assert.Equal(4, nullableRow.AttemptCount);
+            Assert.Equal("kafka", nullableRow.TransportName);
+            Assert.Equal("send:payments/v1", nullableRow.Destination);
+            Assert.Null(nullableRow.RoutingKey);
+            Assert.Equal("msg-nulls", nullableRow.Envelope.MessageId);
+            Assert.Equal("payments.authorized", nullableRow.Envelope.MessageType);
+            Assert.Equal(1, nullableRow.Envelope.SchemaVersion);
+            Assert.Equal("application/json", nullableRow.Envelope.ContentType);
+            Assert.Equal(new DateTimeOffset(createdUtc.AddSeconds(10), TimeSpan.Zero), nullableRow.Envelope.CreatedAtUtc);
+            Assert.Null(nullableRow.Envelope.CorrelationId);
+            Assert.Null(nullableRow.Envelope.CausationId);
+            Assert.Null(nullableRow.Envelope.TraceParent);
+            Assert.Null(nullableRow.Envelope.TenantId);
+            Assert.Null(nullableRow.Envelope.PartitionKey);
+            Assert.Empty(nullableRow.Envelope.Headers);
+            Assert.Equal("""{"ok":true}""", System.Text.Encoding.UTF8.GetString(nullableRow.Envelope.Body.Span));
+        }
+    }
+
+    [Fact]
     public async Task MarkPublishedBatchAsync_RawReader_HandlesAllUpdated_PartialLost_AndEmpty()
     {
         var sqlProvider = new SqlServerDapperPersistenceProvider();
@@ -1066,6 +1247,122 @@ public sealed class DapperOutboxPerformanceTests
         public override string GetName(int ordinal) => columnNames is not null ? columnNames[ordinal] : $"col{ordinal}";
         public override int GetOrdinal(string name) => columnNames is not null ? Array.IndexOf(columnNames, name) : -1;
         public override int GetValues(object[] values) => 0;
+        public override IEnumerator GetEnumerator() => Array.Empty<object>().GetEnumerator();
+    }
+
+    private sealed class SequentialAccessDbDataReader(object?[][] rows, string[]? columnNames = null) : DbDataReader
+    {
+        private int _index = -1;
+        private int _lastReadOrdinal = -1;
+        private int _lastCheckedOrdinal = -1;
+
+        public override int Depth => 0;
+        public override int FieldCount => rows.Length > 0 ? rows[0].Length : (columnNames?.Length ?? 0);
+        public override bool HasRows => rows.Length > 0;
+        public override bool IsClosed => false;
+        public override int RecordsAffected => 0;
+        public override object this[int ordinal] => GetValue(ordinal);
+        public override object this[string name] => throw new NotSupportedException();
+
+        public override bool Read()
+        {
+            _lastReadOrdinal = -1;
+            _lastCheckedOrdinal = -1;
+            return ++_index < rows.Length;
+        }
+
+        public override Task<bool> ReadAsync(CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult(Read());
+        }
+
+        public override bool NextResult() => false;
+        public override Task<bool> NextResultAsync(CancellationToken cancellationToken) => Task.FromResult(false);
+
+        public override bool IsDBNull(int ordinal)
+        {
+            ValidateRowAndOrdinal(ordinal);
+            if (ordinal <= _lastReadOrdinal || ordinal <= _lastCheckedOrdinal)
+            {
+                throw new InvalidOperationException(
+                    $"Invalid sequential IsDBNull({ordinal}) after checked={_lastCheckedOrdinal}, read={_lastReadOrdinal}.");
+            }
+
+            _lastCheckedOrdinal = ordinal;
+            return rows[_index][ordinal] is null or DBNull;
+        }
+
+        private object? ReadColumnRaw(int ordinal)
+        {
+            ValidateRowAndOrdinal(ordinal);
+            if (ordinal <= _lastReadOrdinal || ordinal < _lastCheckedOrdinal)
+            {
+                throw new InvalidOperationException(
+                    $"Invalid sequential Get({ordinal}) after checked={_lastCheckedOrdinal}, read={_lastReadOrdinal}.");
+            }
+
+            _lastReadOrdinal = ordinal;
+            _lastCheckedOrdinal = ordinal;
+            return rows[_index][ordinal];
+        }
+
+        private T ReadTyped<T>(int ordinal)
+        {
+            var value = ReadColumnRaw(ordinal);
+            if (value is null or DBNull)
+            {
+                throw new InvalidCastException($"Column {ordinal} is DBNull.");
+            }
+
+            return (T)value;
+        }
+
+        private void ValidateRowAndOrdinal(int ordinal)
+        {
+            if (_index < 0 || _index >= rows.Length)
+            {
+                throw new InvalidOperationException("Reader is not positioned on a valid row.");
+            }
+
+            if ((uint)ordinal >= (uint)FieldCount)
+            {
+                throw new ArgumentOutOfRangeException(nameof(ordinal));
+            }
+        }
+
+        public override object GetValue(int ordinal) => ReadColumnRaw(ordinal) ?? DBNull.Value;
+        public override Guid GetGuid(int ordinal) => ReadTyped<Guid>(ordinal);
+        public override int GetInt32(int ordinal) => ReadTyped<int>(ordinal);
+        public override string GetString(int ordinal) => ReadTyped<string>(ordinal);
+        public override DateTime GetDateTime(int ordinal) => ReadTyped<DateTime>(ordinal);
+        public override bool GetBoolean(int ordinal) => ReadTyped<bool>(ordinal);
+        public override byte GetByte(int ordinal) => ReadTyped<byte>(ordinal);
+        public override long GetInt64(int ordinal) => ReadTyped<long>(ordinal);
+        public override short GetInt16(int ordinal) => ReadTyped<short>(ordinal);
+        public override decimal GetDecimal(int ordinal) => ReadTyped<decimal>(ordinal);
+        public override double GetDouble(int ordinal) => ReadTyped<double>(ordinal);
+        public override float GetFloat(int ordinal) => ReadTyped<float>(ordinal);
+        public override char GetChar(int ordinal) => ReadTyped<char>(ordinal);
+        public override long GetBytes(int ordinal, long dataOffset, byte[]? buffer, int bufferOffset, int length)
+        {
+            _ = ReadColumnRaw(ordinal);
+            return 0;
+        }
+        public override long GetChars(int ordinal, long dataOffset, char[]? buffer, int bufferOffset, int length)
+        {
+            _ = ReadColumnRaw(ordinal);
+            return 0;
+        }
+        public override string GetDataTypeName(int ordinal) => string.Empty;
+        public override Type GetFieldType(int ordinal)
+        {
+            var rowIdx = _index >= 0 && _index < rows.Length ? _index : 0;
+            return rows.Length > 0 ? rows[rowIdx][ordinal]?.GetType() ?? typeof(object) : typeof(object);
+        }
+        public override string GetName(int ordinal) => columnNames is not null ? columnNames[ordinal] : $"col{ordinal}";
+        public override int GetOrdinal(string name) => columnNames is not null ? Array.IndexOf(columnNames, name) : -1;
+        public override int GetValues(object[] values) => throw new InvalidOperationException("Use sequential per-column getters.");
         public override IEnumerator GetEnumerator() => Array.Empty<object>().GetEnumerator();
     }
 

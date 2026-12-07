@@ -374,7 +374,9 @@ internal static class SqlServerHotPath
                     }
                 }
 
-                var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                var reader = await cmd.ExecuteReaderAsync(
+                    CommandBehavior.SequentialAccess | CommandBehavior.SingleResult,
+                    cancellationToken).ConfigureAwait(false);
                 await using (reader.ConfigureAwait(false))
                 {
                     var claimed = await DapperAdoReaderHelpers.ReadClaimedDeliveriesAsync(reader, cancellationToken).ConfigureAwait(false);
