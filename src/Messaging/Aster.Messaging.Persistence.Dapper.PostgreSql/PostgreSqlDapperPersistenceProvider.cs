@@ -27,6 +27,33 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
     private const string InitialScriptName = "0001_InitialSchema.sql";
     private const string InitialScriptResourceName = "Aster.Messaging.Persistence.Dapper.PostgreSql.Scripts.0001_InitialSchema.sql";
 
+    private static readonly string[] Suffixes = BuildSuffixes(EnqueueDeliveriesChunkSize);
+    private static readonly string[] IdParamNames = BuildPrefixedNames("@id", EnqueueMessagesChunkSize);
+    private static readonly string[] MidParamNames = BuildPrefixedNames("@mid", EnqueueMessagesChunkSize);
+    private static readonly string[] MtyParamNames = BuildPrefixedNames("@mty", EnqueueMessagesChunkSize);
+    private static readonly string[] SvParamNames = BuildPrefixedNames("@sv", EnqueueMessagesChunkSize);
+    private static readonly string[] CtParamNames = BuildPrefixedNames("@ct", EnqueueMessagesChunkSize);
+    private static readonly string[] PlParamNames = BuildPrefixedNames("@pl", EnqueueMessagesChunkSize);
+    private static readonly string[] HdParamNames = BuildPrefixedNames("@hd", EnqueueMessagesChunkSize);
+    private static readonly string[] CaParamNames = BuildPrefixedNames("@ca", EnqueueMessagesChunkSize);
+    private static readonly string[] CidParamNames = BuildPrefixedNames("@cid", EnqueueMessagesChunkSize);
+    private static readonly string[] CauParamNames = BuildPrefixedNames("@cau", EnqueueMessagesChunkSize);
+    private static readonly string[] TpParamNames = BuildPrefixedNames("@tp", EnqueueMessagesChunkSize);
+    private static readonly string[] TidParamNames = BuildPrefixedNames("@tid", EnqueueMessagesChunkSize);
+    private static readonly string[] PkParamNames = BuildPrefixedNames("@pk", EnqueueMessagesChunkSize);
+
+    private static readonly string[] DidParamNames = BuildPrefixedNames("@did", EnqueueDeliveriesChunkSize);
+    private static readonly string[] OmidParamNames = BuildPrefixedNames("@omid", EnqueueDeliveriesChunkSize);
+    private static readonly string[] TnParamNames = BuildPrefixedNames("@tn", EnqueueDeliveriesChunkSize);
+    private static readonly string[] DstParamNames = BuildPrefixedNames("@dst", EnqueueDeliveriesChunkSize);
+    private static readonly string[] RkParamNames = BuildPrefixedNames("@rk", EnqueueDeliveriesChunkSize);
+    private static readonly string[] StParamNames = BuildPrefixedNames("@st", EnqueueDeliveriesChunkSize);
+    private static readonly string[] AcParamNames = BuildPrefixedNames("@ac", EnqueueDeliveriesChunkSize);
+    private static readonly string[] NaParamNames = BuildPrefixedNames("@na", EnqueueDeliveriesChunkSize);
+
+    private static readonly string[] MarkIdParamNames = BuildPrefixedNames("@i", MaxBatchMarkChunkSize);
+    private static readonly string[] MarkTokenParamNames = BuildPrefixedNames("@t", MaxBatchMarkChunkSize);
+
     [GeneratedRegex(@"\A[A-Za-z_][A-Za-z0-9_]{0,62}\z", RegexOptions.CultureInvariant)]
     private static partial Regex PostgreSqlSchemaRegex();
 
@@ -384,7 +411,7 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
                 VALUES
                     (@Id, @MessageId, @MessageType, @SchemaVersion, @ContentType, @Payload, @Headers, @CreatedAtUtc, @CorrelationId, @CausationId, @TraceParent, @TenantId, @PartitionKey);
                 """;
-            var singleDp = BuildSingleMessageParameters(message);
+            var singleDp = BuildSingleMessageParameters(message, extraCapacity: 0);
             await ExecuteCommandInSavepointAsync(
                 connection,
                 transaction,
@@ -397,7 +424,7 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
 
         if (deliveries.Count <= EnqueueDeliveriesChunkSize)
         {
-            var dp = BuildSingleMessageParameters(message);
+            var dp = BuildSingleMessageParameters(message, extraCapacity: deliveries.Count * 8);
             var sb = new StringBuilder(deliveries.Count * 110 + 576);
             sb.Append("WITH ins_msg AS (INSERT INTO ").Append(qSchema).Append(".\"OutboxMessages\" ")
                 .Append("(\"Id\", \"MessageId\", \"MessageType\", \"SchemaVersion\", \"ContentType\", \"Payload\", \"Headers\", \"CreatedAtUtc\", \"CorrelationId\", \"CausationId\", \"TraceParent\", \"TenantId\", \"PartitionKey\") ")
@@ -415,25 +442,48 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
             return;
         }
 
-        await ExecuteInSavepointAsync(
-            connection,
-            transaction,
-            timeoutSec,
-            async () =>
+        cancellationToken.ThrowIfCancellationRequested();
+        var largeSavepointName = DapperGuidGenerator.CreateSavepointName();
+        var largeSavepointSent = false;
+
+        try
+        {
+            var msgSql = $"""
+                SAVEPOINT {largeSavepointName}; INSERT INTO {qSchema}."OutboxMessages"
+                    ("Id", "MessageId", "MessageType", "SchemaVersion", "ContentType", "Payload", "Headers", "CreatedAtUtc", "CorrelationId", "CausationId", "TraceParent", "TenantId", "PartitionKey")
+                VALUES
+                    (@Id, @MessageId, @MessageType, @SchemaVersion, @ContentType, @Payload, @Headers, @CreatedAtUtc, @CorrelationId, @CausationId, @TraceParent, @TenantId, @PartitionKey);
+                """;
+            var singleDp = BuildSingleMessageParameters(message, extraCapacity: 0);
+            await ExecutePlainNonQueryAsync(connection, transaction, msgSql, singleDp, timeoutSec, cancellationToken)
+                .ConfigureAwait(false);
+            largeSavepointSent = true;
+
+            await EnqueueDeliveriesMultiRowCoreAsync(
+                connection,
+                transaction,
+                qSchema,
+                deliveries,
+                timeoutSec,
+                appendReleaseSavepoint: largeSavepointName,
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!largeSavepointSent && ex is OperationCanceledException && !ContainsPostgresException(ex))
+        {
+            if (await IsPostgresTransactionAbortedAsync(connection, transaction, timeoutSec).ConfigureAwait(false))
             {
-                var msgSql = $"""
-                    INSERT INTO {qSchema}."OutboxMessages"
-                        ("Id", "MessageId", "MessageType", "SchemaVersion", "ContentType", "Payload", "Headers", "CreatedAtUtc", "CorrelationId", "CausationId", "TraceParent", "TenantId", "PartitionKey")
-                    VALUES
-                        (@Id, @MessageId, @MessageType, @SchemaVersion, @ContentType, @Payload, @Headers, @CreatedAtUtc, @CorrelationId, @CausationId, @TraceParent, @TenantId, @PartitionKey);
-                    """;
-                var singleDp = BuildSingleMessageParameters(message);
-                await connection.ExecuteAsync(new CommandDefinition(msgSql, singleDp, transaction, timeoutSec, cancellationToken: cancellationToken))
+                await TryRollbackAndReleaseSavepointAsync(connection, transaction, largeSavepointName, timeoutSec)
                     .ConfigureAwait(false);
-                await EnqueueDeliveriesMultiRowCoreAsync(connection, transaction, qSchema, deliveries, timeoutSec, cancellationToken)
-                    .ConfigureAwait(false);
-            },
-            cancellationToken).ConfigureAwait(false);
+            }
+
+            throw;
+        }
+        catch
+        {
+            await TryRollbackAndReleaseSavepointAsync(connection, transaction, largeSavepointName, timeoutSec)
+                .ConfigureAwait(false);
+            throw;
+        }
     }
 
     public async Task EnqueueBatchMultiRowAsync(
@@ -451,67 +501,129 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
         ValidateMessages(messages);
         ValidateDeliveries(deliveries);
 
-        await ExecuteInSavepointAsync(
-            connection,
-            transaction,
-            timeoutSec,
-            async () =>
+        if (messages.Count == 0)
+        {
+            if (deliveries.Count == 0)
             {
-                for (var offset = 0; offset < messages.Count; offset += EnqueueMessagesChunkSize)
+                return;
+            }
+
+            await ExecuteInSavepointAsync(
+                connection,
+                transaction,
+                timeoutSec,
+                () => EnqueueDeliveriesMultiRowCoreAsync(
+                    connection,
+                    transaction,
+                    qSchema,
+                    deliveries,
+                    timeoutSec,
+                    appendReleaseSavepoint: null,
+                    cancellationToken),
+                cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        var savepointName = DapperGuidGenerator.CreateSavepointName();
+        var hasDeliveries = deliveries.Count > 0;
+        var savepointSent = false;
+
+        try
+        {
+            for (var offset = 0; offset < messages.Count; offset += EnqueueMessagesChunkSize)
+            {
+                var count = Math.Min(EnqueueMessagesChunkSize, messages.Count - offset);
+                var isFirstChunk = offset == 0;
+                var isLastCommand = !hasDeliveries && offset + count >= messages.Count;
+
+                var sb = new StringBuilder(count * 120 + 320);
+                if (isFirstChunk)
                 {
-                    var count = Math.Min(EnqueueMessagesChunkSize, messages.Count - offset);
-                    var sb = new StringBuilder(count * 120 + 256);
-                    sb.Append("INSERT INTO ").Append(qSchema).Append(".\"OutboxMessages\" ")
-                        .Append("(\"Id\", \"MessageId\", \"MessageType\", \"SchemaVersion\", \"ContentType\", \"Payload\", \"Headers\", \"CreatedAtUtc\", \"CorrelationId\", \"CausationId\", \"TraceParent\", \"TenantId\", \"PartitionKey\") VALUES ");
-
-                    var dp = new DynamicParameters();
-                    for (var i = 0; i < count; i++)
-                    {
-                        if (i > 0)
-                        {
-                            sb.Append(',');
-                        }
-
-                        var suffix = i.ToString(CultureInfo.InvariantCulture);
-                        sb.Append("(@id").Append(suffix)
-                            .Append(",@mid").Append(suffix)
-                            .Append(",@mty").Append(suffix)
-                            .Append(",@sv").Append(suffix)
-                            .Append(",@ct").Append(suffix)
-                            .Append(",@pl").Append(suffix)
-                            .Append(",@hd").Append(suffix)
-                            .Append(",@ca").Append(suffix)
-                            .Append(",@cid").Append(suffix)
-                            .Append(",@cau").Append(suffix)
-                            .Append(",@tp").Append(suffix)
-                            .Append(",@tid").Append(suffix)
-                            .Append(",@pk").Append(suffix).Append(')');
-
-                        var m = messages[offset + i];
-                        dp.Add("@id" + suffix, m.Id, DbType.Guid);
-                        dp.Add("@mid" + suffix, m.MessageId, DbType.String);
-                        dp.Add("@mty" + suffix, m.MessageType, DbType.String);
-                        dp.Add("@sv" + suffix, m.SchemaVersion, DbType.Int32);
-                        dp.Add("@ct" + suffix, m.ContentType, DbType.String);
-                        dp.Add("@pl" + suffix, m.PayloadText, DbType.String);
-                        dp.Add("@hd" + suffix, m.HeadersJson, DbType.String);
-                        dp.Add("@ca" + suffix, DapperEnvelopeMapper.EnsureUtc(m.CreatedAtUtc));
-                        dp.Add("@cid" + suffix, m.CorrelationId, DbType.String);
-                        dp.Add("@cau" + suffix, m.CausationId, DbType.String);
-                        dp.Add("@tp" + suffix, m.TraceParent, DbType.String);
-                        dp.Add("@tid" + suffix, m.TenantId, DbType.String);
-                        dp.Add("@pk" + suffix, m.PartitionKey, DbType.String);
-                    }
-
-                    sb.Append(';');
-                    await connection.ExecuteAsync(new CommandDefinition(sb.ToString(), dp, transaction, timeoutSec, cancellationToken: cancellationToken))
-                        .ConfigureAwait(false);
+                    sb.Append("SAVEPOINT ").Append(savepointName).Append("; ");
                 }
 
-                await EnqueueDeliveriesMultiRowCoreAsync(connection, transaction, qSchema, deliveries, timeoutSec, cancellationToken)
+                sb.Append("INSERT INTO ").Append(qSchema).Append(".\"OutboxMessages\" ")
+                    .Append("(\"Id\", \"MessageId\", \"MessageType\", \"SchemaVersion\", \"ContentType\", \"Payload\", \"Headers\", \"CreatedAtUtc\", \"CorrelationId\", \"CausationId\", \"TraceParent\", \"TenantId\", \"PartitionKey\") VALUES ");
+
+                var dp = new NpgsqlParameterList(count * 13);
+                for (var i = 0; i < count; i++)
+                {
+                    if (i > 0)
+                    {
+                        sb.Append(',');
+                    }
+
+                    var suffix = Suffixes[i];
+                    sb.Append("(@id").Append(suffix)
+                        .Append(",@mid").Append(suffix)
+                        .Append(",@mty").Append(suffix)
+                        .Append(",@sv").Append(suffix)
+                        .Append(",@ct").Append(suffix)
+                        .Append(",@pl").Append(suffix)
+                        .Append(",@hd").Append(suffix)
+                        .Append(",@ca").Append(suffix)
+                        .Append(",@cid").Append(suffix)
+                        .Append(",@cau").Append(suffix)
+                        .Append(",@tp").Append(suffix)
+                        .Append(",@tid").Append(suffix)
+                        .Append(",@pk").Append(suffix).Append(')');
+
+                    var m = messages[offset + i];
+                    dp.AddUuid(IdParamNames[i], m.Id);
+                    dp.AddText(MidParamNames[i], m.MessageId);
+                    dp.AddText(MtyParamNames[i], m.MessageType);
+                    dp.AddInteger(SvParamNames[i], m.SchemaVersion);
+                    dp.AddText(CtParamNames[i], m.ContentType);
+                    dp.AddText(PlParamNames[i], m.PayloadText);
+                    dp.AddText(HdParamNames[i], m.HeadersJson);
+                    dp.AddTimestampTz(CaParamNames[i], DapperEnvelopeMapper.EnsureUtc(m.CreatedAtUtc));
+                    dp.AddText(CidParamNames[i], m.CorrelationId);
+                    dp.AddText(CauParamNames[i], m.CausationId);
+                    dp.AddText(TpParamNames[i], m.TraceParent);
+                    dp.AddText(TidParamNames[i], m.TenantId);
+                    dp.AddText(PkParamNames[i], m.PartitionKey);
+                }
+
+                sb.Append(';');
+                if (isLastCommand)
+                {
+                    sb.Append(" RELEASE SAVEPOINT ").Append(savepointName).Append(';');
+                }
+
+                await ExecutePlainNonQueryAsync(connection, transaction, sb.ToString(), dp, timeoutSec, cancellationToken)
                     .ConfigureAwait(false);
-            },
-            cancellationToken).ConfigureAwait(false);
+                savepointSent = true;
+            }
+
+            if (hasDeliveries)
+            {
+                await EnqueueDeliveriesMultiRowCoreAsync(
+                    connection,
+                    transaction,
+                    qSchema,
+                    deliveries,
+                    timeoutSec,
+                    appendReleaseSavepoint: savepointName,
+                    cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex) when (!savepointSent && ex is OperationCanceledException && !ContainsPostgresException(ex))
+        {
+            if (await IsPostgresTransactionAbortedAsync(connection, transaction, timeoutSec).ConfigureAwait(false))
+            {
+                await TryRollbackAndReleaseSavepointAsync(connection, transaction, savepointName, timeoutSec)
+                    .ConfigureAwait(false);
+            }
+
+            throw;
+        }
+        catch
+        {
+            await TryRollbackAndReleaseSavepointAsync(connection, transaction, savepointName, timeoutSec)
+                .ConfigureAwait(false);
+            throw;
+        }
     }
 
     private static async Task EnqueueDeliveriesMultiRowCoreAsync(
@@ -520,23 +632,30 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
         string qSchema,
         IReadOnlyList<OutboxDeliveryRecord> deliveries,
         int timeoutSec,
+        string? appendReleaseSavepoint,
         CancellationToken cancellationToken)
     {
         for (var offset = 0; offset < deliveries.Count; offset += EnqueueDeliveriesChunkSize)
         {
             var count = Math.Min(EnqueueDeliveriesChunkSize, deliveries.Count - offset);
-            var sb = new StringBuilder(count * 100 + 220);
-            var dp = new DynamicParameters();
+            var isLastChunk = offset + count >= deliveries.Count;
+            var sb = new StringBuilder(count * 100 + 260);
+            var dp = new NpgsqlParameterList(count * 8);
             AppendDeliveriesInsertSql(sb, dp, qSchema, deliveries, offset, count, messageIdSourceExpr: null, crossJoinInsMsg: false);
 
-            await connection.ExecuteAsync(new CommandDefinition(sb.ToString(), dp, transaction, timeoutSec, cancellationToken: cancellationToken))
+            if (isLastChunk && appendReleaseSavepoint is not null)
+            {
+                sb.Append(" RELEASE SAVEPOINT ").Append(appendReleaseSavepoint).Append(';');
+            }
+
+            await ExecutePlainNonQueryAsync(connection, transaction, sb.ToString(), dp, timeoutSec, cancellationToken)
                 .ConfigureAwait(false);
         }
     }
 
     private static void AppendDeliveriesInsertSql(
         StringBuilder sb,
-        DynamicParameters dp,
+        NpgsqlParameterList dp,
         string qSchema,
         IReadOnlyList<OutboxDeliveryRecord> deliveries,
         int offset,
@@ -579,13 +698,13 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
             }
 
             var d = deliveries[offset + i];
-            var suffix = i.ToString(CultureInfo.InvariantCulture);
+            var suffix = Suffixes[i];
 
             sb.Append('(').Append(suffix).Append(",@did").Append(suffix);
             if (!crossJoinInsMsg)
             {
                 sb.Append(",@omid").Append(suffix);
-                dp.Add("@omid" + suffix, d.OutboxMessageId, DbType.Guid);
+                dp.AddUuid(OmidParamNames[i], d.OutboxMessageId);
             }
 
             sb.Append(",@tn").Append(suffix)
@@ -599,7 +718,7 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
                 if (d.ScheduledNextAttemptAtUtc.HasValue)
                 {
                     sb.Append(",@na").Append(suffix);
-                    dp.Add("@na" + suffix, DapperEnvelopeMapper.EnsureUtc(d.ScheduledNextAttemptAtUtc.Value));
+                    dp.AddTimestampTz(NaParamNames[i], DapperEnvelopeMapper.EnsureUtc(d.ScheduledNextAttemptAtUtc.Value));
                 }
                 else
                 {
@@ -609,12 +728,12 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
 
             sb.Append(')');
 
-            dp.Add("@did" + suffix, d.Id, DbType.Guid);
-            dp.Add("@tn" + suffix, d.TransportName, DbType.String);
-            dp.Add("@dst" + suffix, d.Destination, DbType.String);
-            dp.Add("@rk" + suffix, d.RoutingKey, DbType.String);
-            dp.Add("@st" + suffix, (short)d.Status, DbType.Int16);
-            dp.Add("@ac" + suffix, d.AttemptCount, DbType.Int32);
+            dp.AddUuid(DidParamNames[i], d.Id);
+            dp.AddText(TnParamNames[i], d.TransportName);
+            dp.AddText(DstParamNames[i], d.Destination);
+            dp.AddText(RkParamNames[i], d.RoutingKey);
+            dp.AddSmallint(StParamNames[i], d.Status);
+            dp.AddInteger(AcParamNames[i], d.AttemptCount);
         }
 
         sb.Append(crossJoinInsMsg
@@ -755,14 +874,14 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
         }
 
         var isNative = connection is NpgsqlConnection;
-        var dp = new DynamicParameters();
-        dp.Add("@batchSize", batchSize, DbType.Int32);
+        var dp = new NpgsqlParameterList(isNative ? 3 : 2 + transports.Length);
+        dp.AddInteger("@batchSize", batchSize);
         var leaseExpr = AddIntervalParameter(dp, "@leaseDuration", leaseDuration, isNative);
 
         string transportPredicate;
         if (isNative)
         {
-            dp.Add("@transports", transports);
+            dp.AddTextArray("@transports", transports);
             transportPredicate = "d.\"TransportName\" = ANY(@transports)";
         }
         else
@@ -772,7 +891,7 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
             {
                 var p = string.Create(CultureInfo.InvariantCulture, $"@t{i}");
                 paramNames[i] = p;
-                dp.Add(p, transports[i], DbType.String);
+                dp.AddText(p, transports[i]);
             }
 
             transportPredicate = $"d.\"TransportName\" IN ({string.Join(", ", paramNames)})";
@@ -953,7 +1072,7 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
             }
             else
             {
-                var dp = new DynamicParameters();
+                var dp = new NpgsqlParameterList(chunkCount * 2);
                 var sb = new StringBuilder(chunkCount * 40 + 256);
                 sb.Append("UPDATE ").Append(qSchema).Append(".\"OutboxDeliveries\" AS d ")
                     .Append("SET \"Status\" = 2, \"PublishedAtUtc\" = now(), \"LeaseToken\" = NULL, \"LeaseUntilUtc\" = NULL, \"LastError\" = NULL ")
@@ -966,10 +1085,10 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
                     }
 
                     var item = deliveries[offset + i];
-                    var suffix = i.ToString(CultureInfo.InvariantCulture);
+                    var suffix = Suffixes[i];
                     sb.Append("(CAST(@i").Append(suffix).Append(" AS uuid),CAST(@t").Append(suffix).Append(" AS uuid))");
-                    dp.Add("@i" + suffix, item.DeliveryId, DbType.Guid);
-                    dp.Add("@t" + suffix, item.LeaseToken, DbType.Guid);
+                    dp.AddUuid(MarkIdParamNames[i], item.DeliveryId);
+                    dp.AddUuid(MarkTokenParamNames[i], item.LeaseToken);
                 }
 
                 sb.Append(") AS v(id, token) WHERE d.\"Id\" = v.id AND d.\"LeaseToken\" = v.token AND d.\"Status\" = 1 ")
@@ -1011,10 +1130,10 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
         CancellationToken cancellationToken)
     {
         var qSchema = QuoteIdentifier(RequireValidSchema(schema));
-        var dp = new DynamicParameters();
-        dp.Add("@id", deliveryId, DbType.Guid);
-        dp.Add("@leaseToken", leaseToken, DbType.Guid);
-        dp.Add("@error", DapperEnvelopeMapper.TruncateError(error), DbType.String);
+        var dp = new NpgsqlParameterList(4);
+        dp.AddUuid("@id", deliveryId);
+        dp.AddUuid("@leaseToken", leaseToken);
+        dp.AddText("@error", DapperEnvelopeMapper.TruncateError(error));
         var delayExpr = AddIntervalParameter(dp, "@delay", delay, connection is NpgsqlConnection);
 
         var sql = $"""
@@ -1240,13 +1359,13 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
                 cancellationToken: cancellationToken)).ConfigureAwait(false);
         }
 
-        var dp = new DynamicParameters();
+        var dp = new NpgsqlParameterList(ids.Length);
         var paramNames = new string[ids.Length];
         for (var i = 0; i < ids.Length; i++)
         {
             var p = string.Create(CultureInfo.InvariantCulture, $"@p{i}");
             paramNames[i] = p;
-            dp.Add(p, ids[i], DbType.Guid);
+            dp.AddUuid(p, ids[i]);
         }
 
         var wrappedSql = $"""
@@ -1351,8 +1470,8 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
         CancellationToken cancellationToken)
     {
         var qSchema = QuoteIdentifier(RequireValidSchema(schema));
-        var dp = new DynamicParameters();
-        dp.Add("@batchSize", batchSize, DbType.Int32);
+        var dp = new NpgsqlParameterList(2);
+        dp.AddInteger("@batchSize", batchSize);
         var ageExpr = AddIntervalParameter(dp, "@age", ClampHistoryAge(age), connection is NpgsqlConnection);
 
         var sql = $"""
@@ -1393,8 +1512,8 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
         CancellationToken cancellationToken)
     {
         var qSchema = QuoteIdentifier(RequireValidSchema(schema));
-        var dp = new DynamicParameters();
-        dp.Add("@batchSize", batchSize, DbType.Int32);
+        var dp = new NpgsqlParameterList(2);
+        dp.AddInteger("@batchSize", batchSize);
         var ageExpr = AddIntervalParameter(dp, "@age", ClampHistoryAge(age), connection is NpgsqlConnection);
 
         var sql = $"""
@@ -1429,8 +1548,8 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
         CancellationToken cancellationToken)
     {
         var qSchema = QuoteIdentifier(RequireValidSchema(schema));
-        var dp = new DynamicParameters();
-        dp.Add("@batchSize", batchSize, DbType.Int32);
+        var dp = new NpgsqlParameterList(2);
+        dp.AddInteger("@batchSize", batchSize);
         var ageExpr = AddIntervalParameter(dp, "@age", ClampHistoryAge(age), connection is NpgsqlConnection);
 
         var sql = $"""
@@ -1714,11 +1833,32 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
         return scalar.HasValue ? SagaUpdateOutcome.Updated : SagaUpdateOutcome.ConcurrencyConflict;
     }
 
+    // PostgreSQL SAVEPOINT/RELEASE identifiers cannot be parameterized; execute savepoint-containing batches via
+    // plain DbCommand instead of Dapper so unique savepoint names never pollute Dapper's static SqlMapper query cache.
+    private static async Task ExecutePlainNonQueryAsync(
+        DbConnection connection,
+        DbTransaction transaction,
+        string sql,
+        NpgsqlParameterList? parameters,
+        int timeoutSec,
+        CancellationToken cancellationToken)
+    {
+        var cmd = connection.CreateCommand();
+        await using (cmd.ConfigureAwait(false))
+        {
+            cmd.CommandText = sql;
+            cmd.Transaction = transaction;
+            cmd.CommandTimeout = timeoutSec;
+            parameters?.AddTo(cmd);
+            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
     private static async Task ExecuteCommandInSavepointAsync(
         DbConnection connection,
         DbTransaction transaction,
         string statementSql,
-        object parameters,
+        NpgsqlParameterList parameters,
         int timeoutSec,
         CancellationToken cancellationToken)
     {
@@ -1729,12 +1869,8 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
 
         try
         {
-            await connection.ExecuteAsync(new CommandDefinition(
-                combinedSql,
-                parameters,
-                transaction,
-                timeoutSec,
-                cancellationToken: cancellationToken)).ConfigureAwait(false);
+            await ExecutePlainNonQueryAsync(connection, transaction, combinedSql, parameters, timeoutSec, cancellationToken)
+                .ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is OperationCanceledException && !ContainsPostgresException(ex))
         {
@@ -1764,11 +1900,13 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
         var savepointName = DapperGuidGenerator.CreateSavepointName();
         var savepointCreated = false;
 
-        await connection.ExecuteAsync(new CommandDefinition(
+        await ExecutePlainNonQueryAsync(
+            connection,
+            transaction,
             $"SAVEPOINT {savepointName};",
-            transaction: transaction,
-            commandTimeout: timeoutSec,
-            cancellationToken: cancellationToken)).ConfigureAwait(false);
+            parameters: null,
+            timeoutSec,
+            cancellationToken).ConfigureAwait(false);
         savepointCreated = true;
 
         try
@@ -1786,11 +1924,13 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
             throw;
         }
 
-        await connection.ExecuteAsync(new CommandDefinition(
+        await ExecutePlainNonQueryAsync(
+            connection,
+            transaction,
             $"RELEASE SAVEPOINT {savepointName};",
-            transaction: transaction,
-            commandTimeout: timeoutSec,
-            cancellationToken: CancellationToken.None)).ConfigureAwait(false);
+            parameters: null,
+            timeoutSec,
+            CancellationToken.None).ConfigureAwait(false);
     }
 
     private static async Task TryRollbackAndReleaseSavepointAsync(
@@ -1801,11 +1941,13 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
     {
         try
         {
-            await connection.ExecuteAsync(new CommandDefinition(
+            await ExecutePlainNonQueryAsync(
+                connection,
+                transaction,
                 $"ROLLBACK TO SAVEPOINT {savepointName}; RELEASE SAVEPOINT {savepointName};",
-                transaction: transaction,
-                commandTimeout: timeoutSec,
-                cancellationToken: CancellationToken.None)).ConfigureAwait(false);
+                parameters: null,
+                timeoutSec,
+                CancellationToken.None).ConfigureAwait(false);
         }
         catch
         {
@@ -1850,22 +1992,22 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
         return false;
     }
 
-    private static DynamicParameters BuildSingleMessageParameters(OutboxMessageRecord message)
+    private static NpgsqlParameterList BuildSingleMessageParameters(OutboxMessageRecord message, int extraCapacity)
     {
-        var dp = new DynamicParameters();
-        dp.Add("@Id", message.Id, DbType.Guid);
-        dp.Add("@MessageId", message.MessageId, DbType.String);
-        dp.Add("@MessageType", message.MessageType, DbType.String);
-        dp.Add("@SchemaVersion", message.SchemaVersion, DbType.Int32);
-        dp.Add("@ContentType", message.ContentType, DbType.String);
-        dp.Add("@Payload", message.PayloadText, DbType.String);
-        dp.Add("@Headers", message.HeadersJson, DbType.String);
-        dp.Add("@CreatedAtUtc", DapperEnvelopeMapper.EnsureUtc(message.CreatedAtUtc));
-        dp.Add("@CorrelationId", message.CorrelationId, DbType.String);
-        dp.Add("@CausationId", message.CausationId, DbType.String);
-        dp.Add("@TraceParent", message.TraceParent, DbType.String);
-        dp.Add("@TenantId", message.TenantId, DbType.String);
-        dp.Add("@PartitionKey", message.PartitionKey, DbType.String);
+        var dp = new NpgsqlParameterList(13 + extraCapacity);
+        dp.AddUuid("@Id", message.Id);
+        dp.AddText("@MessageId", message.MessageId);
+        dp.AddText("@MessageType", message.MessageType);
+        dp.AddInteger("@SchemaVersion", message.SchemaVersion);
+        dp.AddText("@ContentType", message.ContentType);
+        dp.AddText("@Payload", message.PayloadText);
+        dp.AddText("@Headers", message.HeadersJson);
+        dp.AddTimestampTz("@CreatedAtUtc", DapperEnvelopeMapper.EnsureUtc(message.CreatedAtUtc));
+        dp.AddText("@CorrelationId", message.CorrelationId);
+        dp.AddText("@CausationId", message.CausationId);
+        dp.AddText("@TraceParent", message.TraceParent);
+        dp.AddText("@TenantId", message.TenantId);
+        dp.AddText("@PartitionKey", message.PartitionKey);
         return dp;
     }
 
@@ -1903,23 +2045,23 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
     private static TimeSpan ClampHistoryAge(TimeSpan age) =>
         age > MaxPgHistoryAge ? MaxPgHistoryAge : age;
 
-    private static string AddIntervalParameter(DynamicParameters dp, string paramName, TimeSpan duration, bool isNativeNpgsql)
+    private static string AddIntervalParameter(NpgsqlParameterList dp, string paramName, TimeSpan duration, bool isNativeNpgsql)
     {
         if (duration <= TimeSpan.Zero)
         {
             if (isNativeNpgsql)
             {
-                dp.Add(paramName, new PgIntervalParam(TimeSpan.Zero));
+                dp.AddInterval(paramName, TimeSpan.Zero);
                 return paramName;
             }
 
-            dp.Add(paramName, "00:00:00", DbType.String);
+            dp.AddText(paramName, "00:00:00");
             return $"CAST({paramName} AS interval)";
         }
 
         if (isNativeNpgsql)
         {
-            dp.Add(paramName, new PgIntervalParam(duration));
+            dp.AddInterval(paramName, duration);
             return paramName;
         }
 
@@ -1927,30 +2069,30 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
         var formatted = string.Create(
             CultureInfo.InvariantCulture,
             $"{duration.Days} days {duration.Hours:00}:{duration.Minutes:00}:{duration.Seconds:00}.{microseconds:000000}");
-        dp.Add(paramName, formatted, DbType.String);
+        dp.AddText(paramName, formatted);
         return $"CAST({paramName} AS interval)";
     }
 
-    private sealed class PgIntervalParam(TimeSpan value) : SqlMapper.ICustomQueryParameter
+    private static string[] BuildSuffixes(int count)
     {
-        public void AddParameter(IDbCommand command, string name)
+        var arr = new string[count];
+        for (var i = 0; i < count; i++)
         {
-            if (command is NpgsqlCommand npgsqlCommand)
-            {
-                npgsqlCommand.Parameters.Add(new NpgsqlParameter
-                {
-                    ParameterName = name,
-                    NpgsqlDbType = NpgsqlDbType.Interval,
-                    Value = value,
-                });
-                return;
-            }
-
-            var param = command.CreateParameter();
-            param.ParameterName = name;
-            param.Value = value;
-            command.Parameters.Add(param);
+            arr[i] = i.ToString(CultureInfo.InvariantCulture);
         }
+
+        return arr;
+    }
+
+    private static string[] BuildPrefixedNames(string prefix, int count)
+    {
+        var arr = new string[count];
+        for (var i = 0; i < count; i++)
+        {
+            arr[i] = prefix + i.ToString(CultureInfo.InvariantCulture);
+        }
+
+        return arr;
     }
 
     private static Task WriteNullableAsync(
