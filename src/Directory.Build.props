@@ -5,6 +5,9 @@
     <IsPackable>true</IsPackable>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <EnablePackageValidation>true</EnablePackageValidation>
+    <!-- Baseline validation is intentionally commented out until packages exist on an accessible feed (1.0.0-rc.3 is not published to nuget.org and is absent from offline NuGet cache / NuGet.config).
+         When enabling after publishing a baseline version, newly added packages that did not exist in that baseline (e.g., Aster.Messaging.Persistence.Dapper*) must opt out via EnablePackageValidation/baseline exclusion until their own baseline ships.
+    <PackageValidationBaselineVersion>1.0.0-rc.3</PackageValidationBaselineVersion> -->
     <IncludeSymbols>true</IncludeSymbols>
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>

@@ -1,1 +1,79 @@
 #nullable enable
+Aster.Messaging.Persistence.Dapper.AsterDapperCleanupOptions
+Aster.Messaging.Persistence.Dapper.AsterDapperCleanupOptions.AsterDapperCleanupOptions() -> void
+Aster.Messaging.Persistence.Dapper.AsterDapperCleanupOptions.BatchSize.get -> int
+Aster.Messaging.Persistence.Dapper.AsterDapperCleanupOptions.BatchSize.set -> void
+Aster.Messaging.Persistence.Dapper.AsterDapperCleanupOptions.CompletedSagaRetention.get -> System.TimeSpan?
+Aster.Messaging.Persistence.Dapper.AsterDapperCleanupOptions.CompletedSagaRetention.set -> void
+Aster.Messaging.Persistence.Dapper.AsterDapperCleanupOptions.Enabled.get -> bool
+Aster.Messaging.Persistence.Dapper.AsterDapperCleanupOptions.Enabled.set -> void
+Aster.Messaging.Persistence.Dapper.AsterDapperCleanupOptions.Interval.get -> System.TimeSpan
+Aster.Messaging.Persistence.Dapper.AsterDapperCleanupOptions.Interval.set -> void
+Aster.Messaging.Persistence.Dapper.AsterDapperCleanupOptions.MaxBatchesPerRun.get -> int
+Aster.Messaging.Persistence.Dapper.AsterDapperCleanupOptions.MaxBatchesPerRun.set -> void
+Aster.Messaging.Persistence.Dapper.AsterDapperCleanupOptions.ProcessedInboxRetention.get -> System.TimeSpan
+Aster.Messaging.Persistence.Dapper.AsterDapperCleanupOptions.ProcessedInboxRetention.set -> void
+Aster.Messaging.Persistence.Dapper.AsterDapperCleanupOptions.PublishedOutboxRetention.get -> System.TimeSpan
+Aster.Messaging.Persistence.Dapper.AsterDapperCleanupOptions.PublishedOutboxRetention.set -> void
+Aster.Messaging.Persistence.Dapper.AsterDapperCleanupOptions.ReplayHorizon.get -> System.TimeSpan
+Aster.Messaging.Persistence.Dapper.AsterDapperCleanupOptions.ReplayHorizon.set -> void
+Aster.Messaging.Persistence.Dapper.AsterDapperInboxOptions
+Aster.Messaging.Persistence.Dapper.AsterDapperInboxOptions.AsterDapperInboxOptions() -> void
+Aster.Messaging.Persistence.Dapper.AsterDapperInboxOptions.Consumers.get -> System.Collections.Generic.ISet<System.Type!>!
+Aster.Messaging.Persistence.Dapper.AsterDapperInboxOptions.DuplicateCheck.get -> Aster.Messaging.Persistence.InboxDuplicateCheck
+Aster.Messaging.Persistence.Dapper.AsterDapperInboxOptions.DuplicateCheck.set -> void
+Aster.Messaging.Persistence.Dapper.AsterDapperMessagingOptions
+Aster.Messaging.Persistence.Dapper.AsterDapperMessagingOptions.AsterDapperMessagingOptions() -> void
+Aster.Messaging.Persistence.Dapper.AsterDapperMessagingOptions.BulkInsertThreshold.get -> int
+Aster.Messaging.Persistence.Dapper.AsterDapperMessagingOptions.BulkInsertThreshold.set -> void
+Aster.Messaging.Persistence.Dapper.AsterDapperMessagingOptions.CommandTimeout.get -> System.TimeSpan
+Aster.Messaging.Persistence.Dapper.AsterDapperMessagingOptions.CommandTimeout.set -> void
+Aster.Messaging.Persistence.Dapper.AsterDapperMessagingOptions.ConnectionFactory.get -> System.Func<System.IServiceProvider!, System.Data.Common.DbConnection!>?
+Aster.Messaging.Persistence.Dapper.AsterDapperMessagingOptions.ConnectionFactory.set -> void
+Aster.Messaging.Persistence.Dapper.AsterDapperMessagingOptions.ConnectionString.get -> string?
+Aster.Messaging.Persistence.Dapper.AsterDapperMessagingOptions.ConnectionString.set -> void
+Aster.Messaging.Persistence.Dapper.AsterDapperMessagingOptions.DefaultTransport.get -> string?
+Aster.Messaging.Persistence.Dapper.AsterDapperMessagingOptions.DefaultTransport.set -> void
+Aster.Messaging.Persistence.Dapper.AsterDapperMessagingOptions.Schema.get -> string!
+Aster.Messaging.Persistence.Dapper.AsterDapperMessagingOptions.Schema.set -> void
+Aster.Messaging.Persistence.Dapper.AsterDapperMessagingOptions.ValidateSchemaOnStartup.get -> bool
+Aster.Messaging.Persistence.Dapper.AsterDapperMessagingOptions.ValidateSchemaOnStartup.set -> void
+Aster.Messaging.Persistence.Dapper.AsterDapperSagaStoreOptions
+Aster.Messaging.Persistence.Dapper.AsterDapperSagaStoreOptions.AsterDapperSagaStoreOptions() -> void
+Aster.Messaging.Persistence.Dapper.AsterDapperSagaStoreOptions.Sagas.get -> System.Collections.Generic.ISet<System.Type!>!
+Aster.Messaging.Persistence.Dapper.DapperOutboxPublishOptions
+Aster.Messaging.Persistence.Dapper.DapperOutboxPublishOptions.DapperOutboxPublishOptions() -> void
+Aster.Messaging.Persistence.Dapper.DapperOutboxPublishOptions.NotBefore.get -> System.DateTimeOffset?
+Aster.Messaging.Persistence.Dapper.DapperOutboxPublishOptions.NotBefore.set -> void
+Aster.Messaging.Persistence.Dapper.DapperOutboxPublishOptions.SendTo.get -> string?
+Aster.Messaging.Persistence.Dapper.DapperOutboxPublishOptions.SendTo.set -> void
+Aster.Messaging.Persistence.Dapper.DapperOutboxPublishOptions.Transports.get -> System.Collections.Generic.IList<string!>!
+Aster.Messaging.Persistence.Dapper.IDapperConsumeSession
+Aster.Messaging.Persistence.Dapper.IDapperConsumeSession.Connection.get -> System.Data.Common.DbConnection?
+Aster.Messaging.Persistence.Dapper.IDapperConsumeSession.IsActive.get -> bool
+Aster.Messaging.Persistence.Dapper.IDapperConsumeSession.Transaction.get -> System.Data.Common.DbTransaction?
+Aster.Messaging.Persistence.Dapper.IDapperMessagingSchemaInitializer
+Aster.Messaging.Persistence.Dapper.IDapperMessagingSchemaInitializer.EnsureSchemaAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+Aster.Messaging.Persistence.Dapper.IDapperOutboxBatchPublisher
+Aster.Messaging.Persistence.Dapper.IDapperOutboxBatchPublisher.EnqueueBatchAsync<TMessage>(System.Collections.Generic.IReadOnlyList<TMessage>! messages) -> System.Threading.Tasks.Task!
+Aster.Messaging.Persistence.Dapper.IDapperOutboxBatchPublisher.EnqueueBatchAsync<TMessage>(System.Collections.Generic.IReadOnlyList<TMessage>! messages, System.Func<TMessage, Aster.Messaging.Persistence.Dapper.DapperOutboxPublishOptions?>? options, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task!
+Aster.Messaging.Persistence.Dapper.IDapperOutboxBatchPublisher.EnqueueBatchAsync<TMessage>(System.Collections.Generic.IReadOnlyList<TMessage>! messages, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task!
+Aster.Messaging.Persistence.Dapper.IDapperOutboxBatchPublisher.EnqueueBatchAsync<TMessage>(System.Data.Common.DbConnection! connection, System.Data.Common.DbTransaction! transaction, System.Collections.Generic.IReadOnlyList<TMessage>! messages, System.Func<TMessage, Aster.Messaging.Persistence.Dapper.DapperOutboxPublishOptions?>? options = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+Aster.Messaging.Persistence.Dapper.IDapperOutboxBatchPublisher.EnqueueBatchAsync<TMessage>(System.Data.Common.DbTransaction! transaction, System.Collections.Generic.IReadOnlyList<TMessage>! messages) -> System.Threading.Tasks.Task!
+Aster.Messaging.Persistence.Dapper.IDapperOutboxBatchPublisher.EnqueueBatchAsync<TMessage>(System.Data.Common.DbTransaction! transaction, System.Collections.Generic.IReadOnlyList<TMessage>! messages, System.Func<TMessage, Aster.Messaging.Persistence.Dapper.DapperOutboxPublishOptions?>? options) -> System.Threading.Tasks.Task!
+Aster.Messaging.Persistence.Dapper.IDapperOutboxBatchPublisher.EnqueueBatchAsync<TMessage>(System.Data.Common.DbTransaction! transaction, System.Collections.Generic.IReadOnlyList<TMessage>! messages, System.Func<TMessage, Aster.Messaging.Persistence.Dapper.DapperOutboxPublishOptions?>? options, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task!
+Aster.Messaging.Persistence.Dapper.IDapperOutboxBatchPublisher.EnqueueBatchAsync<TMessage>(System.Data.Common.DbTransaction! transaction, System.Collections.Generic.IReadOnlyList<TMessage>! messages, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task!
+Aster.Messaging.Persistence.Dapper.IDapperOutboxPublisher
+Aster.Messaging.Persistence.Dapper.IDapperOutboxPublisher.EnqueueAsync<TMessage>(System.Data.Common.DbConnection! connection, System.Data.Common.DbTransaction! transaction, TMessage message, Aster.Messaging.Persistence.Dapper.DapperOutboxPublishOptions? options = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+Aster.Messaging.Persistence.Dapper.IDapperOutboxPublisher.EnqueueAsync<TMessage>(System.Data.Common.DbTransaction! transaction, TMessage message) -> System.Threading.Tasks.Task!
+Aster.Messaging.Persistence.Dapper.IDapperOutboxPublisher.EnqueueAsync<TMessage>(System.Data.Common.DbTransaction! transaction, TMessage message, Aster.Messaging.Persistence.Dapper.DapperOutboxPublishOptions? options) -> System.Threading.Tasks.Task!
+Aster.Messaging.Persistence.Dapper.IDapperOutboxPublisher.EnqueueAsync<TMessage>(System.Data.Common.DbTransaction! transaction, TMessage message, Aster.Messaging.Persistence.Dapper.DapperOutboxPublishOptions? options, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task!
+Aster.Messaging.Persistence.Dapper.IDapperOutboxPublisher.EnqueueAsync<TMessage>(System.Data.Common.DbTransaction! transaction, TMessage message, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task!
+Aster.Messaging.Persistence.Dapper.IDapperOutboxPublisher.EnqueueAsync<TMessage>(TMessage message) -> System.Threading.Tasks.Task!
+Aster.Messaging.Persistence.Dapper.IDapperOutboxPublisher.EnqueueAsync<TMessage>(TMessage message, Aster.Messaging.Persistence.Dapper.DapperOutboxPublishOptions? options, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task!
+Aster.Messaging.Persistence.Dapper.IDapperOutboxPublisher.EnqueueAsync<TMessage>(TMessage message, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task!
+Microsoft.Extensions.DependencyInjection.AsterDapperPersistenceServiceCollectionExtensions
+static Microsoft.Extensions.DependencyInjection.AsterDapperPersistenceServiceCollectionExtensions.AddAsterDapperInbox(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services, System.Action<Aster.Messaging.Persistence.Dapper.AsterDapperInboxOptions!>! configure) -> Microsoft.Extensions.DependencyInjection.IServiceCollection!
+static Microsoft.Extensions.DependencyInjection.AsterDapperPersistenceServiceCollectionExtensions.AddAsterDapperMessagingCleanup(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services, System.Action<Aster.Messaging.Persistence.Dapper.AsterDapperCleanupOptions!>! configure) -> Microsoft.Extensions.DependencyInjection.IServiceCollection!
+static Microsoft.Extensions.DependencyInjection.AsterDapperPersistenceServiceCollectionExtensions.AddAsterDapperOutbox(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services, System.Action<Aster.Messaging.Persistence.Dapper.AsterDapperMessagingOptions!>? configure = null) -> Microsoft.Extensions.DependencyInjection.IServiceCollection!
+static Microsoft.Extensions.DependencyInjection.AsterDapperPersistenceServiceCollectionExtensions.AddAsterDapperSagaStore(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services, System.Action<Aster.Messaging.Persistence.Dapper.AsterDapperSagaStoreOptions!>! configure) -> Microsoft.Extensions.DependencyInjection.IServiceCollection!

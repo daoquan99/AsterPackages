@@ -124,6 +124,12 @@ internal static partial class OutboxDispatcherLog
     public static partial void BatchMarkOutcomeUnknown(ILogger logger, int unknownCount);
 
     [LoggerMessage(
+        EventId = 3068,
+        Level = LogLevel.Warning,
+        Message = "Outbox delivery {DeliveryId} on transport '{TransportName}' failed deferred {Operation} flush with {ExceptionType}; leaving lease to expire.")]
+    public static partial void DeferredFailureFlushFailed(ILogger logger, Guid deliveryId, string transportName, string operation, string exceptionType);
+
+    [LoggerMessage(
         EventId = 3204,
         Level = LogLevel.Warning,
         Message = "Outbox dispatcher failed to refresh outbox statistics snapshot with {ExceptionType}.")]

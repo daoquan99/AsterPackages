@@ -1,4 +1,7 @@
 #nullable enable
+Aster.Messaging.Transport.RabbitMQ.RabbitMqStartupConnectMode
+Aster.Messaging.Transport.RabbitMQ.RabbitMqStartupConnectMode.Background = 1 -> Aster.Messaging.Transport.RabbitMQ.RabbitMqStartupConnectMode
+Aster.Messaging.Transport.RabbitMQ.RabbitMqStartupConnectMode.Block = 0 -> Aster.Messaging.Transport.RabbitMQ.RabbitMqStartupConnectMode
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTlsOptions
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTlsOptions.ClientCertificatePasswordProvider.get -> System.Func<string?>?
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTlsOptions.ClientCertificatePasswordProvider.set -> void
@@ -16,15 +19,23 @@ Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.Capabilities.get -> Aster.M
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ClientProvidedName.get -> string?
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ClientProvidedName.set -> void
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ConfigureTls(System.Action<Aster.Messaging.Transport.RabbitMQ.RabbitMqTlsOptions!>! configure) -> Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport!
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ConnectMode.get -> Aster.Messaging.Transport.RabbitMQ.RabbitMqStartupConnectMode
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ConnectMode.set -> void
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ConnectionString(string! uri) -> Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport!
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ConsumerAckBatchSize.get -> int
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ConsumerAckBatchSize.set -> void
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ConsumerAckFlushInterval.get -> System.TimeSpan
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ConsumerAckFlushInterval.set -> void
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ConsumerPrefetchMemoryBudgetBytes.get -> long?
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ConsumerPrefetchMemoryBudgetBytes.set -> void
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.CreateConsumer(Aster.Messaging.Transport.EndpointDefinition! endpoint, Aster.Messaging.Transport.TransportMessageHandler! handler) -> Aster.Messaging.Transport.ITransportConsumer!
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.DisposeAsync() -> System.Threading.Tasks.ValueTask
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.InitialConnectRetryDelay.get -> System.TimeSpan
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.InitialConnectRetryDelay.set -> void
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.MaxInFlightPublishesPerChannel.get -> int
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.MaxInFlightPublishesPerChannel.set -> void
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.MaxMessageBytes.get -> int
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.MaxMessageBytes.set -> void
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.MaxMessageSizeBytes.get -> int
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.MaxMessageSizeBytes.set -> void
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.Provisioner.get -> Aster.Messaging.Transport.IEndpointProvisioner!

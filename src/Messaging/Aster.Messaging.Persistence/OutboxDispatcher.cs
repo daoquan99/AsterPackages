@@ -993,6 +993,9 @@ internal sealed class OutboxDispatcher : BackgroundService
 
                     // Ensure already-attempted failed items in the same chunk still record their failure
                     // (Reschedule / MarkDeadLettered) rather than falling back to ReleaseLease without attempt accounting.
+                    // On host shutdown (HostCancellationToken cancelled), skip failure persistence so shutdown is not
+                    // stalled on store writes; ItemStates[index] is already 1, so failed items are left to lease expiry
+                    // (preserving AttemptCount rather than releasing their lease).
                     if (pendingFailures is not null && !ctx.HostCancellationToken.IsCancellationRequested)
                     {
                         await FlushPendingFailuresAsync(pendingFailures, ctx).ConfigureAwait(false);
@@ -1275,7 +1278,30 @@ internal sealed class OutboxDispatcher : BackgroundService
     {
         for (var f = 0; f < pendingFailures.Count; f++)
         {
-            await ExecuteDeferredFailureAsync(pendingFailures[f], ctx).ConfigureAwait(false);
+            if (ctx.HostCancellationToken.IsCancellationRequested)
+            {
+                // Host shutdown started; failed items already have ItemStates[index] == 1 so they stay leased
+                // until expiry rather than stalling shutdown for up to CompletionTimeout per item.
+                break;
+            }
+
+            var action = pendingFailures[f];
+            try
+            {
+                await ExecuteDeferredFailureAsync(action, ctx).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                // Continue flushing remaining failed items and never mask an earlier exception when called from finally;
+                // the failed item stays leased (ItemStates[index] == 1) and expires naturally without decrementing AttemptCount.
+                OutboxDispatcherLog.DeferredFailureFlushFailed(
+                    _logger,
+                    action.Entry.Delivery.DeliveryId,
+                    action.Entry.Delivery.TransportName,
+                    action.Kind.ToString(),
+                    FormatSafeError(ex));
+                RecordDispatchedOutcome("lease_lost", action.Entry.Tags, ex);
+            }
         }
     }
 
@@ -1613,20 +1639,17 @@ internal sealed class OutboxDispatcher : BackgroundService
         dbEx.SqlState is "40001" or "40P01" or "55P03" or "57P01" or "57P02" or "57P03" or "57014" or "53300" or "53400"
             or "08000" or "08001" or "08003" or "08004" or "08006" or "08007" or "08P01";
 
-    [DynamicDependency(DynamicallyAccessedMemberTypes.PublicProperties, "Microsoft.Data.SqlClient.SqlException", "Microsoft.Data.SqlClient")]
-    [DynamicDependency(DynamicallyAccessedMemberTypes.PublicProperties, "System.Data.SqlClient.SqlException", "System.Data.SqlClient")]
-    [UnconditionalSuppressMessage(
-        "Trimming",
-        "IL2075:Target method argument does not satisfy 'DynamicallyAccessedMembersAttribute' requirements",
-        Justification = "SqlException.Number is preserved via DynamicDependency when SqlClient is linked; falls back gracefully to DbException.IsTransient if unavailable.")]
+    // [DynamicDependency] targeting Microsoft.Data.SqlClient / System.Data.SqlClient is intentionally omitted from
+    // this provider-neutral package because referencing unlinked assemblies triggers IL2035 during trimmed builds (e.g.,
+    // PostgreSQL/MongoDB hosts) and PublicProperties pulls Exception.TargetSite (IL2026). When SqlClient is present and
+    // untrimmed (default partial trimming) its Number property is resolved normally; if trimmed away under TrimMode=full,
+    // IsTransientMarkFailure falls back gracefully to DbException.IsTransient.
     private static bool TryGetSqlExceptionNumber(DbException dbEx, out int number)
     {
         var type = dbEx.GetType();
         if (type.FullName is "Microsoft.Data.SqlClient.SqlException" or "System.Data.SqlClient.SqlException")
         {
-            var prop = SqlNumberPropertyCache.GetOrAdd(
-                type,
-                static t => t.GetProperty("Number", BindingFlags.Instance | BindingFlags.Public));
+            var prop = SqlNumberPropertyCache.GetOrAdd(type, static t => GetSqlExceptionNumberProperty(t));
             if (prop?.GetValue(dbEx) is int value)
             {
                 number = value;
@@ -1637,6 +1660,13 @@ internal sealed class OutboxDispatcher : BackgroundService
         number = 0;
         return false;
     }
+
+    [UnconditionalSuppressMessage(
+        "Trimming",
+        "IL2070:Target method argument does not satisfy 'DynamicallyAccessedMembersAttribute' requirements",
+        Justification = "SqlException.Number is queried opportunistically without DynamicDependency to avoid IL2035 in provider-neutral hosts without SqlClient; falls back to DbException.IsTransient if trimmed.")]
+    private static PropertyInfo? GetSqlExceptionNumberProperty(Type type) =>
+        type.GetProperty("Number", BindingFlags.Instance | BindingFlags.Public);
 
     private async Task ReleaseRemainingMarkedZeroAsync(
         IReadOnlyList<ClaimedOutboxDelivery> batch,

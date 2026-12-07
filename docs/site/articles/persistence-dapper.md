@@ -116,7 +116,7 @@ Inside a consumer protected by `AddAsterDapperInbox`:
 | **Delivery Claim** | `WITH (INDEX(IX_OutboxDeliveries_Claim), UPDLOCK, READPAST, ROWLOCK, READCOMMITTEDLOCK)` returning `(NextAttemptAtUtc, CreatedAtUtc, Sequence, Id)` order | `FOR UPDATE OF d SKIP LOCKED` with server `now()` lease expiration and `(NextAttemptAtUtc, CreatedAtUtc, Sequence, Id)` order |
 | **Mark Published Batch** | Bucketed updates (`<= 500` IDs/tokens per round-trip) | Chunked `unnest(@ids, @tokens)` (`500` deliveries per chunk) |
 | **Bulk Enqueue (`>= 32`)** | Streaming zero-`DataTable` `SqlBulkCopy` + `ColumnOrderHints("Id", Ascending)` | Dual `NpgsqlBinaryImporter` (`COPY ... (FORMAT BINARY)`) |
-| **Batch ID Ordering** | `DapperGuidGenerator.NewBatchSequentialGuid` encodes 13-bit ordinal in `bytes[6..8]` & `bytes[10..11]` (48 random bits) matching `SqlGuid` & RFC 9562 | Same dual-monotonic RFC 9562 UUIDv7 batch generator |
+| **Batch ID Ordering** | `SqlGuid`-monotonic RFC 9562 v8 IDs (`bytes[10..15]` Unix ms, `bytes[8..9]` variant + `14`-bit atomic sub-counter, `60` random bits) matching SQL Server `uniqueidentifier` comparison order | Monotonic RFC 9562 UUIDv7 batch IDs (`bytes[6..8]` & `bytes[10..11]` sub-ordinal) |
 | **Saga Concurrency** | SQL `rowversion` checked via `DATALENGTH(@expectedVersion) = 8` (`@@ROWCOUNT = 0`) | 16-byte generated `bytea` rotated atomically on `Insert`/`Update` |
 | **Transient Retries** | SQL Server `1205` (deadlock), `50/100/200 ms ±50%` jitter | PostgreSQL `40P01` (deadlock) and `40001` (serialization), `50/100/200 ms ±50%` jitter |
 

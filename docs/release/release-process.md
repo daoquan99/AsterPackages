@@ -4,18 +4,18 @@ This document defines the hardening, validation, SBOM, packaging, and release wo
 
 > **Hard-stop rule:** Never run `dotnet nuget push`, create release tags, or publish to any NuGet feed without explicit user/maintainer sign-off and cleared NuGet package IDs/trademarks (the working name `"ASTER"` is provisional per blueprint §15).
 
-## 1. Current Repository State (`1.0.0-rc.1` Baseline)
+## 1. Current Repository State (`1.0.0-rc.4` Pre-GA Baseline)
 
 On the current branch:
 
-- `Directory.Build.props` sets `<Version>1.0.0-rc.1</Version>`.
-- All 13 packable runtime libraries have moved their declared symbols from `PublicAPI.Unshipped.txt` into `PublicAPI.Shipped.txt`, leaving only `#nullable enable` in `PublicAPI.Unshipped.txt`.
+- `Directory.Build.props` sets `<Version>1.0.0-rc.4</Version>`.
+- All 21 packable runtime libraries have moved their declared symbols from `PublicAPI.Unshipped.txt` into `PublicAPI.Shipped.txt`, leaving only `#nullable enable` in `PublicAPI.Unshipped.txt` (alongside 2 source-generator analyzer packages under `src/`, `23` packable packages total).
 - `.config/dotnet-tools.json` pins `microsoft.sbom.dotnettool` (`4.1.13`) and `docfx` (`2.81.0`).
-- `eng/scripts/*.ps1` and `.github/workflows/{ci,release,sign}.yml` are applied and validated.
+- `eng/scripts/*.ps1` and `.github/workflows/{ci,release,sign,perf}.yml` are applied and validated.
 
-## 2. API Baseline Transition (Wave 5)
+## 2. API Baseline Transition (Wave 5, Initial `1.0.0-rc.1` Cut)
 
-When promoting from `0.1.0-preview.1` to `1.0.0-rc.1`:
+When promoting from `0.1.0-preview.1` to `1.0.0-rc.1` (and before cutting subsequent `rc.N` / GA versions across all 23 packable `src/` projects):
 
 1. Complete [API Review Checklist](../api/api-review-checklist.md) for all 15 packable projects under `src/`.
 2. Move all declared symbols from `PublicAPI.Unshipped.txt` into `PublicAPI.Shipped.txt` across each packable library, leaving only `#nullable enable` in `PublicAPI.Unshipped.txt`.
@@ -23,7 +23,7 @@ When promoting from `0.1.0-preview.1` to `1.0.0-rc.1`:
 4. Verify with `dotnet build Aster.slnx -c Release -p:AsterReleaseBuild=true` and run `Aster.Architecture.Tests` (confirming `PublicApi_UnshippedEmpty_OnlyWhenReleaseBuild` and `PublicApi_UnshippedEmpty_WhenNotPreview` pass).
    > **Note (`AsterReleaseBuild`):** `-p:AsterReleaseBuild=true` only populates the `AsterReleaseBuild` assembly metadata on `Aster.Architecture.Tests` (it does **not** toggle Roslyn analyzers — `Microsoft.CodeAnalysis.PublicApiAnalyzers` runs on `src/**` on every build). `Aster.Architecture.Tests` checks that metadata to enforce empty `PublicAPI.Unshipped.txt` files during release builds (and only when `Version` has no `-preview` suffix for `PublicApiShippedBaselineTests`, per Coordinator ruling R5-1). Rebuild `Aster.Architecture.Tests` whenever toggling `AsterReleaseBuild` so the assembly metadata updates.
 5. Keep `EnablePackageValidation=true` enabled on all runtime libraries (verifying cross-TFM compatibility across `net8.0`, `net10.0`, and `net11.0`).
-6. **After the first real NuGet publish of `1.0.0`:** set `<PackageValidationBaselineVersion>1.0.0</PackageValidationBaselineVersion>` for every packable runtime library so future `1.0.x` / `1.x` builds validate binary and source compatibility against the published package on the feed. (Do **not** set `PackageValidationBaselineVersion` before a baseline package exists on the feed.)
+6. **After the first real NuGet publish (e.g., `1.0.0-rc.4` or `1.0.0`):** uncomment and set `<PackageValidationBaselineVersion>` in `src/Directory.Build.props` (currently commented out at `1.0.0-rc.3` because pre-publish `rc.3` packages are not hosted on `nuget.org` or cached offline in `NuGet.config` feeds) so future builds validate binary and source compatibility against the published feed baseline. Note that any new packages introduced after that baseline (such as `Aster.Messaging.Persistence.Dapper*` relative to `1.0.0-rc.3`) must opt out until their own baseline package exists on the feed. (Do **not** enable `PackageValidationBaselineVersion` before the baseline packages exist on a configured feed.)
 
 ## 3. Local Build, Test, Pack, SBOM, and Docs Verification
 
@@ -81,4 +81,4 @@ Before running a non-dry-run release (`dry_run=false`):
 - [ ] **Configure GitHub environment `nuget-release`:** enable **Required reviewers** (at least one maintainer sign-off before `publish` executes) and restrict **Deployment branches and tags** strictly to branch `main` only.
 - [ ] **Provision environment secrets:** configure `NUGET_API_KEY` inside the `nuget-release` environment (never as a repository-wide plain variable), and provision `ASTER_SIGNING_CERT_BASE64` / `ASTER_SIGNING_CERT_PASSWORD` before enabling real signing in `sign.yml`.
 - [ ] **Package ID & trademark clearance:** verify NuGet package IDs and trademark clearance for `"ASTER"` (blueprint §15) and replace the `https://aster.invalid/sbom` SBOM namespace placeholder with an owned domain.
-- [ ] **Baseline validation reminder:** after the first real `1.0.0` NuGet publish, add `<PackageValidationBaselineVersion>1.0.0</PackageValidationBaselineVersion>` to packable runtime libraries.
+- [ ] **Baseline validation reminder (`src/Directory.Build.props`):** `<PackageValidationBaselineVersion>1.0.0-rc.3</PackageValidationBaselineVersion>` is commented out in `src/Directory.Build.props` because `1.0.0-rc.3` packages are not published to `nuget.org` or present in local offline feeds; uncomment and point `<PackageValidationBaselineVersion>` to the published feed version (e.g., `1.0.0` or `1.0.0-rc.4`) once packages are live on a configured NuGet feed (excluding any brand-new packages introduced after that baseline until their first release).

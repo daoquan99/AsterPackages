@@ -1414,7 +1414,6 @@ public sealed class DispatcherConcurrencyUnitTests
             MakeDelivery("sc-2", transport: "kafka"),
         };
         store.OnClaim = (_, _, _, _) => Task.FromResult<IReadOnlyList<ClaimedOutboxDelivery>>(deliveries);
-        store.OnReschedule = (_, _, _, _, _) => throw new InvalidOperationException("reschedule failed on item 0");
 
         var pub = new FakePublisher();
         pub.NativeTransports.Add("kafka");
@@ -1434,6 +1433,16 @@ public sealed class DispatcherConcurrencyUnitTests
             new CapturingLogger<OutboxDispatcher>(),
             new FakeTimeProvider(),
             telemetry: telemetry);
+
+        dispatcher.BeforeMarkPublished = (delivery, _) =>
+        {
+            if (delivery.DeliveryId == deliveries[1].DeliveryId)
+            {
+                throw new InvalidOperationException("outcome loop failed on item 1");
+            }
+
+            return Task.CompletedTask;
+        };
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => dispatcher.RunOnceAsync(CancellationToken.None));
 
@@ -2255,10 +2264,11 @@ public sealed class DispatcherConcurrencyUnitTests
     public async Task Dispatcher_NativeBatch_MultipleDeferredFailures_DoNotReleaseLeaseWhenRescheduleThrows()
     {
         var store = new BatchCapableFakeStore();
+        var logger = new CapturingLogger<OutboxDispatcher>();
         var fail0 = MakeDelivery("df-multi-0", transport: "t1", attemptCount: 1);
         var fail1 = MakeDelivery("df-multi-1", transport: "t1", attemptCount: 1);
         store.OnClaim = (_, _, _, _) => Task.FromResult<IReadOnlyList<ClaimedOutboxDelivery>>([fail0, fail1]);
-        store.OnReschedule = (_, _, _, _, _) => throw new InvalidOperationException("Simulated DB error during Reschedule");
+        store.OnReschedule = (_, _, _, _, _) => throw new InvalidOperationException("ASTER-SECRET-SENTINEL simulated DB error during Reschedule");
 
         var pub = new FakePublisher();
         pub.NativeTransports.Add("t1");
@@ -2279,14 +2289,181 @@ public sealed class DispatcherConcurrencyUnitTests
                 PublishTimeout = TimeSpan.FromSeconds(2),
                 MaxPublishConcurrency = 4,
             }),
-            new CapturingLogger<OutboxDispatcher>(),
+            logger,
             new FakeTimeProvider());
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() => dispatcher.RunOnceAsync(CancellationToken.None));
+        var processed = await dispatcher.RunOnceAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
 
         // Neither failed delivery should fall back to ReleaseLease (which decrements AttemptCount);
         // their leases remain held until expiry so AttemptCount preserves the attempted failure.
+        Assert.Equal(2, processed);
         Assert.Empty(store.Releases);
+        var logs = logger.Entries.Where(e => e.EventId.Id == 3068).ToArray();
+        Assert.Equal(2, logs.Length);
+        Assert.All(logs, entry =>
+        {
+            Assert.Equal(LogLevel.Warning, entry.Level);
+            Assert.Contains("InvalidOperationException", entry.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain("ASTER-SECRET-SENTINEL", entry.Message, StringComparison.Ordinal);
+        });
+    }
+
+    [Fact]
+    public async Task Dispatcher_NativeBatch_FailingReschedule_LogsSafeWarning_AndContinuesFlushingRemainingFailures()
+    {
+        var store = new BatchCapableFakeStore();
+        var logger = new CapturingLogger<OutboxDispatcher>();
+        var fail0 = MakeDelivery("df-cont-0", transport: "t1", attemptCount: 1);
+        var fail1 = MakeDelivery("df-cont-1", transport: "t1", attemptCount: 1);
+        var fail2 = MakeDelivery("df-cont-2", transport: "t1", attemptCount: 1);
+        var succeededReschedules = new ConcurrentQueue<Guid>();
+        store.OnClaim = (_, _, _, _) => Task.FromResult<IReadOnlyList<ClaimedOutboxDelivery>>([fail0, fail1, fail2]);
+        store.OnReschedule = (id, _, _, _, _) =>
+        {
+            if (id == fail0.DeliveryId)
+            {
+                throw new InvalidOperationException("ASTER-SECRET-SENTINEL reschedule error on first item");
+            }
+
+            succeededReschedules.Enqueue(id);
+            return Task.FromResult(true);
+        };
+
+        var pub = new FakePublisher();
+        pub.NativeTransports.Add("t1");
+        pub.OnPublishBatch = (_, _, _) => Task.FromResult<IReadOnlyList<TransportBatchResult>>(
+        [
+            new TransportBatchResult(new TransportPublishResult(true, false, "unroutable-0")),
+            new TransportBatchResult(new TransportPublishResult(true, false, "unroutable-1")),
+            new TransportBatchResult(new TransportPublishResult(true, false, "unroutable-2")),
+        ]);
+
+        using var dispatcher = new OutboxDispatcher(
+            store,
+            pub,
+            new SimpleTopology("t1"),
+            new SimpleBusState(nativeBatch: true),
+            Options.Create(new OutboxDispatcherOptions
+            {
+                LeaseDuration = TimeSpan.FromSeconds(10),
+                PublishTimeout = TimeSpan.FromSeconds(2),
+                MaxPublishConcurrency = 4,
+            }),
+            logger,
+            new FakeTimeProvider());
+
+        var processed = await dispatcher.RunOnceAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(3, processed);
+        Assert.Equal([fail0.DeliveryId, fail1.DeliveryId, fail2.DeliveryId], store.Reschedules.Select(r => r.Id).ToArray());
+        Assert.Equal([fail1.DeliveryId, fail2.DeliveryId], succeededReschedules.ToArray());
+        Assert.Empty(store.Releases);
+        var warn = Assert.Single(logger.Entries, e => e.EventId.Id == 3068);
+        Assert.Equal(LogLevel.Warning, warn.Level);
+        Assert.Contains("InvalidOperationException", warn.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("ASTER-SECRET-SENTINEL", warn.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Dispatcher_NativeBatch_FinallyFailureFlushThrows_DoesNotMaskOriginalException()
+    {
+        var store = new BatchCapableFakeStore();
+        var logger = new CapturingLogger<OutboxDispatcher>();
+        var fail0 = MakeDelivery("df-mask-0", transport: "t1", attemptCount: 1);
+        var throwingItem = MakeDelivery("df-mask-1", transport: "t1", attemptCount: 1);
+        store.OnClaim = (_, _, _, _) => Task.FromResult<IReadOnlyList<ClaimedOutboxDelivery>>([fail0, throwingItem]);
+        store.OnReschedule = (_, _, _, _, _) => throw new TimeoutException("ASTER-SECRET-SENTINEL reschedule timeout in finally");
+
+        var pub = new FakePublisher();
+        pub.NativeTransports.Add("t1");
+        pub.OnPublishBatch = (_, _, _) => Task.FromResult<IReadOnlyList<TransportBatchResult>>(
+        [
+            new TransportBatchResult(new TransportPublishResult(true, false, "unroutable")),
+            new TransportBatchResult(new TransportPublishResult(true, true)),
+        ]);
+
+        using var dispatcher = new OutboxDispatcher(
+            store,
+            pub,
+            new SimpleTopology("t1"),
+            new SimpleBusState(nativeBatch: true),
+            Options.Create(new OutboxDispatcherOptions
+            {
+                LeaseDuration = TimeSpan.FromSeconds(10),
+                PublishTimeout = TimeSpan.FromSeconds(2),
+                MaxPublishConcurrency = 4,
+            }),
+            logger,
+            new FakeTimeProvider());
+
+        dispatcher.BeforeMarkPublished = (delivery, _) =>
+        {
+            if (delivery.DeliveryId == throwingItem.DeliveryId)
+            {
+                throw new InvalidOperationException("Original crash in outcome loop");
+            }
+
+            return Task.CompletedTask;
+        };
+
+        var thrown = await Assert.ThrowsAsync<InvalidOperationException>(() => dispatcher.RunOnceAsync(CancellationToken.None));
+        Assert.Equal("Original crash in outcome loop", thrown.Message);
+        Assert.Empty(store.Releases);
+        var warn = Assert.Single(logger.Entries, e => e.EventId.Id == 3068);
+        Assert.Equal(LogLevel.Warning, warn.Level);
+        Assert.Contains("TimeoutException", warn.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("ASTER-SECRET-SENTINEL", warn.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Dispatcher_NativeBatch_HostShutdownMidFailureFlush_StopsRemainingFlushesWithoutRelease()
+    {
+        var store = new BatchCapableFakeStore();
+        var logger = new CapturingLogger<OutboxDispatcher>();
+        var fail0 = MakeDelivery("df-stop-0", transport: "t1", attemptCount: 1);
+        var fail1 = MakeDelivery("df-stop-1", transport: "t1", attemptCount: 1);
+        var fail2 = MakeDelivery("df-stop-2", transport: "t1", attemptCount: 1);
+        using var hostCts = new CancellationTokenSource();
+        store.OnClaim = (_, _, _, _) => Task.FromResult<IReadOnlyList<ClaimedOutboxDelivery>>([fail0, fail1, fail2]);
+        store.OnReschedule = (id, _, _, _, _) =>
+        {
+            if (id == fail0.DeliveryId)
+            {
+                hostCts.Cancel();
+            }
+
+            return Task.FromResult(true);
+        };
+
+        var pub = new FakePublisher();
+        pub.NativeTransports.Add("t1");
+        pub.OnPublishBatch = (_, _, _) => Task.FromResult<IReadOnlyList<TransportBatchResult>>(
+        [
+            new TransportBatchResult(new TransportPublishResult(true, false, "unroutable-0")),
+            new TransportBatchResult(new TransportPublishResult(true, false, "unroutable-1")),
+            new TransportBatchResult(new TransportPublishResult(true, false, "unroutable-2")),
+        ]);
+
+        using var dispatcher = new OutboxDispatcher(
+            store,
+            pub,
+            new SimpleTopology("t1"),
+            new SimpleBusState(nativeBatch: true),
+            Options.Create(new OutboxDispatcherOptions
+            {
+                LeaseDuration = TimeSpan.FromSeconds(10),
+                PublishTimeout = TimeSpan.FromSeconds(2),
+                MaxPublishConcurrency = 4,
+            }),
+            logger,
+            new FakeTimeProvider());
+
+        var processed = await dispatcher.RunOnceAsync(hostCts.Token).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(3, processed);
+        Assert.Equal([fail0.DeliveryId], store.Reschedules.Select(r => r.Id).ToArray());
+        Assert.Empty(store.Releases);
+        Assert.DoesNotContain(logger.Entries, e => e.EventId.Id == 3068);
     }
 
     private sealed class LimitedHeaderNativeTransport : IMessageTransport

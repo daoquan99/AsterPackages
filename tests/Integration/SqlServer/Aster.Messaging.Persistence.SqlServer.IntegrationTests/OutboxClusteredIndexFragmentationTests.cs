@@ -66,7 +66,7 @@ public sealed class OutboxClusteredIndexFragmentationTests(SqlServerContainerFix
     }
 
     [Fact]
-    public async Task Enqueue50kMessages_Concurrent8Writers_OutperformsUuidV7AndAvoidsRandomTreeSplits()
+    public async Task Enqueue50kMessages_Concurrent8Writers_LowerLogicalFragmentationThanUuidV7_AtComparablePageDensity()
     {
         var (msgStats, delStats) = await RunConcurrent8WritersAsync(useLegacyUuidV7: false);
         var (legacyMsgStats, legacyDelStats) = await RunConcurrent8WritersAsync(useLegacyUuidV7: true);
@@ -93,8 +93,14 @@ public sealed class OutboxClusteredIndexFragmentationTests(SqlServerContainerFix
             msgStats.AvgFragmentationPercent < 75.0 && msgStats.AvgFragmentationPercent + 15.0 <= legacyMsgStats.AvgFragmentationPercent,
             $"Expected PK_OutboxMessages SAMPLED fragmentation < 75% and >= 15 pp below UUIDv7 ({legacyMsgStats.AvgFragmentationPercent:F2}%), observed {msgStats.AvgFragmentationPercent:F2}%.");
         Assert.True(
-            delStats.AvgFragmentationPercent < 75.0 && delStats.AvgFragmentationPercent + 15.0 <= legacyMsgStats.AvgFragmentationPercent,
+            delStats.AvgFragmentationPercent < 75.0 && delStats.AvgFragmentationPercent + 15.0 <= legacyDelStats.AvgFragmentationPercent,
             $"Expected PK_OutboxDeliveries SAMPLED fragmentation < 75% and >= 15 pp below UUIDv7 ({legacyDelStats.AvgFragmentationPercent:F2}%), observed {delStats.AvgFragmentationPercent:F2}%.");
+        Assert.True(
+            msgStats.PageCount <= legacyMsgStats.PageCount * 1.10,
+            $"Expected PK_OutboxMessages page count <= 1.10x legacy ({legacyMsgStats.PageCount}), observed {msgStats.PageCount}.");
+        Assert.True(
+            delStats.PageCount <= legacyDelStats.PageCount * 1.10,
+            $"Expected PK_OutboxDeliveries page count <= 1.10x legacy ({legacyDelStats.PageCount}), observed {delStats.PageCount}.");
     }
 
     private async Task<(IndexPhysicalAndOpStats Messages, IndexPhysicalAndOpStats Deliveries)> RunConcurrent8WritersAsync(bool useLegacyUuidV7)

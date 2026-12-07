@@ -53,6 +53,30 @@ public sealed class RabbitMqGaApiNamingAndPrefetchTests
     }
 
     [Fact]
+    public async Task ObsoleteAliases_ThrowInvalidOperationException_AfterStart()
+    {
+        var connection = new FakeRabbitMqConnection();
+        await using var transport = new RabbitMqTransport()
+            .ConnectionString("amqp://guest:guest@localhost:5672/");
+        transport.TestHooks = new RabbitMqTestHooks
+        {
+            CreateConnectionOverride = (_, _) => Task.FromResult<global::RabbitMQ.Client.IConnection>(connection),
+        };
+
+        await transport.Start("rmq");
+
+#pragma warning disable CS0618
+        Assert.Throws<InvalidOperationException>(() => transport.StartupConnectMode = StartupConnectMode.Background);
+        Assert.Throws<InvalidOperationException>(() => transport.MaxMessageSizeBytes = 1024);
+
+        Assert.Equal(StartupConnectMode.Block, transport.StartupConnectMode);
+        Assert.Equal(16 * 1024 * 1024, transport.MaxMessageSizeBytes);
+#pragma warning restore CS0618
+
+        await transport.Stop();
+    }
+
+    [Fact]
     public void ObsoleteAliases_AreAnnotated_AndForwardBidirectionally()
     {
 #pragma warning disable CS0618
