@@ -193,3 +193,30 @@ Vị trí so với thư viện khác (số tương đối từ p11/p12, không �
 | Dapper Plus | Cần license |
 | Chaos, Kafka, soak RabbitMQ 1 giờ ở rc.4 | Đã chạy ở đợt 1. rc.4 không đổi đường code liên quan ngoài prefetch |
 | ApiCompat cho 3 package Dapper mới | Package mới, chưa có baseline |
+
+---
+
+## Phụ lục — Soak outbox SQL Server 1 giờ (`240d184`, 2026-12-07)
+
+Mục đích: trả lời câu hỏi độ dốc RSS 12,4%/giờ của lần soak 15 phút (§6). Cấu hình: `soak.outbox.sqlserver.rabbitmq`, 500 msg/s, đo 3.600 s cộng 90 s warmup, SQL 1280 MB (mặc định harness mới), affinity P-core, ID `sqlserver-monotonic`. Số liệu thô: `artifacts/p13-soak-1h/` (gitignored).
+
+| Chỉ số | Kết quả |
+|---|---|
+| Kết quả | **PASSED** |
+| Số message đo / msg/s | 1.789.139 / 497,0 |
+| Mất / trùng | **0 / 0** |
+| RSS gốc → đỉnh → cuối | 153,9 → 164,2 → 156,0 MiB (+1,36%) |
+| Độ dốc RSS cả giờ / 30 phút đầu / 30 phút cuối | **−0,68%/giờ** / +10,4%/giờ / −14,3%/giờ |
+| Deadlock cleanup / lỗi mark / lease lost / cảnh báo | 0 / 0 / 0 / 0 |
+| Handle / TCP / connection / channel broker | ổn định (746→757, 14, 2, 17) |
+| `PK_OutboxMessages` | frag 51,6%, space used 62,3%, 25.905 trang |
+| Bộ nhớ container SQL | tăng tới 1,40 GiB trong khoảng 40 phút đầu rồi phẳng (1,36–1,40 GiB trên 2 GiB) |
+
+**Kết luận về RSS: đây là tăng do warm-up rồi chững lại, không phải rò rỉ.**
+- RSS tăng trong 20 phút đầu, giữ ở 161–164 MiB, rồi giảm về 154–156 MiB trong 10 phút cuối. Private bytes và managed heap có cùng hình dạng.
+- Con số 12,4%/giờ ở rc.4 chỉ là hồi quy trên đoạn warm-up 15 phút.
+
+**Hạn chế (ghi trung thực):**
+- p99 29 s và max 43 s trùng khớp với 4 đỉnh backlog (tối đa 11.758). Cả 4 đỉnh đều rơi vào 2 khoảng có `dotnet build` chạy song song trên cùng máy (khoảng 20 tiến trình MSBuild), ở 20 phút đầu.
+- 40 phút cuối không có tiến trình nào chạy song song: thông lượng theo phút 481–502 msg/s, backlog tối đa 30–311.
+- Harness chỉ giữ một histogram latency cho cả run, nên không tách được p99 riêng cho 40 phút sạch. Cần chạy lại trên máy rảnh hoàn toàn để có tail latency sạch.
