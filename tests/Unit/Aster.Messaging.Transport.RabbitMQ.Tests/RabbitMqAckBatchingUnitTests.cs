@@ -344,7 +344,7 @@ public sealed class RabbitMqAckBatchingUnitTests
         {
             ConsumerAckBatchSize = 2,
             ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(10),
-            MaxMessageSizeBytes = 64,
+            MaxMessageBytes = 64,
         }.ConnectionString("amqp://guest:guest@localhost:5672/");
 
         transport.TestHooks = new RabbitMqTestHooks

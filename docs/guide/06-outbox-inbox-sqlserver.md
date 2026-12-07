@@ -34,6 +34,7 @@ Các **migration chính thức** nằm trong assembly `Aster.Messaging.Persisten
 1. `20261129141730_InitialMessagingSchema` — tạo schema `messaging` và các bảng `InboxMessages`, `OutboxMessages`, `OutboxDeliveries`.
 2. `20261129172835_AddOutboxMessagesCreatedAtIndex` — thêm index `IX_OutboxMessages_CreatedAtUtc`.
 3. `20261130224344_AddSagaStates` — tạo bảng `SagaStates` (`PK_SagaStates`, cột `Version rowversion`, index lọc `IX_SagaStates_Completed`).
+4. `20261203051335_AddOutboxDeliverySequence` — thêm cột `Sequence bigint IDENTITY(1,1)` vào `OutboxDeliveries` và tạo lại index `IX_OutboxDeliveries_Claim (NextAttemptAtUtc, CreatedAtUtc, Sequence) INCLUDE (TransportName)` để phá thế hòa FIFO tất định.
 
 Do đó, trong `OnModelCreating` của từng module `DbContext`, bạn map các entity dùng chung với `excludeFromMigrations: true` (giá trị mặc định) để migration của module không tự tạo/xóa trùng bảng của schema `messaging`:
 
@@ -62,12 +63,12 @@ public sealed class OrdersDbContext(DbContextOptions<OrdersDbContext> options) :
 }
 ```
 
-### Áp dụng Migration tường minh (`AsterMessagingSchemaMigrator`)
+### Áp dụng Migration tường minh (`AsterSqlServerMessagingSchemaMigrator`)
 
-ASTER **không** tự động chạy migration ngầm. Bạn gọi tường minh `AsterMessagingSchemaMigrator.MigrateAsync(...)` trong bước deploy/migration hoặc khi khởi động từ một tiến trình duy nhất:
+ASTER **không** tự động chạy migration ngầm. Bạn gọi tường minh `AsterSqlServerMessagingSchemaMigrator.MigrateAsync(...)` trong bước deploy/migration hoặc khi khởi động từ một tiến trình duy nhất:
 
 ```csharp
-await AsterMessagingSchemaMigrator.MigrateAsync(app.Services, cancellationToken);
+await AsterSqlServerMessagingSchemaMigrator.MigrateAsync(app.Services, cancellationToken);
 ```
 
 > **Lưu ý EF Core 8:** Trên `net8.0` (EF Core 8), `MigrateAsync()` chưa có khóa tuần tự giữa nhiều replica cùng khởi động. Hãy chạy migration từ **một** job/tiến trình duy nhất trước khi scale nhiều instance ứng dụng.
@@ -173,7 +174,7 @@ builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddDbContext<OrdersDbContext>(o => o.UseSqlServer(sqlConn));
 
 // Đăng ký schema context, SQL store (cần cho validate & IOutboxAdmin), và typed OutboxPublisher
-builder.Services.AddAsterMessagingSchema(sqlConn);
+builder.Services.AddAsterSqlServerMessagingSchema(sqlConn);
 builder.Services.AddAsterSqlServerOutboxStore(sqlConn);
 builder.Services.AddAsterOutbox<OrdersDbContext>(o => o.DefaultTransport = "rabbitmq");
 
@@ -224,7 +225,7 @@ var outboxSection = builder.Configuration.GetSection("Outbox");
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddDbContext<InventoryDbContext>(o => o.UseSqlServer(sqlConn));
 
-builder.Services.AddAsterMessagingSchema(sqlConn);
+builder.Services.AddAsterSqlServerMessagingSchema(sqlConn);
 builder.Services.AddAsterSqlServerOutboxStore(sqlConn);
 
 builder.Services.AddAsterMessaging(messaging =>
@@ -277,7 +278,7 @@ builder.Services.AddAsterMessagingCleanup(options =>
 using var host = builder.Build();
 
 // Chạy migration 1 lần (hoặc tách ra init container riêng trước khi start worker)
-await AsterMessagingSchemaMigrator.MigrateAsync(host.Services);
+await AsterSqlServerMessagingSchemaMigrator.MigrateAsync(host.Services);
 
 await host.RunAsync();
 ```
@@ -308,7 +309,7 @@ Xem thêm ví dụ CLI thực tế trong [`samples/ModularMonolith.Sample/Sample
 | `MessagingConfigurationException: Consumer '...' is registered in multiple AddAsterInbox calls` | Một consumer type xuất hiện trong 2 lệnh `AddAsterInbox<T>` khác nhau. | Mỗi consumer chỉ gắn với đúng một module `DbContext`. |
 | **Warning `EventId 3005`:** `Inbox DbContext '...' uses a retrying EF Core execution strategy while consumer '...' ... has MaxAttempts > 1` | Bật `EnableRetryOnFailure` của EF Core đồng thời bật `MaxAttempts > 1` của ASTER Messaging ⇒ tổng số lần thử nhân lên (`MaxAttempts × (1 + provider retries)`). Ngoài ra lưu ý `InboxConsumeMiddleware` gọi `ChangeTracker.Clear()` đầu mỗi lần thử lại. | Tắt retry một phía (giữ ASTER `MaxAttempts = 1` hoặc tắt `EnableRetryOnFailure` trên DbContext đó) và không giữ entity tracked qua outer middleware. |
 | **Warning `EventId 3201`:** `ProcessedInboxRetention (...) is shorter than the effective redelivery and replay horizon (...)` | Thời gian giữ `InboxMessages` ngắn hơn `max(2 × tổng_redelivery_dài_nhất, ReplayHorizon)` nên message replay/redelivery có thể lọt qua bước chống trùng. | Tăng `ProcessedInboxRetention` tối thiểu gấp đôi tổng thời gian redelivery hoặc lớn hơn `ReplayHorizon`. |
-| `NotSupportedException: ASTER Messaging v1 schema migrations only support the 'messaging' schema` | Truyền schema khác `"messaging"` vào `AddAsterMessagingSchema`. | Giữ nguyên schema mặc định `"messaging"` ở v1. |
+| `NotSupportedException: ASTER Messaging v1 schema migrations only support the 'messaging' schema` | Truyền schema khác `"messaging"` vào `AddAsterSqlServerMessagingSchema`. | Giữ nguyên schema mặc định `"messaging"` ở v1. |
 
 ## 7. Nâng cấp bảng lớn có sẵn dữ liệu (`AddOutboxDeliverySequence`)
 

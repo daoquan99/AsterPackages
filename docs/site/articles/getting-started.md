@@ -47,7 +47,7 @@ ASTER consists of independent NuGet packages organized into three product areas:
 
 | Persistence Stack | Database Engine(s) | EF Core Dependency | Schema Management | Best Fit |
 |---|---|---|---|---|
-| **EF Core** (`Persistence.EFCore` + `SqlServer` / `PostgreSql`) | SQL Server, PostgreSQL | Yes | EF Core migrations (`AsterMessagingSchemaMigrator` / `AsterPostgreSqlMessagingSchemaMigrator`) | Apps already using EF Core module `DbContext`s that want `SaveChangesAsync` outbox atomicity |
+| **EF Core** (`Persistence.EFCore` + `SqlServer` / `PostgreSql`) | SQL Server, PostgreSQL | Yes | EF Core migrations (`AsterSqlServerMessagingSchemaMigrator` / `AsterPostgreSqlMessagingSchemaMigrator`) | Apps already using EF Core module `DbContext`s that want `SaveChangesAsync` outbox atomicity |
 | **Dapper** (`Persistence.Dapper.SqlServer` / `Dapper.PostgreSql`) | SQL Server, PostgreSQL | No (`Dapper` 2.1.100 only) | Interoperable with EF Core `messaging` schema or opt-in `IDapperMessagingSchemaInitializer` | Dapper / ADO.NET services, high-throughput `SqlBulkCopy` / `COPY BINARY` batch enqueue, or EF-free hosts |
 | **MongoDB** (`Persistence.MongoDb`) | MongoDB (Replica Set / `mongos`) | No (`MongoDB.Driver` 3.14.1) | Automatic or validated indexes (`CreateIndexes`) + native TTL cleanup | Document-oriented services with multi-document transactions on Replica Sets or Sharded Clusters |
 

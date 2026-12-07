@@ -143,7 +143,7 @@ public sealed class RabbitPrefetchHardeningOptionsTests
         Assert.False(t1.SeparateConsumerConnection);
         Assert.Equal(32, t1.PublisherChannelCount);
         Assert.Equal(1_048_576L, t1.ConsumerPrefetchMemoryBudgetBytes);
-        Assert.Equal(262_144, t1.MaxMessageSizeBytes);
+        Assert.Equal(262_144, t1.MaxMessageBytes);
 
         var parseUnlimited = ParseResult.Parse([
             "--scenario", "chaos.outbox.sqlserver.rabbitmq",

@@ -6,7 +6,7 @@
 
 - Multiple module `DbContext` instances share one SQL Server database and one `messaging` schema (`OutboxMessages`, `OutboxDeliveries`, `InboxMessages`).
 - Business `DbContext` models call `modelBuilder.ConfigureAsterOutboxEntities()` and `modelBuilder.ConfigureAsterInboxEntities()` (with `excludeFromMigrations: true` by default).
-- Migrations for the `messaging` schema live exclusively in `AsterMessagingSchemaDbContext`, registered via `AddAsterMessagingSchema(connectionString)` and executed explicitly via `AsterMessagingSchemaMigrator.MigrateAsync(services)`. (On EF Core 8, run migrations from a single process at startup because EF 8 lacks a concurrent migration lock.)
+- Migrations for the `messaging` schema live exclusively in `AsterMessagingSchemaDbContext`, registered via `AddAsterSqlServerMessagingSchema(connectionString)` and executed explicitly via `AsterSqlServerMessagingSchemaMigrator.MigrateAsync(services)`. (On EF Core 8, run migrations from a single process at startup because EF 8 lacks a concurrent migration lock.)
 - **Database target verification:** `SqlServerStoreSchemaValidator` normalizes local `DataSource` aliases (`tcp:`, `,1433`, `.`, `localhost`, `127.0.0.1`, `::1`, `(local)`) without network I/O, and if strings still differ probes both the module `DbContext` and store connections via `SERVERPROPERTY('ServerName')` and `DB_NAME()` (10 s timeout, fail-closed, never leaking server or database names in exceptions).
 
 ## Transactional Outbox & `NotBefore` Scheduling

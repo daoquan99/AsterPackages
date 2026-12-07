@@ -22,7 +22,7 @@ ASTER enforces defense-in-depth defaults across serialization, broker connectivi
 ### 3. Allow-List Deserialization & Limits
 
 - Only types explicitly registered in `IMessageContractRegistry` (`[AsterMessage]` on consumer/saga contracts or `AddMessageContract<TMessage>()`) can be deserialized. Arbitrary CLR type resolution from wire metadata is never performed.
-- Envelopes and payloads enforce explicit bounds (`MaxMessageBodyBytes`, RabbitMQ `MaxMessageSizeBytes`, Kafka `MaxMessageBytes` + `HeaderBudgetBytes`, `MaxHeaderCount = 64`), and reject reserved `aster-*` / `traceparent` / `tracestate` keys in user `MessageOptions.Headers`.
+- Envelopes and payloads enforce explicit bounds (`MaxMessageBodyBytes`, RabbitMQ `MaxMessageBytes`, Kafka `MaxMessageBytes` + `HeaderBudgetBytes`, `MaxHeaderCount = 64`), and reject reserved `aster-*` / `traceparent` / `tracestate` keys in user `MessageOptions.Headers`.
 
 ### 4. Request/Reply Anti-Confused-Deputy & Admin Scoping
 

@@ -137,7 +137,7 @@ public sealed class RabbitMqPrefetchIntegrationTests(RabbitMqContainerFixture fi
         await using var transport = new RabbitMqTransport
         {
             ConsumerPrefetchMemoryBudgetBytes = 32L * 1024 * 1024,
-            MaxMessageSizeBytes = 1024 * 1024,
+            MaxMessageBytes = 1024 * 1024,
         }.ConnectionString(uri);
         await transport.Start("rmq");
 
@@ -197,7 +197,7 @@ public sealed class RabbitMqPrefetchIntegrationTests(RabbitMqContainerFixture fi
 
             var unacknowledged = queueInfo.RootElement.GetProperty("messages_unacknowledged").GetInt32();
             var readyCount = queueInfo.RootElement.GetProperty("messages_ready").GetInt32();
-            Assert.InRange(unacknowledged, 1, 32);
+            Assert.Equal(32, unacknowledged);
             Assert.Equal(totalMessages, unacknowledged + readyCount);
         }
         finally
@@ -218,7 +218,7 @@ public sealed class RabbitMqPrefetchIntegrationTests(RabbitMqContainerFixture fi
         await using var transport = new RabbitMqTransport
         {
             ConsumerPrefetchMemoryBudgetBytes = 1L,
-            MaxMessageSizeBytes = 1024 * 1024,
+            MaxMessageBytes = 1024 * 1024,
         }.ConnectionString(uri);
         await transport.Start("rmq");
 
@@ -279,7 +279,7 @@ public sealed class RabbitMqPrefetchIntegrationTests(RabbitMqContainerFixture fi
 
             var unacknowledged = queueInfo.RootElement.GetProperty("messages_unacknowledged").GetInt32();
             var readyCount = queueInfo.RootElement.GetProperty("messages_ready").GetInt32();
-            Assert.InRange(unacknowledged, 1, concurrency);
+            Assert.Equal(concurrency, unacknowledged);
             Assert.Equal(totalMessages, unacknowledged + readyCount);
         }
         finally

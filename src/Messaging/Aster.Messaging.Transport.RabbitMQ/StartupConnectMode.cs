@@ -1,8 +1,12 @@
+using System.ComponentModel;
+
 namespace Aster.Messaging.Transport.RabbitMQ;
 
 /// <summary>
-/// Controls how <see cref="RabbitMqTransport.Start"/> behaves when establishing the initial broker connection.
+/// Obsolete alias for <see cref="RabbitMqStartupConnectMode"/>. This alias will be removed in 2.0.
 /// </summary>
+[Obsolete("Use RabbitMqStartupConnectMode. This alias will be removed in 2.0.")]
+[EditorBrowsable(EditorBrowsableState.Never)]
 public enum StartupConnectMode
 {
     /// <summary>

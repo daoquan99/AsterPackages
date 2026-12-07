@@ -75,9 +75,9 @@ public sealed class SqlServerContainerFixture : IAsyncLifetime
         if (migrateMessagingSchema)
         {
             var services = new ServiceCollection();
-            services.AddAsterMessagingSchema(dbConnectionString);
+            services.AddAsterSqlServerMessagingSchema(dbConnectionString);
             await using var sp = services.BuildServiceProvider();
-            await AsterMessagingSchemaMigrator.MigrateAsync(sp, ct);
+            await AsterSqlServerMessagingSchemaMigrator.MigrateAsync(sp, ct);
         }
 
         return new TestDatabase(dbName, dbConnectionString, MasterConnectionString);

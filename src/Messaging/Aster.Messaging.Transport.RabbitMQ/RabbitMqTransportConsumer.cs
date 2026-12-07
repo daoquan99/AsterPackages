@@ -115,7 +115,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             _state = ConsumerState.Started;
             _pausedForPublishUnavailable = false;
 
-            // In StartupConnectMode.Background, the broker consumer connection may not be ready yet;
+            // In RabbitMqStartupConnectMode.Background, the broker consumer connection may not be ready yet;
             // OnConnectionReadyAsync will attach the consumer once connected.
             if (_transport.TryGetOpenConsumerConnection() is null)
             {
@@ -148,7 +148,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
             CancelInFlight();
             throw;
         }
-        catch (Exception) when (_transport.StartupConnectMode == StartupConnectMode.Background && !cancellationToken.IsCancellationRequested)
+        catch (Exception) when (_transport.ConnectMode == RabbitMqStartupConnectMode.Background && !cancellationToken.IsCancellationRequested)
         {
             // In Background mode, transient attach/topology errors (e.g. missing configure permission) retry asynchronously.
             TriggerRecovery("background-start-attach");
@@ -839,7 +839,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         try
         {
             // Check payload size BEFORE copying body bytes into memory (tech-design-p4-p5 §6.3 S4-N5/N6).
-            if (ea.Body.Length > _transport.MaxMessageSizeBytes)
+            if (ea.Body.Length > _transport.MaxMessageBytes)
             {
                 // Never copy the oversized payload. basic.reject(requeue: false) lets the broker DLX move the ORIGINAL message
                 // intact to the dead-letter queue (reason available via x-death), so the payload is never lost.
@@ -851,7 +851,7 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
                         Endpoint.Name,
                         RabbitMqTransportLog.SanitizeForLog(ea.BasicProperties.MessageId),
                         ea.Body.Length,
-                        _transport.MaxMessageSizeBytes);
+                        _transport.MaxMessageBytes);
                 }
 
                 var rejected = (batcher is null || batcher.IsGenerationActive(deliveryGen))

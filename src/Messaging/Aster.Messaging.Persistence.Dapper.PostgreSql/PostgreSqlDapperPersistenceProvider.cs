@@ -2035,6 +2035,9 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
         }
         catch
         {
+            // Non-25P02 probe failure (e.g., broken/closed connection or transient I/O error): return false so we do not
+            // issue ROLLBACK TO SAVEPOINT when savepoint creation is unconfirmed or the connection is unusable; the outer
+            // enqueue exception still propagates to roll back the caller's transaction.
             return false;
         }
     }

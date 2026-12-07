@@ -211,7 +211,7 @@ public static class LoadCapabilities
 
         if (options.RabbitMaxMessageBytes is { } maxMsgBytes)
         {
-            transport.MaxMessageSizeBytes = maxMsgBytes;
+            transport.MaxMessageBytes = maxMsgBytes;
         }
     }
 }

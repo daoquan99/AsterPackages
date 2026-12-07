@@ -228,7 +228,7 @@ builder.Services.AddAsterMessaging(messaging =>
 
    builder.Services.AddSingleton(TimeProvider.System);
    builder.Services.AddDbContext<OrdersDbContext>(o => o.UseSqlServer(sqlConn));
-   builder.Services.AddAsterMessagingSchema(sqlConn);
+   builder.Services.AddAsterSqlServerMessagingSchema(sqlConn);
    builder.Services.AddAsterSqlServerOutboxStore(sqlConn);
 
    // Đăng ký EF Core Saga Store và Inbox trên CÙNG OrdersDbContext để cập nhật Saga + Inbox chung 1 SQL transaction
@@ -256,7 +256,7 @@ builder.Services.AddAsterMessaging(messaging =>
    });
 
    using var host = builder.Build();
-   await AsterMessagingSchemaMigrator.MigrateAsync(host.Services); // áp dụng AddSagaStates migration
+   await AsterSqlServerMessagingSchemaMigrator.MigrateAsync(host.Services); // áp dụng AddSagaStates migration
    await host.RunAsync();
    ```
 

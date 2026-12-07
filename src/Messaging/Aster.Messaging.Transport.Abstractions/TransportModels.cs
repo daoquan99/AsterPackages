@@ -14,7 +14,7 @@ public sealed record TransportAddress(string TransportName, string Destination, 
 /// <param name="Name">The validated endpoint name unique within <paramref name="TransportName"/>.</param>
 /// <param name="TransportName">The registered name of the transport hosting this endpoint.</param>
 /// <param name="MessageTypes">The versioned message contract identifiers bound to this endpoint.</param>
-/// <param name="PrefetchCount">Optional transport prefetch count; requires <see cref="ITransportCapabilities.Prefetch"/> when set.</param>
+/// <param name="PrefetchCount">Optional transport prefetch count; requires <see cref="ITransportCapabilities.Prefetch"/> when set. When <see langword="null"/>, the transport applies its default (RabbitMQ: <c>Math.Clamp(Math.Max(256, concurrency * 64), 1, 1024)</c> for durable queues or <c>Math.Clamp(Math.Max(16, concurrency * 4), 1, 64)</c> for temporary endpoints, optionally capped by <c>ConsumerPrefetchMemoryBudgetBytes</c>; Redis: 16; Kafka: not applicable).</param>
 /// <param name="ConcurrentMessageLimit">Optional maximum concurrent message executions; values greater than 1 require <see cref="ITransportCapabilities.ConcurrentConsumers"/>.</param>
 /// <param name="Durable">Optional durability requirement; <see langword="true"/> requires <see cref="ITransportCapabilities.Durable"/>.</param>
 public sealed record EndpointDefinition(

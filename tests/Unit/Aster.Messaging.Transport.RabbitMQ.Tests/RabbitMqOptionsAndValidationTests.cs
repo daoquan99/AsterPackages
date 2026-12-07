@@ -202,7 +202,7 @@ public sealed class RabbitMqOptionsAndValidationTests
         await using var transport = new RabbitMqTransport
         {
             ConsumerPrefetchMemoryBudgetBytes = 64L * 1024 * 1024,
-            MaxMessageSizeBytes = 16 * 1024 * 1024,
+            MaxMessageBytes = 16 * 1024 * 1024,
         }.ConnectionString("amqp://guest:guest@localhost:5672/");
         transport.TestHooks = new RabbitMqTestHooks
         {
@@ -260,7 +260,7 @@ public sealed class RabbitMqOptionsAndValidationTests
         var connection = new FakeRabbitMqConnection();
         await using var transport = new RabbitMqTransport
         {
-            MaxMessageSizeBytes = maxMessageSizeBytes,
+            MaxMessageBytes = maxMessageSizeBytes,
         }.ConnectionString("amqp://guest:guest@localhost:5672/");
         transport.TestHooks = new RabbitMqTestHooks
         {
@@ -313,7 +313,7 @@ public sealed class RabbitMqOptionsAndValidationTests
         await using var transport = new RabbitMqTransport
         {
             ConsumerPrefetchMemoryBudgetBytes = 256L * 1024 * 1024,
-            MaxMessageSizeBytes = maxMessageSizeBytes,
+            MaxMessageBytes = maxMessageSizeBytes,
         }.ConnectionString("amqp://guest:guest@localhost:5672/");
         transport.TestHooks = new RabbitMqTestHooks
         {

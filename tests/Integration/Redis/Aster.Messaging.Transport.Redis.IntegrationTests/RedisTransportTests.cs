@@ -1165,10 +1165,10 @@ public sealed class RedisTransportTests(RedisSharedContainerFixture fixture)
         var dbConn = new SqlConnectionStringBuilder(masterConn) { InitialCatalog = dbName }.ConnectionString;
 
         var migrationServices = new ServiceCollection();
-        migrationServices.AddAsterMessagingSchema(dbConn);
+        migrationServices.AddAsterSqlServerMessagingSchema(dbConn);
         await using (var sp = migrationServices.BuildServiceProvider())
         {
-            await AsterMessagingSchemaMigrator.MigrateAsync(sp, cts.Token);
+            await AsterSqlServerMessagingSchemaMigrator.MigrateAsync(sp, cts.Token);
         }
 
         await using (var conn = new SqlConnection(dbConn))

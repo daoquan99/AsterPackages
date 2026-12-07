@@ -91,7 +91,7 @@ public static class SampleApp
         builder.Services.AddDbContext<OrdersDbContext>(options => options.UseSqlServer(sqlConnectionString));
         builder.Services.AddDbContext<InventoryDbContext>(options => options.UseSqlServer(sqlConnectionString));
 
-        builder.Services.AddAsterMessagingSchema(sqlConnectionString);
+        builder.Services.AddAsterSqlServerMessagingSchema(sqlConnectionString);
         builder.Services.AddAsterSqlServerOutboxStore(sqlConnectionString);
 
         builder.Services.AddAsterMediator(options =>
@@ -144,7 +144,7 @@ public static class SampleApp
         using var host = builder.Build();
 
         // Explicit schema migration for shared [messaging] tables (never automatic).
-        await AsterMessagingSchemaMigrator.MigrateAsync(host.Services, cancellationToken).ConfigureAwait(false);
+        await AsterSqlServerMessagingSchemaMigrator.MigrateAsync(host.Services, cancellationToken).ConfigureAwait(false);
 
         await using (var initScope = host.Services.CreateAsyncScope())
         {

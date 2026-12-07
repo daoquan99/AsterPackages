@@ -133,7 +133,7 @@ public sealed class RabbitMqPrefetchBudgetTests
     [InlineData(long.MaxValue, 1, false, 1, 256)]
     [InlineData(long.MaxValue, 1, false, 16, 1024)]
     [InlineData(long.MaxValue, 1, true, 16, 64)]
-    // MaxMessageSizeBytes = int.MaxValue with budget -> cap 1 then raised to floor c
+    // MaxMessageBytes = int.MaxValue with budget -> cap 1 then raised to floor c
     [InlineData(256L * 1024 * 1024, int.MaxValue, false, 1, 1)]
     [InlineData(256L * 1024 * 1024, int.MaxValue, false, 4, 4)]
     [InlineData(256L * 1024 * 1024, int.MaxValue, false, 32, 32)]
@@ -149,7 +149,7 @@ public sealed class RabbitMqPrefetchBudgetTests
         var transport = new RabbitMqTransport
         {
             ConsumerPrefetchMemoryBudgetBytes = budgetBytes,
-            MaxMessageSizeBytes = maxMessageSizeBytes,
+            MaxMessageBytes = maxMessageSizeBytes,
         };
 
         var ep = CreateEndpoint(
@@ -180,7 +180,7 @@ public sealed class RabbitMqPrefetchBudgetTests
         var transport = new RabbitMqTransport
         {
             ConsumerPrefetchMemoryBudgetBytes = budgetBytes,
-            MaxMessageSizeBytes = 16 * 1024 * 1024,
+            MaxMessageBytes = 16 * 1024 * 1024,
         };
 
         var ep = CreateEndpoint(
@@ -202,7 +202,7 @@ public sealed class RabbitMqPrefetchBudgetTests
             ClientProvidedName = "svc",
             SeparateConsumerConnection = true,
             ConsumerPrefetchMemoryBudgetBytes = 256L * 1024 * 1024,
-            MaxMessageSizeBytes = 16 * 1024 * 1024,
+            MaxMessageBytes = 16 * 1024 * 1024,
         }.ConnectionString("amqp://guest:guest@localhost:5672/");
 
         transport.TestHooks = new RabbitMqTestHooks
@@ -309,7 +309,7 @@ public sealed class RabbitMqPrefetchBudgetTests
         await using var transport = new RabbitMqTransport(logger)
         {
             ConsumerPrefetchMemoryBudgetBytes = budgetBytes,
-            MaxMessageSizeBytes = maxMessageSizeBytes,
+            MaxMessageBytes = maxMessageSizeBytes,
         }.ConnectionString("amqp://guest:guest@localhost:5672/");
 
         transport.TestHooks = new RabbitMqTestHooks

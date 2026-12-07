@@ -842,7 +842,7 @@ public sealed class RabbitMqSeparateConnectionTests
         {
             ClientProvidedName = "svc",
             SeparateConsumerConnection = true,
-            MaxMessageSizeBytes = maxMessageSizeBytes,
+            MaxMessageBytes = maxMessageSizeBytes,
         }.ConnectionString("amqp://guest:guest@localhost:5672/");
         transport.TestHooks = CreateHooksForHarness(broker, created);
 
@@ -2287,7 +2287,7 @@ public sealed class RabbitMqSeparateConnectionTests
         {
             ClientProvidedName = "svc",
             SeparateConsumerConnection = true,
-            StartupConnectMode = StartupConnectMode.Block,
+            ConnectMode = RabbitMqStartupConnectMode.Block,
             ConsumerAckBatchSize = 1,
             ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(5),
             TimeProvider = fakeTime,
@@ -2863,7 +2863,7 @@ public sealed class RabbitMqSeparateConnectionTests
         {
             ClientProvidedName = "svc",
             SeparateConsumerConnection = true,
-            StartupConnectMode = StartupConnectMode.Block,
+            ConnectMode = RabbitMqStartupConnectMode.Block,
             ConsumerAckBatchSize = 1,
             ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(5),
             TimeProvider = fakeTime,
@@ -2947,7 +2947,7 @@ public sealed class RabbitMqSeparateConnectionTests
         {
             ClientProvidedName = "svc",
             SeparateConsumerConnection = true,
-            StartupConnectMode = StartupConnectMode.Block,
+            ConnectMode = RabbitMqStartupConnectMode.Block,
         }.ConnectionString("amqp://guest:guest@localhost:5672/");
 
         FakeRabbitMqConnection? capturedPubConn = null;

@@ -60,10 +60,10 @@ public sealed class SqlServerLoadDatabase : IAsyncDisposable
         var dbConnStr = dbCsb.ConnectionString;
 
         var schemaServices = new ServiceCollection();
-        schemaServices.AddAsterMessagingSchema(dbConnStr);
+        schemaServices.AddAsterSqlServerMessagingSchema(dbConnStr);
         await using (var sp = schemaServices.BuildServiceProvider())
         {
-            await AsterMessagingSchemaMigrator.MigrateAsync(sp, cancellationToken).ConfigureAwait(false);
+            await AsterSqlServerMessagingSchemaMigrator.MigrateAsync(sp, cancellationToken).ConfigureAwait(false);
         }
 
         await using (var conn = new SqlConnection(dbConnStr))
