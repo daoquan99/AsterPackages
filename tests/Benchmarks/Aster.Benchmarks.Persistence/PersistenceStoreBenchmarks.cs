@@ -1,7 +1,11 @@
 using System.Data;
+using System.Data.Common;
+using Aster.Messaging.Persistence.Dapper;
+using Aster.Messaging.Persistence.Dapper.SqlServer;
 using Aster.Messaging.Persistence.EntityFrameworkCore;
 using BenchmarkDotNet.Attributes;
 using Dapper;
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 
 namespace Aster.Benchmarks.Persistence;
@@ -92,8 +96,15 @@ public class PersistenceStoreBenchmarks : IDisposable
         """;
 
     private BenchDbConnection _conn = null!;
+    private DbTransaction _benchTx = null!;
+    private SqlConnection _unconnectedSqlConn = null!;
+    private SqlMapper.Identity _dapperIdentity = null!;
     private BenchEfDbContext _efContext = null!;
     private OutboxMessage[] _efBatch = null!;
+    private SqlServerDapperPersistenceProvider _dapperProvider = null!;
+    private OutboxMessageRecord[] _dapperBatch = null!;
+    private OutboxDeliveryRecord[] _dapperSingleDelivery = null!;
+    private OutboxDeliveryRecord[] _dapperDeliveries = null!;
 
     private static readonly Func<BenchEfDbContext, int, IEnumerable<BenchClaimRow>> CompiledClaimQuery =
         EF.CompileQuery((BenchEfDbContext ctx, int batch) =>
@@ -130,6 +141,9 @@ public class PersistenceStoreBenchmarks : IDisposable
     public void Setup()
     {
         _conn = new BenchDbConnection(ClaimBatchSize);
+        _benchTx = _conn.BeginTransaction();
+        _unconnectedSqlConn = new SqlConnection();
+        _conn.Execute("SELECT 1;", new CaptureIdentityParams(id => _dapperIdentity = id));
         var opts = new DbContextOptionsBuilder<BenchEfDbContext>()
             .UseSqlServer(_conn)
             .Options;
@@ -149,6 +163,37 @@ public class PersistenceStoreBenchmarks : IDisposable
                 CreatedAtUtc = fixedUtc,
             })
             .ToArray();
+
+        _dapperProvider = new SqlServerDapperPersistenceProvider();
+        _dapperBatch = _efBatch
+            .Select(m => new OutboxMessageRecord(
+                m.Id,
+                m.MessageId,
+                m.MessageType,
+                m.SchemaVersion,
+                m.ContentType,
+                m.CreatedAtUtc,
+                CorrelationId: "corr-1",
+                CausationId: null,
+                TraceParent: null,
+                TenantId: null,
+                PartitionKey: null,
+                HeadersJson: m.Headers,
+                PayloadText: m.Payload))
+            .ToArray();
+
+        _dapperDeliveries = _dapperBatch
+            .Select(m => new OutboxDeliveryRecord(
+                Guid.NewGuid(),
+                m.Id,
+                "rabbit",
+                "publish:bench.order/v1",
+                RoutingKey: "ord",
+                Status: 0,
+                AttemptCount: 0,
+                ScheduledNextAttemptAtUtc: null))
+            .ToArray();
+        _dapperSingleDelivery = [_dapperDeliveries[0]];
     }
 
     [GlobalCleanup]
@@ -165,7 +210,9 @@ public class PersistenceStoreBenchmarks : IDisposable
         if (disposing)
         {
             _efContext?.Dispose();
+            _benchTx?.Dispose();
             _conn?.Dispose();
+            _unconnectedSqlConn?.Dispose();
         }
     }
 
@@ -361,6 +408,22 @@ public class PersistenceStoreBenchmarks : IDisposable
     }
 
     [Benchmark]
+    public int EnqueueSingle_Dapper_ShippedProvider()
+    {
+        _dapperProvider.EnqueueSingleAsync(
+                _conn,
+                _benchTx,
+                "messaging",
+                _dapperBatch[0],
+                _dapperSingleDelivery,
+                TimeSpan.FromSeconds(30),
+                CancellationToken.None)
+            .GetAwaiter()
+            .GetResult();
+        return 1;
+    }
+
+    [Benchmark]
     public int EnqueueBatch64_HandWritten_AdoNet()
     {
         using var cmd = _conn.CreateCommand();
@@ -454,6 +517,87 @@ public class PersistenceStoreBenchmarks : IDisposable
         return _efContext.SaveChanges();
     }
 
+    [Benchmark]
+    public int EnqueueBatch64_Dapper_ShippedProvider()
+    {
+        _dapperProvider.EnqueueBatchMultiRowAsync(
+                _conn,
+                _benchTx,
+                "messaging",
+                _dapperBatch,
+                _dapperDeliveries,
+                TimeSpan.FromSeconds(30),
+                CancellationToken.None)
+            .GetAwaiter()
+            .GetResult();
+        return _dapperBatch.Length;
+    }
+
+    [Benchmark]
+    public int EnqueueBatch64_SqlCommand_DynamicParameters()
+    {
+        var dp = new DynamicParameters();
+        var sb = new System.Text.StringBuilder(_dapperBatch.Length * 180 + 256);
+        sb.Append(
+            "INSERT INTO [messaging].[OutboxMessages] " +
+            "([Id], [MessageId], [MessageType], [SchemaVersion], [ContentType], [Payload], [Headers], [CreatedAtUtc], [CorrelationId], [CausationId], [TraceParent], [TenantId], [PartitionKey]) VALUES ");
+
+        for (var i = 0; i < _dapperBatch.Length; i++)
+        {
+            if (i > 0) sb.Append(',');
+            var s = i.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            sb.Append("(@id").Append(s)
+                .Append(",@mid").Append(s)
+                .Append(",@mty").Append(s)
+                .Append(",@sv").Append(s)
+                .Append(",@ct").Append(s)
+                .Append(",@pl").Append(s)
+                .Append(",@hd").Append(s)
+                .Append(",@ca").Append(s)
+                .Append(",@cid").Append(s)
+                .Append(",@cau").Append(s)
+                .Append(",@tp").Append(s)
+                .Append(",@tid").Append(s)
+                .Append(",@pk").Append(s).Append(')');
+
+            var m = _dapperBatch[i];
+            dp.Add("@id" + s, m.Id, DbType.Guid);
+            dp.Add("@mid" + s, m.MessageId, DbType.String, size: 128);
+            dp.Add("@mty" + s, m.MessageType, DbType.String, size: 256);
+            dp.Add("@sv" + s, m.SchemaVersion, DbType.Int32);
+            dp.Add("@ct" + s, m.ContentType, DbType.String, size: 128);
+            dp.Add("@pl" + s, m.PayloadText, DbType.String, size: -1);
+            dp.Add("@hd" + s, m.HeadersJson, DbType.String, size: -1);
+            dp.Add("@ca" + s, m.CreatedAtUtc, DbType.DateTime2);
+            dp.Add("@cid" + s, m.CorrelationId, DbType.String, size: 128);
+            dp.Add("@cau" + s, m.CausationId, DbType.String, size: 128);
+            dp.Add("@tp" + s, m.TraceParent, DbType.String, size: 256);
+            dp.Add("@tid" + s, m.TenantId, DbType.String, size: 128);
+            dp.Add("@pk" + s, m.PartitionKey, DbType.String, size: 256);
+        }
+
+        using var cmd = _unconnectedSqlConn.CreateCommand();
+        cmd.CommandText = sb.Append(';').ToString();
+        ((SqlMapper.IDynamicParameters)dp).AddParameters(cmd, _dapperIdentity);
+        return cmd.Parameters.Count;
+    }
+
+    [Benchmark]
+    public int EnqueueBatch64_SqlCommand_ShippedProvider()
+    {
+        var (sql, parameters) = SqlServerDapperPersistenceProvider.BuildBatchMessagesCommand(
+            "messaging",
+            _dapperBatch,
+            offset: 0,
+            _dapperBatch.Length,
+            savepointName: "aster_0123456789abcdef01234567");
+
+        using var cmd = _unconnectedSqlConn.CreateCommand();
+        cmd.CommandText = sql;
+        parameters.AddTo(cmd);
+        return cmd.Parameters.Count;
+    }
+
     internal static void VerifyParity()
     {
         var b = new PersistenceStoreBenchmarks();
@@ -491,13 +635,17 @@ public class PersistenceStoreBenchmarks : IDisposable
             }
 
             if (b.EnqueueSingle_HandWritten_AdoNet() != 1 || b.EnqueueSingle_Dapper() != 1
-                || b.EnqueueSingle_DapperAot() != 1 || b.EnqueueSingle_EfCore_SaveChanges() != 1)
+                || b.EnqueueSingle_DapperAot() != 1 || b.EnqueueSingle_EfCore_SaveChanges() != 1
+                || b.EnqueueSingle_Dapper_ShippedProvider() != 1)
             {
                 throw new InvalidOperationException("EnqueueSingle parity mismatch.");
             }
 
             if (b.EnqueueBatch64_HandWritten_AdoNet() != 64 || b.EnqueueBatch64_Dapper_CommandDefinition() != 64
-                || b.EnqueueBatch64_DapperAot() != 64 || b.EnqueueBatch64_EfCore_SaveChanges() != 64)
+                || b.EnqueueBatch64_DapperAot() != 64 || b.EnqueueBatch64_EfCore_SaveChanges() != 64
+                || b.EnqueueBatch64_Dapper_ShippedProvider() != 64
+                || b.EnqueueBatch64_SqlCommand_DynamicParameters() != 64 * 13
+                || b.EnqueueBatch64_SqlCommand_ShippedProvider() != (64 * 13) + 1)
             {
                 throw new InvalidOperationException("EnqueueBatch64 parity mismatch.");
             }
@@ -531,6 +679,11 @@ public class PersistenceStoreBenchmarks : IDisposable
         AddParam(cmd, "@payload", DbType.String, m.Payload);
         AddParam(cmd, "@headers", DbType.String, m.Headers);
         AddParam(cmd, "@createdAtUtc", DbType.DateTime2, m.CreatedAtUtc);
+    }
+
+    private sealed class CaptureIdentityParams(Action<SqlMapper.Identity> onCapture) : SqlMapper.IDynamicParameters
+    {
+        public void AddParameters(IDbCommand command, SqlMapper.Identity identity) => onCapture(identity);
     }
 
     private static void AddParam(System.Data.Common.DbCommand cmd, string name, DbType dbType, object value)
