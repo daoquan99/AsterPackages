@@ -51,7 +51,7 @@ All metric tag keys belong to a fixed allow-list (`messaging.system`, `aster.tra
 - `aster.endpoint.name`: configured endpoint name, `"aster.reply"` for temporary reply endpoints, or `"_other"`.
 - `aster.message.type`: registered `<name>/v<version>`, or `"_unknown"` for forged/unregistered incoming types.
 - `messaging.destination.name`: configured endpoint/request-client destination, registered contract, or `"_other"`.
-- `outcome` (for `aster.messaging.outbox.dispatched`): `"published"`, `"rescheduled"`, `"dead_lettered"`, `"lease_lost"`, `"mark_outcome_unknown"`, or `"released"`.
+- `outcome` (for `aster.messaging.outbox.dispatched`): `"published"`, `"rescheduled"`, `"dead_lettered"`, `"lease_lost"`, `"completion_failed"`, `"mark_outcome_unknown"`, or `"released"`. (`"lease_lost"` is recorded only when the store reports our lease token no longer owns the delivery; `"completion_failed"` is recorded when a store completion write throws or exhausts retries and the item stays leased until expiry; `"mark_outcome_unknown"` is recorded when a retry returns not-found after an earlier timed-out or interrupted mark attempt.)
 - `error.type`: exception `FullName` (truncated to 256 chars) if in `System.*`, `Microsoft.*`, `Aster.*`, or a registered consumer assembly; otherwise `"_OTHER"`.
 
 | Instrument | Type | Unit | Source |
@@ -68,7 +68,7 @@ All metric tag keys belong to a fixed allow-list (`messaging.system`, `aster.tra
 | `aster.messaging.request.reply_failures` | `Counter<long>` | `{message}` | `Aster.Messaging` |
 | `aster.messaging.saga.transitions` | `Counter<long>` | `{transition}` | `Aster.Messaging` |
 | `aster.messaging.inbox.duplicates` | `Counter<long>` | `{message}` | `Aster.Messaging.Persistence` (via consumer runtime / inbox) |
-| `aster.messaging.outbox.dispatched` | `Counter<long>` (tag `outcome` = `published\|rescheduled\|dead_lettered\|lease_lost\|mark_outcome_unknown\|released`) | `{delivery}` | `Aster.Messaging.Persistence` |
+| `aster.messaging.outbox.dispatched` | `Counter<long>` (tag `outcome` = `published\|rescheduled\|dead_lettered\|lease_lost\|completion_failed\|mark_outcome_unknown\|released`) | `{delivery}` | `Aster.Messaging.Persistence` |
 | `aster.messaging.outbox.pending` | `ObservableGauge<long>` | `{delivery}` | `Aster.Messaging.Persistence` (cached snapshot) |
 | `aster.messaging.outbox.oldest_pending_age` | `ObservableGauge<double>` | `s` | `Aster.Messaging.Persistence` (cached snapshot) |
 | `aster.messaging.cleanup.deleted` | `Counter<long>` | `{row}` | `Aster.Messaging.Persistence` |
@@ -78,6 +78,12 @@ All metric tag keys belong to a fixed allow-list (`messaging.system`, `aster.tra
 ## Structured Logging
 
 All internal logging uses `[LoggerMessage]` source generation across assigned EventId bands (`2000–2199` runtime, `2400–2599` Kafka, `2601–2602`/`1001–1005` InMemory, `2701–2704` Request/Reply, `2801–2831` Redis, `2001–2011`/`3005`/`3060–3068`/`3200–3204`/`3501–3504`/`3601–3613`/`3701–3717` Persistence, `3401–3404` Sagas, `4001–4025` RabbitMQ) and never logs payloads, headers, tenant/partition values, URIs, credentials, or raw exception messages.
+
+> **Category-scoped EventIds:** EventIds are unique per logger category (`ILogger<T>`) and per package rather than globally across the entire ecosystem. Two intentional cross-package overlaps exist across distinct logger categories:
+> - `2001`–`2003`: `Aster.Messaging` (`MessagingRuntime`, category `Aster.Messaging.MessagingRuntime`: `MessageRejected`, `ConsumerFaulted`, `DisposeCleanupFailed`) vs. `Aster.Messaging.Persistence` (`OutboxDispatcher`, category `Aster.Messaging.Persistence.EntityFrameworkCore.OutboxDispatcher`: `LeaseLost`, `MarkPublishedFailed`, `DeliveryRescheduled`).
+> - `3201`: `Aster.Messaging.Persistence.EFCore` (`MessagingCleanupService`, category `Aster.Messaging.Persistence.EntityFrameworkCore.MessagingCleanupService`: `InboxRetentionBelowHorizon`) vs. `Aster.Messaging.Persistence.MongoDb` (`MongoMessagingStartupValidator`, category `Aster.Messaging.Persistence.MongoDb.MongoMessagingStartupValidator`: `InboxRetentionShorterThanHorizon`).
+>
+> When filtering or alerting on EventIds in structured log sinks, include the logger category (`CategoryName`) alongside `EventId`.
 
 | EventId | Level | Component | Meaning |
 |---|---|---|---|
@@ -92,4 +98,4 @@ All internal logging uses `[LoggerMessage]` source generation across assigned Ev
 | `3065` | `Debug` | Persistence | Per-pass `OutboxDispatcher` timing diagnostics (concurrency, claimed, processed, chunks, claim/publish/mark/release/total ms; zero payload) |
 | `3066` | `Information` | Persistence | Single `MarkPublished` retry returned not-found after an earlier timed-out or interrupted attempt (`mark_outcome_unknown`) |
 | `3067` | `Information` | Persistence | `MarkPublishedBatch` retry returned not-found delivery(s) after an earlier timed-out or interrupted attempt (`mark_outcome_unknown`) |
-| `3068` | `Warning` | Persistence | Deferred `OutboxDispatcher` failure flush (`Reschedule` / `MarkDeadLettered`) threw during native-batch completion; remaining failures continue flushing and the failed delivery stays leased until expiry |
+| `3068` | `Warning` | Persistence | Deferred `OutboxDispatcher` failure flush (`Reschedule` / `MarkDeadLettered`) threw during native-batch or key-lane completion (`outcome="completion_failed"`); remaining failures/lanes continue and the failed delivery stays leased until expiry |

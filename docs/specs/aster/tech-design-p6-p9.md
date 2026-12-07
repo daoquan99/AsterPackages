@@ -324,7 +324,7 @@ public static class AsterMessagingCleanupServiceCollectionExtensions
 | `aster.messaging.redeliveries` | Counter<long> | `{message}` |
 | `aster.messaging.dead_letters` | Counter<long> (tag `reason`) | `{message}` |
 | `aster.messaging.inbox.duplicates` | Counter<long> | `{message}` |
-| `aster.messaging.outbox.dispatched` | Counter<long> (tag `outcome` = `published\|rescheduled\|dead_lettered\|lease_lost\|mark_outcome_unknown\|released`) | `{delivery}` |
+| `aster.messaging.outbox.dispatched` | Counter<long> (tag `outcome` = `published\|rescheduled\|dead_lettered\|lease_lost\|completion_failed\|mark_outcome_unknown\|released`) | `{delivery}` |
 | `aster.messaging.outbox.pending` | ObservableGauge<long> (snapshot, A11) | `{delivery}` |
 | `aster.messaging.outbox.oldest_pending_age` | ObservableGauge<double> | `s` |
 | `aster.messaging.request.late_responses` | Counter<long> | `{message}` |

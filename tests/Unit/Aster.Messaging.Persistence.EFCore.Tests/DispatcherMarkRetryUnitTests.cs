@@ -2,6 +2,8 @@ using System.Collections.Concurrent;
 using System.Data.Common;
 using System.Diagnostics.Metrics;
 using System.Net.Sockets;
+using System.Reflection;
+using System.Reflection.Emit;
 using System.Text;
 using Aster.Messaging;
 using Aster.Messaging.Persistence;
@@ -160,6 +162,7 @@ public sealed class DispatcherMarkRetryUnitTests
 
         long retryMetric = 0;
         long failureMetric = 0;
+        long completionFailedDispatched = 0;
         long leaseLostDispatched = 0;
         using var telemetry = new OutboxDispatcherTelemetry(enabled: true);
         using var meterListener = new MeterListener();
@@ -184,9 +187,16 @@ public sealed class DispatcherMarkRetryUnitTests
             {
                 foreach (var tag in tags)
                 {
-                    if (tag.Key == "outcome" && string.Equals(tag.Value?.ToString(), "lease_lost", StringComparison.Ordinal))
+                    if (tag.Key == "outcome")
                     {
-                        Interlocked.Add(ref leaseLostDispatched, measurement);
+                        if (string.Equals(tag.Value?.ToString(), "completion_failed", StringComparison.Ordinal))
+                        {
+                            Interlocked.Add(ref completionFailedDispatched, measurement);
+                        }
+                        else if (string.Equals(tag.Value?.ToString(), "lease_lost", StringComparison.Ordinal))
+                        {
+                            Interlocked.Add(ref leaseLostDispatched, measurement);
+                        }
                     }
                 }
             }
@@ -235,7 +245,8 @@ public sealed class DispatcherMarkRetryUnitTests
 
         Assert.True(Interlocked.Read(ref retryMetric) >= 1, "Expected mark retry metric > 0.");
         Assert.Equal(1, Interlocked.Read(ref failureMetric));
-        Assert.Equal(1, Interlocked.Read(ref leaseLostDispatched));
+        Assert.Equal(1, Interlocked.Read(ref completionFailedDispatched));
+        Assert.Equal(0, Interlocked.Read(ref leaseLostDispatched));
     }
 
     [Theory]
@@ -1228,6 +1239,296 @@ public sealed class DispatcherMarkRetryUnitTests
         var permanentEventId = concurrency == 1 ? 2002 : 3061;
         var permanentLog = Assert.Single(logger3.Entries, e => e.EventId.Id == permanentEventId);
         Assert.Contains("non_transient_error", permanentLog.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(1, 701, "Microsoft.Data.SqlClient.SqlException")]
+    [InlineData(4, 701, "Microsoft.Data.SqlClient.SqlException")]
+    [InlineData(1, 802, "Microsoft.Data.SqlClient.SqlException")]
+    [InlineData(4, 802, "Microsoft.Data.SqlClient.SqlException")]
+    [InlineData(1, 8645, "Microsoft.Data.SqlClient.SqlException")]
+    [InlineData(4, 8645, "Microsoft.Data.SqlClient.SqlException")]
+    [InlineData(1, 8651, "Microsoft.Data.SqlClient.SqlException")]
+    [InlineData(4, 8651, "Microsoft.Data.SqlClient.SqlException")]
+    [InlineData(1, 1205, "Microsoft.Data.SqlClient.SqlException")]
+    [InlineData(4, 1222, "System.Data.SqlClient.SqlException")]
+    [InlineData(1, 40197, "Microsoft.Data.SqlClient.SqlException")]
+    public async Task Dispatcher_Mark_SqlServerTransientErrorNumbers_RetriesWithoutDbExceptionIsTransient(
+        int concurrency,
+        int sqlNumber,
+        string exceptionFullName)
+    {
+        var fakeTime = new FakeTimeProvider(new DateTimeOffset(2026, 12, 7, 11, 0, 0, TimeSpan.Zero));
+        var store = new RetryStubOutboxStore(fakeTime);
+        store.EnqueuePending($"msg-sql-{sqlNumber}-{concurrency}");
+
+        var attempts = 0;
+        store.OnMarkPublished = (id, token, _) =>
+        {
+            if (Interlocked.Increment(ref attempts) == 1)
+            {
+                throw FakeSqlExceptionFactory.Create(exceptionFullName, sqlNumber, $"SQL error {sqlNumber}");
+            }
+
+            return Task.FromResult(store.CommitSinglePublished(id, token));
+        };
+        store.OnMarkPublishedBatch = (refs, _) =>
+        {
+            if (Interlocked.Increment(ref attempts) == 1)
+            {
+                throw FakeSqlExceptionFactory.Create(exceptionFullName, sqlNumber, $"SQL error {sqlNumber}");
+            }
+
+            return Task.FromResult<IReadOnlyList<Guid>>(store.CommitBatchPublished(refs));
+        };
+
+        var logger = new TestLogger<OutboxDispatcher>();
+        using var telemetry = new OutboxDispatcherTelemetry(enabled: true);
+        var outcomes = new ConcurrentQueue<string>();
+        long retryCount = 0;
+        using var meterListener = StartMarkAndOutcomeListener(telemetry, outcomes, count => Interlocked.Add(ref retryCount, count));
+
+        using var dispatcher = new OutboxDispatcher(
+            store,
+            new StubTransportPublisher(),
+            new StubTopology(),
+            new StartedBusState(),
+            Options.Create(new OutboxDispatcherOptions
+            {
+                BatchSize = 10,
+                LeaseDuration = TimeSpan.FromSeconds(30),
+                PublishTimeout = TimeSpan.FromSeconds(5),
+                MaxPublishConcurrency = concurrency,
+            }),
+            logger,
+            fakeTime,
+            telemetry: telemetry);
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var runTask = dispatcher.RunOnceAsync(cts.Token);
+        await DriveFakeTimeUntilAsync(fakeTime, runTask, TimeSpan.FromMilliseconds(150), cts.Token);
+        Assert.Equal(1, await runTask);
+
+        Assert.Equal(2, attempts);
+        Assert.Single(store.PublishedDeliveryIds);
+        Assert.Equal(1, Interlocked.Read(ref retryCount));
+        Assert.Equal(["published"], outcomes.ToArray());
+        Assert.DoesNotContain(logger.Entries, e => e.EventId.Id is 2001 or 2002 or 3061 or 3062);
+    }
+
+    [Theory]
+    [InlineData(1, 547)]
+    [InlineData(4, 2627)]
+    public async Task Dispatcher_Mark_SqlServerNonTransientErrorNumbers_DoesNotRetryAndRecordsCompletionFailed(
+        int concurrency,
+        int sqlNumber)
+    {
+        var fakeTime = new FakeTimeProvider(new DateTimeOffset(2026, 12, 7, 11, 5, 0, TimeSpan.Zero));
+        var store = new RetryStubOutboxStore(fakeTime);
+        store.EnqueuePending($"msg-sql-nontransient-{sqlNumber}-{concurrency}");
+
+        var attempts = 0;
+        store.OnMarkPublished = (_, _, _) =>
+        {
+            Interlocked.Increment(ref attempts);
+            throw FakeSqlExceptionFactory.Create("Microsoft.Data.SqlClient.SqlException", sqlNumber, $"SQL constraint error {sqlNumber}");
+        };
+        store.OnMarkPublishedBatch = (_, _) =>
+        {
+            Interlocked.Increment(ref attempts);
+            throw FakeSqlExceptionFactory.Create("Microsoft.Data.SqlClient.SqlException", sqlNumber, $"SQL constraint error {sqlNumber}");
+        };
+
+        var logger = new TestLogger<OutboxDispatcher>();
+        using var telemetry = new OutboxDispatcherTelemetry(enabled: true);
+        var outcomes = new ConcurrentQueue<string>();
+        long retryCount = 0;
+        using var meterListener = StartMarkAndOutcomeListener(telemetry, outcomes, count => Interlocked.Add(ref retryCount, count));
+
+        using var dispatcher = new OutboxDispatcher(
+            store,
+            new StubTransportPublisher(),
+            new StubTopology(),
+            new StartedBusState(),
+            Options.Create(new OutboxDispatcherOptions
+            {
+                BatchSize = 10,
+                LeaseDuration = TimeSpan.FromSeconds(30),
+                PublishTimeout = TimeSpan.FromSeconds(5),
+                MaxPublishConcurrency = concurrency,
+            }),
+            logger,
+            fakeTime,
+            telemetry: telemetry);
+
+        Assert.Equal(1, await dispatcher.RunOnceAsync(CancellationToken.None));
+
+        Assert.Equal(1, attempts);
+        Assert.Empty(store.PublishedDeliveryIds);
+        Assert.Equal(0, Interlocked.Read(ref retryCount));
+        Assert.Equal(["completion_failed"], outcomes.ToArray());
+        var expectedEventId = concurrency == 1 ? 2002 : 3061;
+        var failureLog = Assert.Single(logger.Entries, e => e.EventId.Id == expectedEventId);
+        Assert.Contains("non_transient_error", failureLog.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(1, "53200")]
+    [InlineData(4, "53200")]
+    [InlineData(1, "53300")]
+    [InlineData(4, "53300")]
+    public async Task Dispatcher_Mark_PostgresMemoryAndConnectionLimitSqlStates_RetriesWithoutDbExceptionIsTransient(
+        int concurrency,
+        string sqlState)
+    {
+        var fakeTime = new FakeTimeProvider(new DateTimeOffset(2026, 12, 7, 11, 10, 0, TimeSpan.Zero));
+        var store = new RetryStubOutboxStore(fakeTime);
+        store.EnqueuePending($"msg-pg-{sqlState}-{concurrency}");
+
+        var attempts = 0;
+        store.OnMarkPublished = (id, token, _) =>
+        {
+            if (Interlocked.Increment(ref attempts) == 1)
+            {
+                throw new FakePostgresDbException($"postgres error {sqlState}", sqlState, isTransient: false);
+            }
+
+            return Task.FromResult(store.CommitSinglePublished(id, token));
+        };
+        store.OnMarkPublishedBatch = (refs, _) =>
+        {
+            if (Interlocked.Increment(ref attempts) == 1)
+            {
+                throw new FakePostgresDbException($"postgres error {sqlState}", sqlState, isTransient: false);
+            }
+
+            return Task.FromResult<IReadOnlyList<Guid>>(store.CommitBatchPublished(refs));
+        };
+
+        var logger = new TestLogger<OutboxDispatcher>();
+        using var telemetry = new OutboxDispatcherTelemetry(enabled: true);
+        var outcomes = new ConcurrentQueue<string>();
+        long retryCount = 0;
+        using var meterListener = StartMarkAndOutcomeListener(telemetry, outcomes, count => Interlocked.Add(ref retryCount, count));
+
+        using var dispatcher = new OutboxDispatcher(
+            store,
+            new StubTransportPublisher(),
+            new StubTopology(),
+            new StartedBusState(),
+            Options.Create(new OutboxDispatcherOptions
+            {
+                BatchSize = 10,
+                LeaseDuration = TimeSpan.FromSeconds(30),
+                PublishTimeout = TimeSpan.FromSeconds(5),
+                MaxPublishConcurrency = concurrency,
+            }),
+            logger,
+            fakeTime,
+            telemetry: telemetry);
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var runTask = dispatcher.RunOnceAsync(cts.Token);
+        await DriveFakeTimeUntilAsync(fakeTime, runTask, TimeSpan.FromMilliseconds(150), cts.Token);
+        Assert.Equal(1, await runTask);
+
+        Assert.Equal(2, attempts);
+        Assert.Single(store.PublishedDeliveryIds);
+        Assert.Equal(1, Interlocked.Read(ref retryCount));
+        Assert.Equal(["published"], outcomes.ToArray());
+        Assert.DoesNotContain(logger.Entries, e => e.EventId.Id is 2001 or 2002 or 3061 or 3062);
+    }
+
+    private static MeterListener StartMarkAndOutcomeListener(
+        OutboxDispatcherTelemetry telemetry,
+        ConcurrentQueue<string> outcomes,
+        Action<long> onRetry)
+    {
+        var listener = new MeterListener
+        {
+            InstrumentPublished = (instrument, l) =>
+            {
+                if (ReferenceEquals(instrument.Meter, telemetry.Meter))
+                {
+                    l.EnableMeasurementEvents(instrument);
+                }
+            },
+        };
+        listener.SetMeasurementEventCallback<long>((instrument, measurement, tags, _) =>
+        {
+            if (instrument.Name == "aster.messaging.outbox.mark_retries")
+            {
+                onRetry(measurement);
+            }
+            else if (instrument.Name == "aster.messaging.outbox.dispatched")
+            {
+                foreach (var tag in tags)
+                {
+                    if (tag.Key == "outcome" && tag.Value?.ToString() is { } val)
+                    {
+                        outcomes.Enqueue(val);
+                    }
+                }
+            }
+        });
+        listener.Start();
+        return listener;
+    }
+
+    private static class FakeSqlExceptionFactory
+    {
+        private static readonly ConcurrentDictionary<string, Type> DynamicTypes = new(StringComparer.Ordinal);
+        private static readonly ModuleBuilder DynamicModule = AssemblyBuilder
+            .DefineDynamicAssembly(new AssemblyName("Aster.Tests.DynamicSqlExceptions"), AssemblyBuilderAccess.Run)
+            .DefineDynamicModule("Main");
+
+        public static DbException Create(string fullTypeName, int number, string message)
+        {
+            var type = DynamicTypes.GetOrAdd(fullTypeName, static name => BuildType(name));
+            return (DbException)Activator.CreateInstance(type, number, message)!;
+        }
+
+        private static Type BuildType(string fullTypeName)
+        {
+            var typeBuilder = DynamicModule.DefineType(
+                fullTypeName,
+                TypeAttributes.Public | TypeAttributes.Sealed | TypeAttributes.Class,
+                typeof(DbException));
+
+            var numberField = typeBuilder.DefineField("_number", typeof(int), FieldAttributes.Private | FieldAttributes.InitOnly);
+
+            var ctor = typeBuilder.DefineConstructor(
+                MethodAttributes.Public,
+                CallingConventions.Standard,
+                [typeof(int), typeof(string)]);
+            var baseCtor = typeof(DbException).GetConstructor(
+                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public,
+                null,
+                [typeof(string)],
+                null)!;
+            var ctorIl = ctor.GetILGenerator();
+            ctorIl.Emit(OpCodes.Ldarg_0);
+            ctorIl.Emit(OpCodes.Ldarg_2);
+            ctorIl.Emit(OpCodes.Call, baseCtor);
+            ctorIl.Emit(OpCodes.Ldarg_0);
+            ctorIl.Emit(OpCodes.Ldarg_1);
+            ctorIl.Emit(OpCodes.Stfld, numberField);
+            ctorIl.Emit(OpCodes.Ret);
+
+            var prop = typeBuilder.DefineProperty("Number", PropertyAttributes.None, typeof(int), null);
+            var getter = typeBuilder.DefineMethod(
+                "get_Number",
+                MethodAttributes.Public | MethodAttributes.SpecialName | MethodAttributes.HideBySig,
+                typeof(int),
+                Type.EmptyTypes);
+            var getterIl = getter.GetILGenerator();
+            getterIl.Emit(OpCodes.Ldarg_0);
+            getterIl.Emit(OpCodes.Ldfld, numberField);
+            getterIl.Emit(OpCodes.Ret);
+            prop.SetGetMethod(getter);
+
+            return typeBuilder.CreateType()!;
+        }
     }
 
     private static async Task DriveFakeTimeUntilAsync(

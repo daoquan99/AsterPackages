@@ -11,6 +11,9 @@ namespace Aster.LoadHarness.Scenarios.RabbitMq;
 [LoadScenario("rabbitmq.e2e")]
 public sealed class RabbitMqE2EScenario : ILoadScenario
 {
+    internal static int? ResolveEndpointPrefetch(LoadOptions options) =>
+        options.ResolveRabbitPrefetch(null);
+
     public async Task<LoadRunResult> RunAsync(LoadOptions options, LoadRunContext context, CancellationToken cancellationToken)
     {
         LoadCapabilities.EnsurePublishModeSupported(
@@ -47,7 +50,7 @@ public sealed class RabbitMqE2EScenario : ILoadScenario
                 {
                     e.Name = epName;
                     e.Transport = "rmq";
-                    e.PrefetchCount = options.RabbitAutoPrefetch ? null : options.Prefetch;
+                    e.PrefetchCount = ResolveEndpointPrefetch(options);
                     e.ConcurrentMessageLimit = options.ConsumerConcurrency;
                 });
             });

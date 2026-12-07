@@ -151,4 +151,4 @@ Workflow [`.github/workflows/release.yml`](../../.github/workflows/release.yml) 
 
 ### Sau lần publish `1.0.0` chính thức đầu tiên
 
-Sau khi phiên bản `1.0.0` đã xuất hiện thật trên feed NuGet, hãy thêm `<PackageValidationBaselineVersion>1.0.0</PackageValidationBaselineVersion>` vào các thư viện runtime để `EnablePackageValidation=true` tự động kiểm tra tương thích nhị phân và public API cho mọi bản `1.0.x` / `1.x` sau này. *(Không bật thuộc tính này trước khi gói baseline tồn tại trên feed.)*
+Sau khi phiên bản `1.0.0` đã xuất hiện thật trên feed NuGet, hãy khai báo `<PackageValidationBaselineVersion>1.0.0</PackageValidationBaselineVersion>` **trên từng file `.csproj`** của thư viện runtime đã publish (tránh đặt chung trong `Directory.Build.props` nếu sau này thêm package mới chưa có bản baseline, và không tắt `EnablePackageValidation=true`). Chi tiết cách chạy `ApiCompat` offline và xử lý `.semaphore` xem tại [`docs/release/release-process.md`](../release/release-process.md).

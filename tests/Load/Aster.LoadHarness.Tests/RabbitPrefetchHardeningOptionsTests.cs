@@ -162,7 +162,8 @@ public sealed class RabbitPrefetchHardeningOptionsTests
     [InlineData("chaos.rabbitmq.e2e", "prefetch=256")]
     [InlineData("chaos.outbox.sqlserver.rabbitmq", "prefetch=256")]
     [InlineData("chaos.outbox.postgresql.rabbitmq", "prefetch=256")]
-    [InlineData("rabbitmq.e2e", "prefetch=64")]
+    [InlineData("rabbitmq.e2e", "prefetch=auto")]
+    [InlineData("redis.e2e", "prefetch=64")]
     public void LoadReporter_BuildSummaryMarkdown_UsesEffectiveScenarioPrefetchWhenUnspecified(string scenario, string expectedKnob)
     {
         var options = ParseResult.Parse(["--scenario", scenario]).Options!;
@@ -173,5 +174,41 @@ public sealed class RabbitPrefetchHardeningOptionsTests
             "repro");
 
         Assert.Contains(expectedKnob, md, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void LoadReporter_BuildSummaryMarkdown_UsesExplicitPrefetchForRabbitMqE2E_WhenSpecified()
+    {
+        var numeric = ParseResult.Parse(["--scenario", "rabbitmq.e2e", "--prefetch", "64"]).Options!;
+        var numericMd = LoadReporter.BuildSummaryMarkdown(
+            "abc1234",
+            numeric,
+            [new LoadRunResult { Scenario = "rabbitmq.e2e", RunIndex = 1, Passed = true, ExpectedMessages = 10, UniqueReceivedMessages = 10 }],
+            "repro");
+        Assert.Contains("prefetch=64", numericMd, StringComparison.Ordinal);
+
+        var auto = ParseResult.Parse(["--scenario", "rabbitmq.e2e", "--prefetch", "auto"]).Options!;
+        var autoMd = LoadReporter.BuildSummaryMarkdown(
+            "abc1234",
+            auto,
+            [new LoadRunResult { Scenario = "rabbitmq.e2e", RunIndex = 1, Passed = true, ExpectedMessages = 10, UniqueReceivedMessages = 10 }],
+            "repro");
+        Assert.Contains("prefetch=auto", autoMd, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void RabbitMqE2EScenario_ResolveEndpointPrefetch_UsesLibraryDefaultWhenOmitted()
+    {
+        var omitted = ParseResult.Parse(["--scenario", "rabbitmq.e2e"]).Options!;
+        Assert.Null(Aster.LoadHarness.Scenarios.RabbitMq.RabbitMqE2EScenario.ResolveEndpointPrefetch(omitted));
+
+        var auto = ParseResult.Parse(["--scenario", "rabbitmq.e2e", "--prefetch", "auto"]).Options!;
+        Assert.Null(Aster.LoadHarness.Scenarios.RabbitMq.RabbitMqE2EScenario.ResolveEndpointPrefetch(auto));
+
+        var numeric = ParseResult.Parse(["--scenario", "rabbitmq.e2e", "--prefetch", "64"]).Options!;
+        Assert.Equal(64, Aster.LoadHarness.Scenarios.RabbitMq.RabbitMqE2EScenario.ResolveEndpointPrefetch(numeric));
+
+        var custom = ParseResult.Parse(["--scenario", "rabbitmq.e2e", "--prefetch", "256"]).Options!;
+        Assert.Equal(256, Aster.LoadHarness.Scenarios.RabbitMq.RabbitMqE2EScenario.ResolveEndpointPrefetch(custom));
     }
 }

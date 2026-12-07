@@ -306,17 +306,9 @@ internal sealed class OutboxDispatcher : BackgroundService
                     // Foreign transport: never dead-letter, just release lease without attempt penalty.
                     nextUnprocessedIndex = i + 1;
                     using var releaseCts = new CancellationTokenSource(CompletionTimeout);
-                    var releasedForeign = await ReleaseSingleSafeAsync(delivery, releaseCts.Token).ConfigureAwait(false);
+                    var (releaseOutcome, releaseError) = await ReleaseSingleSafeAsync(delivery, releaseCts.Token).ConfigureAwait(false);
                     var foreignTags = BuildTelemetryTags(delivery, isParsed: false, isSend: false, targetEndpoint: null, validEnvelope: false);
-                    _telemetry.RecordOutboxDispatched(
-                        releasedForeign ? "released" : "lease_lost",
-                        foreignTags.TransportTag,
-                        foreignTags.DestinationTag,
-                        foreignTags.ContractTag,
-                        foreignTags.EndpointTag,
-                        foreignTags.MessagingSystem,
-                        error: null,
-                        _userAssemblies);
+                    RecordDispatchedOutcome(releaseOutcome, foreignTags, releaseError);
                     continue;
                 }
 
@@ -460,7 +452,7 @@ internal sealed class OutboxDispatcher : BackgroundService
                         // Confirmed by transport; never Reschedule on SQL failure. Let lease expire (at-least-once duplicate, never loss).
                         OutboxDispatcherLog.MarkPublishedFailed(_logger, delivery.DeliveryId, delivery.TransportName, failureReason!, FormatSafeError(failureException!));
                         OutboxDispatcherTelemetry.SetError(dispatchScope.Activity, failureException);
-                        RecordDispatchedOutcome("lease_lost", tags, failureException);
+                        RecordDispatchedOutcome("completion_failed", tags, failureException);
                     }
 
                     processed++;
@@ -537,17 +529,9 @@ internal sealed class OutboxDispatcher : BackgroundService
                 {
                     itemStates[i] = 1;
                     using var releaseCts = new CancellationTokenSource(CompletionTimeout);
-                    var releasedForeign = await ReleaseSingleSafeAsync(delivery, releaseCts.Token).ConfigureAwait(false);
+                    var (releaseOutcome, releaseError) = await ReleaseSingleSafeAsync(delivery, releaseCts.Token).ConfigureAwait(false);
                     var foreignTags = BuildTelemetryTags(delivery, isParsed: false, isSend: false, targetEndpoint: null, validEnvelope: false);
-                    _telemetry.RecordOutboxDispatched(
-                        releasedForeign ? "released" : "lease_lost",
-                        foreignTags.TransportTag,
-                        foreignTags.DestinationTag,
-                        foreignTags.ContractTag,
-                        foreignTags.EndpointTag,
-                        foreignTags.MessagingSystem,
-                        error: null,
-                        _userAssemblies);
+                    RecordDispatchedOutcome(releaseOutcome, foreignTags, releaseError);
                     continue;
                 }
 
@@ -998,7 +982,7 @@ internal sealed class OutboxDispatcher : BackgroundService
                     // (preserving AttemptCount rather than releasing their lease).
                     if (pendingFailures is not null && !ctx.HostCancellationToken.IsCancellationRequested)
                     {
-                        await FlushPendingFailuresAsync(pendingFailures, ctx).ConfigureAwait(false);
+                        await FlushPendingFailuresAsync(pendingFailures, ctx, calledFromFinally: true).ConfigureAwait(false);
                     }
                 }
             }
@@ -1143,7 +1127,9 @@ internal sealed class OutboxDispatcher : BackgroundService
 
                     if (pendingFailure.Kind != DeferredFailureKind.None)
                     {
-                        await ExecuteDeferredFailureAsync(pendingFailure, ctx).ConfigureAwait(false);
+                        var failureToRun = pendingFailure;
+                        pendingFailure = default;
+                        await ExecuteDeferredFailureIsolatedAsync(failureToRun, ctx, rethrowHostShutdown: true).ConfigureAwait(false);
                     }
                 }
                 finally
@@ -1156,6 +1142,11 @@ internal sealed class OutboxDispatcher : BackgroundService
                     if (pendingFlush is not null)
                     {
                         await ExecuteBatchMarkFlushAsync(ctx.BatchStore, pendingFlush, ctx).ConfigureAwait(false);
+                    }
+
+                    if (pendingFailure.Kind != DeferredFailureKind.None)
+                    {
+                        await ExecuteDeferredFailureIsolatedAsync(pendingFailure, ctx, rethrowHostShutdown: false).ConfigureAwait(false);
                     }
                 }
 
@@ -1274,7 +1265,10 @@ internal sealed class OutboxDispatcher : BackgroundService
             Failure: new DeferredFailureAction(DeferredFailureKind.RescheduleOrMaxAttempts, entry, reason, null));
     }
 
-    private async Task FlushPendingFailuresAsync(List<DeferredFailureAction> pendingFailures, ConcurrentRunContext ctx)
+    private async Task FlushPendingFailuresAsync(
+        List<DeferredFailureAction> pendingFailures,
+        ConcurrentRunContext ctx,
+        bool calledFromFinally = false)
     {
         for (var f = 0; f < pendingFailures.Count; f++)
         {
@@ -1285,23 +1279,47 @@ internal sealed class OutboxDispatcher : BackgroundService
                 break;
             }
 
-            var action = pendingFailures[f];
-            try
+            await ExecuteDeferredFailureIsolatedAsync(
+                pendingFailures[f],
+                ctx,
+                rethrowHostShutdown: !calledFromFinally).ConfigureAwait(false);
+        }
+    }
+
+    private async Task ExecuteDeferredFailureIsolatedAsync(
+        DeferredFailureAction action,
+        ConcurrentRunContext ctx,
+        bool rethrowHostShutdown)
+    {
+        if (ctx.HostCancellationToken.IsCancellationRequested)
+        {
+            // Host shutdown started; failed items retain ItemStates[index] == 1 / completed lane status
+            // so they expire naturally rather than stalling shutdown on store writes.
+            return;
+        }
+
+        try
+        {
+            await ExecuteDeferredFailureAsync(action, ctx).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ctx.HostCancellationToken.IsCancellationRequested)
+        {
+            if (rethrowHostShutdown)
             {
-                await ExecuteDeferredFailureAsync(action, ctx).ConfigureAwait(false);
+                throw;
             }
-            catch (Exception ex)
-            {
-                // Continue flushing remaining failed items and never mask an earlier exception when called from finally;
-                // the failed item stays leased (ItemStates[index] == 1) and expires naturally without decrementing AttemptCount.
-                OutboxDispatcherLog.DeferredFailureFlushFailed(
-                    _logger,
-                    action.Entry.Delivery.DeliveryId,
-                    action.Entry.Delivery.TransportName,
-                    action.Kind.ToString(),
-                    FormatSafeError(ex));
-                RecordDispatchedOutcome("lease_lost", action.Entry.Tags, ex);
-            }
+        }
+        catch (Exception ex)
+        {
+            // Continue flushing remaining failed items / lanes and never mask an earlier exception when called from finally;
+            // the failed item stays leased (ItemStates[index] == 1) and expires naturally without decrementing AttemptCount.
+            OutboxDispatcherLog.DeferredFailureFlushFailed(
+                _logger,
+                action.Entry.Delivery.DeliveryId,
+                action.Entry.Delivery.TransportName,
+                action.Kind.ToString(),
+                FormatSafeError(ex));
+            RecordDispatchedOutcome("completion_failed", action.Entry.Tags, ex);
         }
     }
 
@@ -1379,7 +1397,7 @@ internal sealed class OutboxDispatcher : BackgroundService
                 OutboxDispatcherLog.BatchMarkFailed(_logger, "non_transient_error", FormatSafeError(ex));
                 foreach (var item in batchToFlush)
                 {
-                    RecordDispatchedOutcome("lease_lost", item.Tags, ex);
+                    RecordDispatchedOutcome("completion_failed", item.Tags, ex);
                 }
 
                 return;
@@ -1400,7 +1418,7 @@ internal sealed class OutboxDispatcher : BackgroundService
             OutboxDispatcherLog.BatchMarkFailed(_logger, failureReason!, FormatSafeError(failureException!));
             foreach (var item in batchToFlush)
             {
-                RecordDispatchedOutcome("lease_lost", item.Tags, failureException);
+                RecordDispatchedOutcome("completion_failed", item.Tags, failureException);
             }
 
             return;
@@ -1633,17 +1651,17 @@ internal sealed class OutboxDispatcher : BackgroundService
 
     private static bool IsKnownTransientSqlException(DbException dbEx) =>
         TryGetSqlExceptionNumber(dbEx, out var number)
-        && number is -2 or -1 or 233 or 1205 or 1222 or 3960 or 4221 or 10053 or 10054 or 10060 or 40197 or 40501 or 40540 or 40613 or 49918 or 49919 or 49920;
+        && number is -2 or -1 or 233 or 701 or 802 or 1205 or 1222 or 3960 or 4221 or 8645 or 8651 or 10053 or 10054 or 10060 or 40197 or 40501 or 40540 or 40613 or 49918 or 49919 or 49920;
 
     private static bool IsKnownTransientPostgresException(DbException dbEx) =>
-        dbEx.SqlState is "40001" or "40P01" or "55P03" or "57P01" or "57P02" or "57P03" or "57014" or "53300" or "53400"
+        dbEx.SqlState is "40001" or "40P01" or "55P03" or "57P01" or "57P02" or "57P03" or "57014" or "53200" or "53300" or "53400"
             or "08000" or "08001" or "08003" or "08004" or "08006" or "08007" or "08P01";
 
     // [DynamicDependency] targeting Microsoft.Data.SqlClient / System.Data.SqlClient is intentionally omitted from
     // this provider-neutral package because referencing unlinked assemblies triggers IL2035 during trimmed builds (e.g.,
-    // PostgreSQL/MongoDB hosts) and PublicProperties pulls Exception.TargetSite (IL2026). When SqlClient is present and
-    // untrimmed (default partial trimming) its Number property is resolved normally; if trimmed away under TrimMode=full,
-    // IsTransientMarkFailure falls back gracefully to DbException.IsTransient.
+    // PostgreSQL/MongoDB hosts) and PublicProperties pulls Exception.TargetSite (IL2026). When SqlClient's Number
+    // property survives trimming (e.g., under TrimMode=partial or a rooted SqlException), it is resolved dynamically;
+    // if trimmed away under TrimMode=full (default since .NET 7+), IsTransientMarkFailure falls back to DbException.IsTransient.
     private static bool TryGetSqlExceptionNumber(DbException dbEx, out int number)
     {
         var type = dbEx.GetType();
@@ -1682,7 +1700,7 @@ internal sealed class OutboxDispatcher : BackgroundService
             }
 
             var delivery = batch[i];
-            var released = await ReleaseSingleSafeAsync(delivery, releaseCts.Token).ConfigureAwait(false);
+            var (releaseOutcome, releaseError) = await ReleaseSingleSafeAsync(delivery, releaseCts.Token).ConfigureAwait(false);
             var tags = entries[i].Delivery is not null
                 ? entries[i].Tags
                 : BuildTelemetryTags(
@@ -1691,7 +1709,7 @@ internal sealed class OutboxDispatcher : BackgroundService
                     isSend,
                     endpoint,
                     IsStructurallyValidEnvelope(delivery.Envelope));
-            RecordDispatchedOutcome(released ? "released" : "lease_lost", tags, error: null);
+            RecordDispatchedOutcome(releaseOutcome, tags, releaseError);
         }
     }
 
@@ -2062,15 +2080,15 @@ internal sealed class OutboxDispatcher : BackgroundService
         for (var j = startIndex; j < batch.Count; j++)
         {
             var delivery = batch[j];
-            var released = await ReleaseSingleSafeAsync(delivery, releaseCts.Token).ConfigureAwait(false);
+            var (releaseOutcome, releaseError) = await ReleaseSingleSafeAsync(delivery, releaseCts.Token).ConfigureAwait(false);
             var isParsed = TryParseDestination(delivery.Destination, out var isSend, out var targetEndpoint);
             var validEnvelope = IsStructurallyValidEnvelope(delivery.Envelope);
             var tags = BuildTelemetryTags(delivery, isParsed, isSend, targetEndpoint, validEnvelope);
-            RecordDispatchedOutcome(released ? "released" : "lease_lost", tags, error: null);
+            RecordDispatchedOutcome(releaseOutcome, tags, releaseError);
         }
     }
 
-    private async Task<bool> ReleaseSingleSafeAsync(ClaimedOutboxDelivery delivery, CancellationToken cancellationToken = default)
+    private async Task<(string Outcome, Exception? Error)> ReleaseSingleSafeAsync(ClaimedOutboxDelivery delivery, CancellationToken cancellationToken = default)
     {
         try
         {
@@ -2078,14 +2096,15 @@ internal sealed class OutboxDispatcher : BackgroundService
             if (!released)
             {
                 OutboxDispatcherLog.LeaseLost(_logger, delivery.DeliveryId, delivery.TransportName, nameof(IOutboxStore.ReleaseLease));
+                return ("lease_lost", null);
             }
 
-            return released;
+            return ("released", null);
         }
         catch (Exception ex)
         {
             OutboxDispatcherLog.ReleaseLeaseFailed(_logger, delivery.DeliveryId, FormatSafeError(ex));
-            return false;
+            return ("completion_failed", ex);
         }
     }
 

@@ -37,7 +37,7 @@ param(
     [int] $PayloadBytes = 512,
     [int] $Producers = 16,
     [int] $ConsumerConcurrency = 16,
-    [int] $Prefetch = 64,
+    [string] $Prefetch = '',
     [int] $Repeat = 3,
     [string] $MaxDuration = '600s',
 
@@ -96,9 +96,24 @@ if ($Smoke) {
     if (-not $PSBoundParameters.ContainsKey('MaxDuration')) { $MaxDuration = '120s' }
     if (-not $PSBoundParameters.ContainsKey('Producers')) { $Producers = 4 }
     if (-not $PSBoundParameters.ContainsKey('ConsumerConcurrency')) { $ConsumerConcurrency = 4 }
-    if (-not $PSBoundParameters.ContainsKey('Prefetch')) { $Prefetch = 16 }
+    if (-not $PSBoundParameters.ContainsKey('Prefetch')) { $Prefetch = '16' }
     if (-not $PSBoundParameters.ContainsKey('OutboxBatch')) { $OutboxBatch = 25 }
     if (-not $PSBoundParameters.ContainsKey('Label')) { $Label = 'smoke' }
+}
+
+$prefetchSpecified = -not [string]::IsNullOrWhiteSpace($Prefetch)
+$normalizedPrefetch = if ($prefetchSpecified) { $Prefetch.Trim() } else { 'default' }
+if ($prefetchSpecified) {
+    if ($normalizedPrefetch.Equals('auto', [System.StringComparison]::OrdinalIgnoreCase)) {
+        $normalizedPrefetch = 'auto'
+    }
+    else {
+        [int]$parsedPrefetch = 0
+        if (-not [int]::TryParse($normalizedPrefetch, [System.Globalization.NumberStyles]::Integer, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsedPrefetch) -or $parsedPrefetch -lt 1 -or $parsedPrefetch -gt 65535) {
+            throw "Invalid -Prefetch '$Prefetch': expected 'auto' or an integer between 1 and 65535."
+        }
+        $normalizedPrefetch = $parsedPrefetch.ToString([System.Globalization.CultureInfo]::InvariantCulture)
+    }
 }
 
 function Get-Median {
@@ -363,8 +378,8 @@ try {
             '--out', $scOutDir
         )
 
-        if (-not $isSoakOrChaos -or $PSBoundParameters.ContainsKey('Prefetch')) {
-            $cliArgs.Add('--prefetch'); $cliArgs.Add($Prefetch.ToString($inv))
+        if ($prefetchSpecified) {
+            $cliArgs.Add('--prefetch'); $cliArgs.Add($normalizedPrefetch)
         }
         if (-not $isSoakOrChaos -or $PSBoundParameters.ContainsKey('MaxDuration')) {
             $cliArgs.Add('--max-duration'); $cliArgs.Add($MaxDuration)
@@ -447,12 +462,14 @@ try {
     }
 
     $images = @($allRuns | ForEach-Object { $_.containerImage } | Where-Object { $_ } | Select-Object -Unique)
-    $reproArgs = @("pwsh eng/scripts/load.ps1 -Scenario $($selectedScenarios -join ',') -Label $Label -Messages $Messages -Warmup $Warmup -PayloadBytes $PayloadBytes -Producers $Producers -ConsumerConcurrency $ConsumerConcurrency -Prefetch $Prefetch -Repeat $Repeat -MaxDuration $MaxDuration -PublishMode $PublishMode -BatchSize $BatchSize -OutboxConcurrency $OutboxConcurrency -OutboxBatch $OutboxBatch -KafkaCompression $KafkaCompression -InboxDuplicates $($InboxDuplicates.ToString('0.###', $inv)) -InboxCheck $InboxCheck -Affinity $Affinity")
+    $reproArgs = @("pwsh eng/scripts/load.ps1 -Scenario $($selectedScenarios -join ',') -Label $Label -Messages $Messages -Warmup $Warmup -PayloadBytes $PayloadBytes -Producers $Producers -ConsumerConcurrency $ConsumerConcurrency -Repeat $Repeat -MaxDuration $MaxDuration -PublishMode $PublishMode -BatchSize $BatchSize -OutboxConcurrency $OutboxConcurrency -OutboxBatch $OutboxBatch -KafkaCompression $KafkaCompression -InboxDuplicates $($InboxDuplicates.ToString('0.###', $inv)) -InboxCheck $InboxCheck -Affinity $Affinity")
+    if ($prefetchSpecified) { $reproArgs += "-Prefetch $normalizedPrefetch" }
     if ($null -ne $KafkaLingerMs) { $reproArgs += "-KafkaLingerMs $([int]$KafkaLingerMs)" }
     if ($null -ne $KafkaBatchBytes) { $reproArgs += "-KafkaBatchBytes $([int]$KafkaBatchBytes)" }
     if ($null -ne $RabbitPublisherChannels) { $reproArgs += "-RabbitPublisherChannels $([int]$RabbitPublisherChannels)" }
     $reproCmd = $reproArgs -join ' '
 
+    $prefetchDisplay = $normalizedPrefetch
     $lingerDisplay = if ($null -ne $KafkaLingerMs) { ([int]$KafkaLingerMs).ToString($inv) } else { 'default' }
     $batchBytesDisplay = if ($null -ne $KafkaBatchBytes) { ([int]$KafkaBatchBytes).ToString($inv) } else { 'default' }
     $pubChannelsDisplay = if ($null -ne $RabbitPublisherChannels) { ([int]$RabbitPublisherChannels).ToString($inv) } else { 'default' }
@@ -473,8 +490,8 @@ try {
     [void]$sb.AppendLine("- **.NET SDK / Runtime:** $sdkVersion (pinned: $pinnedSdk) / $frameworkDesc")
     [void]$sb.AppendLine("- **Docker Engine / Desktop:** $dockerVersion")
     [void]$sb.AppendLine("- **WSL2 Kernel:** $wslKernel")
-    [void]$sb.AppendLine("- **Container limits:** 2 CPU (``NanoCPUs=2000000000``), 2 GiB RAM (``Memory=2147483648``; ``MSSQL_MEMORY_LIMIT_MB=1536`` for SQL Server); Ryuk enabled")
-    [void]$sb.AppendLine("- **Knobs:** ``messages=$Messages``, ``warmup=$Warmup``, ``payload-bytes=$PayloadBytes``, ``producers=$Producers``, ``consumer-concurrency=$ConsumerConcurrency``, ``prefetch=$Prefetch``, ``repeat=$Repeat``, ``publish-mode=$PublishMode``, ``batch-size=$BatchSize``, ``outbox-concurrency=$OutboxConcurrency``, ``outbox-batch=$OutboxBatch``, ``kafka-linger-ms=$lingerDisplay``, ``kafka-batch-bytes=$batchBytesDisplay``, ``kafka-compression=$KafkaCompression``, ``inbox-duplicates=$($InboxDuplicates.ToString('0.###', $inv))``, ``inbox-check=$InboxCheck``, ``affinity=$Affinity``, ``rabbit-publisher-channels=$pubChannelsDisplay``")
+    [void]$sb.AppendLine("- **Container limits:** 2 CPU (``NanoCPUs=2000000000``), 2 GiB RAM (``Memory=2147483648``; ``MSSQL_MEMORY_LIMIT_MB=1280`` for SQL Server); Ryuk enabled")
+    [void]$sb.AppendLine("- **Knobs:** ``messages=$Messages``, ``warmup=$Warmup``, ``payload-bytes=$PayloadBytes``, ``producers=$Producers``, ``consumer-concurrency=$ConsumerConcurrency``, ``prefetch=$prefetchDisplay``, ``repeat=$Repeat``, ``publish-mode=$PublishMode``, ``batch-size=$BatchSize``, ``outbox-concurrency=$OutboxConcurrency``, ``outbox-batch=$OutboxBatch``, ``kafka-linger-ms=$lingerDisplay``, ``kafka-batch-bytes=$batchBytesDisplay``, ``kafka-compression=$KafkaCompression``, ``inbox-duplicates=$($InboxDuplicates.ToString('0.###', $inv))``, ``inbox-check=$InboxCheck``, ``affinity=$Affinity``, ``rabbit-publisher-channels=$pubChannelsDisplay``")
     if ($images.Count -gt 0) {
         [void]$sb.AppendLine("- **Container images (with digests):**")
         foreach ($img in $images) {

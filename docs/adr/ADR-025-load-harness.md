@@ -7,7 +7,7 @@
 - BenchmarkDotNet không phù hợp cho I/O kéo dài nhiều giây, có độ trễ phân phối dài đuôi và cần container ngoài.
 
 ## Quyết định
-1. Project `tests/Load/Aster.LoadHarness` (exe, `net10.0`, không packable, không phải test project). Hạ tầng chạy bằng Testcontainers, cùng image và tag đã pin như integration test. Container broker được giới hạn **2 CPU / 2 GiB** qua tham số tạo container để giảm nhiễu.
+1. Project `tests/Load/Aster.LoadHarness` (exe, `net10.0`, không packable, không phải test project). Hạ tầng chạy bằng Testcontainers, cùng image và tag đã pin như integration test. Container broker/DB được giới hạn **2 CPU / 2 GiB** qua tham số tạo container để giảm nhiễu; riêng container SQL Server mặc định đặt `MSSQL_MEMORY_LIMIT_MB` bằng **5/8 bộ nhớ container (`1280` MiB trên container `2 GiB`)**, cấu hình qua `--sql-memory-mb`, do mức `1536` MiB cũ sát ngưỡng cgroup `2 GiB` (lỗi `701`/`596`, xem `docs/benchmarks/report-p12.md` §6).
 2. **Kịch bản có tên cố định** (§3 tech-design-p10). Mỗi lane persistence/transport thêm kịch bản của mình vào thư mục riêng `Scenarios/<Area>/`.
 3. **Chỉ số:**
    - `msg/s`: tính trên N message sau warmup, từ message đầu tiên tới message cuối cùng.

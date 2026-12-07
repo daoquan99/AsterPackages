@@ -61,7 +61,7 @@ Cấu hình đo: `rabbitmq.e2e`, 100k msg, 512 B, 16 producer, batch publish 100
 | Prefetch 64 (mặc định riêng của harness khi bỏ cờ `--prefetch`) | 13.823 (12.579–13.977) | 3,4 s |
 | Đợt 1: prefetch 1024 đặt tay (tốt nhất) | 28.343 (26.108–28.712) | 361 ms |
 
-**Lưu ý:** khi bỏ cờ `--prefetch`, scenario `rabbitmq.e2e` của harness tự gửi giá trị 64 (`RabbitMqE2EScenario.cs:50`). Vì vậy giá trị mặc định thật của thư viện được đo bằng `--prefetch auto`.
+**Lưu ý (historical `1.0.0-rc.4`):** khi đo đợt P12, nếu bỏ cờ `--prefetch`, scenario `rabbitmq.e2e` của harness tự gửi giá trị `64` (`RabbitMqE2EScenario.cs:50`), nên giá trị mặc định thật của thư viện được đo bằng `--prefetch auto`. *(Lỗi fallback `64` trong `RabbitMqE2EScenario` và `eng/scripts/load.ps1` đã được sửa sau `rc.4` để bỏ `--prefetch` dùng mặc định thư viện `PrefetchCount = null`.)*
 
 ### 3.2 Pipelining publisher (ADR-040) — C1/C2 so với MassTransit và Wolverine
 

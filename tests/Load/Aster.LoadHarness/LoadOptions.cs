@@ -80,7 +80,7 @@ public sealed record LoadOptions
 
     internal int ResolveContainerMemoryMb() => ContainerMemoryMb ?? 2048;
 
-    internal int ResolveSqlMemoryMb() => SqlMemoryMb ?? (int)(ResolveContainerMemoryMb() * 3L / 4L);
+    internal int ResolveSqlMemoryMb() => SqlMemoryMb ?? (int)(ResolveContainerMemoryMb() * 5L / 8L);
 
     internal int ResolveSoakInFlight(int scenarioDefault) => SoakInFlight ?? scenarioDefault;
 
@@ -101,7 +101,7 @@ public sealed record LoadOptions
             _ => OutboxBatch,
         };
 
-    internal int? ResolveRabbitPrefetch(int scenarioDefault) =>
+    internal int? ResolveRabbitPrefetch(int? scenarioDefault) =>
         RabbitAutoPrefetch ? null : (PrefetchSpecified ? Prefetch : scenarioDefault);
 
     internal string FormatEffectivePrefetch()
@@ -116,13 +116,13 @@ public sealed record LoadOptions
             return Prefetch.ToString(CultureInfo.InvariantCulture);
         }
 
-        var effective = Scenario switch
+        return Scenario switch
         {
-            "soak.rabbitmq.e2e" or "soak.outbox.sqlserver.rabbitmq" => 1024,
-            "chaos.rabbitmq.e2e" or "chaos.outbox.sqlserver.rabbitmq" or "chaos.outbox.postgresql.rabbitmq" => 256,
-            _ => Prefetch,
+            "rabbitmq.e2e" => "auto",
+            "soak.rabbitmq.e2e" or "soak.outbox.sqlserver.rabbitmq" => "1024",
+            "chaos.rabbitmq.e2e" or "chaos.outbox.sqlserver.rabbitmq" or "chaos.outbox.postgresql.rabbitmq" => "256",
+            _ => Prefetch.ToString(CultureInfo.InvariantCulture),
         };
-        return effective.ToString(CultureInfo.InvariantCulture);
     }
 }
 

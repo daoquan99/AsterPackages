@@ -486,7 +486,7 @@ public sealed class SoakAndChaosHarnessTests
         Assert.Null(defaults.Options!.SqlMemoryMb);
         Assert.Null(defaults.Options.ContainerMemoryMb);
         Assert.Equal(2048, defaults.Options.ResolveContainerMemoryMb());
-        Assert.Equal(1536, defaults.Options.ResolveSqlMemoryMb());
+        Assert.Equal(1280, defaults.Options.ResolveSqlMemoryMb());
 
         var customContainer = ParseResult.Parse([
             "--scenario", "soak.outbox.sqlserver.rabbitmq",
@@ -494,7 +494,7 @@ public sealed class SoakAndChaosHarnessTests
         ]);
         Assert.Equal(ParseOutcome.Ok, customContainer.Outcome);
         Assert.Equal(4096, customContainer.Options!.ResolveContainerMemoryMb());
-        Assert.Equal(3072, customContainer.Options.ResolveSqlMemoryMb());
+        Assert.Equal(2560, customContainer.Options.ResolveSqlMemoryMb());
 
         var explicitBoth = ParseResult.Parse([
             "--scenario", "soak.outbox.sqlserver.rabbitmq",
@@ -630,7 +630,7 @@ public sealed class SoakAndChaosHarnessTests
             var summaryMd = await File.ReadAllTextAsync(Path.Combine(tempDir, "summary.md"));
             Assert.Contains("outbox-concurrency=4", summaryMd, StringComparison.Ordinal);
             Assert.Contains("outbox-batch=100", summaryMd, StringComparison.Ordinal);
-            Assert.Contains("MSSQL_MEMORY_LIMIT_MB=1536", summaryMd, StringComparison.Ordinal);
+            Assert.Contains("MSSQL_MEMORY_LIMIT_MB=1280", summaryMd, StringComparison.Ordinal);
 
             var jsonl = await File.ReadAllLinesAsync(Path.Combine(tempDir, "soak.outbox.sqlserver.rabbitmq.jsonl"));
             using var doc = JsonDocument.Parse(jsonl[0]);

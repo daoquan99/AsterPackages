@@ -26,7 +26,7 @@ public sealed record LoadEnvironmentSnapshot
     public string PowerSource { get; init; } = "unknown";
     public string PowerPlan { get; init; } = "n/a";
     public string ContainerLimits { get; init; } =
-        "2 CPU (NanoCPUs=2000000000), 2 GiB RAM (Memory=2147483648; MSSQL_MEMORY_LIMIT_MB=1536 for SQL Server); Ryuk enabled";
+        "2 CPU (NanoCPUs=2000000000), 2 GiB RAM (Memory=2147483648; MSSQL_MEMORY_LIMIT_MB=1280 for SQL Server); Ryuk enabled";
 
     public static LoadEnvironmentSnapshot Collect(string commitSha, string affinitySpec = "auto")
     {

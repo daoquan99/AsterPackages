@@ -28,6 +28,7 @@ Bộ tài liệu hướng dẫn thực hành từng bước bằng tiếng Việ
 | 16 | [Hướng dẫn nâng cấp `1.0.0-rc.1` → `1.0.0-rc.2`](16-nang-cap-rc1-rc2.md) | Tách `Aster.Messaging.Persistence`, Kafka `ClientProperties` deny-list & `PartitionQueueCapacity`, Mongo `ix_claim_v2`, các package mới rc.2 |
 | 17 | [Hướng dẫn nâng cấp `1.0.0-rc.2` → `1.0.0-rc.3`](17-nang-cap-rc2-rc3.md) | RabbitMQ `SeparateConsumerConnection` & prefetch mặc định mới, `ChannelAckBatcher` recovery, Outbox batch enqueue, `Sequence` IDENTITY, Inbox `OUTPUT 1`/`RETURNING 1`, Mongo `3609`/`3613` |
 | 18 | [Outbox, Inbox & Saga với Dapper (SQL Server & PostgreSQL)](18-dapper.md) | `Aster.Messaging.Persistence.Dapper*`, không EF Core, `IDapperConsumeSession`, `SqlBulkCopy` / `COPY BINARY`, tương thích EF Core, EventId `3701`–`3717` |
+| 19 | [Hướng dẫn nâng cấp `1.0.0-rc.3` → `1.0.0-rc.4`](19-nang-cap-rc3-rc4.md) | Đổi tên API trước GA, RabbitMQ pipelining & `ConsumerPrefetchMemoryBudgetBytes`, gói Dapper, ID SQL Server `SqlGuid`, `mark_outcome_unknown` & nhả permit |
 
 ---
 

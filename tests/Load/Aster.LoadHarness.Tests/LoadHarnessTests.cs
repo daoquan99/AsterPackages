@@ -203,6 +203,7 @@ public sealed class LoadHarnessTests
         Assert.Contains("5.15.167.4-microsoft-standard-WSL2", consolidatedMd, StringComparison.Ordinal);
         Assert.Contains("2 CPU", consolidatedMd, StringComparison.Ordinal);
         Assert.Contains("2 GiB RAM", consolidatedMd, StringComparison.Ordinal);
+        Assert.Contains("MSSQL_MEMORY_LIMIT_MB=1280", consolidatedMd, StringComparison.Ordinal);
 
         Assert.Contains("## Limits", consolidatedMd, StringComparison.Ordinal);
         Assert.Contains("single laptop with Docker Desktop", consolidatedMd, StringComparison.Ordinal);

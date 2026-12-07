@@ -86,7 +86,7 @@ public static class LoadContainerHelpers
     {
         var effectiveContainerMb = containerMemoryMb ?? (int)(LoadRunContext.ContainerMemoryBytes / (1024L * 1024L));
         var effectiveMemoryBytes = effectiveContainerMb * 1024L * 1024L;
-        var effectiveSqlMemoryMb = sqlMemoryMb ?? (int)(effectiveContainerMb * 3L / 4L);
+        var effectiveSqlMemoryMb = sqlMemoryMb ?? (int)(effectiveContainerMb * 5L / 8L);
         var builder = new MsSqlBuilder(SqlServerImage)
             .WithPassword(SqlServerPassword)
             .WithEnvironment("MSSQL_MEMORY_LIMIT_MB", effectiveSqlMemoryMb.ToString(CultureInfo.InvariantCulture));
