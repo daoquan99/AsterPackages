@@ -1,3 +1,4 @@
+using Aster.Messaging.Persistence;
 using Aster.Messaging.Persistence.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -46,6 +47,7 @@ public static class AsterSqlServerMessagingServiceCollectionExtensions
         services.AddSingleton<IMessagingCleanupStore>(sp => sp.GetRequiredService<SqlServerMessagingCleanupStore>());
         services.AddSingleton<ISagaCleanupStore>(sp => sp.GetRequiredService<SqlServerMessagingCleanupStore>());
         services.TryAddSingleton<IDbUniqueViolationClassifier, SqlServerUniqueViolationClassifier>();
+        services.TryAddSingleton<IOutboxIdGenerator>(SqlServerOutboxIdGenerator.Shared);
 
         services.AddSingleton<IHostedService>(sp =>
         {
@@ -83,6 +85,7 @@ public static class AsterSqlServerMessagingServiceCollectionExtensions
 
         services.AddSingleton(new AsterMessagingSchemaOptions(schema));
         services.TryAddSingleton<IDbUniqueViolationClassifier, SqlServerUniqueViolationClassifier>();
+        services.TryAddSingleton<IOutboxIdGenerator>(SqlServerOutboxIdGenerator.Shared);
 
         var migrationsAssembly = typeof(AsterMessagingSchemaDbContext).Assembly.GetName().Name;
         services.AddDbContext<AsterMessagingSchemaDbContext>(options =>

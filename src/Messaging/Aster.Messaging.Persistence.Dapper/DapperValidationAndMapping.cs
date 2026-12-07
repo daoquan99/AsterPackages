@@ -6,6 +6,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Aster.Messaging.Persistence;
 using Microsoft.Extensions.Logging;
 
 namespace Aster.Messaging.Persistence.Dapper;
@@ -179,13 +180,28 @@ internal static class DapperSchemaValidation
     }
 }
 
+internal sealed class UuidV7DapperOutboxIdGenerator : IOutboxIdGenerator
+{
+    public static UuidV7DapperOutboxIdGenerator Instance { get; } = new();
+
+    public Guid NewId(DateTimeOffset utcNow) =>
+        DapperGuidGenerator.NewSequentialId(utcNow);
+
+    public Guid NewBatchId(DateTimeOffset batchTimestamp, int ordinal) =>
+        DapperGuidGenerator.NewBatchSequentialGuid(batchTimestamp.ToUnixTimeMilliseconds(), ordinal);
+}
+
 internal static class DapperGuidGenerator
 {
-    public static Guid NewSequentialId(TimeProvider timeProvider)
+    public static Guid NewSequentialId(TimeProvider timeProvider) =>
+        NewSequentialId(timeProvider.GetUtcNow());
+
+    internal static Guid NewSequentialId(DateTimeOffset utcNow)
     {
 #if NET9_0_OR_GREATER
-        return Guid.CreateVersion7(timeProvider.GetUtcNow());
+        return Guid.CreateVersion7(utcNow);
 #else
+        _ = utcNow;
         return Guid.NewGuid();
 #endif
     }
