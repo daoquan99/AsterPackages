@@ -535,6 +535,539 @@ public sealed class DapperOutboxPerformanceTests
         Assert.Equal(NpgsqlTypes.NpgsqlDbType.Smallint, npgCmd.Parameters["@st0"].NpgsqlDbType);
     }
 
+    [Fact]
+    public async Task EnqueueSingle_Publisher_FastPath_And_Provider_ZeroOneScheduledDeliveries_PreserveSqlParametersTimeoutsAndValidation()
+    {
+        var createdAt = new DateTimeOffset(2026, 12, 7, 9, 30, 0, TimeSpan.Zero);
+        var timeProvider = new StaticTimeProvider(createdAt);
+        var envelopeFactory = new StaticEnvelopeFactory(createdAt);
+
+        // 1. SQL Server provider (0, 1 immediate, 1 scheduled) + Publisher fast path
+        using (var conn = new InspectingDbConnection(useSqlParams: true))
+        {
+            conn.Open();
+            using var tx = conn.BeginTransaction();
+            var sqlProvider = new SqlServerDapperPersistenceProvider();
+            var options = Options.Create(new AsterDapperMessagingOptions
+            {
+                Schema = "messaging",
+                DefaultTransport = "rabbit",
+                CommandTimeout = TimeSpan.FromSeconds(17),
+            });
+            var publisher = new DapperOutboxPublisher(
+                sqlProvider,
+                options,
+                envelopeFactory,
+                timeProvider,
+                NullLogger<DapperOutboxPublisher>.Instance);
+
+            // Immediate single publish via publisher
+            await publisher.EnqueueAsync(conn, tx, "payload-a");
+            // Second immediate publish via publisher — destination & SQL text must reuse deterministically
+            await publisher.EnqueueAsync(conn, tx, "payload-b");
+            // Scheduled single publish via publisher (NotBefore in future => @na0 present)
+            await publisher.EnqueueAsync(
+                conn,
+                tx,
+                "payload-c",
+                new DapperOutboxPublishOptions { NotBefore = createdAt.AddMinutes(5), SendTo = "orders.cmd" });
+            // Zero deliveries via provider
+            var msg0 = CreateMessage(99, createdAt.UtcDateTime);
+            await sqlProvider.EnqueueSingleAsync(conn, tx, "messaging", msg0, [], TimeSpan.FromSeconds(19), CancellationToken.None);
+
+            Assert.Equal(4, conn.RecordedCommands.Count);
+            Assert.Equal(conn.RecordedCommands[0].CommandText, conn.RecordedCommands[1].CommandText);
+            Assert.NotEqual(conn.RecordedCommands[0].CommandText, conn.RecordedCommands[2].CommandText);
+            Assert.DoesNotContain("aster_", conn.RecordedCommands[0].CommandText, StringComparison.Ordinal);
+            Assert.Contains("@na0", conn.RecordedCommands[2].CommandText, StringComparison.Ordinal);
+            Assert.DoesNotContain("@na0", conn.RecordedCommands[0].CommandText, StringComparison.Ordinal);
+            Assert.Equal(21, conn.RecordedCommands[0].Parameters.Count);
+            Assert.Equal(22, conn.RecordedCommands[2].Parameters.Count);
+            Assert.Equal(13, conn.RecordedCommands[3].Parameters.Count);
+
+            // CommandTimeout & Transaction propagated on every single-enqueue command
+            Assert.Equal(17, conn.RecordedMeta[0].CommandTimeout);
+            Assert.True(conn.RecordedMeta[0].HasTransaction);
+            Assert.Equal(19, conn.RecordedMeta[3].CommandTimeout);
+            Assert.True(conn.RecordedMeta[3].HasTransaction);
+            Assert.Equal(4, conn.DisposedCommandCount);
+
+            // Verify SendTo destination & immediate SQL parameter types/sizes
+            AssertSqlParam(conn.RecordedCommands[0].Parameters, "@savepointName", SqlDbType.NVarChar, 32,
+                conn.RecordedCommands[0].Parameters.Single(p => p.ParameterName == "@savepointName").Value!);
+            AssertSqlParam(conn.RecordedCommands[0].Parameters, "@MessageType", SqlDbType.NVarChar, 256, "perf.event");
+            AssertSqlParam(conn.RecordedCommands[0].Parameters, "@dst0", SqlDbType.NVarChar, 512, "publish:perf.event/v1");
+            AssertSqlParam(conn.RecordedCommands[2].Parameters, "@dst0", SqlDbType.NVarChar, 512, "send:orders.cmd");
+            AssertSqlParam(conn.RecordedCommands[2].Parameters, "@na0", SqlDbType.DateTime2, 0, createdAt.UtcDateTime.AddMinutes(5));
+
+            // Pre-cancelled executes 0 commands; invalid schema throws before creating commands
+            var countBeforeErrors = conn.RecordedCommands.Count;
+            using var cts = new CancellationTokenSource();
+            await cts.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => publisher.EnqueueAsync(conn, tx, "payload-cancel", null, cts.Token));
+            await Assert.ThrowsAsync<ArgumentException>(
+                () => sqlProvider.EnqueueSingleAsync(
+                    conn,
+                    tx,
+                    "invalid-schema!",
+                    msg0,
+                    [],
+                    TimeSpan.FromSeconds(10),
+                    CancellationToken.None));
+            Assert.Equal(countBeforeErrors, conn.RecordedCommands.Count);
+        }
+
+        // 2. PostgreSQL provider + publisher fast path (0 Dapper cache entries, distinct savepoints)
+        const string pgIsolatedSchema = "p13_pg_fast_probe";
+        using (var conn = new InspectingDbConnection(useSqlParams: false))
+        {
+            conn.Open();
+            using var tx = conn.BeginTransaction();
+            var pgProvider = new PostgreSqlDapperPersistenceProvider(
+                Options.Create(new AsterDapperMessagingOptions { ConnectionString = "Host=localhost;Database=UnitTest;Include Error Detail=false" }),
+                NullLogger<PostgreSqlDapperPersistenceProvider>.Instance);
+            var publisher = new DapperOutboxPublisher(
+                pgProvider,
+                Options.Create(new AsterDapperMessagingOptions
+                {
+                    Schema = pgIsolatedSchema,
+                    DefaultTransport = "rabbit",
+                    CommandTimeout = TimeSpan.FromSeconds(23),
+                }),
+                envelopeFactory,
+                timeProvider,
+                NullLogger<DapperOutboxPublisher>.Instance);
+
+            await publisher.EnqueueAsync(conn, tx, "pg-a");
+            await publisher.EnqueueAsync(conn, tx, "pg-b");
+            await publisher.EnqueueAsync(
+                conn,
+                tx,
+                "pg-sched",
+                new DapperOutboxPublishOptions { NotBefore = createdAt.AddMinutes(3) });
+            await pgProvider.EnqueueSingleAsync(
+                conn,
+                tx,
+                pgIsolatedSchema,
+                CreateMessage(100, createdAt.UtcDateTime),
+                [],
+                TimeSpan.FromSeconds(23),
+                CancellationToken.None);
+
+            Assert.Equal(4, conn.RecordedCommands.Count);
+            Assert.StartsWith("SAVEPOINT aster_", conn.RecordedCommands[0].CommandText, StringComparison.Ordinal);
+            Assert.Contains("RELEASE SAVEPOINT aster_", conn.RecordedCommands[0].CommandText, StringComparison.Ordinal);
+            Assert.NotEqual(conn.RecordedCommands[0].CommandText, conn.RecordedCommands[1].CommandText);
+            Assert.Equal(19, conn.RecordedCommands[0].Parameters.Count);
+            Assert.Equal(20, conn.RecordedCommands[2].Parameters.Count);
+            Assert.Equal(13, conn.RecordedCommands[3].Parameters.Count);
+            Assert.Equal(23, conn.RecordedMeta[0].CommandTimeout);
+            Assert.True(conn.RecordedMeta[0].HasTransaction);
+            Assert.Equal(4, conn.DisposedCommandCount);
+
+            var cachedForSchema = SqlMapper.GetCachedSQL()
+                .Where(t => t.Item2.Contains(pgIsolatedSchema, StringComparison.Ordinal))
+                .ToArray();
+            Assert.Empty(cachedForSchema);
+        }
+    }
+
+    [Fact]
+    public async Task CreateSavepointName_DoesNotWrapOverFiveThousandCalls_And_NullSchemaEmptyTransportsPreCancelHandledSafely()
+    {
+        var seen = new HashSet<string>(5_000, StringComparer.Ordinal);
+        for (var i = 0; i < 5_000; i++)
+        {
+            var sp = DapperGuidGenerator.CreateSavepointName();
+            Assert.Matches(@"\Aaster_[0-9a-f]{24}\z", sp);
+            Assert.True(seen.Add(sp), $"Duplicate savepoint '{sp}' at call {i}.");
+        }
+
+        var sqlProvider = new SqlServerDapperPersistenceProvider();
+        var pgProvider = new PostgreSqlDapperPersistenceProvider(
+            Options.Create(new AsterDapperMessagingOptions { ConnectionString = "Host=localhost;Database=UnitTest;Include Error Detail=false" }),
+            NullLogger<PostgreSqlDapperPersistenceProvider>.Instance);
+
+        using var conn = new InspectingDbConnection(useSqlParams: true);
+        conn.Open();
+        using var tx = conn.BeginTransaction();
+        var msg = CreateMessage(1, DateTime.UtcNow);
+
+        // Null schema throws ArgumentException consistently (not ArgumentNullException from dictionary lookup)
+        var sqlEx = await Assert.ThrowsAsync<ArgumentException>(() =>
+            sqlProvider.EnqueueSingleAsync(conn, tx, null!, msg, [], TimeSpan.FromSeconds(10), CancellationToken.None));
+        Assert.DoesNotContain("key", sqlEx.ParamName ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+
+        var pgEx = await Assert.ThrowsAsync<ArgumentException>(() =>
+            pgProvider.EnqueueSingleAsync(conn, tx, null!, msg, [], TimeSpan.FromSeconds(10), CancellationToken.None));
+        Assert.DoesNotContain("key", pgEx.ParamName ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+
+        // Empty transportNames on direct ClaimAsync returns [] without throwing IndexOutOfRangeException
+        Assert.Empty(await sqlProvider.ClaimAsync(conn, "messaging", 10, TimeSpan.FromSeconds(30), [], TimeSpan.FromSeconds(10), CancellationToken.None));
+        Assert.Empty(await pgProvider.ClaimAsync(conn, "messaging", 10, TimeSpan.FromSeconds(30), [], TimeSpan.FromSeconds(10), CancellationToken.None));
+
+        // Pre-canceled 0-delivery SQL Server enqueue throws before creating commands/parameters
+        using var cts = new CancellationTokenSource();
+        await cts.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            sqlProvider.EnqueueSingleAsync(conn, tx, "messaging", msg, [], TimeSpan.FromSeconds(10), cts.Token));
+        Assert.Empty(conn.RecordedCommands);
+    }
+
+    [Fact]
+    public async Task ClaimAsync_RawReader_MapsAllColumns_HandlesNullOptionalAndSentinelRows_AndEmptyPoll()
+    {
+        var sqlProvider = new SqlServerDapperPersistenceProvider();
+        var pgProvider = new PostgreSqlDapperPersistenceProvider(
+            Options.Create(new AsterDapperMessagingOptions { ConnectionString = "Host=localhost;Database=UnitTest;Include Error Detail=false" }),
+            NullLogger<PostgreSqlDapperPersistenceProvider>.Instance);
+
+        var createdUtc = new DateTime(2026, 12, 7, 10, 0, 0, DateTimeKind.Utc);
+        var id1 = Guid.NewGuid();
+        var tok1 = Guid.NewGuid();
+        var id2 = Guid.NewGuid();
+        var tok2 = Guid.NewGuid();
+        var id3 = Guid.NewGuid();
+        var tok3 = Guid.NewGuid();
+
+        foreach (IDapperPersistenceProvider provider in new IDapperPersistenceProvider[] { sqlProvider, pgProvider })
+        {
+            // Empty poll returns empty without error
+            using (var emptyConn = new Fakes.FakeDbConnection())
+            {
+                emptyConn.Open();
+                emptyConn.ReaderHandlers.Enqueue(_ => new Fakes.EmptyDbDataReader());
+                var emptyClaimed = await provider.ClaimAsync(
+                    emptyConn, "messaging", 50, TimeSpan.FromSeconds(30), ["rabbit"], TimeSpan.FromSeconds(15), CancellationToken.None);
+                Assert.Empty(emptyClaimed);
+                Assert.Single(emptyConn.Transactions);
+                Assert.True(emptyConn.Transactions[0].IsCommitted);
+            }
+
+            // Mixed rows: 1 valid (nullable fields present), 1 left-join null MessageId (sentinel), 1 malformed Headers JSON (sentinel)
+            using var conn = new Fakes.FakeDbConnection();
+            conn.Open();
+            conn.ReaderHandlers.Enqueue(_ => new RowsDbDataReader(
+            [
+                [
+                    id1, tok1, 2, "rabbit", "publish:orders/v1", "rk.orders",
+                    "msg-1", "orders.created", 3, "application/json", """{"x":1}""", """{"h":"v"}""", createdUtc,
+                    "corr-1", null, "00-tp-1", "ten-1", null,
+                ],
+                [
+                    id2, tok2, 1, "rabbit", "publish:orders/v1", null,
+                    null, null, null, null, null, null, null,
+                    null, null, null, null, null,
+                ],
+                [
+                    id3, tok3, 1, "rabbit", "publish:orders/v1", null,
+                    "msg-3", "orders.created", 1, "application/json", """{"x":3}""", "{invalid-json", createdUtc,
+                    null, null, null, null, null,
+                ],
+            ],
+            [
+                "Id", "LeaseToken", "AttemptCount", "TransportName", "Destination", "RoutingKey",
+                "MessageId", "MessageType", "SchemaVersion", "ContentType", "Payload", "Headers", "CreatedAtUtc",
+                "CorrelationId", "CausationId", "TraceParent", "TenantId", "PartitionKey",
+            ]));
+
+            var claimed = await provider.ClaimAsync(
+                conn, "messaging", 50, TimeSpan.FromSeconds(30), ["rabbit", "kafka"], TimeSpan.FromSeconds(18), CancellationToken.None);
+
+            Assert.Equal(3, claimed.Count);
+
+            var first = claimed[0];
+            Assert.Equal(id1, first.DeliveryId);
+            Assert.Equal(tok1, first.LeaseToken);
+            Assert.Equal(2, first.AttemptCount);
+            Assert.Equal("rabbit", first.TransportName);
+            Assert.Equal("publish:orders/v1", first.Destination);
+            Assert.Equal("rk.orders", first.RoutingKey);
+            Assert.Equal("msg-1", first.Envelope.MessageId);
+            Assert.Equal("orders.created", first.Envelope.MessageType);
+            Assert.Equal(3, first.Envelope.SchemaVersion);
+            Assert.Equal("corr-1", first.Envelope.CorrelationId);
+            Assert.Null(first.Envelope.CausationId);
+            Assert.Equal("00-tp-1", first.Envelope.TraceParent);
+            Assert.Equal("ten-1", first.Envelope.TenantId);
+            Assert.Null(first.Envelope.PartitionKey);
+            Assert.Equal("v", first.Envelope.Headers["h"]);
+            Assert.Equal("""{"x":1}""", System.Text.Encoding.UTF8.GetString(first.Envelope.Body.Span));
+
+            Assert.Equal(string.Empty, claimed[1].Envelope.MessageId);
+            Assert.Equal(0, claimed[1].Envelope.SchemaVersion);
+            Assert.True(claimed[1].Envelope.Body.IsEmpty);
+
+            Assert.Equal(string.Empty, claimed[2].Envelope.MessageId);
+            Assert.Equal(0, claimed[2].Envelope.SchemaVersion);
+            Assert.True(claimed[2].Envelope.Body.IsEmpty);
+        }
+    }
+
+    [Fact]
+    public async Task MarkPublishedBatchAsync_RawReader_HandlesAllUpdated_PartialLost_AndEmpty()
+    {
+        var sqlProvider = new SqlServerDapperPersistenceProvider();
+        var pgProvider = new PostgreSqlDapperPersistenceProvider(
+            Options.Create(new AsterDapperMessagingOptions { ConnectionString = "Host=localhost;Database=UnitTest;Include Error Detail=false" }),
+            NullLogger<PostgreSqlDapperPersistenceProvider>.Instance);
+
+        var items = Enumerable.Range(0, 5)
+            .Select(_ => new OutboxLeaseRef(Guid.NewGuid(), Guid.NewGuid()))
+            .ToArray();
+
+        foreach (IDapperPersistenceProvider provider in new IDapperPersistenceProvider[] { sqlProvider, pgProvider })
+        {
+            // All updated -> empty lost list
+            using (var conn = new Fakes.FakeDbConnection())
+            {
+                conn.Open();
+                conn.ReaderHandlers.Enqueue(_ => new RowsDbDataReader(
+                    items.Select(i => new object?[] { i.DeliveryId }).ToArray()));
+
+                var lostAllOk = await provider.MarkPublishedBatchAsync(
+                    conn, "messaging", items, TimeSpan.FromSeconds(15), CancellationToken.None);
+                Assert.Empty(lostAllOk);
+            }
+
+            // Partial update -> items 1 and 3 lost in original order
+            using (var conn = new Fakes.FakeDbConnection())
+            {
+                conn.Open();
+                conn.ReaderHandlers.Enqueue(_ => new RowsDbDataReader(
+                [
+                    [items[0].DeliveryId],
+                    [items[2].DeliveryId],
+                    [items[4].DeliveryId],
+                ]));
+
+                var lostPartial = await provider.MarkPublishedBatchAsync(
+                    conn, "messaging", items, TimeSpan.FromSeconds(15), CancellationToken.None);
+                Assert.Equal([items[1].DeliveryId, items[3].DeliveryId], lostPartial);
+            }
+
+            // All lost (empty reader)
+            using (var conn = new Fakes.FakeDbConnection())
+            {
+                conn.Open();
+                var lostAll = await provider.MarkPublishedBatchAsync(
+                    conn, "messaging", items, TimeSpan.FromSeconds(15), CancellationToken.None);
+                Assert.Equal(items.Select(i => i.DeliveryId).ToArray(), lostAll);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ExistsInbox_TryInsertInboxFirst_And_Reschedule_RawAdo_PreserveSemantics()
+    {
+        var sqlProvider = new SqlServerDapperPersistenceProvider();
+        var pgProvider = new PostgreSqlDapperPersistenceProvider(
+            Options.Create(new AsterDapperMessagingOptions { ConnectionString = "Host=localhost;Database=UnitTest;Include Error Detail=false" }),
+            NullLogger<PostgreSqlDapperPersistenceProvider>.Instance);
+
+        foreach (IDapperPersistenceProvider provider in new IDapperPersistenceProvider[] { sqlProvider, pgProvider })
+        {
+            using var conn = new Fakes.FakeDbConnection();
+            conn.Open();
+            using var tx = conn.BeginTransaction();
+
+            conn.ScalarHandlers.Enqueue(_ => 1);
+            conn.ScalarHandlers.Enqueue(_ => null);
+            Assert.True(await provider.ExistsInboxAsync(conn, null, "messaging", "c1", "rabbit", "m1", TimeSpan.FromSeconds(10), CancellationToken.None));
+            Assert.False(await provider.ExistsInboxAsync(conn, tx, "messaging", "c1", "rabbit", "m2", TimeSpan.FromSeconds(10), CancellationToken.None));
+            Assert.False(conn.Commands[0].HasTransaction);
+            Assert.True(conn.Commands[1].HasTransaction);
+
+            var rec = new InboxInsertRecord("c1", "rabbit", "m1", "evt", DateTime.UtcNow);
+            conn.ScalarHandlers.Enqueue(_ => 1);
+            conn.ScalarHandlers.Enqueue(_ => DBNull.Value);
+            Assert.True(await provider.TryInsertInboxFirstAsync(conn, tx, "messaging", rec, TimeSpan.FromSeconds(10), CancellationToken.None));
+            Assert.False(await provider.TryInsertInboxFirstAsync(conn, tx, "messaging", rec, TimeSpan.FromSeconds(10), CancellationToken.None));
+
+            conn.NonQueryHandlers.Enqueue(_ => 1);
+            conn.NonQueryHandlers.Enqueue(_ => 0);
+            Assert.True(await provider.RescheduleAsync(conn, "messaging", Guid.NewGuid(), Guid.NewGuid(), TimeSpan.FromSeconds(5), "boom", TimeSpan.FromSeconds(10), CancellationToken.None));
+            Assert.False(await provider.RescheduleAsync(conn, "messaging", Guid.NewGuid(), Guid.NewGuid(), TimeSpan.FromSeconds(5), "boom", TimeSpan.FromSeconds(10), CancellationToken.None));
+        }
+
+        // SQL Server overflows DATEADD integer seconds range cleanly before executing SQL
+        using var checkConn = new InspectingDbConnection(useSqlParams: true);
+        checkConn.Open();
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
+            sqlProvider.RescheduleAsync(
+                checkConn, "messaging", Guid.NewGuid(), Guid.NewGuid(), TimeSpan.FromDays(30_000), "err", TimeSpan.FromSeconds(10), CancellationToken.None));
+        Assert.Empty(checkConn.RecordedCommands);
+    }
+
+    [Fact]
+    public void RealDriver_PooledParameters_DetachAndClearSensitiveValuesAcrossReuses()
+    {
+        var createdUtc = new DateTime(2026, 12, 7, 11, 0, 0, DateTimeKind.Utc);
+        var msgSensitive = new OutboxMessageRecord(
+            Guid.NewGuid(), "secret-mid", "orders.paid", 2, "application/json", createdUtc,
+            "secret-corr", "secret-caus", "00-secret-tp", "secret-tenant", "secret-pk",
+            """{"x-secret":"token"}""", """{"ssn":"123-45-6789"}""");
+        var delSensitive = new OutboxDeliveryRecord(
+            Guid.NewGuid(), msgSensitive.Id, "rabbit", "publish:orders.paid/v2", "rk-secret", 0, 0, createdUtc.AddMinutes(2));
+
+        // 1. SQL Server real SqlParameter[] pool detach + clear + zero stale-leak on null reuse
+        var sqlPool = new FixedObjectPool<SqlParameter[]>(4);
+        var sqlArr = SqlServerHotPath.CreateSingleOneScheduledParams();
+        using (var sqlCmd1 = new SqlCommand())
+        {
+            SqlServerHotPath.PopulateSingleOneSqlParams(sqlArr, "aster_0123456789abcdef01234567", msgSensitive, delSensitive, isScheduled: true);
+            foreach (var p in sqlArr)
+            {
+                sqlCmd1.Parameters.Add(p);
+            }
+
+            Assert.Equal("secret-corr", sqlCmd1.Parameters["@CorrelationId"].Value);
+            SqlServerHotPath.ReleasePooledParams(sqlCmd1, sqlArr, sqlPool);
+            Assert.Empty(sqlCmd1.Parameters);
+        }
+
+        // While sitting in pool, every slot must be scrubbed to DBNull.Value (no payload/PII retention).
+        foreach (var p in sqlArr)
+        {
+            Assert.Equal(DBNull.Value, p.Value);
+        }
+
+        var sqlReused = sqlPool.TryRent();
+        Assert.Same(sqlArr, sqlReused);
+        var msgNulls = new OutboxMessageRecord(
+            Guid.NewGuid(), "nulls-mid", "orders.paid", 2, "application/json", createdUtc,
+            null, null, null, null, null, "{}", """{"ok":true}""");
+        var delNulls = new OutboxDeliveryRecord(
+            Guid.NewGuid(), msgNulls.Id, "rabbit", "publish:orders.paid/v2", null, 0, 0, createdUtc.AddMinutes(3));
+        using (var sqlCmd2 = new SqlCommand())
+        {
+            SqlServerHotPath.PopulateSingleOneSqlParams(sqlReused!, "aster_fedcba9876543210fedcba98", msgNulls, delNulls, isScheduled: true);
+            foreach (var p in sqlReused!)
+            {
+                sqlCmd2.Parameters.Add(p);
+            }
+
+            Assert.Equal(DBNull.Value, sqlCmd2.Parameters["@CorrelationId"].Value);
+            Assert.Equal(DBNull.Value, sqlCmd2.Parameters["@CausationId"].Value);
+            Assert.Equal(DBNull.Value, sqlCmd2.Parameters["@TraceParent"].Value);
+            Assert.Equal(DBNull.Value, sqlCmd2.Parameters["@TenantId"].Value);
+            Assert.Equal(DBNull.Value, sqlCmd2.Parameters["@PartitionKey"].Value);
+            Assert.Equal(DBNull.Value, sqlCmd2.Parameters["@rk0"].Value);
+            Assert.Equal(SqlDbType.NVarChar, sqlCmd2.Parameters["@CorrelationId"].SqlDbType);
+            Assert.Equal(128, sqlCmd2.Parameters["@CorrelationId"].Size);
+            SqlServerHotPath.ReleasePooledParams(sqlCmd2, sqlReused, sqlPool);
+        }
+
+        // 2. PostgreSQL real NpgsqlParameter[] pool detach + clear + zero stale-leak on null reuse
+        var pgPool = new FixedObjectPool<NpgsqlParameter[]>(4);
+        var pgArr = PostgreSqlHotPath.CreateSingleOneScheduledParams();
+        using (var pgCmd1 = new NpgsqlCommand())
+        {
+            PostgreSqlHotPath.PopulateSingleOneNpgsqlParams(pgArr, msgSensitive, delSensitive, isScheduled: true);
+            foreach (var p in pgArr)
+            {
+                pgCmd1.Parameters.Add(p);
+            }
+
+            Assert.Equal("secret-tenant", pgCmd1.Parameters["@TenantId"].Value);
+            PostgreSqlHotPath.ReleasePooledParams(pgCmd1, pgArr, pgPool);
+            Assert.Empty(pgCmd1.Parameters);
+        }
+
+        foreach (var p in pgArr)
+        {
+            Assert.Equal(DBNull.Value, p.Value);
+        }
+
+        var pgReused = pgPool.TryRent();
+        Assert.Same(pgArr, pgReused);
+        using (var pgCmd2 = new NpgsqlCommand())
+        {
+            PostgreSqlHotPath.PopulateSingleOneNpgsqlParams(pgReused!, msgNulls, delNulls, isScheduled: true);
+            foreach (var p in pgReused!)
+            {
+                pgCmd2.Parameters.Add(p);
+            }
+
+            Assert.Equal(DBNull.Value, pgCmd2.Parameters["@CorrelationId"].Value);
+            Assert.Equal(DBNull.Value, pgCmd2.Parameters["@TenantId"].Value);
+            Assert.Equal(DBNull.Value, pgCmd2.Parameters["@rk0"].Value);
+            Assert.Equal(NpgsqlTypes.NpgsqlDbType.Uuid, pgCmd2.Parameters["@Id"].NpgsqlDbType);
+            Assert.Equal(NpgsqlTypes.NpgsqlDbType.TimestampTz, pgCmd2.Parameters["@na0"].NpgsqlDbType);
+            PostgreSqlHotPath.ReleasePooledParams(pgCmd2, pgReused, pgPool);
+        }
+    }
+
+    private sealed class StaticTimeProvider(DateTimeOffset utcNow) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => utcNow;
+    }
+
+    private sealed class StaticEnvelopeFactory(DateTimeOffset createdAtUtc) : IMessageEnvelopeFactory
+    {
+        private static readonly IReadOnlyDictionary<string, string> Headers = new Dictionary<string, string>(StringComparer.Ordinal);
+        private static readonly ReadOnlyMemory<byte> Payload = """{"ok":true}"""u8.ToArray();
+
+        public MessageEnvelope Create(object message, MessageOptions? options = null) =>
+            new(
+                MessageId: "env-" + message.ToString(),
+                MessageType: "perf.event",
+                SchemaVersion: 1,
+                ContentType: "application/json",
+                CreatedAtUtc: createdAtUtc,
+                CorrelationId: "corr-env",
+                CausationId: null,
+                TraceParent: "00-trace-01",
+                TenantId: "tenant-env",
+                PartitionKey: null,
+                Headers: Headers,
+                Body: Payload);
+    }
+
+    private sealed class RowsDbDataReader(object?[][] rows, string[]? columnNames = null) : DbDataReader
+    {
+        private int _index = -1;
+
+        public override int Depth => 0;
+        public override int FieldCount => rows.Length > 0 ? rows[0].Length : (columnNames?.Length ?? 0);
+        public override bool HasRows => rows.Length > 0;
+        public override bool IsClosed => false;
+        public override int RecordsAffected => 0;
+        public override object this[int ordinal] => GetValue(ordinal);
+        public override object this[string name] => throw new NotSupportedException();
+        public override bool Read() => ++_index < rows.Length;
+        public override Task<bool> ReadAsync(CancellationToken cancellationToken) => Task.FromResult(Read());
+        public override bool NextResult() => false;
+        public override Task<bool> NextResultAsync(CancellationToken cancellationToken) => Task.FromResult(false);
+        public override bool IsDBNull(int ordinal) => rows[_index][ordinal] is null or DBNull;
+        public override object GetValue(int ordinal) => rows[_index][ordinal] ?? DBNull.Value;
+        public override Guid GetGuid(int ordinal) => (Guid)rows[_index][ordinal]!;
+        public override int GetInt32(int ordinal) => (int)rows[_index][ordinal]!;
+        public override string GetString(int ordinal) => (string)rows[_index][ordinal]!;
+        public override DateTime GetDateTime(int ordinal) => (DateTime)rows[_index][ordinal]!;
+        public override bool GetBoolean(int ordinal) => (bool)rows[_index][ordinal]!;
+        public override byte GetByte(int ordinal) => (byte)rows[_index][ordinal]!;
+        public override long GetInt64(int ordinal) => (long)rows[_index][ordinal]!;
+        public override short GetInt16(int ordinal) => (short)rows[_index][ordinal]!;
+        public override decimal GetDecimal(int ordinal) => (decimal)rows[_index][ordinal]!;
+        public override double GetDouble(int ordinal) => (double)rows[_index][ordinal]!;
+        public override float GetFloat(int ordinal) => (float)rows[_index][ordinal]!;
+        public override char GetChar(int ordinal) => (char)rows[_index][ordinal]!;
+        public override long GetBytes(int ordinal, long dataOffset, byte[]? buffer, int bufferOffset, int length) => 0;
+        public override long GetChars(int ordinal, long dataOffset, char[]? buffer, int bufferOffset, int length) => 0;
+        public override string GetDataTypeName(int ordinal) => string.Empty;
+        public override Type GetFieldType(int ordinal)
+        {
+            var rowIdx = _index >= 0 && _index < rows.Length ? _index : 0;
+            return rows.Length > 0 ? rows[rowIdx][ordinal]?.GetType() ?? typeof(object) : typeof(object);
+        }
+        public override string GetName(int ordinal) => columnNames is not null ? columnNames[ordinal] : $"col{ordinal}";
+        public override int GetOrdinal(string name) => columnNames is not null ? Array.IndexOf(columnNames, name) : -1;
+        public override int GetValues(object[] values) => 0;
+        public override IEnumerator GetEnumerator() => Array.Empty<object>().GetEnumerator();
+    }
+
     private static void AssertSqlParam(
         IReadOnlyList<CapturedParameter> parameters,
         string name,
@@ -610,15 +1143,22 @@ public sealed class DapperOutboxPerformanceTests
         string CommandText,
         IReadOnlyList<CapturedParameter> Parameters);
 
+    private sealed record CapturedCommandMeta(
+        int CommandTimeout,
+        bool HasTransaction);
+
     private sealed class InspectingDbConnection(bool useSqlParams) : DbConnection
     {
         private ConnectionState _state = ConnectionState.Closed;
         private string _connectionString = string.Empty;
 
         public List<CapturedCommand> RecordedCommands { get; } = [];
+        public List<CapturedCommandMeta> RecordedMeta { get; } = [];
+        public int DisposedCommandCount { get; private set; }
         public Queue<Func<string, object?>> ScalarHandlers { get; } = new();
         public int TotalStringLookupCount { get; private set; }
         internal void IncrementLookupCount() => TotalStringLookupCount++;
+        internal void IncrementDisposedCommandCount() => DisposedCommandCount++;
 
         [AllowNull]
         public override string ConnectionString { get => _connectionString; set => _connectionString = value ?? string.Empty; }
@@ -675,6 +1215,17 @@ public sealed class DapperOutboxPerformanceTests
             }
 
             owner.RecordedCommands.Add(new CapturedCommand(_commandText, list));
+            owner.RecordedMeta.Add(new CapturedCommandMeta(CommandTimeout, _tx is not null));
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                owner.IncrementDisposedCommandCount();
+            }
+
+            base.Dispose(disposing);
         }
 
         public override int ExecuteNonQuery()

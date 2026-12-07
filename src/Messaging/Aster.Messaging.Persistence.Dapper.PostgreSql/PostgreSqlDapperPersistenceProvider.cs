@@ -1,9 +1,7 @@
-using System.Collections.Frozen;
 using System.Data;
 using System.Data.Common;
 using System.Globalization;
 using System.Text;
-using System.Text.Json;
 using System.Text.RegularExpressions;
 using Aster.Messaging.Sagas;
 using Dapper;
@@ -54,10 +52,13 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
     private static readonly string[] MarkIdParamNames = BuildPrefixedNames("@i", MaxBatchMarkChunkSize);
     private static readonly string[] MarkTokenParamNames = BuildPrefixedNames("@t", MaxBatchMarkChunkSize);
 
+    internal static readonly string[] BatchSuffixes = Suffixes;
+    internal static readonly string[] MarkIdNames = MarkIdParamNames;
+    internal static readonly string[] MarkTokenNames = MarkTokenParamNames;
+
     [GeneratedRegex(@"\A[A-Za-z_][A-Za-z0-9_]{0,62}\z", RegexOptions.CultureInvariant)]
     private static partial Regex PostgreSqlSchemaRegex();
 
-    private static readonly IReadOnlyDictionary<string, string> EmptyHeaders = FrozenDictionary<string, string>.Empty;
     private static readonly TimeSpan MaxPgHistoryAge = TimeSpan.FromDays(365 * 4000);
 
     private readonly string? _normalizedConnectionString;
@@ -388,7 +389,24 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
         return issues;
     }
 
-    public async Task EnqueueSingleAsync(
+    public Task EnqueueSingleDeliveryAsync(
+        DbConnection connection,
+        DbTransaction transaction,
+        string schema,
+        OutboxMessageRecord message,
+        OutboxDeliveryRecord delivery,
+        TimeSpan commandTimeout,
+        CancellationToken cancellationToken) =>
+        PostgreSqlHotPath.EnqueueSingleDeliveryFastAsync(
+            connection,
+            transaction,
+            schema,
+            message,
+            delivery,
+            commandTimeout,
+            cancellationToken);
+
+    public Task EnqueueSingleAsync(
         DbConnection connection,
         DbTransaction transaction,
         string schema,
@@ -397,51 +415,73 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
         TimeSpan commandTimeout,
         CancellationToken cancellationToken)
     {
-        var qSchema = QuoteIdentifier(RequireValidSchema(schema));
-        var timeoutSec = ToTimeoutSeconds(commandTimeout);
+        if (deliveries.Count == 1)
+        {
+            return PostgreSqlHotPath.EnqueueSingleDeliveryFastAsync(
+                connection,
+                transaction,
+                schema,
+                message,
+                deliveries[0],
+                commandTimeout,
+                cancellationToken);
+        }
 
-        ValidateMessage(message);
-        ValidateDeliveries(deliveries);
+        var schemaCache = PostgreSqlHotPath.GetSchemaCache(schema);
+        var timeoutSec = ToTimeoutSeconds(commandTimeout);
 
         if (deliveries.Count == 0)
         {
-            var msgSql = $"""
-                INSERT INTO {qSchema}."OutboxMessages"
-                    ("Id", "MessageId", "MessageType", "SchemaVersion", "ContentType", "Payload", "Headers", "CreatedAtUtc", "CorrelationId", "CausationId", "TraceParent", "TenantId", "PartitionKey")
-                VALUES
-                    (@Id, @MessageId, @MessageType, @SchemaVersion, @ContentType, @Payload, @Headers, @CreatedAtUtc, @CorrelationId, @CausationId, @TraceParent, @TenantId, @PartitionKey);
-                """;
-            var singleDp = BuildSingleMessageParameters(message, extraCapacity: 0);
-            await ExecuteCommandInSavepointAsync(
+            return PostgreSqlHotPath.EnqueueSingleZeroFastAsync(
                 connection,
                 transaction,
-                msgSql,
-                singleDp,
+                schemaCache,
+                message,
                 timeoutSec,
-                cancellationToken).ConfigureAwait(false);
-            return;
+                cancellationToken);
         }
+
+        ValidateMessage(message);
+        ValidateDeliveries(deliveries);
 
         if (deliveries.Count <= EnqueueDeliveriesChunkSize)
         {
             var dp = BuildSingleMessageParameters(message, extraCapacity: deliveries.Count * 8);
             var sb = new StringBuilder(deliveries.Count * 110 + 576);
-            sb.Append("WITH ins_msg AS (INSERT INTO ").Append(qSchema).Append(".\"OutboxMessages\" ")
+            sb.Append("WITH ins_msg AS (INSERT INTO ").Append(schemaCache.QuotedSchema).Append(".\"OutboxMessages\" ")
                 .Append("(\"Id\", \"MessageId\", \"MessageType\", \"SchemaVersion\", \"ContentType\", \"Payload\", \"Headers\", \"CreatedAtUtc\", \"CorrelationId\", \"CausationId\", \"TraceParent\", \"TenantId\", \"PartitionKey\") ")
                 .Append("VALUES (@Id, @MessageId, @MessageType, @SchemaVersion, @ContentType, @Payload, @Headers, @CreatedAtUtc, @CorrelationId, @CausationId, @TraceParent, @TenantId, @PartitionKey) ")
                 .Append("RETURNING \"Id\") ");
-            AppendDeliveriesInsertSql(sb, dp, qSchema, deliveries, offset: 0, count: deliveries.Count, messageIdSourceExpr: "ins_msg.\"Id\"", crossJoinInsMsg: true);
+            AppendDeliveriesInsertSql(sb, dp, schemaCache.QuotedSchema, deliveries, offset: 0, count: deliveries.Count, messageIdSourceExpr: "ins_msg.\"Id\"", crossJoinInsMsg: true);
 
-            await ExecuteCommandInSavepointAsync(
+            return ExecuteCommandInSavepointAsync(
                 connection,
                 transaction,
                 sb.ToString(),
                 dp,
                 timeoutSec,
-                cancellationToken).ConfigureAwait(false);
-            return;
+                cancellationToken);
         }
 
+        return EnqueueSingleLargeDeliveriesAsync(
+            connection,
+            transaction,
+            schemaCache.QuotedSchema,
+            message,
+            deliveries,
+            timeoutSec,
+            cancellationToken);
+    }
+
+    private static async Task EnqueueSingleLargeDeliveriesAsync(
+        DbConnection connection,
+        DbTransaction transaction,
+        string qSchema,
+        OutboxMessageRecord message,
+        IReadOnlyList<OutboxDeliveryRecord> deliveries,
+        int timeoutSec,
+        CancellationToken cancellationToken)
+    {
         cancellationToken.ThrowIfCancellationRequested();
         var largeSavepointName = DapperGuidGenerator.CreateSavepointName();
         var largeSavepointSent = false;
@@ -892,136 +932,22 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
         return true;
     }
 
-    public async Task<IReadOnlyList<ClaimedOutboxDelivery>> ClaimAsync(
+    public Task<IReadOnlyList<ClaimedOutboxDelivery>> ClaimAsync(
         DbConnection connection,
         string schema,
         int batchSize,
         TimeSpan leaseDuration,
         IReadOnlyCollection<string> transportNames,
         TimeSpan commandTimeout,
-        CancellationToken cancellationToken)
-    {
-        var qSchema = QuoteIdentifier(RequireValidSchema(schema));
-        var timeoutSec = ToTimeoutSeconds(commandTimeout);
-        var transports = transportNames as string[] ?? transportNames.ToArray();
-        for (var i = 0; i < transports.Length; i++)
-        {
-            DapperSchemaValidation.ValidateRequiredMaxLength(transports[i], DapperSchemaValidation.MaxTransportNameLength, nameof(transportNames));
-        }
-
-        var isNative = connection is NpgsqlConnection;
-        var dp = new NpgsqlParameterList(isNative ? 3 : 2 + transports.Length);
-        dp.AddInteger("@batchSize", batchSize);
-        var leaseExpr = AddIntervalParameter(dp, "@leaseDuration", leaseDuration, isNative);
-
-        string transportPredicate;
-        if (isNative)
-        {
-            dp.AddTextArray("@transports", transports);
-            transportPredicate = "d.\"TransportName\" = ANY(@transports)";
-        }
-        else
-        {
-            var paramNames = new string[transports.Length];
-            for (var i = 0; i < transports.Length; i++)
-            {
-                var p = string.Create(CultureInfo.InvariantCulture, $"@t{i}");
-                paramNames[i] = p;
-                dp.AddText(p, transports[i]);
-            }
-
-            transportPredicate = $"d.\"TransportName\" IN ({string.Join(", ", paramNames)})";
-        }
-
-        var sql = $"""
-            WITH params AS (
-                SELECT now() AS "NowUtc"
-            ),
-            candidates AS (
-                SELECT d."Id", d."NextAttemptAtUtc" AS "SortNextAttemptAtUtc", d."CreatedAtUtc" AS "SortCreatedAtUtc", d."Sequence" AS "SortSequence"
-                FROM {qSchema}."OutboxDeliveries" d
-                CROSS JOIN params p
-                WHERE d."Status" < 2
-                  AND d."NextAttemptAtUtc" <= p."NowUtc"
-                  AND {transportPredicate}
-                ORDER BY d."NextAttemptAtUtc" ASC, d."CreatedAtUtc" ASC, d."Sequence" ASC, d."Id" ASC
-                LIMIT @batchSize
-                FOR UPDATE OF d SKIP LOCKED
-            ),
-            updated AS (
-                UPDATE {qSchema}."OutboxDeliveries" d
-                SET "Status" = 1,
-                    "AttemptCount" = d."AttemptCount" + 1,
-                    "LeaseToken" = gen_random_uuid(),
-                    "LeaseUntilUtc" = p."NowUtc" + {leaseExpr},
-                    "NextAttemptAtUtc" = p."NowUtc" + {leaseExpr}
-                FROM candidates c
-                CROSS JOIN params p
-                WHERE d."Id" = c."Id"
-                RETURNING
-                    d."Id",
-                    d."LeaseToken",
-                    d."AttemptCount",
-                    d."TransportName",
-                    d."Destination",
-                    d."RoutingKey",
-                    d."OutboxMessageId",
-                    c."SortNextAttemptAtUtc",
-                    c."SortCreatedAtUtc",
-                    c."SortSequence"
-            )
-            SELECT
-                u."Id",
-                u."LeaseToken",
-                u."AttemptCount",
-                u."TransportName",
-                u."Destination",
-                u."RoutingKey",
-                m."MessageId",
-                m."MessageType",
-                m."SchemaVersion",
-                m."ContentType",
-                m."Payload",
-                m."Headers",
-                m."CreatedAtUtc",
-                m."CorrelationId",
-                m."CausationId",
-                m."TraceParent",
-                m."TenantId",
-                m."PartitionKey"
-            FROM updated u
-            LEFT JOIN {qSchema}."OutboxMessages" m ON m."Id" = u."OutboxMessageId"
-            ORDER BY u."SortNextAttemptAtUtc" ASC, u."SortCreatedAtUtc" ASC, u."SortSequence" ASC, u."Id" ASC;
-            """;
-
-        var tx = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
-        await using (tx.ConfigureAwait(false))
-        {
-            var rows = await connection.QueryAsync<RawClaimedRow>(new CommandDefinition(
-                sql,
-                dp,
-                tx,
-                timeoutSec,
-                cancellationToken: cancellationToken)).ConfigureAwait(false);
-
-            var claimed = new List<ClaimedOutboxDelivery>();
-            foreach (var row in rows)
-            {
-                var envelope = BuildEnvelopeOrInvalid(row);
-                claimed.Add(new ClaimedOutboxDelivery(
-                    row.Id,
-                    row.LeaseToken,
-                    row.AttemptCount,
-                    row.TransportName,
-                    row.Destination,
-                    row.RoutingKey,
-                    envelope));
-            }
-
-            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
-            return claimed;
-        }
-    }
+        CancellationToken cancellationToken) =>
+        PostgreSqlHotPath.ClaimAsync(
+            connection,
+            schema,
+            batchSize,
+            leaseDuration,
+            transportNames,
+            commandTimeout,
+            cancellationToken);
 
     public async Task<bool> MarkPublishedAsync(
         DbConnection connection,
@@ -1051,111 +977,17 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
         return rows == 1;
     }
 
-    public async Task<IReadOnlyList<Guid>> MarkPublishedBatchAsync(
+    public Task<IReadOnlyList<Guid>> MarkPublishedBatchAsync(
         DbConnection connection,
         string schema,
         IReadOnlyList<OutboxLeaseRef> deliveries,
         TimeSpan commandTimeout,
-        CancellationToken cancellationToken)
-    {
-        if (deliveries.Count == 0)
-        {
-            return [];
-        }
+        CancellationToken cancellationToken) =>
+        deliveries.Count == 0
+            ? Task.FromResult<IReadOnlyList<Guid>>([])
+            : PostgreSqlHotPath.MarkPublishedBatchAsync(connection, schema, deliveries, commandTimeout, cancellationToken);
 
-        var qSchema = QuoteIdentifier(RequireValidSchema(schema));
-        var timeoutSec = ToTimeoutSeconds(commandTimeout);
-        var isNative = connection is NpgsqlConnection;
-
-        List<Guid>? lost = null;
-        for (var offset = 0; offset < deliveries.Count; offset += MaxBatchMarkChunkSize)
-        {
-            var chunkCount = Math.Min(MaxBatchMarkChunkSize, deliveries.Count - offset);
-            IEnumerable<Guid> updated;
-
-            if (isNative)
-            {
-                var sql = $"""
-                    UPDATE {qSchema}."OutboxDeliveries" AS d
-                    SET "Status" = 2,
-                        "PublishedAtUtc" = now(),
-                        "LeaseToken" = NULL,
-                        "LeaseUntilUtc" = NULL,
-                        "LastError" = NULL
-                    FROM unnest(@ids, @tokens) AS v(id, token)
-                    WHERE d."Id" = v.id
-                      AND d."LeaseToken" = v.token
-                      AND d."Status" = 1
-                      AND v.id <> '00000000-0000-0000-0000-000000000000'
-                      AND v.token <> '00000000-0000-0000-0000-000000000000'
-                    RETURNING d."Id";
-                    """;
-
-                var ids = new Guid[chunkCount];
-                var tokens = new Guid[chunkCount];
-                for (var i = 0; i < chunkCount; i++)
-                {
-                    var item = deliveries[offset + i];
-                    ids[i] = item.DeliveryId;
-                    tokens[i] = item.LeaseToken;
-                }
-
-                updated = await connection.QueryAsync<Guid>(new CommandDefinition(
-                    sql,
-                    new { ids, tokens },
-                    commandTimeout: timeoutSec,
-                    cancellationToken: cancellationToken)).ConfigureAwait(false);
-            }
-            else
-            {
-                var dp = new NpgsqlParameterList(chunkCount * 2);
-                var sb = new StringBuilder(chunkCount * 40 + 256);
-                sb.Append("UPDATE ").Append(qSchema).Append(".\"OutboxDeliveries\" AS d ")
-                    .Append("SET \"Status\" = 2, \"PublishedAtUtc\" = now(), \"LeaseToken\" = NULL, \"LeaseUntilUtc\" = NULL, \"LastError\" = NULL ")
-                    .Append("FROM (VALUES ");
-                for (var i = 0; i < chunkCount; i++)
-                {
-                    if (i > 0)
-                    {
-                        sb.Append(',');
-                    }
-
-                    var item = deliveries[offset + i];
-                    var suffix = Suffixes[i];
-                    sb.Append("(CAST(@i").Append(suffix).Append(" AS uuid),CAST(@t").Append(suffix).Append(" AS uuid))");
-                    dp.AddUuid(MarkIdParamNames[i], item.DeliveryId);
-                    dp.AddUuid(MarkTokenParamNames[i], item.LeaseToken);
-                }
-
-                sb.Append(") AS v(id, token) WHERE d.\"Id\" = v.id AND d.\"LeaseToken\" = v.token AND d.\"Status\" = 1 ")
-                    .Append("AND v.id <> '00000000-0000-0000-0000-000000000000' ")
-                    .Append("AND v.token <> '00000000-0000-0000-0000-000000000000' ")
-                    .Append("RETURNING d.\"Id\";");
-
-                updated = await connection.QueryAsync<Guid>(new CommandDefinition(
-                    sb.ToString(),
-                    dp,
-                    commandTimeout: timeoutSec,
-                    cancellationToken: cancellationToken)).ConfigureAwait(false);
-            }
-
-            var updatedSet = new HashSet<Guid>(updated);
-
-            for (var i = 0; i < chunkCount; i++)
-            {
-                var id = deliveries[offset + i].DeliveryId;
-                if (!updatedSet.Contains(id))
-                {
-                    lost ??= [];
-                    lost.Add(id);
-                }
-            }
-        }
-
-        return lost is null ? [] : lost;
-    }
-
-    public async Task<bool> RescheduleAsync(
+    public Task<bool> RescheduleAsync(
         DbConnection connection,
         string schema,
         Guid deliveryId,
@@ -1163,32 +995,8 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
         TimeSpan delay,
         string error,
         TimeSpan commandTimeout,
-        CancellationToken cancellationToken)
-    {
-        var qSchema = QuoteIdentifier(RequireValidSchema(schema));
-        var dp = new NpgsqlParameterList(4);
-        dp.AddUuid("@id", deliveryId);
-        dp.AddUuid("@leaseToken", leaseToken);
-        dp.AddText("@error", DapperEnvelopeMapper.TruncateError(error));
-        var delayExpr = AddIntervalParameter(dp, "@delay", delay, connection is NpgsqlConnection);
-
-        var sql = $"""
-            UPDATE {qSchema}."OutboxDeliveries"
-            SET "Status" = 0,
-                "NextAttemptAtUtc" = now() + {delayExpr},
-                "LeaseToken" = NULL,
-                "LeaseUntilUtc" = NULL,
-                "LastError" = @error
-            WHERE "Id" = @id AND "LeaseToken" = @leaseToken AND "Status" = 1;
-            """;
-
-        var rows = await connection.ExecuteAsync(new CommandDefinition(
-            sql,
-            dp,
-            commandTimeout: ToTimeoutSeconds(commandTimeout),
-            cancellationToken: cancellationToken)).ConfigureAwait(false);
-        return rows == 1;
-    }
+        CancellationToken cancellationToken) =>
+        PostgreSqlHotPath.RescheduleAsync(connection, schema, deliveryId, leaseToken, delay, error, commandTimeout, cancellationToken);
 
     public async Task<bool> MarkDeadLetteredAsync(
         DbConnection connection,
@@ -1611,7 +1419,7 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
             cancellationToken: cancellationToken)).ConfigureAwait(false);
     }
 
-    public async Task<bool> ExistsInboxAsync(
+    public Task<bool> ExistsInboxAsync(
         DbConnection connection,
         DbTransaction? transaction,
         string schema,
@@ -1619,77 +1427,31 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
         string transportName,
         string messageId,
         TimeSpan commandTimeout,
-        CancellationToken cancellationToken)
-    {
-        DapperSchemaValidation.ValidateRequiredMaxLength(consumerName, DapperSchemaValidation.MaxConsumerNameLength, nameof(consumerName));
-        DapperSchemaValidation.ValidateRequiredMaxLength(transportName, DapperSchemaValidation.MaxTransportNameLength, nameof(transportName));
-        DapperSchemaValidation.ValidateRequiredMaxLength(messageId, DapperSchemaValidation.MaxMessageIdLength, nameof(messageId));
-
-        var qSchema = QuoteIdentifier(RequireValidSchema(schema));
-        var sql = $"""
-            SELECT 1
-            FROM {qSchema}."InboxMessages"
-            WHERE "ConsumerName" = @consumerName
-              AND "TransportName" = @transportName
-              AND "MessageId" = @messageId
-            LIMIT 1;
-            """;
-
-        var scalar = await connection.ExecuteScalarAsync<int?>(new CommandDefinition(
-            sql,
-            new { consumerName, transportName, messageId },
+        CancellationToken cancellationToken) =>
+        PostgreSqlHotPath.ExistsInboxAsync(
+            connection,
             transaction,
-            ToTimeoutSeconds(commandTimeout),
-            cancellationToken: cancellationToken)).ConfigureAwait(false);
-        return scalar.HasValue;
-    }
+            schema,
+            consumerName,
+            transportName,
+            messageId,
+            commandTimeout,
+            cancellationToken);
 
-    public async Task<bool> TryInsertInboxFirstAsync(
+    public Task<bool> TryInsertInboxFirstAsync(
         DbConnection connection,
         DbTransaction transaction,
         string schema,
         InboxInsertRecord record,
         TimeSpan commandTimeout,
-        CancellationToken cancellationToken)
-    {
-        DapperSchemaValidation.ValidateRequiredMaxLength(record.ConsumerName, DapperSchemaValidation.MaxConsumerNameLength, nameof(record.ConsumerName));
-        DapperSchemaValidation.ValidateRequiredMaxLength(record.TransportName, DapperSchemaValidation.MaxTransportNameLength, nameof(record.TransportName));
-        DapperSchemaValidation.ValidateRequiredMaxLength(record.MessageId, DapperSchemaValidation.MaxMessageIdLength, nameof(record.MessageId));
-        DapperSchemaValidation.ValidateRequiredMaxLength(record.MessageType, DapperSchemaValidation.MaxMessageTypeLength, nameof(record.MessageType));
-
-        var qSchema = QuoteIdentifier(RequireValidSchema(schema));
-        var sql = $"""
-            INSERT INTO {qSchema}."InboxMessages"
-                ("ConsumerName", "TransportName", "MessageId", "MessageType", "ProcessedAtUtc")
-            VALUES
-                (@consumerName, @transportName, @messageId, @messageType, @processedAtUtc)
-            ON CONFLICT ("ConsumerName", "TransportName", "MessageId") DO NOTHING
-            RETURNING 1;
-            """;
-
-        try
-        {
-            var scalar = await connection.ExecuteScalarAsync<int?>(new CommandDefinition(
-                sql,
-                new
-                {
-                    consumerName = record.ConsumerName,
-                    transportName = record.TransportName,
-                    messageId = record.MessageId,
-                    messageType = record.MessageType,
-                    processedAtUtc = DapperEnvelopeMapper.EnsureUtc(record.ProcessedAtUtc),
-                },
-                transaction,
-                ToTimeoutSeconds(commandTimeout),
-                cancellationToken: cancellationToken)).ConfigureAwait(false);
-            return scalar.HasValue;
-        }
-        catch (PostgresException ex) when (ex.SqlState == UniqueViolationSqlState
-            && string.Equals(ex.ConstraintName, "PK_InboxMessages", StringComparison.Ordinal))
-        {
-            return false;
-        }
-    }
+        CancellationToken cancellationToken) =>
+        PostgreSqlHotPath.TryInsertInboxFirstAsync(
+            connection,
+            transaction,
+            schema,
+            record,
+            commandTimeout,
+            cancellationToken);
 
     public async Task<RawSagaRow?> LoadSagaAsync(
         DbConnection connection,
@@ -2042,29 +1804,11 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
         }
     }
 
-    private static async Task<bool> IsPostgresTransactionAbortedAsync(
+    private static Task<bool> IsPostgresTransactionAbortedAsync(
         DbConnection connection,
         DbTransaction transaction,
-        int timeoutSec)
-    {
-        try
-        {
-            await connection.ExecuteScalarAsync<int>(new CommandDefinition(
-                "SELECT 1;",
-                transaction: transaction,
-                commandTimeout: timeoutSec,
-                cancellationToken: CancellationToken.None)).ConfigureAwait(false);
-            return false;
-        }
-        catch (PostgresException ex) when (string.Equals(ex.SqlState, "25P02", StringComparison.Ordinal))
-        {
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
-    }
+        int timeoutSec) =>
+        PostgreSqlHotPath.IsTransactionAbortedRawAsync(connection, transaction, timeoutSec);
 
     private static bool ContainsPostgresException(Exception ex)
     {
@@ -2191,93 +1935,6 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
             ? writer.WriteNullAsync(cancellationToken)
             : writer.WriteAsync(value, dbType, cancellationToken);
 
-    private static MessageEnvelope BuildEnvelopeOrInvalid(RawClaimedRow row)
-    {
-        if (row.MessageId is null
-            || row.MessageType is null
-            || row.SchemaVersion is null
-            || row.ContentType is null
-            || row.Payload is null
-            || row.Headers is null
-            || row.CreatedAtUtc is null)
-        {
-            return CreateInvalidEnvelopeSentinel();
-        }
-
-        if (!TryParseHeaders(row.Headers, out var headers))
-        {
-            return CreateInvalidEnvelopeSentinel();
-        }
-
-        return new MessageEnvelope(
-            MessageId: row.MessageId,
-            MessageType: row.MessageType,
-            SchemaVersion: row.SchemaVersion.Value,
-            ContentType: row.ContentType,
-            CreatedAtUtc: DapperEnvelopeMapper.EnsureUtcOffset(row.CreatedAtUtc.Value),
-            CorrelationId: row.CorrelationId,
-            CausationId: row.CausationId,
-            TraceParent: row.TraceParent,
-            TenantId: row.TenantId,
-            PartitionKey: row.PartitionKey,
-            Headers: headers,
-            Body: DapperEnvelopeMapper.DecodePayload(row.Payload));
-    }
-
-    private static bool TryParseHeaders(string headersJson, out IReadOnlyDictionary<string, string> headers)
-    {
-        if (string.IsNullOrWhiteSpace(headersJson) || string.Equals(headersJson, "{}", StringComparison.Ordinal))
-        {
-            headers = EmptyHeaders;
-            return true;
-        }
-
-        try
-        {
-            using var doc = JsonDocument.Parse(headersJson);
-            if (doc.RootElement.ValueKind != JsonValueKind.Object)
-            {
-                headers = EmptyHeaders;
-                return false;
-            }
-
-            var dict = new Dictionary<string, string>(StringComparer.Ordinal);
-            foreach (var prop in doc.RootElement.EnumerateObject())
-            {
-                if (prop.Value.ValueKind != JsonValueKind.String)
-                {
-                    headers = EmptyHeaders;
-                    return false;
-                }
-
-                dict[prop.Name] = prop.Value.GetString()!;
-            }
-
-            headers = dict.ToFrozenDictionary(StringComparer.Ordinal);
-            return true;
-        }
-        catch (JsonException)
-        {
-            headers = EmptyHeaders;
-            return false;
-        }
-    }
-
-    private static MessageEnvelope CreateInvalidEnvelopeSentinel() =>
-        new(
-            MessageId: string.Empty,
-            MessageType: string.Empty,
-            SchemaVersion: 0,
-            ContentType: string.Empty,
-            CreatedAtUtc: DateTimeOffset.UnixEpoch,
-            CorrelationId: null,
-            CausationId: null,
-            TraceParent: null,
-            TenantId: null,
-            PartitionKey: null,
-            Headers: EmptyHeaders,
-            Body: ReadOnlyMemory<byte>.Empty);
-
     private static int ToTimeoutSeconds(TimeSpan timeout) =>
         Math.Max(1, (int)Math.Ceiling(timeout.TotalSeconds));
 
@@ -2299,28 +1956,6 @@ internal sealed partial class PostgreSqlDapperPersistenceProvider : IDapperPersi
         public int HasSequenceColumn { get; set; }
         public int HasClaimIndex { get; set; }
         public int HasMessageIdIndex { get; set; }
-    }
-
-    private sealed class RawClaimedRow
-    {
-        public Guid Id { get; set; }
-        public Guid LeaseToken { get; set; }
-        public int AttemptCount { get; set; }
-        public string TransportName { get; set; } = string.Empty;
-        public string Destination { get; set; } = string.Empty;
-        public string? RoutingKey { get; set; }
-        public string? MessageId { get; set; }
-        public string? MessageType { get; set; }
-        public int? SchemaVersion { get; set; }
-        public string? ContentType { get; set; }
-        public string? Payload { get; set; }
-        public string? Headers { get; set; }
-        public DateTime? CreatedAtUtc { get; set; }
-        public string? CorrelationId { get; set; }
-        public string? CausationId { get; set; }
-        public string? TraceParent { get; set; }
-        public string? TenantId { get; set; }
-        public string? PartitionKey { get; set; }
     }
 
     private sealed class RawStatsCountsRow

@@ -1,9 +1,7 @@
-using System.Collections.Frozen;
 using System.Data;
 using System.Data.Common;
 using System.Globalization;
 using System.Text;
-using System.Text.Json;
 using System.Text.RegularExpressions;
 using Aster.Messaging.Sagas;
 using Dapper;
@@ -19,7 +17,6 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
     private const int SqlUniqueViolationNumber = 2627;
     private const int SqlUniqueIndexNumber = 2601;
     private const int MaxBatchMarkChunkSize = 500;
-    private static readonly int[] BatchMarkBuckets = [8, 32, 128, 500];
     private const int EnqueueMessagesChunkSize = 150;
     private const int EnqueueDeliveriesChunkSize = 200;
     private const string InitialScriptName = "0001_InitialSchema.sql";
@@ -30,9 +27,9 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         SAVE TRANSACTION @sp;
         """;
 
-    // Invariant: RollbackSavepointSql MUST stay parameterized (passing @savepointName via SqlParameterList so Dapper
-    // executes it through sp_executesql). SET XACT_ABORT OFF is scoped to that sp_executesql batch and reverts on exit;
-    // running this SQL unparameterized would leak SET XACT_ABORT OFF onto the caller's session/transaction.
+    // Invariant: RollbackSavepointSql MUST stay parameterized (passing @savepointName so SqlClient executes it through
+    // sp_executesql). SET XACT_ABORT OFF is scoped to that sp_executesql batch and reverts on exit; running this SQL
+    // unparameterized would leak SET XACT_ABORT OFF onto the caller's session/transaction.
     private const string RollbackSavepointSql = """
         IF @@TRANCOUNT > 0 AND XACT_STATE() = 1
         BEGIN
@@ -41,6 +38,8 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
             ROLLBACK TRANSACTION @sp;
         END;
         """;
+
+    internal const string RollbackSavepointSqlText = RollbackSavepointSql;
 
     private static readonly string[] Suffixes = BuildSuffixes(MaxBatchMarkChunkSize);
     private static readonly string[] IdParamNames = BuildPrefixedNames("@id", EnqueueMessagesChunkSize);
@@ -69,10 +68,11 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
     private static readonly string[] MarkIdParamNames = BuildPrefixedNames("@i", MaxBatchMarkChunkSize);
     private static readonly string[] MarkTokenParamNames = BuildPrefixedNames("@t", MaxBatchMarkChunkSize);
 
+    internal static readonly string[] MarkIdNames = MarkIdParamNames;
+    internal static readonly string[] MarkTokenNames = MarkTokenParamNames;
+
     [GeneratedRegex(@"\A[A-Za-z_][A-Za-z0-9_]{0,127}\z", RegexOptions.CultureInvariant)]
     private static partial Regex SqlServerSchemaRegex();
-
-    private static readonly IReadOnlyDictionary<string, string> EmptyHeaders = FrozenDictionary<string, string>.Empty;
 
     public string ProviderName => ProviderNameValue;
 
@@ -311,7 +311,24 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         return issues;
     }
 
-    public async Task EnqueueSingleAsync(
+    public Task EnqueueSingleDeliveryAsync(
+        DbConnection connection,
+        DbTransaction transaction,
+        string schema,
+        OutboxMessageRecord message,
+        OutboxDeliveryRecord delivery,
+        TimeSpan commandTimeout,
+        CancellationToken cancellationToken) =>
+        SqlServerHotPath.EnqueueSingleDeliveryFastAsync(
+            connection,
+            transaction,
+            schema,
+            message,
+            delivery,
+            commandTimeout,
+            cancellationToken);
+
+    public Task EnqueueSingleAsync(
         DbConnection connection,
         DbTransaction transaction,
         string schema,
@@ -320,68 +337,93 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         TimeSpan commandTimeout,
         CancellationToken cancellationToken)
     {
-        var validated = RequireValidSchema(schema);
+        if (deliveries.Count == 1)
+        {
+            return SqlServerHotPath.EnqueueSingleDeliveryFastAsync(
+                connection,
+                transaction,
+                schema,
+                message,
+                deliveries[0],
+                commandTimeout,
+                cancellationToken);
+        }
+
+        var schemaCache = SqlServerHotPath.GetSchemaCache(schema);
         var timeoutSec = ToTimeoutSeconds(commandTimeout);
 
         ValidateDeliveries(deliveries);
 
         if (deliveries.Count == 0)
         {
-            var mp = new SqlParameterList(13);
-            AddSingleMessageParameters(mp, message);
-            var singleSql = $"""
-                INSERT INTO [{validated}].[OutboxMessages]
-                    ([Id], [MessageId], [MessageType], [SchemaVersion], [ContentType], [Payload], [Headers], [CreatedAtUtc], [CorrelationId], [CausationId], [TraceParent], [TenantId], [PartitionKey])
-                VALUES
-                    (@Id, @MessageId, @MessageType, @SchemaVersion, @ContentType, @Payload, @Headers, @CreatedAtUtc, @CorrelationId, @CausationId, @TraceParent, @TenantId, @PartitionKey);
-                """;
-            await connection.ExecuteAsync(new CommandDefinition(singleSql, mp, transaction, timeoutSec, cancellationToken: cancellationToken))
-                .ConfigureAwait(false);
-            return;
+            return SqlServerHotPath.EnqueueSingleZeroFastAsync(
+                connection,
+                transaction,
+                schemaCache,
+                message,
+                timeoutSec,
+                cancellationToken);
         }
 
         if (deliveries.Count <= EnqueueDeliveriesChunkSize)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            var savepointName = DapperGuidGenerator.CreateSavepointName();
-            var mp = new SqlParameterList(14 + deliveries.Count * 8);
-            mp.AddNVarChar("@savepointName", savepointName, 32);
-            AddSingleMessageParameters(mp, message);
-
-            var sb = new StringBuilder(deliveries.Count * 110 + 640);
-            sb.AppendLine("DECLARE @sp nvarchar(32) = @savepointName;")
-                .AppendLine("SAVE TRANSACTION @sp;")
-                .AppendLine("BEGIN TRY")
-                .Append("INSERT INTO [").Append(validated).Append("].[OutboxMessages] ")
-                .Append("([Id], [MessageId], [MessageType], [SchemaVersion], [ContentType], [Payload], [Headers], [CreatedAtUtc], [CorrelationId], [CausationId], [TraceParent], [TenantId], [PartitionKey]) ")
-                .AppendLine("VALUES (@Id, @MessageId, @MessageType, @SchemaVersion, @ContentType, @Payload, @Headers, @CreatedAtUtc, @CorrelationId, @CausationId, @TraceParent, @TenantId, @PartitionKey);");
-            AppendDeliveriesOrderedInsertSql(sb, mp, validated, deliveries, offset: 0, count: deliveries.Count);
-            sb.AppendLine()
-                .AppendLine("END TRY")
-                .AppendLine("BEGIN CATCH")
-                .AppendLine("    IF @@TRANCOUNT > 0 AND XACT_STATE() = 1")
-                .AppendLine("        ROLLBACK TRANSACTION @sp;")
-                .AppendLine("    THROW;")
-                .Append("END CATCH;");
-
-            try
-            {
-                await connection.ExecuteAsync(new CommandDefinition(sb.ToString(), mp, transaction, timeoutSec, cancellationToken: cancellationToken))
-                    .ConfigureAwait(false);
-            }
-            catch
-            {
-                // A TDS attention signal (CommandTimeout or mid-batch CancellationToken) aborts the SQL batch without
-                // entering T-SQL BEGIN CATCH; roll back this call's unique savepoint with CancellationToken.None.
-                // Scoped SET XACT_ABORT OFF inside RollbackSavepointSql's sp_executesql call ensures 6401 on a pre-send
-                // cancel never dooms a caller XACT_ABORT ON transaction while preserving caller session settings.
-                await TryRollbackSavepointAsync(connection, transaction, savepointName, timeoutSec).ConfigureAwait(false);
-                throw;
-            }
-            return;
+            return SqlServerHotPath.EnqueueSingleSmallBatchFastAsync(
+                connection,
+                transaction,
+                schemaCache.Schema,
+                message,
+                deliveries,
+                timeoutSec,
+                cancellationToken);
         }
 
+        return EnqueueSingleLargeDeliveriesAsync(
+            connection,
+            transaction,
+            schemaCache.Schema,
+            message,
+            deliveries,
+            timeoutSec,
+            cancellationToken);
+    }
+
+    internal static (string Sql, SqlParameterList Parameters) BuildEnqueueSingleWithDeliveriesCommand(
+        string validatedSchema,
+        string savepointName,
+        OutboxMessageRecord message,
+        IReadOnlyList<OutboxDeliveryRecord> deliveries)
+    {
+        var mp = new SqlParameterList(14 + deliveries.Count * 8);
+        mp.AddNVarChar("@savepointName", savepointName, 32);
+        AddSingleMessageParameters(mp, message);
+
+        var sb = new StringBuilder(deliveries.Count * 110 + 640);
+        sb.AppendLine("DECLARE @sp nvarchar(32) = @savepointName;")
+            .AppendLine("SAVE TRANSACTION @sp;")
+            .AppendLine("BEGIN TRY")
+            .Append("INSERT INTO [").Append(validatedSchema).Append("].[OutboxMessages] ")
+            .Append("([Id], [MessageId], [MessageType], [SchemaVersion], [ContentType], [Payload], [Headers], [CreatedAtUtc], [CorrelationId], [CausationId], [TraceParent], [TenantId], [PartitionKey]) ")
+            .AppendLine("VALUES (@Id, @MessageId, @MessageType, @SchemaVersion, @ContentType, @Payload, @Headers, @CreatedAtUtc, @CorrelationId, @CausationId, @TraceParent, @TenantId, @PartitionKey);");
+        AppendDeliveriesOrderedInsertSql(sb, mp, validatedSchema, deliveries, offset: 0, count: deliveries.Count);
+        sb.AppendLine()
+            .AppendLine("END TRY")
+            .AppendLine("BEGIN CATCH")
+            .AppendLine("    IF @@TRANCOUNT > 0 AND XACT_STATE() = 1")
+            .AppendLine("        ROLLBACK TRANSACTION @sp;")
+            .AppendLine("    THROW;")
+            .Append("END CATCH;");
+        return (sb.ToString(), mp);
+    }
+
+    private static async Task EnqueueSingleLargeDeliveriesAsync(
+        DbConnection connection,
+        DbTransaction transaction,
+        string validated,
+        OutboxMessageRecord message,
+        IReadOnlyList<OutboxDeliveryRecord> deliveries,
+        int timeoutSec,
+        CancellationToken cancellationToken)
+    {
         cancellationToken.ThrowIfCancellationRequested();
         var largeSavepointName = DapperGuidGenerator.CreateSavepointName();
         var largeMp = new SqlParameterList(14);
@@ -735,144 +777,22 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         return true;
     }
 
-    public async Task<IReadOnlyList<ClaimedOutboxDelivery>> ClaimAsync(
+    public Task<IReadOnlyList<ClaimedOutboxDelivery>> ClaimAsync(
         DbConnection connection,
         string schema,
         int batchSize,
         TimeSpan leaseDuration,
         IReadOnlyCollection<string> transportNames,
         TimeSpan commandTimeout,
-        CancellationToken cancellationToken)
-    {
-        var validated = RequireValidSchema(schema);
-        var timeoutSec = ToTimeoutSeconds(commandTimeout);
-        SplitDuration(leaseDuration, out var leaseSec, out var leaseMs);
-
-        var transports = transportNames as IReadOnlyList<string> ?? transportNames.ToArray();
-        var paramNames = new string[transports.Count];
-        var dp = new SqlParameterList(3 + transports.Count);
-        dp.AddInt32("@batch", batchSize);
-        dp.AddInt32("@leaseSec", leaseSec);
-        dp.AddInt32("@leaseMs", leaseMs);
-
-        for (var i = 0; i < transports.Count; i++)
-        {
-            var p = string.Create(CultureInfo.InvariantCulture, $"@t{i}");
-            paramNames[i] = p;
-            AddRequiredString(dp, p, transports[i], DapperSchemaValidation.MaxTransportNameLength, nameof(transportNames));
-        }
-
-        var inClause = string.Join(", ", paramNames);
-        var sql = $"""
-            SET NOCOUNT ON;
-
-            DECLARE @now datetime2(7) = SYSUTCDATETIME();
-            DECLARE @leaseUntil datetime2(7) = DATEADD(second, @leaseSec, DATEADD(millisecond, @leaseMs, @now));
-
-            DECLARE @claimed TABLE (
-                Id uniqueidentifier NOT NULL,
-                LeaseToken uniqueidentifier NOT NULL,
-                AttemptCount int NOT NULL,
-                TransportName nvarchar(128) NOT NULL,
-                Destination nvarchar(512) NOT NULL,
-                RoutingKey nvarchar(256) NULL,
-                OutboxMessageId uniqueidentifier NOT NULL,
-                NextAttemptAtUtc datetime2(7) NOT NULL,
-                CreatedAtUtc datetime2(7) NOT NULL,
-                Sequence bigint NOT NULL
-            );
-
-            WITH c AS (
-                SELECT TOP (@batch)
-                    d.Id,
-                    d.Status,
-                    d.LeaseToken,
-                    d.LeaseUntilUtc,
-                    d.NextAttemptAtUtc,
-                    d.CreatedAtUtc,
-                    d.Sequence,
-                    d.AttemptCount,
-                    d.TransportName,
-                    d.Destination,
-                    d.RoutingKey,
-                    d.OutboxMessageId
-                FROM [{validated}].[OutboxDeliveries] d WITH (INDEX(IX_OutboxDeliveries_Claim), UPDLOCK, READPAST, ROWLOCK, READCOMMITTEDLOCK)
-                WHERE d.Status < 2
-                  AND d.NextAttemptAtUtc <= @now
-                  AND d.TransportName IN ({inClause})
-                ORDER BY d.NextAttemptAtUtc, d.CreatedAtUtc, d.Sequence
-            )
-            UPDATE c
-            SET Status = 1,
-                LeaseToken = NEWID(),
-                LeaseUntilUtc = @leaseUntil,
-                NextAttemptAtUtc = @leaseUntil,
-                AttemptCount = AttemptCount + 1
-            OUTPUT
-                inserted.Id,
-                inserted.LeaseToken,
-                inserted.AttemptCount,
-                inserted.TransportName,
-                inserted.Destination,
-                inserted.RoutingKey,
-                inserted.OutboxMessageId,
-                deleted.NextAttemptAtUtc,
-                inserted.CreatedAtUtc,
-                inserted.Sequence
-            INTO @claimed (Id, LeaseToken, AttemptCount, TransportName, Destination, RoutingKey, OutboxMessageId, NextAttemptAtUtc, CreatedAtUtc, Sequence);
-
-            SELECT
-                cl.Id,
-                cl.LeaseToken,
-                cl.AttemptCount,
-                cl.TransportName,
-                cl.Destination,
-                cl.RoutingKey,
-                m.MessageId,
-                m.MessageType,
-                m.SchemaVersion,
-                m.ContentType,
-                m.Payload,
-                m.Headers,
-                m.CreatedAtUtc,
-                m.CorrelationId,
-                m.CausationId,
-                m.TraceParent,
-                m.TenantId,
-                m.PartitionKey
-            FROM @claimed cl
-            LEFT JOIN [{validated}].[OutboxMessages] m ON m.Id = cl.OutboxMessageId
-            ORDER BY cl.NextAttemptAtUtc, cl.CreatedAtUtc, cl.Sequence, cl.Id;
-            """;
-
-        var tx = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
-        await using (tx.ConfigureAwait(false))
-        {
-            var rows = await connection.QueryAsync<RawClaimedRow>(new CommandDefinition(
-                sql,
-                dp,
-                tx,
-                timeoutSec,
-                cancellationToken: cancellationToken)).ConfigureAwait(false);
-
-            var claimed = new List<ClaimedOutboxDelivery>();
-            foreach (var row in rows)
-            {
-                var envelope = BuildEnvelopeOrInvalid(row);
-                claimed.Add(new ClaimedOutboxDelivery(
-                    row.Id,
-                    row.LeaseToken,
-                    row.AttemptCount,
-                    row.TransportName,
-                    row.Destination,
-                    row.RoutingKey,
-                    envelope));
-            }
-
-            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
-            return claimed;
-        }
-    }
+        CancellationToken cancellationToken) =>
+        SqlServerHotPath.ClaimAsync(
+            connection,
+            schema,
+            batchSize,
+            leaseDuration,
+            transportNames,
+            commandTimeout,
+            cancellationToken);
 
     public async Task<bool> MarkPublishedAsync(
         DbConnection connection,
@@ -905,66 +825,17 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         return rows == 1;
     }
 
-    public async Task<IReadOnlyList<Guid>> MarkPublishedBatchAsync(
+    public Task<IReadOnlyList<Guid>> MarkPublishedBatchAsync(
         DbConnection connection,
         string schema,
         IReadOnlyList<OutboxLeaseRef> deliveries,
         TimeSpan commandTimeout,
-        CancellationToken cancellationToken)
-    {
-        if (deliveries.Count == 0)
-        {
-            return [];
-        }
+        CancellationToken cancellationToken) =>
+        deliveries.Count == 0
+            ? Task.FromResult<IReadOnlyList<Guid>>([])
+            : SqlServerHotPath.MarkPublishedBatchAsync(connection, schema, deliveries, commandTimeout, cancellationToken);
 
-        var validated = RequireValidSchema(schema);
-        var timeoutSec = ToTimeoutSeconds(commandTimeout);
-        List<Guid>? lost = null;
-
-        for (var offset = 0; offset < deliveries.Count; offset += MaxBatchMarkChunkSize)
-        {
-            var chunkCount = Math.Min(MaxBatchMarkChunkSize, deliveries.Count - offset);
-            var bucket = SelectBatchBucket(chunkCount);
-            var sql = BuildMarkPublishedBatchSql(validated, bucket);
-
-            var dp = new SqlParameterList(bucket * 2);
-            for (var i = 0; i < bucket; i++)
-            {
-                if (i < chunkCount)
-                {
-                    var item = deliveries[offset + i];
-                    dp.AddGuid(MarkIdParamNames[i], item.DeliveryId);
-                    dp.AddGuid(MarkTokenParamNames[i], item.LeaseToken);
-                }
-                else
-                {
-                    dp.AddGuid(MarkIdParamNames[i], Guid.Empty);
-                    dp.AddGuid(MarkTokenParamNames[i], Guid.Empty);
-                }
-            }
-
-            var updatedIds = await connection.QueryAsync<Guid>(new CommandDefinition(
-                sql,
-                dp,
-                commandTimeout: timeoutSec,
-                cancellationToken: cancellationToken)).ConfigureAwait(false);
-            var updatedSet = new HashSet<Guid>(updatedIds);
-
-            for (var i = 0; i < chunkCount; i++)
-            {
-                var deliveryId = deliveries[offset + i].DeliveryId;
-                if (!updatedSet.Contains(deliveryId))
-                {
-                    lost ??= [];
-                    lost.Add(deliveryId);
-                }
-            }
-        }
-
-        return lost is null ? [] : lost;
-    }
-
-    public async Task<bool> RescheduleAsync(
+    public Task<bool> RescheduleAsync(
         DbConnection connection,
         string schema,
         Guid deliveryId,
@@ -972,35 +843,8 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         TimeSpan delay,
         string error,
         TimeSpan commandTimeout,
-        CancellationToken cancellationToken)
-    {
-        var validated = RequireValidSchema(schema);
-        SplitDuration(delay, out var delaySec, out var delayMs);
-
-        var sql = $"""
-            UPDATE [{validated}].[OutboxDeliveries]
-            SET Status = 0,
-                NextAttemptAtUtc = DATEADD(second, @delaySec, DATEADD(millisecond, @delayMs, SYSUTCDATETIME())),
-                LeaseToken = NULL,
-                LeaseUntilUtc = NULL,
-                LastError = @error
-            WHERE Id = @id AND LeaseToken = @leaseToken AND Status = 1;
-            """;
-
-        var dp = new SqlParameterList(5);
-        dp.AddGuid("@id", deliveryId);
-        dp.AddGuid("@leaseToken", leaseToken);
-        dp.AddInt32("@delaySec", delaySec);
-        dp.AddInt32("@delayMs", delayMs);
-        dp.AddNVarChar("@error", error, 4000);
-
-        var rows = await connection.ExecuteAsync(new CommandDefinition(
-            sql,
-            dp,
-            commandTimeout: ToTimeoutSeconds(commandTimeout),
-            cancellationToken: cancellationToken)).ConfigureAwait(false);
-        return rows == 1;
-    }
+        CancellationToken cancellationToken) =>
+        SqlServerHotPath.RescheduleAsync(connection, schema, deliveryId, leaseToken, delay, error, commandTimeout, cancellationToken);
 
     public async Task<bool> MarkDeadLetteredAsync(
         DbConnection connection,
@@ -1350,7 +1194,7 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
             .ConfigureAwait(false);
     }
 
-    public async Task<bool> ExistsInboxAsync(
+    public Task<bool> ExistsInboxAsync(
         DbConnection connection,
         DbTransaction? transaction,
         string schema,
@@ -1358,75 +1202,31 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         string transportName,
         string messageId,
         TimeSpan commandTimeout,
-        CancellationToken cancellationToken)
-    {
-        var validated = RequireValidSchema(schema);
-        var sql = $"""
-            SELECT TOP (1) 1
-            FROM [{validated}].[InboxMessages]
-            WHERE [ConsumerName] = @consumerName
-              AND [TransportName] = @transportName
-              AND [MessageId] = @messageId;
-            """;
-
-        var dp = new SqlParameterList(3);
-        AddRequiredString(dp, "@consumerName", consumerName, DapperSchemaValidation.MaxConsumerNameLength, nameof(consumerName));
-        AddRequiredString(dp, "@transportName", transportName, DapperSchemaValidation.MaxTransportNameLength, nameof(transportName));
-        AddRequiredString(dp, "@messageId", messageId, DapperSchemaValidation.MaxMessageIdLength, nameof(messageId));
-
-        var scalar = await connection.ExecuteScalarAsync<int?>(new CommandDefinition(
-            sql,
-            dp,
+        CancellationToken cancellationToken) =>
+        SqlServerHotPath.ExistsInboxAsync(
+            connection,
             transaction,
-            ToTimeoutSeconds(commandTimeout),
-            cancellationToken: cancellationToken)).ConfigureAwait(false);
-        return scalar.HasValue;
-    }
+            schema,
+            consumerName,
+            transportName,
+            messageId,
+            commandTimeout,
+            cancellationToken);
 
-    public async Task<bool> TryInsertInboxFirstAsync(
+    public Task<bool> TryInsertInboxFirstAsync(
         DbConnection connection,
         DbTransaction transaction,
         string schema,
         InboxInsertRecord record,
         TimeSpan commandTimeout,
-        CancellationToken cancellationToken)
-    {
-        var validated = RequireValidSchema(schema);
-        var sql = $"""
-            INSERT INTO [{validated}].[InboxMessages] ([ConsumerName], [TransportName], [MessageId], [MessageType], [ProcessedAtUtc])
-            OUTPUT 1
-            SELECT @consumerName, @transportName, @messageId, @messageType, @processedAtUtc
-            WHERE NOT EXISTS (
-                SELECT 1
-                FROM [{validated}].[InboxMessages]
-                WHERE [ConsumerName] = @consumerName
-                  AND [TransportName] = @transportName
-                  AND [MessageId] = @messageId
-            );
-            """;
-
-        var dp = new SqlParameterList(5);
-        AddRequiredString(dp, "@consumerName", record.ConsumerName, DapperSchemaValidation.MaxConsumerNameLength, nameof(record.ConsumerName));
-        AddRequiredString(dp, "@transportName", record.TransportName, DapperSchemaValidation.MaxTransportNameLength, nameof(record.TransportName));
-        AddRequiredString(dp, "@messageId", record.MessageId, DapperSchemaValidation.MaxMessageIdLength, nameof(record.MessageId));
-        AddRequiredString(dp, "@messageType", record.MessageType, DapperSchemaValidation.MaxMessageTypeLength, nameof(record.MessageType));
-        dp.AddDateTime2("@processedAtUtc", record.ProcessedAtUtc);
-
-        try
-        {
-            var scalar = await connection.ExecuteScalarAsync<int?>(new CommandDefinition(
-                sql,
-                dp,
-                transaction,
-                ToTimeoutSeconds(commandTimeout),
-                cancellationToken: cancellationToken)).ConfigureAwait(false);
-            return scalar.HasValue;
-        }
-        catch (SqlException ex) when (IsConstraintViolation(ex, "PK_InboxMessages"))
-        {
-            return false;
-        }
-    }
+        CancellationToken cancellationToken) =>
+        SqlServerHotPath.TryInsertInboxFirstAsync(
+            connection,
+            transaction,
+            schema,
+            record,
+            commandTimeout,
+            cancellationToken);
 
     public async Task<RawSagaRow?> LoadSagaAsync(
         DbConnection connection,
@@ -1600,34 +1400,12 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         }
     }
 
-    private static async Task TryRollbackSavepointAsync(
+    private static Task TryRollbackSavepointAsync(
         DbConnection connection,
         DbTransaction transaction,
         string savepointName,
-        int timeoutSec)
-    {
-        var spParams = new SqlParameterList(1);
-        spParams.AddNVarChar("@savepointName", savepointName, 32);
-
-        try
-        {
-            await connection.ExecuteAsync(new CommandDefinition(
-                RollbackSavepointSql,
-                spParams,
-                transaction: transaction,
-                commandTimeout: timeoutSec,
-                cancellationToken: CancellationToken.None)).ConfigureAwait(false);
-        }
-        catch (SqlException ex) when (ex.Number == 6401)
-        {
-            // Savepoint was not created on SQL Server (e.g., pre-send cancellation before SAVE TRANSACTION executed);
-            // let the original enqueue exception propagate without masking it.
-        }
-        catch
-        {
-            // Best-effort savepoint rollback; let the original enqueue exception propagate.
-        }
-    }
+        int timeoutSec) =>
+        SqlServerHotPath.TryRollbackSavepointRawAsync(connection, transaction, RollbackSavepointSql, savepointName, timeoutSec);
 
     private static async Task<int> ExecuteCleanupDeleteAsync(
         DbConnection connection,
@@ -1745,6 +1523,9 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         return arr;
     }
 
+    internal static string BuildMarkPublishedBatchSqlInternal(string schema, int rowCount) =>
+        BuildMarkPublishedBatchSql(schema, rowCount);
+
     private static string BuildMarkPublishedBatchSql(string schema, int rowCount)
     {
         var sb = new StringBuilder(rowCount * 16 + 256);
@@ -1766,18 +1547,8 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         return sb.ToString();
     }
 
-    private static int SelectBatchBucket(int count)
-    {
-        foreach (var bucket in BatchMarkBuckets)
-        {
-            if (count <= bucket)
-            {
-                return bucket;
-            }
-        }
-
-        return MaxBatchMarkChunkSize;
-    }
+    internal static bool IsConstraintViolationInternal(SqlException ex, string constraintName) =>
+        IsConstraintViolation(ex, constraintName);
 
     private static bool IsConstraintViolation(SqlException ex, string constraintName)
     {
@@ -1799,92 +1570,8 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         return false;
     }
 
-    private static MessageEnvelope BuildEnvelopeOrInvalid(RawClaimedRow row)
-    {
-        if (row.MessageId is null
-            || row.MessageType is null
-            || row.SchemaVersion is null
-            || row.ContentType is null
-            || row.Payload is null
-            || row.Headers is null
-            || row.CreatedAtUtc is null)
-        {
-            return CreateInvalidEnvelopeSentinel();
-        }
-
-        if (!TryParseHeaders(row.Headers, out var headers))
-        {
-            return CreateInvalidEnvelopeSentinel();
-        }
-
-        return new MessageEnvelope(
-            MessageId: row.MessageId,
-            MessageType: row.MessageType,
-            SchemaVersion: row.SchemaVersion.Value,
-            ContentType: row.ContentType,
-            CreatedAtUtc: DapperEnvelopeMapper.EnsureUtcOffset(row.CreatedAtUtc.Value),
-            CorrelationId: row.CorrelationId,
-            CausationId: row.CausationId,
-            TraceParent: row.TraceParent,
-            TenantId: row.TenantId,
-            PartitionKey: row.PartitionKey,
-            Headers: headers,
-            Body: DapperEnvelopeMapper.DecodePayload(row.Payload));
-    }
-
-    private static bool TryParseHeaders(string headersJson, out IReadOnlyDictionary<string, string> headers)
-    {
-        if (string.IsNullOrWhiteSpace(headersJson) || string.Equals(headersJson, "{}", StringComparison.Ordinal))
-        {
-            headers = EmptyHeaders;
-            return true;
-        }
-
-        try
-        {
-            using var doc = JsonDocument.Parse(headersJson);
-            if (doc.RootElement.ValueKind != JsonValueKind.Object)
-            {
-                headers = EmptyHeaders;
-                return false;
-            }
-
-            var dict = new Dictionary<string, string>(StringComparer.Ordinal);
-            foreach (var prop in doc.RootElement.EnumerateObject())
-            {
-                if (prop.Value.ValueKind != JsonValueKind.String)
-                {
-                    headers = EmptyHeaders;
-                    return false;
-                }
-
-                dict[prop.Name] = prop.Value.GetString()!;
-            }
-
-            headers = dict.ToFrozenDictionary(StringComparer.Ordinal);
-            return true;
-        }
-        catch (JsonException)
-        {
-            headers = EmptyHeaders;
-            return false;
-        }
-    }
-
-    private static MessageEnvelope CreateInvalidEnvelopeSentinel() =>
-        new(
-            MessageId: string.Empty,
-            MessageType: string.Empty,
-            SchemaVersion: 0,
-            ContentType: string.Empty,
-            CreatedAtUtc: DateTimeOffset.UnixEpoch,
-            CorrelationId: null,
-            CausationId: null,
-            TraceParent: null,
-            TenantId: null,
-            PartitionKey: null,
-            Headers: EmptyHeaders,
-            Body: ReadOnlyMemory<byte>.Empty);
+    internal static void SplitDurationInternal(TimeSpan duration, out int wholeSeconds, out int remainingMilliseconds) =>
+        SplitDuration(duration, out wholeSeconds, out remainingMilliseconds);
 
     private static void SplitDuration(TimeSpan duration, out int wholeSeconds, out int remainingMilliseconds)
     {
@@ -1927,28 +1614,6 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         public int HasSequenceColumn { get; set; }
         public int HasClaimIndex { get; set; }
         public int HasMessageIdIndex { get; set; }
-    }
-
-    private sealed class RawClaimedRow
-    {
-        public Guid Id { get; set; }
-        public Guid LeaseToken { get; set; }
-        public int AttemptCount { get; set; }
-        public string TransportName { get; set; } = string.Empty;
-        public string Destination { get; set; } = string.Empty;
-        public string? RoutingKey { get; set; }
-        public string? MessageId { get; set; }
-        public string? MessageType { get; set; }
-        public int? SchemaVersion { get; set; }
-        public string? ContentType { get; set; }
-        public string? Payload { get; set; }
-        public string? Headers { get; set; }
-        public DateTime? CreatedAtUtc { get; set; }
-        public string? CorrelationId { get; set; }
-        public string? CausationId { get; set; }
-        public string? TraceParent { get; set; }
-        public string? TenantId { get; set; }
-        public string? PartitionKey { get; set; }
     }
 
     private sealed class RawStatisticsRow

@@ -178,6 +178,25 @@ internal static class DapperSchemaValidation
             || (mediaType.StartsWith("application/", StringComparison.OrdinalIgnoreCase)
                 && mediaType.EndsWith("+json", StringComparison.OrdinalIgnoreCase));
     }
+
+    public static void ValidateOutboxMessage(OutboxMessageRecord m)
+    {
+        ValidateRequiredMaxLength(m.MessageId, MaxMessageIdLength, nameof(m.MessageId));
+        ValidateRequiredMaxLength(m.MessageType, MaxMessageTypeLength, nameof(m.MessageType));
+        ValidateRequiredMaxLength(m.ContentType, MaxContentTypeLength, nameof(m.ContentType));
+        ValidateOptionalMaxLength(m.CorrelationId, MaxCorrelationIdLength, nameof(m.CorrelationId));
+        ValidateOptionalMaxLength(m.CausationId, MaxCausationIdLength, nameof(m.CausationId));
+        ValidateOptionalMaxLength(m.TraceParent, MaxTraceParentLength, nameof(m.TraceParent));
+        ValidateOptionalMaxLength(m.TenantId, MaxTenantIdLength, nameof(m.TenantId));
+        ValidateOptionalMaxLength(m.PartitionKey, MaxPartitionKeyLength, nameof(m.PartitionKey));
+    }
+
+    public static void ValidateOutboxDelivery(OutboxDeliveryRecord d)
+    {
+        ValidateRequiredMaxLength(d.TransportName, MaxTransportNameLength, nameof(d.TransportName));
+        ValidateRequiredMaxLength(d.Destination, MaxDestinationLength, nameof(d.Destination));
+        ValidateOptionalMaxLength(d.RoutingKey, MaxRoutingKeyLength, nameof(d.RoutingKey));
+    }
 }
 
 internal sealed class UuidV7DapperOutboxIdGenerator : IOutboxIdGenerator
@@ -243,23 +262,79 @@ internal static class DapperGuidGenerator
         return new Guid(bytes, bigEndian: true);
     }
 
-    /// <summary>
-    /// Creates a unique per-call SQL savepoint identifier (<c>aster_</c> followed by 24 lowercase hex characters;
-    /// 30 characters total, within SQL Server's 32-character savepoint limit and PostgreSQL's 63-byte identifier limit).
-    /// </summary>
-    public static string CreateSavepointName() =>
-        string.Create(30, Guid.NewGuid(), static (span, id) =>
+    private const int PgSavepointSlotCount = 64;
+    private static readonly string s_pgPrefix = BuildSavepointPrefix(hexLength: 16);
+    private static readonly string?[] s_pgSlotNames = new string?[PgSavepointSlotCount];
+    private static int s_pgSlotSequence;
+
+    private static readonly string s_uniquePrefix = BuildSavepointPrefix(hexLength: 12);
+    private static long s_uniqueSavepointCounter;
+
+    private static string BuildSavepointPrefix(int hexLength) =>
+        string.Create(6 + hexLength, hexLength, static (span, len) =>
         {
             "aster_".CopyTo(span);
             Span<char> hex = stackalloc char[32];
-            id.TryFormat(hex, out _, "N");
-            hex[..24].CopyTo(span[6..]);
+            Guid.NewGuid().TryFormat(hex, out _, "N");
+            hex[..len].CopyTo(span[6..]);
         });
+
+    /// <summary>
+    /// Returns the next PostgreSQL savepoint ring slot index masked by <paramref name="mask"/>.
+    /// Safe only on providers with explicit <c>RELEASE SAVEPOINT</c> per execution.
+    /// </summary>
+    internal static int NextSavepointSlot(int mask = PgSavepointSlotCount - 1) =>
+        Interlocked.Increment(ref s_pgSlotSequence) & mask;
+
+    /// <summary>Gets or lazily creates the formatted PostgreSQL savepoint identifier for <paramref name="slot"/>.</summary>
+    internal static string GetSavepointName(int slot)
+    {
+        var existing = Volatile.Read(ref s_pgSlotNames[slot]);
+        if (existing is not null)
+        {
+            return existing;
+        }
+
+        var created = string.Create(30, slot, static (span, s) =>
+        {
+            s_pgPrefix.CopyTo(span);
+            s.TryFormat(span[22..], out _, "x8", CultureInfo.InvariantCulture);
+        });
+        return Interlocked.CompareExchange(ref s_pgSlotNames[slot], created, null) ?? created;
+    }
+
+    /// <summary>
+    /// Creates a non-wrapping per-call SQL savepoint identifier (<c>aster_</c> + 12-char process hex prefix + 12-char
+    /// 48-bit monotonic hex counter; 30 chars total, safe for SQL Server transactions that cannot release savepoints).
+    /// </summary>
+    public static string CreateSavepointName()
+    {
+        var seq = Interlocked.Increment(ref s_uniqueSavepointCounter) & 0xFFFF_FFFF_FFFFL;
+        return string.Create(30, seq, static (span, counter) =>
+        {
+            s_uniquePrefix.CopyTo(span);
+            counter.TryFormat(span[18..], out _, "x12", CultureInfo.InvariantCulture);
+        });
+    }
 }
 
 internal static class DapperEnvelopeMapper
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+    internal static readonly IReadOnlyDictionary<string, string> EmptyHeaders = FrozenDictionary<string, string>.Empty;
+    internal static readonly MessageEnvelope InvalidEnvelopeSentinel = new(
+        MessageId: string.Empty,
+        MessageType: string.Empty,
+        SchemaVersion: 0,
+        ContentType: string.Empty,
+        CreatedAtUtc: DateTimeOffset.UnixEpoch,
+        CorrelationId: null,
+        CausationId: null,
+        TraceParent: null,
+        TenantId: null,
+        PartitionKey: null,
+        Headers: EmptyHeaders,
+        Body: ReadOnlyMemory<byte>.Empty);
 
     public static string SerializeHeaders(IReadOnlyDictionary<string, string> headers)
     {
@@ -312,6 +387,226 @@ internal static class DapperEnvelopeMapper
         }
 
         return error.Length <= maxLength ? error : error[..maxLength];
+    }
+
+    /// <summary>
+    /// Reads a claimed delivery row from an 18-column projection without intermediate POCO materialization.
+    /// </summary>
+    public static ClaimedOutboxDelivery ReadClaimedOutboxDelivery(System.Data.Common.DbDataReader reader) =>
+        new(
+            reader.GetGuid(0),
+            reader.GetGuid(1),
+            reader.GetInt32(2),
+            reader.GetString(3),
+            reader.GetString(4),
+            reader.IsDBNull(5) ? null : reader.GetString(5),
+            BuildEnvelopeFromReader(reader));
+
+    private static MessageEnvelope BuildEnvelopeFromReader(System.Data.Common.DbDataReader reader)
+    {
+        if (reader.IsDBNull(6)
+            || reader.IsDBNull(7)
+            || reader.IsDBNull(8)
+            || reader.IsDBNull(9)
+            || reader.IsDBNull(10)
+            || reader.IsDBNull(11)
+            || reader.IsDBNull(12))
+        {
+            return InvalidEnvelopeSentinel;
+        }
+
+        if (!TryParseHeaders(reader.GetString(11), out var headers))
+        {
+            return InvalidEnvelopeSentinel;
+        }
+
+        return new MessageEnvelope(
+            MessageId: reader.GetString(6),
+            MessageType: reader.GetString(7),
+            SchemaVersion: reader.GetInt32(8),
+            ContentType: reader.GetString(9),
+            CreatedAtUtc: EnsureUtcOffset(reader.GetDateTime(12)),
+            CorrelationId: reader.IsDBNull(13) ? null : reader.GetString(13),
+            CausationId: reader.IsDBNull(14) ? null : reader.GetString(14),
+            TraceParent: reader.IsDBNull(15) ? null : reader.GetString(15),
+            TenantId: reader.IsDBNull(16) ? null : reader.GetString(16),
+            PartitionKey: reader.IsDBNull(17) ? null : reader.GetString(17),
+            Headers: headers,
+            Body: DecodePayload(reader.GetString(10)));
+    }
+
+    public static bool TryParseHeaders(string headersJson, out IReadOnlyDictionary<string, string> headers)
+    {
+        if (string.IsNullOrWhiteSpace(headersJson) || string.Equals(headersJson, "{}", StringComparison.Ordinal))
+        {
+            headers = EmptyHeaders;
+            return true;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(headersJson);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                headers = EmptyHeaders;
+                return false;
+            }
+
+            var dict = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var prop in doc.RootElement.EnumerateObject())
+            {
+                if (prop.Value.ValueKind != JsonValueKind.String)
+                {
+                    headers = EmptyHeaders;
+                    return false;
+                }
+
+                dict[prop.Name] = prop.Value.GetString()!;
+            }
+
+            headers = dict.ToFrozenDictionary(StringComparer.Ordinal);
+            return true;
+        }
+        catch (JsonException)
+        {
+            headers = EmptyHeaders;
+            return false;
+        }
+    }
+}
+
+/// <summary>Lock-free bounded object pool for per-call reusable ADO.NET parameter arrays.</summary>
+internal sealed class FixedObjectPool<T>(int capacity) where T : class
+{
+    private readonly T?[] _slots = new T?[capacity];
+
+    public T? TryRent()
+    {
+        var slots = _slots;
+        var len = slots.Length;
+        var start = Environment.CurrentManagedThreadId & 0x7FFFFFFF;
+        for (var i = 0; i < len; i++)
+        {
+            var idx = (start + i) % len;
+            var item = Volatile.Read(ref slots[idx]);
+            if (item is not null && ReferenceEquals(Interlocked.CompareExchange(ref slots[idx], null, item), item))
+            {
+                return item;
+            }
+        }
+
+        return null;
+    }
+
+    public void Return(T item)
+    {
+        var slots = _slots;
+        var len = slots.Length;
+        var start = Environment.CurrentManagedThreadId & 0x7FFFFFFF;
+        for (var i = 0; i < len; i++)
+        {
+            var idx = (start + i) % len;
+            if (Volatile.Read(ref slots[idx]) is null
+                && Interlocked.CompareExchange(ref slots[idx], item, null) is null)
+            {
+                return;
+            }
+        }
+    }
+}
+
+/// <summary>Shared raw ADO.NET data-reader materialization helpers across SQL providers.</summary>
+internal static class DapperAdoReaderHelpers
+{
+    public static async Task<IReadOnlyList<ClaimedOutboxDelivery>> ReadClaimedDeliveriesAsync(
+        System.Data.Common.DbDataReader reader,
+        CancellationToken cancellationToken)
+    {
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return [];
+        }
+
+        var claimed = new List<ClaimedOutboxDelivery>
+        {
+            DapperEnvelopeMapper.ReadClaimedOutboxDelivery(reader),
+        };
+
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            claimed.Add(DapperEnvelopeMapper.ReadClaimedOutboxDelivery(reader));
+        }
+
+        return claimed;
+    }
+
+    public static async Task<List<Guid>?> CollectLostIdsFromReaderAsync(
+        System.Data.Common.DbDataReader reader,
+        IReadOnlyList<OutboxLeaseRef> deliveries,
+        int offset,
+        int chunkCount,
+        List<Guid>? lost,
+        CancellationToken cancellationToken)
+    {
+        var rented = System.Buffers.ArrayPool<Guid>.Shared.Rent(Math.Max(chunkCount, 16));
+        var updatedCount = 0;
+        try
+        {
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                var id = reader.GetGuid(0);
+                if (updatedCount == rented.Length)
+                {
+                    var grown = System.Buffers.ArrayPool<Guid>.Shared.Rent(rented.Length * 2);
+                    Array.Copy(rented, grown, updatedCount);
+                    System.Buffers.ArrayPool<Guid>.Shared.Return(rented);
+                    rented = grown;
+                }
+
+                rented[updatedCount++] = id;
+            }
+
+            if (updatedCount == 0)
+            {
+                lost ??= new List<Guid>(chunkCount);
+                for (var i = 0; i < chunkCount; i++)
+                {
+                    lost.Add(deliveries[offset + i].DeliveryId);
+                }
+
+                return lost;
+            }
+
+            if (updatedCount == chunkCount)
+            {
+                if (chunkCount != 1 || rented[0] == deliveries[offset].DeliveryId)
+                {
+                    return lost;
+                }
+            }
+
+            var updatedSet = new HashSet<Guid>(updatedCount);
+            for (var i = 0; i < updatedCount; i++)
+            {
+                updatedSet.Add(rented[i]);
+            }
+
+            for (var i = 0; i < chunkCount; i++)
+            {
+                var deliveryId = deliveries[offset + i].DeliveryId;
+                if (!updatedSet.Contains(deliveryId))
+                {
+                    lost ??= [];
+                    lost.Add(deliveryId);
+                }
+            }
+
+            return lost;
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<Guid>.Shared.Return(rented);
+        }
     }
 }
 

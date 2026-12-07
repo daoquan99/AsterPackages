@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Data;
 using System.Data.Common;
 using Aster.Messaging.Transport;
@@ -19,9 +20,14 @@ internal sealed class DapperOutboxPublisher(
 {
     private const int MaxBatchMessages = 1_000;
     private const int MaxNotBeforeDays = 365;
+    private const int MaxDestinationCacheSize = 1024;
 
     private readonly AsterDapperMessagingOptions _options = optionsAccessor.Value;
     private readonly IOutboxIdGenerator _idGenerator = ResolveIdGenerator(provider, idGenerator);
+    private readonly ConcurrentDictionary<(string MessageType, int SchemaVersion), string> _publishDestCache = new();
+    private CachedPublishDestination? _lastPublishDest;
+
+    private sealed record CachedPublishDestination(string MessageType, int SchemaVersion, string Destination);
 
     /// <summary>
     /// Resolves the outbox ID generator using <see cref="IDapperPersistenceProvider.ProviderName"/> as the single
@@ -87,32 +93,58 @@ internal sealed class DapperOutboxPublisher(
         return EnqueueAsync(connection, transaction, message, options, cancellationToken);
     }
 
-    public async Task EnqueueAsync<TMessage>(
+    public Task EnqueueAsync<TMessage>(
         DbConnection connection,
         DbTransaction transaction,
         TMessage message,
         DapperOutboxPublishOptions? options = null,
         CancellationToken cancellationToken = default) where TMessage : notnull
     {
-        ArgumentNullException.ThrowIfNull(connection);
-        ArgumentNullException.ThrowIfNull(transaction);
-        ArgumentNullException.ThrowIfNull(message);
-        cancellationToken.ThrowIfCancellationRequested();
+        try
+        {
+            ArgumentNullException.ThrowIfNull(connection);
+            ArgumentNullException.ThrowIfNull(transaction);
+            ArgumentNullException.ThrowIfNull(message);
+            cancellationToken.ThrowIfCancellationRequested();
 
-        ValidateConnectionAndTransaction(connection, transaction);
+            ValidateConnectionAndTransaction(connection, transaction);
 
-        var nowOffset = timeProvider.GetUtcNow();
-        var deliveryOrdinal = 0;
-        var built = BuildValidatedEntry(message, options, nowOffset, isBatch: false, ref deliveryOrdinal);
+            var nowOffset = timeProvider.GetUtcNow();
+            if (options is null || options.Transports.Count <= 1)
+            {
+                var single = BuildValidatedSingleEntry(message, options, nowOffset);
+                return provider.EnqueueSingleDeliveryAsync(
+                    connection,
+                    transaction,
+                    _options.Schema,
+                    single.Message,
+                    single.Delivery,
+                    _options.CommandTimeout,
+                    cancellationToken);
+            }
 
-        await provider.EnqueueSingleAsync(
-            connection,
-            transaction,
-            _options.Schema,
-            built.Message,
-            built.Deliveries,
-            _options.CommandTimeout,
-            cancellationToken).ConfigureAwait(false);
+            var deliveryOrdinal = 0;
+            var built = BuildValidatedEntry(message, options, nowOffset, isBatch: false, ref deliveryOrdinal);
+            return provider.EnqueueSingleAsync(
+                connection,
+                transaction,
+                _options.Schema,
+                built.Message,
+                built.Deliveries,
+                _options.CommandTimeout,
+                cancellationToken);
+        }
+        catch (OperationCanceledException oce)
+        {
+            var token = oce.CancellationToken.IsCancellationRequested
+                ? oce.CancellationToken
+                : cancellationToken;
+            return token.IsCancellationRequested ? Task.FromCanceled(token) : Task.FromException(oce);
+        }
+        catch (Exception ex)
+        {
+            return Task.FromException(ex);
+        }
     }
 
     public Task EnqueueBatchAsync<TMessage>(IReadOnlyList<TMessage> messages) where TMessage : notnull =>
@@ -262,12 +294,30 @@ internal sealed class DapperOutboxPublisher(
             cancellationToken).ConfigureAwait(false);
     }
 
-    private (OutboxMessageRecord Message, IReadOnlyList<OutboxDeliveryRecord> Deliveries) BuildValidatedEntry<TMessage>(
+    private (OutboxMessageRecord Message, OutboxDeliveryRecord Delivery) BuildValidatedSingleEntry<TMessage>(
         TMessage message,
         DapperOutboxPublishOptions? publishOptions,
-        DateTimeOffset nowOffset,
-        bool isBatch,
-        ref int deliveryOrdinal) where TMessage : notnull
+        DateTimeOffset nowOffset) where TMessage : notnull
+    {
+        var (msgRecord, destination, scheduledNextAttemptAtUtc) = BuildValidatedMessageCore(message, publishOptions, nowOffset);
+        var transport = ResolveSingleTransport(publishOptions);
+        var deliveryId = _idGenerator.NewId(nowOffset);
+        var delivery = new OutboxDeliveryRecord(
+            deliveryId,
+            msgRecord.Id,
+            transport,
+            destination,
+            null,
+            (byte)OutboxDeliveryStatus.Pending,
+            0,
+            scheduledNextAttemptAtUtc);
+        return (msgRecord, delivery);
+    }
+
+    private (OutboxMessageRecord Message, string Destination, DateTime? ScheduledNextAttemptAtUtc) BuildValidatedMessageCore<TMessage>(
+        TMessage message,
+        DapperOutboxPublishOptions? publishOptions,
+        DateTimeOffset nowOffset) where TMessage : notnull
     {
         var utcNow = nowOffset.UtcDateTime;
         DateTime? scheduledNextAttemptAtUtc = null;
@@ -316,9 +366,7 @@ internal sealed class DapperOutboxPublisher(
         DapperSchemaValidation.ValidateOptionalMaxLength(envelope.TenantId, DapperSchemaValidation.MaxTenantIdLength, nameof(envelope.TenantId));
         DapperSchemaValidation.ValidateOptionalMaxLength(envelope.PartitionKey, DapperSchemaValidation.MaxPartitionKeyLength, nameof(envelope.PartitionKey));
 
-        var transports = ResolveTransports(publishOptions);
         var destination = ResolveDestination(envelope, validatedSendTo, publishOptions);
-
         var messageEntityId = _idGenerator.NewId(nowOffset);
         var messageCreatedUtc = envelope.CreatedAtUtc.UtcDateTime;
 
@@ -337,6 +385,18 @@ internal sealed class DapperOutboxPublisher(
             DapperEnvelopeMapper.SerializeHeaders(envelope.Headers),
             DapperEnvelopeMapper.EncodePayload(envelope.Body));
 
+        return (msgRecord, destination, scheduledNextAttemptAtUtc);
+    }
+
+    private (OutboxMessageRecord Message, IReadOnlyList<OutboxDeliveryRecord> Deliveries) BuildValidatedEntry<TMessage>(
+        TMessage message,
+        DapperOutboxPublishOptions? publishOptions,
+        DateTimeOffset nowOffset,
+        bool isBatch,
+        ref int deliveryOrdinal) where TMessage : notnull
+    {
+        var (msgRecord, destination, scheduledNextAttemptAtUtc) = BuildValidatedMessageCore(message, publishOptions, nowOffset);
+        var transports = ResolveTransports(publishOptions);
         var deliveries = new OutboxDeliveryRecord[transports.Count];
         for (var i = 0; i < transports.Count; i++)
         {
@@ -346,7 +406,7 @@ internal sealed class DapperOutboxPublisher(
 
             deliveries[i] = new OutboxDeliveryRecord(
                 deliveryId,
-                messageEntityId,
+                msgRecord.Id,
                 transports[i],
                 destination,
                 null,
@@ -356,6 +416,29 @@ internal sealed class DapperOutboxPublisher(
         }
 
         return (msgRecord, deliveries);
+    }
+
+    private string ResolveSingleTransport(DapperOutboxPublishOptions? publishOptions)
+    {
+        if (publishOptions is not null && publishOptions.Transports.Count == 1)
+        {
+            var raw = publishOptions.Transports[0];
+            if (string.IsNullOrWhiteSpace(raw) || raw.Length > 128)
+            {
+                throw new ArgumentException("Transport name must be 1 to 128 non-whitespace characters.", nameof(publishOptions));
+            }
+
+            return ValidateAndNormalizeTransport(raw);
+        }
+
+        var fallback = _options.DefaultTransport ?? topology?.DefaultTransport;
+        if (string.IsNullOrWhiteSpace(fallback))
+        {
+            throw new InvalidOperationException(
+                "No target transport was specified in DapperOutboxPublishOptions.Transports, AsterDapperMessagingOptions.DefaultTransport, or IMessagingTopology.DefaultTransport.");
+        }
+
+        return ValidateAndNormalizeTransport(fallback);
     }
 
     private List<string> ResolveTransports(DapperOutboxPublishOptions? publishOptions)
@@ -415,7 +498,7 @@ internal sealed class DapperOutboxPublisher(
         throw new UnroutableMessageException($"Transport '{transportName}' is not registered in the messaging topology.");
     }
 
-    private static string ResolveDestination(MessageEnvelope envelope, string? validatedSendTo, DapperOutboxPublishOptions? publishOptions)
+    private string ResolveDestination(MessageEnvelope envelope, string? validatedSendTo, DapperOutboxPublishOptions? publishOptions)
     {
         if (validatedSendTo is not null)
         {
@@ -428,12 +511,33 @@ internal sealed class DapperOutboxPublisher(
             return destination;
         }
 
-        var pubDest = $"{OutboxDestinations.PublishPrefix}{envelope.MessageType}/v{envelope.SchemaVersion}";
+        var messageType = envelope.MessageType;
+        var schemaVersion = envelope.SchemaVersion;
+        var last = Volatile.Read(ref _lastPublishDest);
+        if (last is not null && last.SchemaVersion == schemaVersion && string.Equals(last.MessageType, messageType, StringComparison.Ordinal))
+        {
+            return last.Destination;
+        }
+
+        var key = (messageType, schemaVersion);
+        if (_publishDestCache.TryGetValue(key, out var cached))
+        {
+            Volatile.Write(ref _lastPublishDest, new CachedPublishDestination(messageType, schemaVersion, cached));
+            return cached;
+        }
+
+        var pubDest = $"{OutboxDestinations.PublishPrefix}{messageType}/v{schemaVersion}";
         if (pubDest.Length > DapperSchemaValidation.MaxDestinationLength)
         {
             throw new ArgumentException($"Publish destination exceeds maximum length of {DapperSchemaValidation.MaxDestinationLength}.", nameof(publishOptions));
         }
 
+        if (_publishDestCache.Count < MaxDestinationCacheSize)
+        {
+            _publishDestCache.TryAdd(key, pubDest);
+        }
+
+        Volatile.Write(ref _lastPublishDest, new CachedPublishDestination(messageType, schemaVersion, pubDest));
         return pubDest;
     }
 
