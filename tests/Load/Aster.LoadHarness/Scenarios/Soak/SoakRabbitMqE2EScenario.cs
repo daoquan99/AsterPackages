@@ -11,7 +11,8 @@ namespace Aster.LoadHarness.Scenarios.Soak;
 [LoadScenario("soak.rabbitmq.e2e")]
 public sealed class SoakRabbitMqE2EScenario : ILoadScenario
 {
-    private const double DefaultTargetRateMsgPerSec = 10_000.0;
+    // Measured pipelined ceiling (~17.8k msg/s at 16 producers x 32 in-flight); keep default soak target <= 50%.
+    private const double DefaultTargetRateMsgPerSec = 8_000.0;
 
     public async Task<LoadRunResult> RunAsync(LoadOptions options, LoadRunContext context, CancellationToken cancellationToken)
     {

@@ -20,7 +20,9 @@ public sealed class SqlServerInboxScenario : ILoadScenario
         LoadCapabilities.EnsureInboxCheckSupported(options.InboxCheck);
         LoadCapabilities.EnsurePublishModeSupported(options.PublishMode);
 
-        var container = LoadContainerHelpers.BuildSqlServerContainer();
+        var container = LoadContainerHelpers.BuildSqlServerContainer(
+            sqlMemoryMb: options.ResolveSqlMemoryMb(),
+            containerMemoryMb: options.ResolveContainerMemoryMb());
         context.RegisterForDisposal(container);
 
         SqlServerLoadDatabase? db = null;

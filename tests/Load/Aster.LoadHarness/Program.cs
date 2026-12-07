@@ -250,7 +250,8 @@ internal static class Program
         output.WriteLine("    [--rabbit-separate-connections true|false] [--rabbit-publisher-channels <1..128>]");
         output.WriteLine("    [--rabbit-prefetch-budget-bytes <n|none>] [--rabbit-max-message-bytes <n>] [--out artifacts/load/<sha>]");
         output.WriteLine("    [--soak-duration <1s..24h>] [--soak-warmup <0s..24h>] [--sample-interval <1s..1h>]");
-        output.WriteLine("    [--target-rate <msg/s>] [--max-rss-growth-pct <10>]");
+        output.WriteLine("    [--target-rate <msg/s>] [--max-rss-growth-pct <10>] [--soak-in-flight <1..256>]");
+        output.WriteLine("    [--sql-memory-mb <256..65536>] [--container-memory-mb <512..65536>]");
         output.WriteLine("    [--chaos-faults all|kill-connection,pause,restart] [--chaos-pause-seconds <30>] [--chaos-rounds <1>]");
         output.WriteLine("    [--chaos-interval <10s>] [--chaos-recovery-timeout <120s>] [--chaos-target auto|broker|db|both] [--chaos-max-dup-ratio <0.5>]");
         output.WriteLine();

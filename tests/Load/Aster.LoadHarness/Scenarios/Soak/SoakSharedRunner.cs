@@ -97,12 +97,13 @@ internal static class SoakSharedRunner
             var workerCount = Math.Clamp(options.Producers, 1, 64);
             var maxBatchPerTick = options.PublishMode == PublishMode.Batch
                 ? Math.Clamp(options.BatchSize, 1, 100)
-                : Math.Clamp((int)Math.Ceiling(targetRate / (workerCount * 20.0)), 1, 50);
+                : 1;
+            var maxInFlightPerWorker = options.ResolveSoakInFlight(options.PublishMode == PublishMode.Batch ? 4 : 32);
 
             if (warmupDuration > TimeSpan.Zero)
             {
                 currentPhase = "warmup";
-                Console.WriteLine($"[soak] {scenarioId}: warmup {warmupDuration} at {targetRate:F0} msg/s...");
+                Console.WriteLine($"[soak] {scenarioId}: warmup {warmupDuration} at {targetRate:F0} msg/s (producers={workerCount}, inFlightPerProducer={maxInFlightPerWorker})...");
                 var wCount = await SoakRatePacer.RunAsync(
                     targetRate,
                     workerCount,
@@ -111,14 +112,15 @@ internal static class SoakSharedRunner
                     warmupDuration,
                     cancellationToken,
                     shouldBackpressure: () => (Volatile.Read(ref warmupPublished) - warmupTracker.UniqueReceived) > 150_000,
-                    onPublishedBatch: added => Interlocked.Add(ref warmupPublished, added)).ConfigureAwait(false);
+                    onPublishedBatch: added => Interlocked.Add(ref warmupPublished, added),
+                    maxInFlightPerWorker: maxInFlightPerWorker).ConfigureAwait(false);
                 Volatile.Write(ref warmupPublished, wCount);
                 await warmupTracker.WaitForAllPublishedReceivedAsync(wCount, TimeSpan.FromMinutes(3), cancellationToken).ConfigureAwait(false);
             }
 
             currentPhase = "measured";
             await monitor.CaptureSampleNowAsync(cancellationToken).ConfigureAwait(false);
-            Console.WriteLine($"[soak] {scenarioId}: measured {measuredDuration} at {targetRate:F0} msg/s...");
+            Console.WriteLine($"[soak] {scenarioId}: measured {measuredDuration} at {targetRate:F0} msg/s (producers={workerCount}, inFlightPerProducer={maxInFlightPerWorker})...");
 
             var snapshot = LoadRunContext.BeginMeasurement();
             var mCount = await SoakRatePacer.RunAsync(
@@ -129,7 +131,8 @@ internal static class SoakSharedRunner
                 measuredDuration,
                 cancellationToken,
                 shouldBackpressure: () => (Volatile.Read(ref measuredPublished) - measuredTracker.UniqueReceived) > 150_000,
-                onPublishedBatch: added => Interlocked.Add(ref measuredPublished, added)).ConfigureAwait(false);
+                onPublishedBatch: added => Interlocked.Add(ref measuredPublished, added),
+                maxInFlightPerWorker: maxInFlightPerWorker).ConfigureAwait(false);
             Volatile.Write(ref measuredPublished, mCount);
 
             await measuredTracker.WaitForAllPublishedReceivedAsync(mCount, TimeSpan.FromMinutes(5), cancellationToken).ConfigureAwait(false);

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -78,21 +79,27 @@ public static class LoadContainerHelpers
         return LoadRunContext.ApplyContainerLimits<KafkaBuilder, KafkaContainer, KafkaConfiguration>(builder).Build();
     }
 
-    public static MsSqlContainer BuildSqlServerContainer(int? fixedHostPort = null)
+    public static MsSqlContainer BuildSqlServerContainer(
+        int? fixedHostPort = null,
+        int? sqlMemoryMb = null,
+        int? containerMemoryMb = null)
     {
+        var effectiveContainerMb = containerMemoryMb ?? (int)(LoadRunContext.ContainerMemoryBytes / (1024L * 1024L));
+        var effectiveMemoryBytes = effectiveContainerMb * 1024L * 1024L;
+        var effectiveSqlMemoryMb = sqlMemoryMb ?? (int)(effectiveContainerMb * 3L / 4L);
         var builder = new MsSqlBuilder(SqlServerImage)
             .WithPassword(SqlServerPassword)
-            .WithEnvironment("MSSQL_MEMORY_LIMIT_MB", "2048");
+            .WithEnvironment("MSSQL_MEMORY_LIMIT_MB", effectiveSqlMemoryMb.ToString(CultureInfo.InvariantCulture));
         if (fixedHostPort.HasValue)
         {
             builder = builder.WithPortBinding(fixedHostPort.Value, MsSqlBuilder.MsSqlPort);
         }
 
-        var limited = LoadRunContext.ApplyContainerLimits<MsSqlBuilder, MsSqlContainer, MsSqlConfiguration>(builder)
+        var limited = LoadRunContext.ApplyContainerLimits<MsSqlBuilder, MsSqlContainer, MsSqlConfiguration>(builder, effectiveMemoryBytes)
             .WithCreateParameterModifier(p =>
             {
                 p.HostConfig ??= new();
-                p.HostConfig.MemorySwap = LoadRunContext.ContainerMemoryBytes * 2;
+                p.HostConfig.MemorySwap = effectiveMemoryBytes * 2;
                 if (Environment.ProcessorCount >= 2)
                 {
                     p.HostConfig.CpusetCpus = "0-1";

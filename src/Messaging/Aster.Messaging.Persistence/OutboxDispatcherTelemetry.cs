@@ -45,6 +45,8 @@ internal sealed class OutboxDispatcherTelemetry : IDisposable
         RuntimeConfigType?.GetProperty("TelemetryEnabled", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
 
     private readonly Counter<long>? _outboxDispatched;
+    private readonly Counter<long>? _markRetries;
+    private readonly Counter<long>? _markFailures;
     private readonly Histogram<int>? _publishBatchSize;
     private readonly ConcurrentDictionary<Type, string> _metricErrorTypes = new();
     private volatile Func<OutboxStatistics?>? _statisticsProvider;
@@ -70,6 +72,16 @@ internal sealed class OutboxDispatcherTelemetry : IDisposable
             "aster.messaging.outbox.dispatched",
             "{delivery}",
             "Number of outbox delivery dispatch outcomes.");
+
+        _markRetries = Meter.CreateCounter<long>(
+            "aster.messaging.outbox.mark_retries",
+            "{attempt}",
+            "Number of outbox mark-published retry attempts.");
+
+        _markFailures = Meter.CreateCounter<long>(
+            "aster.messaging.outbox.mark_failures",
+            "{operation}",
+            "Number of outbox mark-published operations that failed permanently.");
 
         _publishBatchSize = Meter.CreateHistogram<int>(
             "aster.messaging.publish.batch_size",
@@ -265,6 +277,37 @@ internal sealed class OutboxDispatcherTelemetry : IDisposable
         }
 
         _publishBatchSize.Record(batchSize, tags);
+    }
+
+    public void RecordMarkRetry(string kind, string reason, Exception? error, FrozenSet<Assembly> userAssemblies) =>
+        RecordMarkCounter(_markRetries, kind, reason, error, userAssemblies);
+
+    public void RecordMarkFailure(string kind, string reason, Exception? error, FrozenSet<Assembly> userAssemblies) =>
+        RecordMarkCounter(_markFailures, kind, reason, error, userAssemblies);
+
+    private void RecordMarkCounter(
+        Counter<long>? counter,
+        string kind,
+        string reason,
+        Exception? error,
+        FrozenSet<Assembly> userAssemblies)
+    {
+        if (counter is null)
+        {
+            return;
+        }
+
+        var tags = new TagList
+        {
+            { "kind", kind },
+            { "reason", reason },
+        };
+        if (error is not null)
+        {
+            tags.Add(ErrorType, MetricErrorType(error, userAssemblies));
+        }
+
+        counter.Add(1, tags);
     }
 
     public static string SpanErrorType(Exception exception)

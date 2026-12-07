@@ -292,7 +292,7 @@ internal sealed class OutboxPublisher<TDbContext> : IOutboxPublisher<TDbContext>
     {
         var dialectValue = dbContext.Model
             .FindEntityType(typeof(OutboxMessage))
-            ?.FindAnnotation("Aster:StoreDialect")
+            ?.FindAnnotation(AsterMessagingModelBuilderExtensions.StoreDialectAnnotationName)
             ?.Value;
         if (dialectValue is int dialectInt)
         {

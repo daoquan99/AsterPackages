@@ -175,18 +175,21 @@ public sealed class LoadRunContext : IAsyncDisposable
         }
     }
 
-    public static TBuilder ApplyContainerLimits<TBuilder, TContainer, TConfiguration>(TBuilder builder)
+    public static TBuilder ApplyContainerLimits<TBuilder, TContainer, TConfiguration>(
+        TBuilder builder,
+        long? memoryBytes = null)
         where TBuilder : ContainerBuilder<TBuilder, TContainer, TConfiguration>
         where TContainer : IContainer
         where TConfiguration : IContainerConfiguration
     {
+        var effectiveMemoryBytes = memoryBytes ?? ContainerMemoryBytes;
         return builder
             .WithCleanUp(true)
             .WithCreateParameterModifier(p =>
             {
                 p.HostConfig ??= new();
                 p.HostConfig.NanoCPUs = ContainerCpuNanoCores;
-                p.HostConfig.Memory = ContainerMemoryBytes;
+                p.HostConfig.Memory = effectiveMemoryBytes;
             });
     }
 

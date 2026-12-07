@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Collections.Frozen;
+using System.Data.Common;
 using System.Diagnostics;
 using System.IO;
 using System.Net.Sockets;
@@ -28,6 +29,10 @@ internal sealed class OutboxDispatcher : BackgroundService
 
     private static readonly TimeSpan ShutdownReleaseTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan CompletionTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan MarkInitialRetryDelay = TimeSpan.FromMilliseconds(100);
+    private static readonly TimeSpan MarkMaxRetryDelay = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan MinMarkAttemptTimeout = TimeSpan.FromMilliseconds(250);
+    private const double MarkRetryJitterFactor = 0.2;
     private static readonly TimeSpan CircuitInitialBackoff = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan CircuitMaxBackoff = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan DefaultLeaseSafetyMargin = TimeSpan.FromSeconds(2);
@@ -419,19 +424,16 @@ internal sealed class OutboxDispatcher : BackgroundService
                         await beforeMark(delivery, cancellationToken).ConfigureAwait(false);
                     }
 
-                    try
+                    var (succeeded, marked, failureReason, failureException, elapsedMarkTicks) = await ExecuteMarkWithRetryAsync(
+                        batchStartTimestamp,
+                        safetyMargin,
+                        kind: "single",
+                        ct => _store.MarkPublished(delivery.DeliveryId, delivery.LeaseToken, ct),
+                        cancellationToken).ConfigureAwait(false);
+                    markTicks += elapsedMarkTicks;
+
+                    if (succeeded)
                     {
-                        using var markCts = new CancellationTokenSource(CompletionTimeout);
-                        var markStart = _timeProvider.GetTimestamp();
-                        bool marked;
-                        try
-                        {
-                            marked = await _store.MarkPublished(delivery.DeliveryId, delivery.LeaseToken, markCts.Token).ConfigureAwait(false);
-                        }
-                        finally
-                        {
-                            markTicks += _timeProvider.GetTimestamp() - markStart;
-                        }
                         if (!marked)
                         {
                             OutboxDispatcherLog.LeaseLost(_logger, delivery.DeliveryId, delivery.TransportName, nameof(IOutboxStore.MarkPublished));
@@ -442,12 +444,12 @@ internal sealed class OutboxDispatcher : BackgroundService
                             RecordDispatchedOutcome("published", tags, error: null);
                         }
                     }
-                    catch (Exception ex)
+                    else
                     {
                         // Confirmed by transport; never Reschedule on SQL failure. Let lease expire (at-least-once duplicate, never loss).
-                        OutboxDispatcherLog.MarkPublishedFailed(_logger, delivery.DeliveryId, delivery.TransportName, FormatSafeError(ex));
-                        OutboxDispatcherTelemetry.SetError(dispatchScope.Activity, ex);
-                        RecordDispatchedOutcome("lease_lost", tags, ex);
+                        OutboxDispatcherLog.MarkPublishedFailed(_logger, delivery.DeliveryId, delivery.TransportName, failureReason!, FormatSafeError(failureException!));
+                        OutboxDispatcherTelemetry.SetError(dispatchScope.Activity, failureException);
+                        RecordDispatchedOutcome("lease_lost", tags, failureException);
                     }
 
                     processed++;
@@ -1160,53 +1162,197 @@ internal sealed class OutboxDispatcher : BackgroundService
             refs[i] = new OutboxLeaseRef(batchToFlush[i].Delivery.DeliveryId, batchToFlush[i].Delivery.LeaseToken);
         }
 
-        try
+        var beforeBatchMark = _testHooks?.BeforeBatchMark;
+        if (beforeBatchMark is not null)
         {
-            var beforeBatchMark = _testHooks?.BeforeBatchMark;
-            if (beforeBatchMark is not null)
+            try
             {
                 await beforeBatchMark(refs).ConfigureAwait(false);
             }
-
-            using var markCts = new CancellationTokenSource(CompletionTimeout);
-            var markStart = _timeProvider.GetTimestamp();
-            IReadOnlyList<Guid> lostIds;
-            try
+            catch (Exception ex)
             {
-                lostIds = await batchStore.MarkPublishedBatch(refs, markCts.Token).ConfigureAwait(false);
-            }
-            finally
-            {
-                ctx.AddMarkTicks(_timeProvider.GetTimestamp() - markStart);
-            }
-
-            if (lostIds.Count == 0)
-            {
+                _telemetry.RecordMarkFailure("batch", "non_transient_error", ex, _userAssemblies);
+                OutboxDispatcherLog.BatchMarkFailed(_logger, "non_transient_error", FormatSafeError(ex));
                 foreach (var item in batchToFlush)
                 {
-                    RecordDispatchedOutcome("published", item.Tags, error: null);
+                    RecordDispatchedOutcome("lease_lost", item.Tags, ex);
                 }
 
                 return;
             }
-
-            var lostSet = lostIds as HashSet<Guid> ?? [.. lostIds];
-            OutboxDispatcherLog.BatchMarkLeaseLost(_logger, lostSet.Count);
-            foreach (var item in batchToFlush)
-            {
-                var outcome = lostSet.Contains(item.Delivery.DeliveryId) ? "lease_lost" : "published";
-                RecordDispatchedOutcome(outcome, item.Tags, error: null);
-            }
         }
-        catch (Exception ex)
+
+        var (succeeded, lostIds, failureReason, failureException, elapsedMarkTicks) = await ExecuteMarkWithRetryAsync(
+            ctx.BatchStartTimestamp,
+            ctx.SafetyMargin,
+            kind: "batch",
+            ct => batchStore.MarkPublishedBatch(refs, ct),
+            ctx.HostCancellationToken).ConfigureAwait(false);
+        ctx.AddMarkTicks(elapsedMarkTicks);
+
+        if (!succeeded)
         {
             // Confirmed by transport; never Reschedule on SQL failure. Let lease expire (at-least-once duplicate, never loss).
-            OutboxDispatcherLog.BatchMarkFailed(_logger, FormatSafeError(ex));
+            OutboxDispatcherLog.BatchMarkFailed(_logger, failureReason!, FormatSafeError(failureException!));
             foreach (var item in batchToFlush)
             {
-                RecordDispatchedOutcome("lease_lost", item.Tags, ex);
+                RecordDispatchedOutcome("lease_lost", item.Tags, failureException);
+            }
+
+            return;
+        }
+
+        if (lostIds!.Count == 0)
+        {
+            foreach (var item in batchToFlush)
+            {
+                RecordDispatchedOutcome("published", item.Tags, error: null);
+            }
+
+            return;
+        }
+
+        var lostSet = lostIds as HashSet<Guid> ?? [.. lostIds];
+        OutboxDispatcherLog.BatchMarkLeaseLost(_logger, lostSet.Count);
+        foreach (var item in batchToFlush)
+        {
+            var outcome = lostSet.Contains(item.Delivery.DeliveryId) ? "lease_lost" : "published";
+            RecordDispatchedOutcome(outcome, item.Tags, error: null);
+        }
+    }
+
+    private async Task<(bool Succeeded, TResult? Result, string? FailureReason, Exception? FailureException, long MarkTicks)> ExecuteMarkWithRetryAsync<TResult>(
+        long batchStartTimestamp,
+        TimeSpan safetyMargin,
+        string kind,
+        Func<CancellationToken, Task<TResult>> operation,
+        CancellationToken hostCancellationToken)
+    {
+        long totalMarkTicks = 0;
+
+        for (var retryIndex = 0; ; retryIndex++)
+        {
+            var remainingLease = _options.LeaseDuration - _timeProvider.GetElapsedTime(batchStartTimestamp);
+            var remainingBudget = remainingLease - safetyMargin;
+            var perAttemptTimeout = ComputeMarkAttemptTimeout(remainingBudget, remainingLease);
+
+            Exception attemptError;
+            var markStart = _timeProvider.GetTimestamp();
+            try
+            {
+                using var markCts = new CancellationTokenSource(perAttemptTimeout, _timeProvider);
+                var result = await operation(markCts.Token).ConfigureAwait(false);
+                totalMarkTicks += _timeProvider.GetTimestamp() - markStart;
+                return (true, result, null, null, totalMarkTicks);
+            }
+            catch (Exception ex)
+            {
+                totalMarkTicks += _timeProvider.GetTimestamp() - markStart;
+                attemptError = ex;
+            }
+
+            string? stopReason = null;
+            if (hostCancellationToken.IsCancellationRequested)
+            {
+                stopReason = "shutdown_cancelled";
+            }
+            else if (!IsTransientMarkFailure(attemptError, hostCancellationToken))
+            {
+                stopReason = "non_transient_error";
+            }
+
+            if (stopReason is null)
+            {
+                var remainingAfterFailure = (_options.LeaseDuration - _timeProvider.GetElapsedTime(batchStartTimestamp)) - safetyMargin;
+                var backoff = ComputeMarkRetryDelay(retryIndex + 1, Random.Shared.NextDouble());
+                if (remainingAfterFailure <= MinMarkAttemptTimeout || remainingAfterFailure - backoff < MinMarkAttemptTimeout)
+                {
+                    stopReason = "lease_budget_exhausted";
+                }
+                else
+                {
+                    try
+                    {
+                        await Task.Delay(backoff, _timeProvider, hostCancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (hostCancellationToken.IsCancellationRequested)
+                    {
+                        stopReason = "shutdown_cancelled";
+                    }
+                }
+            }
+
+            if (stopReason is not null)
+            {
+                _telemetry.RecordMarkFailure(kind, stopReason, attemptError, _userAssemblies);
+                return (false, default, stopReason, attemptError, totalMarkTicks);
+            }
+
+            _telemetry.RecordMarkRetry(kind, "transient_error", attemptError, _userAssemblies);
+        }
+    }
+
+    private static TimeSpan ComputeMarkAttemptTimeout(TimeSpan remainingBudget, TimeSpan remainingLease)
+    {
+        if (remainingBudget > TimeSpan.Zero)
+        {
+            var slice = TimeSpan.FromTicks(remainingBudget.Ticks / 3);
+            if (slice < MinMarkAttemptTimeout)
+            {
+                return MinMarkAttemptTimeout;
+            }
+
+            return slice > CompletionTimeout ? CompletionTimeout : slice;
+        }
+
+        if (remainingLease > MinMarkAttemptTimeout)
+        {
+            return remainingLease < CompletionTimeout ? remainingLease : CompletionTimeout;
+        }
+
+        return MinMarkAttemptTimeout;
+    }
+
+    private static TimeSpan ComputeMarkRetryDelay(int retryAttempt, double jitterSample)
+    {
+        var clampedAttempt = Math.Max(1, retryAttempt);
+        var clampedSample = Math.Clamp(jitterSample, 0.0, 1.0);
+        var exponent = Math.Min(clampedAttempt - 1, 16);
+        var rawMs = MarkInitialRetryDelay.TotalMilliseconds * Math.Pow(2.0, exponent);
+        var baseMs = Math.Min(MarkMaxRetryDelay.TotalMilliseconds, rawMs);
+        var offset = (clampedSample * 2.0 - 1.0) * MarkRetryJitterFactor;
+        return TimeSpan.FromMilliseconds(Math.Max(1.0, baseMs * (1.0 + offset)));
+    }
+
+    private static bool IsTransientMarkFailure(Exception exception, CancellationToken hostCancellationToken)
+    {
+        for (var current = exception; current is not null; current = current.InnerException)
+        {
+            if (current is OperationCanceledException)
+            {
+                return !hostCancellationToken.IsCancellationRequested;
+            }
+
+            if (current is DbException or TimeoutException or SocketException)
+            {
+                return true;
+            }
+
+            if (current is MessagingException && current.Data["Aster.Messaging.Persistence.DeadlockRetryExhausted"] is true)
+            {
+                return true;
+            }
+
+            if (current.GetType().FullName is "MongoDB.Driver.MongoConnectionException"
+                or "MongoDB.Driver.MongoExecutionTimeoutException"
+                or "MongoDB.Driver.MongoNotPrimaryException"
+                or "MongoDB.Driver.MongoNodeIsRecoveringException")
+            {
+                return true;
             }
         }
+
+        return false;
     }
 
     private async Task ReleaseRemainingMarkedZeroAsync(

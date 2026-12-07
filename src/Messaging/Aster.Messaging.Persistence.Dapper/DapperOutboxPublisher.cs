@@ -27,14 +27,17 @@ internal sealed class DapperOutboxPublisher(
         IDapperPersistenceProvider provider,
         IOutboxIdGenerator? explicitGenerator)
     {
-        if (explicitGenerator is not null)
+        if (string.Equals(provider.ProviderName, "SqlServer", StringComparison.OrdinalIgnoreCase))
         {
-            return explicitGenerator;
+            return SqlServerOutboxIdGenerator.Shared;
         }
 
-        return string.Equals(provider.ProviderName, "SqlServer", StringComparison.OrdinalIgnoreCase)
-            ? SqlServerOutboxIdGenerator.Shared
-            : UuidV7DapperOutboxIdGenerator.Instance;
+        if (string.Equals(provider.ProviderName, "PostgreSql", StringComparison.OrdinalIgnoreCase))
+        {
+            return UuidV7DapperOutboxIdGenerator.Instance;
+        }
+
+        return explicitGenerator ?? UuidV7DapperOutboxIdGenerator.Instance;
     }
 
     public Task EnqueueAsync<TMessage>(TMessage message) where TMessage : notnull =>

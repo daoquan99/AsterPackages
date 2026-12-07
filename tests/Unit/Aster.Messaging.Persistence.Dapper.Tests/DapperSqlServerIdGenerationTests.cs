@@ -182,6 +182,50 @@ public sealed class DapperSqlServerIdGenerationTests
         }
     }
 
+    [Fact]
+    public async Task PostgreSqlDapperPublisher_IgnoresForeignGlobalSqlServerIdGeneratorInSameServiceCollection()
+    {
+        var fakeTime = new FakeTimeProvider(new DateTimeOffset(2026, 12, 7, 12, 30, 0, TimeSpan.Zero));
+        var pgProvider = new StubCapturingDapperProvider("PostgreSql");
+
+        var services = new ServiceCollection();
+        services.AddSingleton<TimeProvider>(fakeTime);
+        services.AddSingleton<Aster.Messaging.Persistence.IOutboxIdGenerator>(
+            Aster.Messaging.Persistence.SqlServerOutboxIdGenerator.Shared);
+        services.AddAsterMessaging(m =>
+        {
+            m.AddTransport<Aster.Messaging.Transport.InMemory.InMemoryTransport>("inmemory");
+            m.AddMessageContract<DapperSampleEvent>();
+        });
+        AsterDapperPersistenceServiceCollectionExtensions.RegisterProviderCore(
+            services,
+            pgProvider.ProviderName,
+            pgProvider.ValidateSchemaName,
+            _ => pgProvider,
+            o =>
+            {
+                o.ConnectionString = "Host=127.0.0.1;Database=Dummy;Username=postgres;Password=dummy;";
+                o.BulkInsertThreshold = 50;
+                o.DefaultTransport = "inmemory";
+                o.ValidateSchemaOnStartup = false;
+            });
+
+        await using var sp = services.BuildServiceProvider();
+        await using var conn = new StubDbConnection();
+        await using var tx = new StubDbTransaction(conn);
+
+        var publisher = sp.GetRequiredService<IDapperOutboxPublisher>();
+        await publisher.EnqueueAsync(conn, tx, new DapperSampleEvent("pg-mixed-di"));
+
+        var delivery = Assert.Single(pgProvider.Deliveries);
+        var version = delivery.Id.ToByteArray(bigEndian: true)[6] >> 4;
+#if NET9_0_OR_GREATER
+        Assert.Equal(7, version);
+#else
+        Assert.Equal(4, version);
+#endif
+    }
+
     private static ServiceProvider BuildDapperSp(StubCapturingDapperProvider provider, TimeProvider timeProvider)
     {
         var services = new ServiceCollection();

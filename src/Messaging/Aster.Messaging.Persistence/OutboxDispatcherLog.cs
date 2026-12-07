@@ -13,8 +13,8 @@ internal static partial class OutboxDispatcherLog
     [LoggerMessage(
         EventId = 2002,
         Level = LogLevel.Error,
-        Message = "Outbox delivery {DeliveryId} on transport '{TransportName}' was confirmed by transport but MarkPublished failed with {ExceptionType}; leaving lease to expire (at-least-once duplicate possible).")]
-    public static partial void MarkPublishedFailed(ILogger logger, Guid deliveryId, string transportName, string exceptionType);
+        Message = "Outbox delivery {DeliveryId} on transport '{TransportName}' was confirmed by transport but MarkPublished failed ({Reason}) with {ExceptionType}; leaving lease to expire (at-least-once duplicate possible).")]
+    public static partial void MarkPublishedFailed(ILogger logger, Guid deliveryId, string transportName, string reason, string exceptionType);
 
     [LoggerMessage(
         EventId = 2003,
@@ -73,8 +73,8 @@ internal static partial class OutboxDispatcherLog
     [LoggerMessage(
         EventId = 3061,
         Level = LogLevel.Warning,
-        Message = "Outbox dispatcher MarkPublishedBatch failed with {ExceptionType}; leaving buffered leases to expire (at-least-once duplicate possible).")]
-    public static partial void BatchMarkFailed(ILogger logger, string exceptionType);
+        Message = "Outbox dispatcher MarkPublishedBatch failed ({Reason}) with {ExceptionType}; leaving buffered leases to expire (at-least-once duplicate possible).")]
+    public static partial void BatchMarkFailed(ILogger logger, string reason, string exceptionType);
 
     [LoggerMessage(
         EventId = 3062,

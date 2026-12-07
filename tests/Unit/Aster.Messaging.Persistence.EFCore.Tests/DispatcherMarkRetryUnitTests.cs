@@ -2,7 +2,10 @@ using System.Collections.Concurrent;
 using System.Data.Common;
 using System.Diagnostics.Metrics;
 using System.Text;
+using Aster.Messaging;
 using Aster.Messaging.Persistence;
+using Aster.Messaging.Persistence.EntityFrameworkCore;
+using Aster.Messaging.Transport;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Time.Testing;
@@ -45,7 +48,7 @@ public sealed class DispatcherMarkRetryUnitTests
 
         var transport = new StubTransportPublisher();
         var logger = new TestLogger<OutboxDispatcher>();
-        var telemetry = new OutboxDispatcherTelemetry();
+        using var telemetry = new OutboxDispatcherTelemetry(enabled: true);
         using var dispatcher = new OutboxDispatcher(
             store,
             transport,
@@ -102,7 +105,7 @@ public sealed class DispatcherMarkRetryUnitTests
 
         var transport = new StubTransportPublisher();
         var logger = new TestLogger<OutboxDispatcher>();
-        var telemetry = new OutboxDispatcherTelemetry();
+        using var telemetry = new OutboxDispatcherTelemetry(enabled: true);
         using var dispatcher = new OutboxDispatcher(
             store,
             transport,
@@ -157,10 +160,11 @@ public sealed class DispatcherMarkRetryUnitTests
         long retryMetric = 0;
         long failureMetric = 0;
         long leaseLostDispatched = 0;
+        using var telemetry = new OutboxDispatcherTelemetry(enabled: true);
         using var meterListener = new MeterListener();
         meterListener.InstrumentPublished = (instrument, listener) =>
         {
-            if (instrument.Meter.Name == "Aster.Messaging.Persistence")
+            if (ReferenceEquals(instrument.Meter, telemetry.Meter))
             {
                 listener.EnableMeasurementEvents(instrument);
             }
@@ -190,7 +194,6 @@ public sealed class DispatcherMarkRetryUnitTests
 
         var transport = new StubTransportPublisher();
         var logger = new TestLogger<OutboxDispatcher>();
-        var telemetry = new OutboxDispatcherTelemetry();
         var startTs = fakeTime.GetTimestamp();
 
         using var dispatcher = new OutboxDispatcher(
@@ -400,6 +403,169 @@ public sealed class DispatcherMarkRetryUnitTests
             $"Expected derived per-attempt timeout < 4.5s, observed {attempt1CancelledAt}.");
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public async Task Dispatcher_MarkRetry_ShutdownCancellationDuringBackoff_StopsImmediately(int concurrency)
+    {
+        var fakeTime = new FakeTimeProvider(new DateTimeOffset(2026, 12, 7, 10, 30, 0, TimeSpan.Zero));
+        var store = new RetryStubOutboxStore(fakeTime);
+        store.EnqueuePending("msg-cancel-backoff");
+
+        using var shutdownCts = new CancellationTokenSource();
+        var attempts = 0;
+        var firstFailed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        store.OnMarkPublished = (_, _, _) =>
+        {
+            Interlocked.Increment(ref attempts);
+            firstFailed.TrySetResult();
+            throw new FakeTransientDbException("transient error");
+        };
+        store.OnMarkPublishedBatch = (_, _) =>
+        {
+            Interlocked.Increment(ref attempts);
+            firstFailed.TrySetResult();
+            throw new FakeTransientDbException("transient error");
+        };
+
+        var logger = new TestLogger<OutboxDispatcher>();
+        using var dispatcher = new OutboxDispatcher(
+            store,
+            new StubTransportPublisher(),
+            new StubTopology(),
+            new StartedBusState(),
+            Options.Create(new OutboxDispatcherOptions
+            {
+                BatchSize = 10,
+                LeaseDuration = TimeSpan.FromSeconds(30),
+                PublishTimeout = TimeSpan.FromSeconds(5),
+                MaxPublishConcurrency = concurrency,
+            }),
+            logger,
+            fakeTime);
+
+        var runTask = dispatcher.RunOnceAsync(shutdownCts.Token);
+        await firstFailed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(20);
+        shutdownCts.Cancel();
+
+        await runTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(1, attempts);
+        Assert.Equal(0, store.RescheduleCalls);
+        var expectedEventId = concurrency == 1 ? 2002 : 3061;
+        var failureLog = Assert.Single(logger.Entries, e => e.EventId.Id == expectedEventId);
+        Assert.Contains("shutdown_cancelled", failureLog.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public async Task Dispatcher_Mark_NonTransientError_DoesNotRetryAndLogsOnce(int concurrency)
+    {
+        var fakeTime = new FakeTimeProvider(new DateTimeOffset(2026, 12, 7, 10, 35, 0, TimeSpan.Zero));
+        var store = new RetryStubOutboxStore(fakeTime);
+        store.EnqueuePending("msg-nontransient-1");
+
+        var attempts = 0;
+        store.OnMarkPublished = (_, _, _) =>
+        {
+            Interlocked.Increment(ref attempts);
+            throw new InvalidOperationException("ASTER-SECRET-SENTINEL contract error");
+        };
+        store.OnMarkPublishedBatch = (_, _) =>
+        {
+            Interlocked.Increment(ref attempts);
+            throw new InvalidOperationException("ASTER-SECRET-SENTINEL contract error");
+        };
+
+        var logger = new TestLogger<OutboxDispatcher>();
+        using var dispatcher = new OutboxDispatcher(
+            store,
+            new StubTransportPublisher(),
+            new StubTopology(),
+            new StartedBusState(),
+            Options.Create(new OutboxDispatcherOptions
+            {
+                BatchSize = 10,
+                LeaseDuration = TimeSpan.FromSeconds(30),
+                PublishTimeout = TimeSpan.FromSeconds(5),
+                MaxPublishConcurrency = concurrency,
+            }),
+            logger,
+            fakeTime);
+
+        var processed = await dispatcher.RunOnceAsync(CancellationToken.None);
+
+        Assert.Equal(1, processed);
+        Assert.Equal(1, attempts);
+        Assert.Equal(0, store.RescheduleCalls);
+        var expectedEventId = concurrency == 1 ? 2002 : 3061;
+        var failureLog = Assert.Single(logger.Entries, e => e.EventId.Id == expectedEventId);
+        Assert.Contains("non_transient_error", failureLog.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("ASTER-SECRET-SENTINEL", failureLog.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public async Task Dispatcher_Mark_SmallPositiveRemainingBudget_UsesMinAttemptFloorAndReportsMarkDuration(int concurrency)
+    {
+        var fakeTime = new FakeTimeProvider(new DateTimeOffset(2026, 12, 7, 10, 40, 0, TimeSpan.Zero));
+        var store = new RetryStubOutboxStore(fakeTime);
+        store.EnqueuePending("msg-small-budget-1");
+
+        var attempts = 0;
+        store.OnMarkPublished = async (id, token, ct) =>
+        {
+            Interlocked.Increment(ref attempts);
+            await Task.Delay(TimeSpan.FromMilliseconds(50), fakeTime, ct);
+            return store.CommitSinglePublished(id, token);
+        };
+        store.OnMarkPublishedBatch = async (refs, ct) =>
+        {
+            Interlocked.Increment(ref attempts);
+            await Task.Delay(TimeSpan.FromMilliseconds(50), fakeTime, ct);
+            return store.CommitBatchPublished(refs);
+        };
+
+        var transport = new StubTransportPublisher
+        {
+            // Lease=12s, PublishTimeout=5s -> safetyMargin<=2s; advancing 9.99s leaves ~10ms remainingBudget (<250ms floor).
+            OnPublish = () => fakeTime.Advance(TimeSpan.FromMilliseconds(9_990)),
+        };
+
+        var logger = new TestLogger<OutboxDispatcher>();
+        using var dispatcher = new OutboxDispatcher(
+            store,
+            transport,
+            new StubTopology(),
+            new StartedBusState(),
+            Options.Create(new OutboxDispatcherOptions
+            {
+                BatchSize = 10,
+                LeaseDuration = TimeSpan.FromSeconds(12),
+                PublishTimeout = TimeSpan.FromSeconds(5),
+                MaxPublishConcurrency = concurrency,
+            }),
+            logger,
+            fakeTime);
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var runTask = dispatcher.RunOnceAsync(cts.Token);
+        await DriveFakeTimeUntilAsync(fakeTime, runTask, TimeSpan.FromMilliseconds(10), cts.Token);
+        var processed = await runTask;
+
+        Assert.Equal(1, processed);
+        Assert.Equal(1, attempts);
+        Assert.Single(store.PublishedDeliveryIds);
+        Assert.DoesNotContain(logger.Entries, e => e.EventId.Id is 2002 or 3061);
+
+        var diagLog = Assert.Single(logger.Entries, e => e.EventId.Id == 3065);
+        Assert.DoesNotContain("mark=0.0ms", diagLog.Message, StringComparison.Ordinal);
+        Assert.Contains("mark=50.0ms", diagLog.Message, StringComparison.Ordinal);
+    }
+
     private static async Task DriveFakeTimeUntilAsync(
         FakeTimeProvider fakeTime,
         Task targetTask,
@@ -452,7 +618,14 @@ public sealed class DispatcherMarkRetryUnitTests
                 new Dictionary<string, string>(),
                 Encoding.UTF8.GetBytes(secretBody));
 
-            _pending.Enqueue(new ClaimedOutboxDelivery(deliveryId, leaseToken, 1, "inmem", "dest", null, env));
+            _pending.Enqueue(new ClaimedOutboxDelivery(
+                deliveryId,
+                leaseToken,
+                1,
+                "inmem",
+                $"{OutboxDestinations.PublishPrefix}unit.retry.event/v1",
+                null,
+                env));
         }
 
         public bool CommitSinglePublished(Guid deliveryId, Guid leaseToken)
@@ -540,6 +713,13 @@ public sealed class DispatcherMarkRetryUnitTests
             return Task.FromResult(new TransportPublishResult(true, true));
         }
 
+        public Task<TransportPublishResult> Send(string transportName, string destination, MessageEnvelope envelope, CancellationToken cancellationToken = default)
+        {
+            OnPublish?.Invoke();
+            PublishedMessageIds.Enqueue(envelope.MessageId);
+            return Task.FromResult(new TransportPublishResult(true, true));
+        }
+
         public Task<IReadOnlyList<TransportBatchResult>> PublishBatch(string transportName, IReadOnlyList<TransportBatchItem> items, CancellationToken cancellationToken = default)
         {
             OnPublish?.Invoke();
@@ -559,15 +739,21 @@ public sealed class DispatcherMarkRetryUnitTests
         public string DefaultTransport => "inmem";
         public IReadOnlyList<string> Transports => ["inmem"];
         public IReadOnlyList<EndpointDefinition> Endpoints => [];
-        public IReadOnlyDictionary<string, Type> ConsumerBindings => new Dictionary<string, Type>();
+        public IReadOnlyDictionary<string, Type> EndpointConsumers => new Dictionary<string, Type>();
     }
 
     private sealed class StartedBusState : IMessageBusState
     {
         public bool IsStarted => true;
         public Task WhenStarted(CancellationToken cancellationToken = default) => Task.CompletedTask;
-        public TransportCapabilities GetTransportCapabilities(string transportName) =>
-            new(SupportsPublisherConfirms: true, SupportsBatchPublish: true);
+        public ITransportCapabilities GetTransportCapabilities(string transportName) =>
+            new TransportCapabilities
+            {
+                PublisherConfirms = true,
+                MessagingSystem = "inmem",
+            };
+        public TransportHealth GetTransportHealth(string transportName) =>
+            new(TransportHealthStatus.Healthy, "connected");
     }
 
     private sealed class TestLogger<T> : ILogger<T>

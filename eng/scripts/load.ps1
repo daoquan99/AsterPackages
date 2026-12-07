@@ -473,7 +473,7 @@ try {
     [void]$sb.AppendLine("- **.NET SDK / Runtime:** $sdkVersion (pinned: $pinnedSdk) / $frameworkDesc")
     [void]$sb.AppendLine("- **Docker Engine / Desktop:** $dockerVersion")
     [void]$sb.AppendLine("- **WSL2 Kernel:** $wslKernel")
-    [void]$sb.AppendLine("- **Container limits:** 2 CPU (``NanoCPUs=2000000000``), 2 GiB RAM (``Memory=2147483648``; ``MSSQL_MEMORY_LIMIT_MB=2048`` for SQL Server); Ryuk enabled")
+    [void]$sb.AppendLine("- **Container limits:** 2 CPU (``NanoCPUs=2000000000``), 2 GiB RAM (``Memory=2147483648``; ``MSSQL_MEMORY_LIMIT_MB=1536`` for SQL Server); Ryuk enabled")
     [void]$sb.AppendLine("- **Knobs:** ``messages=$Messages``, ``warmup=$Warmup``, ``payload-bytes=$PayloadBytes``, ``producers=$Producers``, ``consumer-concurrency=$ConsumerConcurrency``, ``prefetch=$Prefetch``, ``repeat=$Repeat``, ``publish-mode=$PublishMode``, ``batch-size=$BatchSize``, ``outbox-concurrency=$OutboxConcurrency``, ``outbox-batch=$OutboxBatch``, ``kafka-linger-ms=$lingerDisplay``, ``kafka-batch-bytes=$batchBytesDisplay``, ``kafka-compression=$KafkaCompression``, ``inbox-duplicates=$($InboxDuplicates.ToString('0.###', $inv))``, ``inbox-check=$InboxCheck``, ``affinity=$Affinity``, ``rabbit-publisher-channels=$pubChannelsDisplay``")
     if ($images.Count -gt 0) {
         [void]$sb.AppendLine("- **Container images (with digests):**")

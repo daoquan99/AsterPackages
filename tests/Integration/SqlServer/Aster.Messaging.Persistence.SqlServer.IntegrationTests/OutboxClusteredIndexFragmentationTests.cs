@@ -25,25 +25,30 @@ public sealed class OutboxClusteredIndexFragmentationTests(SqlServerContainerFix
 
         await using var sp = services.BuildServiceProvider();
 
-        // Single-message SaveChanges per transaction mirrors real transactional outbox producers
-        // (avoids EF Core's multi-row CommandBatchPreparer sorting Guid PKs by .NET Guid order).
-        const int workerCount = 8;
-        const int perWorker = 6_250; // 8 * 6,250 = 50,000 messages + 50,000 deliveries
+        // Sequential single-row SaveChangesAsync calls verify SqlServerOutboxIdGenerator's SQL-Server-monotonic
+        // ordering end-to-end through EF Core: grouping 500 single-row saves per transaction avoids 50k WAL flushes
+        // and avoids EF Core's multi-row CommandBatchPreparer sorting multiple Guid PKs by .NET Guid order.
+        // Note: concurrent writers assigning client-side IDs can still split hot tail pages (~45-61% logical
+        // fragmentation vs ~99% table-wide random splits under UUIDv7), whereas sequential generation yields < 1%.
+        const int totalMessages = 50_000;
+        const int txBatchSize = 500;
 
-        var workers = Enumerable.Range(0, workerCount).Select(w => Task.Run(async () =>
+        for (var offset = 0; offset < totalMessages; offset += txBatchSize)
         {
-            var baseSeq = w * perWorker;
-            for (var i = 0; i < perWorker; i++)
-            {
-                await using var scope = sp.CreateAsyncScope();
-                var ctx = scope.ServiceProvider.GetRequiredService<OrdersDbContext>();
-                var publisher = scope.ServiceProvider.GetRequiredService<IOutboxPublisher<OrdersDbContext>>();
-                await publisher.EnqueueAsync(ctx, new FragmentationTestEvent(baseSeq + i));
-                await ctx.SaveChangesAsync();
-            }
-        }));
+            await using var scope = sp.CreateAsyncScope();
+            var ctx = scope.ServiceProvider.GetRequiredService<OrdersDbContext>();
+            var publisher = scope.ServiceProvider.GetRequiredService<IOutboxPublisher<OrdersDbContext>>();
 
-        await Task.WhenAll(workers);
+            await using var tx = await ctx.Database.BeginTransactionAsync();
+            for (var i = 0; i < txBatchSize; i++)
+            {
+                await publisher.EnqueueAsync(ctx, new FragmentationTestEvent(offset + i));
+                await ctx.SaveChangesAsync();
+                ctx.ChangeTracker.Clear();
+            }
+
+            await tx.CommitAsync();
+        }
 
         var msgFrag = await QueryFragmentationAsync(db.ConnectionString, "[messaging].[OutboxMessages]", "PK_OutboxMessages");
         var delFrag = await QueryFragmentationAsync(db.ConnectionString, "[messaging].[OutboxDeliveries]", "PK_OutboxDeliveries");

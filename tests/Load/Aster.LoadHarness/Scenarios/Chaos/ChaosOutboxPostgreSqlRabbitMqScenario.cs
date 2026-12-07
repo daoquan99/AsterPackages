@@ -40,8 +40,8 @@ public sealed class ChaosOutboxPostgreSqlRabbitMqScenario : ILoadScenario
 
         try
         {
-            var outboxConcurrency = options.OutboxConcurrencySpecified ? options.OutboxConcurrency : 4;
-            var outboxBatch = options.OutboxBatchSpecified ? options.OutboxBatch : 50;
+            var outboxConcurrency = options.ResolveOutboxConcurrency();
+            var outboxBatch = options.ResolveOutboxBatch();
             var prefetch = options.ResolveRabbitPrefetch(256);
             var poolTarget = Math.Max(128, outboxConcurrency + options.ConsumerConcurrency + 32);
 

@@ -283,7 +283,9 @@ internal static class SqlServerOutboxDrainHelper
         Func<long, string?>? partitionKeySelector,
         CancellationToken cancellationToken)
     {
-        var sqlContainer = LoadContainerHelpers.BuildSqlServerContainer();
+        var sqlContainer = LoadContainerHelpers.BuildSqlServerContainer(
+            sqlMemoryMb: options.ResolveSqlMemoryMb(),
+            containerMemoryMb: options.ResolveContainerMemoryMb());
         context.RegisterForDisposal(sqlContainer);
         context.RegisterForDisposal(brokerContainer);
 

@@ -97,8 +97,8 @@ public static class LoadReporter
             Knobs: new JsonRunKnobs(
                 PublishMode: options.PublishMode == PublishMode.Batch ? "batch" : "single",
                 BatchSize: options.BatchSize,
-                OutboxConcurrency: options.OutboxConcurrency,
-                OutboxBatch: options.OutboxBatch,
+                OutboxConcurrency: options.ResolveOutboxConcurrency(),
+                OutboxBatch: options.ResolveOutboxBatch(),
                 KafkaLingerMs: options.KafkaLingerMs,
                 KafkaBatchBytes: options.KafkaBatchBytes,
                 KafkaCompression: options.KafkaCompression.ToString().ToLowerInvariant(),
@@ -200,7 +200,11 @@ public static class LoadReporter
         sb.AppendLine(CultureInfo.InvariantCulture, $"- **Hybrid CPU:** {hybridText}");
         sb.AppendLine(CultureInfo.InvariantCulture, $"- **Process affinity:** {affinityText}");
         sb.AppendLine(CultureInfo.InvariantCulture, $"- **Power source:** {power.DisplayText}");
-        sb.AppendLine("- **Container limits:** 2 CPU (`NanoCPUs=2000000000`), 2 GiB RAM (`MSSQL_MEMORY_LIMIT_MB=2048` for SQL Server)");
+        var containerMb = options.ResolveContainerMemoryMb();
+        var ramDisplay = containerMb % 1024 == 0
+            ? $"{containerMb / 1024} GiB RAM"
+            : $"{containerMb} MiB RAM";
+        sb.AppendLine(CultureInfo.InvariantCulture, $"- **Container limits:** 2 CPU (`NanoCPUs=2000000000`), {ramDisplay} (`MSSQL_MEMORY_LIMIT_MB={options.ResolveSqlMemoryMb()}` for SQL Server)");
         var prefetchDisplay = options.FormatEffectivePrefetch();
         var budgetDisplay = options.RabbitPrefetchBudgetBytes switch
         {
@@ -208,7 +212,7 @@ public static class LoadReporter
             0 => "unlimited",
             { } bytes => bytes.ToString(CultureInfo.InvariantCulture),
         };
-        sb.AppendLine(CultureInfo.InvariantCulture, $"- **Knobs:** `publish-mode={(options.PublishMode == PublishMode.Batch ? "batch" : "single")}`, `batch-size={options.BatchSize}`, `outbox-concurrency={options.OutboxConcurrency}`, `outbox-batch={options.OutboxBatch}`, `kafka-linger-ms={options.KafkaLingerMs?.ToString(CultureInfo.InvariantCulture) ?? "default"}`, `kafka-batch-bytes={options.KafkaBatchBytes?.ToString(CultureInfo.InvariantCulture) ?? "default"}`, `kafka-compression={options.KafkaCompression.ToString().ToLowerInvariant()}`, `inbox-check={(options.InboxCheck == InboxCheckMode.CheckFirst ? "check-first" : "insert-first")}`, `affinity={options.Affinity}`, `prefetch={prefetchDisplay}`, `rabbit-separate-connections={(options.RabbitSeparateConnections is { } sep ? (sep ? "true" : "false") : "default")}`, `rabbit-publisher-channels={options.RabbitPublisherChannels?.ToString(CultureInfo.InvariantCulture) ?? "default"}`, `rabbit-prefetch-budget-bytes={budgetDisplay}`, `rabbit-max-message-bytes={options.RabbitMaxMessageBytes?.ToString(CultureInfo.InvariantCulture) ?? "default"}`");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"- **Knobs:** `publish-mode={(options.PublishMode == PublishMode.Batch ? "batch" : "single")}`, `batch-size={options.BatchSize}`, `outbox-concurrency={options.ResolveOutboxConcurrency()}`, `outbox-batch={options.ResolveOutboxBatch()}`, `kafka-linger-ms={options.KafkaLingerMs?.ToString(CultureInfo.InvariantCulture) ?? "default"}`, `kafka-batch-bytes={options.KafkaBatchBytes?.ToString(CultureInfo.InvariantCulture) ?? "default"}`, `kafka-compression={options.KafkaCompression.ToString().ToLowerInvariant()}`, `inbox-check={(options.InboxCheck == InboxCheckMode.CheckFirst ? "check-first" : "insert-first")}`, `affinity={options.Affinity}`, `prefetch={prefetchDisplay}`, `rabbit-separate-connections={(options.RabbitSeparateConnections is { } sep ? (sep ? "true" : "false") : "default")}`, `rabbit-publisher-channels={options.RabbitPublisherChannels?.ToString(CultureInfo.InvariantCulture) ?? "default"}`, `rabbit-prefetch-budget-bytes={budgetDisplay}`, `rabbit-max-message-bytes={options.RabbitMaxMessageBytes?.ToString(CultureInfo.InvariantCulture) ?? "default"}`");
         sb.AppendLine();
         sb.AppendLine("## Results");
         sb.AppendLine();
