@@ -23,12 +23,15 @@ internal sealed class OutboxDispatcherTestHooks
     public Action<Guid>? OnItemStarted { get; set; }
 
     public Func<ClaimedOutboxDelivery, CancellationToken, Task>? BeforePermitAcquire { get; set; }
+
+    public int? BatchMarkFlushThreshold { get; set; }
 }
 
 internal sealed class OutboxDispatcher : BackgroundService
 {
     private const int MaxErrorLength = 4000;
     private const int BatchMarkFlushThreshold = 100;
+    private const int MaxAtomicBatchMarkChunkSize = 500;
 
     private static readonly TimeSpan ShutdownReleaseTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan CompletionTimeout = TimeSpan.FromSeconds(5);
@@ -328,8 +331,7 @@ internal sealed class OutboxDispatcher : BackgroundService
                 {
                     nextUnprocessedIndex = i + 1;
                     OutboxDispatcherTelemetry.SetError(dispatchScope.Activity);
-                    var deadLettered = await MarkDeadLetteredSafeAsync(delivery, "max-attempts-exceeded").ConfigureAwait(false);
-                    RecordDispatchedOutcome(deadLettered ? "dead_lettered" : "lease_lost", tags, error: null);
+                    await RecordDeadLetterOutcomeAsync(delivery, "max-attempts-exceeded", tags, publishError: null, cancellationToken).ConfigureAwait(false);
                     processed++;
                     continue;
                 }
@@ -338,8 +340,7 @@ internal sealed class OutboxDispatcher : BackgroundService
                 {
                     nextUnprocessedIndex = i + 1;
                     OutboxDispatcherTelemetry.SetError(dispatchScope.Activity);
-                    var deadLettered = await MarkDeadLetteredSafeAsync(delivery, "invalid-envelope").ConfigureAwait(false);
-                    RecordDispatchedOutcome(deadLettered ? "dead_lettered" : "lease_lost", tags, error: null);
+                    await RecordDeadLetterOutcomeAsync(delivery, "invalid-envelope", tags, publishError: null, cancellationToken).ConfigureAwait(false);
                     processed++;
                     continue;
                 }
@@ -378,8 +379,7 @@ internal sealed class OutboxDispatcher : BackgroundService
                 {
                     nextUnprocessedIndex = i + 1;
                     OutboxDispatcherTelemetry.SetError(dispatchScope.Activity, ex);
-                    var deadLettered = await MarkDeadLetteredSafeAsync(delivery, FormatSafeError(ex)).ConfigureAwait(false);
-                    RecordDispatchedOutcome(deadLettered ? "dead_lettered" : "lease_lost", tags, ex);
+                    await RecordDeadLetterOutcomeAsync(delivery, FormatSafeError(ex), tags, ex, cancellationToken).ConfigureAwait(false);
                     processed++;
                     continue;
                 }
@@ -387,8 +387,7 @@ internal sealed class OutboxDispatcher : BackgroundService
                 {
                     nextUnprocessedIndex = i + 1;
                     OutboxDispatcherTelemetry.SetError(dispatchScope.Activity, ex);
-                    var deadLettered = await MarkDeadLetteredSafeAsync(delivery, FormatSafeError(ex)).ConfigureAwait(false);
-                    RecordDispatchedOutcome(deadLettered ? "dead_lettered" : "lease_lost", tags, ex);
+                    await RecordDeadLetterOutcomeAsync(delivery, FormatSafeError(ex), tags, ex, cancellationToken).ConfigureAwait(false);
                     processed++;
                     continue;
                 }
@@ -403,8 +402,7 @@ internal sealed class OutboxDispatcher : BackgroundService
                 {
                     nextUnprocessedIndex = i + 1;
                     OutboxDispatcherTelemetry.SetError(dispatchScope.Activity, ex);
-                    var outcome = await HandleMessageFailureAsync(delivery, FormatSafeError(ex)).ConfigureAwait(false);
-                    RecordDispatchedOutcome(outcome, tags, ex);
+                    await RecordFailureOutcomeAsync(delivery, FormatSafeError(ex), tags, ex, cancellationToken).ConfigureAwait(false);
                     processed++;
                     continue;
                 }
@@ -460,15 +458,13 @@ internal sealed class OutboxDispatcher : BackgroundService
                 else if (!result.Routed)
                 {
                     OutboxDispatcherTelemetry.SetError(dispatchScope.Activity);
-                    var outcome = await HandleMessageFailureAsync(delivery, "TransportPublishResult:Unroutable").ConfigureAwait(false);
-                    RecordDispatchedOutcome(outcome, tags, error: null);
+                    await RecordFailureOutcomeAsync(delivery, "TransportPublishResult:Unroutable", tags, publishError: null, cancellationToken).ConfigureAwait(false);
                     processed++;
                 }
                 else
                 {
                     OutboxDispatcherTelemetry.SetError(dispatchScope.Activity);
-                    var outcome = await HandleMessageFailureAsync(delivery, "TransportPublishResult:NotConfirmed").ConfigureAwait(false);
-                    RecordDispatchedOutcome(outcome, tags, error: null);
+                    await RecordFailureOutcomeAsync(delivery, "TransportPublishResult:NotConfirmed", tags, publishError: null, cancellationToken).ConfigureAwait(false);
                     processed++;
                 }
             }
@@ -544,8 +540,7 @@ internal sealed class OutboxDispatcher : BackgroundService
                     itemStates[i] = 1;
                     using var scope = _telemetry.StartDispatch(delivery, tags.TransportTag, tags.DestinationTag, tags.ContractTag, tags.EndpointTag, tags.MessagingSystem);
                     OutboxDispatcherTelemetry.SetError(scope.Activity);
-                    var deadLettered = await MarkDeadLetteredSafeAsync(delivery, "max-attempts-exceeded").ConfigureAwait(false);
-                    RecordDispatchedOutcome(deadLettered ? "dead_lettered" : "lease_lost", tags, error: null);
+                    await RecordDeadLetterOutcomeAsync(delivery, "max-attempts-exceeded", tags, publishError: null, cancellationToken).ConfigureAwait(false);
                     processed++;
                     continue;
                 }
@@ -555,8 +550,7 @@ internal sealed class OutboxDispatcher : BackgroundService
                     itemStates[i] = 1;
                     using var scope = _telemetry.StartDispatch(delivery, tags.TransportTag, tags.DestinationTag, tags.ContractTag, tags.EndpointTag, tags.MessagingSystem);
                     OutboxDispatcherTelemetry.SetError(scope.Activity);
-                    var deadLettered = await MarkDeadLetteredSafeAsync(delivery, "invalid-envelope").ConfigureAwait(false);
-                    RecordDispatchedOutcome(deadLettered ? "dead_lettered" : "lease_lost", tags, error: null);
+                    await RecordDeadLetterOutcomeAsync(delivery, "invalid-envelope", tags, publishError: null, cancellationToken).ConfigureAwait(false);
                     processed++;
                     continue;
                 }
@@ -1234,12 +1228,15 @@ internal sealed class OutboxDispatcher : BackgroundService
                 await beforeMark(delivery, CancellationToken.None).ConfigureAwait(false);
             }
 
+            var flushThreshold = _testHooks?.BatchMarkFlushThreshold is > 0
+                ? _testHooks.BatchMarkFlushThreshold.Value
+                : BatchMarkFlushThreshold;
             List<ConfirmedMarkEntry>? toFlush = null;
             await ctx.MarkGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
             try
             {
                 ctx.MarkBuffer.Add(new ConfirmedMarkEntry(delivery, entry.Tags));
-                if (ctx.MarkBuffer.Count >= BatchMarkFlushThreshold)
+                if (ctx.MarkBuffer.Count >= flushThreshold)
                 {
                     toFlush = [.. ctx.MarkBuffer];
                     ctx.MarkBuffer.Clear();
@@ -1404,12 +1401,14 @@ internal sealed class OutboxDispatcher : BackgroundService
             }
         }
 
+        var isMultiChunkBatch = refs.Length > MaxAtomicBatchMarkChunkSize;
         var (succeeded, lostIds, failureReason, failureException, elapsedMarkTicks, hadUnknownOutcome) = await ExecuteMarkWithRetryAsync(
             ctx.BatchStartTimestamp,
             ctx.SafetyMargin,
             kind: "batch",
             ct => batchStore.MarkPublishedBatch(refs, ct),
-            ctx.HostCancellationToken).ConfigureAwait(false);
+            ctx.HostCancellationToken,
+            isMultiChunkBatch).ConfigureAwait(false);
         ctx.AddMarkTicks(elapsedMarkTicks);
 
         if (!succeeded)
@@ -1460,7 +1459,8 @@ internal sealed class OutboxDispatcher : BackgroundService
         TimeSpan safetyMargin,
         string kind,
         Func<CancellationToken, Task<TResult>> operation,
-        CancellationToken hostCancellationToken)
+        CancellationToken hostCancellationToken,
+        bool isMultiChunkBatch = false)
     {
         long totalMarkTicks = 0;
         var hadUnknownOutcomeAttempt = false;
@@ -1484,7 +1484,10 @@ internal sealed class OutboxDispatcher : BackgroundService
                 attemptError = ex;
             }
 
-            hadUnknownOutcomeAttempt |= IsUnknownMarkOutcome(attemptError, hostCancellationToken);
+            // Batch stores commit in 500-row chunks without a spanning transaction, so any exception from a
+            // multi-chunk batch call (> 500 items) may follow committed earlier chunks; subsequent retries must
+            // classify not-owned IDs as mark_outcome_unknown rather than lease_lost.
+            hadUnknownOutcomeAttempt |= isMultiChunkBatch || IsUnknownMarkOutcome(attemptError, hostCancellationToken);
 
             string? stopReason = null;
             if (hostCancellationToken.IsCancellationRequested)
@@ -2031,6 +2034,48 @@ internal sealed class OutboxDispatcher : BackgroundService
         {
             throw new MessagingConfigurationException(errors);
         }
+    }
+
+    private async Task RecordDeadLetterOutcomeAsync(
+        ClaimedOutboxDelivery delivery,
+        string errorCode,
+        TelemetryTags tags,
+        Exception? publishError,
+        CancellationToken hostCancellationToken)
+    {
+        bool deadLettered;
+        try
+        {
+            deadLettered = await MarkDeadLetteredSafeAsync(delivery, errorCode).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !hostCancellationToken.IsCancellationRequested)
+        {
+            RecordDispatchedOutcome("completion_failed", tags, ex);
+            throw;
+        }
+
+        RecordDispatchedOutcome(deadLettered ? "dead_lettered" : "lease_lost", tags, publishError);
+    }
+
+    private async Task RecordFailureOutcomeAsync(
+        ClaimedOutboxDelivery delivery,
+        string errorCode,
+        TelemetryTags tags,
+        Exception? publishError,
+        CancellationToken hostCancellationToken)
+    {
+        string outcome;
+        try
+        {
+            outcome = await HandleMessageFailureAsync(delivery, errorCode).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !hostCancellationToken.IsCancellationRequested)
+        {
+            RecordDispatchedOutcome("completion_failed", tags, ex);
+            throw;
+        }
+
+        RecordDispatchedOutcome(outcome, tags, publishError);
     }
 
     private async Task<string> HandleMessageFailureAsync(

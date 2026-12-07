@@ -89,6 +89,8 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+$userSpecifiedPrefetch = $PSBoundParameters.ContainsKey('Prefetch') -and -not [string]::IsNullOrWhiteSpace($Prefetch)
+
 if ($Smoke) {
     if (-not $PSBoundParameters.ContainsKey('Messages')) { $Messages = 50 }
     if (-not $PSBoundParameters.ContainsKey('Warmup')) { $Warmup = 10 }
@@ -378,7 +380,7 @@ try {
             '--out', $scOutDir
         )
 
-        if ($prefetchSpecified) {
+        if ($prefetchSpecified -and (-not $isSoakOrChaos -or $userSpecifiedPrefetch)) {
             $cliArgs.Add('--prefetch'); $cliArgs.Add($normalizedPrefetch)
         }
         if (-not $isSoakOrChaos -or $PSBoundParameters.ContainsKey('MaxDuration')) {
@@ -461,15 +463,37 @@ try {
         }
     }
 
+    $hasNonSoakOrChaos = @($selectedScenarios | Where-Object { ($_ -notlike 'soak.*') -and ($_ -notlike 'chaos.*') }).Count -gt 0
+    $hasSoakOrChaos = @($selectedScenarios | Where-Object { ($_ -like 'soak.*') -or ($_ -like 'chaos.*') }).Count -gt 0
+
     $images = @($allRuns | ForEach-Object { $_.containerImage } | Where-Object { $_ } | Select-Object -Unique)
     $reproArgs = @("pwsh eng/scripts/load.ps1 -Scenario $($selectedScenarios -join ',') -Label $Label -Messages $Messages -Warmup $Warmup -PayloadBytes $PayloadBytes -Producers $Producers -ConsumerConcurrency $ConsumerConcurrency -Repeat $Repeat -MaxDuration $MaxDuration -PublishMode $PublishMode -BatchSize $BatchSize -OutboxConcurrency $OutboxConcurrency -OutboxBatch $OutboxBatch -KafkaCompression $KafkaCompression -InboxDuplicates $($InboxDuplicates.ToString('0.###', $inv)) -InboxCheck $InboxCheck -Affinity $Affinity")
-    if ($prefetchSpecified) { $reproArgs += "-Prefetch $normalizedPrefetch" }
+    if ($userSpecifiedPrefetch) {
+        $reproArgs += "-Prefetch $normalizedPrefetch"
+    }
+    elseif ($Smoke -and $prefetchSpecified -and $hasNonSoakOrChaos -and -not $hasSoakOrChaos) {
+        $reproArgs += "-Prefetch $normalizedPrefetch"
+    }
+    elseif ($Smoke -and $prefetchSpecified -and $hasNonSoakOrChaos -and $hasSoakOrChaos) {
+        $reproArgs += '-Smoke'
+    }
     if ($null -ne $KafkaLingerMs) { $reproArgs += "-KafkaLingerMs $([int]$KafkaLingerMs)" }
     if ($null -ne $KafkaBatchBytes) { $reproArgs += "-KafkaBatchBytes $([int]$KafkaBatchBytes)" }
     if ($null -ne $RabbitPublisherChannels) { $reproArgs += "-RabbitPublisherChannels $([int]$RabbitPublisherChannels)" }
     $reproCmd = $reproArgs -join ' '
 
-    $prefetchDisplay = $normalizedPrefetch
+    $prefetchDisplay = if ($userSpecifiedPrefetch) {
+        $normalizedPrefetch
+    }
+    elseif ($prefetchSpecified -and $hasNonSoakOrChaos -and -not $hasSoakOrChaos) {
+        $normalizedPrefetch
+    }
+    elseif ($prefetchSpecified -and $hasNonSoakOrChaos -and $hasSoakOrChaos) {
+        "$normalizedPrefetch (non-soak/chaos); default (soak/chaos)"
+    }
+    else {
+        'default'
+    }
     $lingerDisplay = if ($null -ne $KafkaLingerMs) { ([int]$KafkaLingerMs).ToString($inv) } else { 'default' }
     $batchBytesDisplay = if ($null -ne $KafkaBatchBytes) { ([int]$KafkaBatchBytes).ToString($inv) } else { 'default' }
     $pubChannelsDisplay = if ($null -ne $RabbitPublisherChannels) { ([int]$RabbitPublisherChannels).ToString($inv) } else { 'default' }

@@ -380,7 +380,7 @@ Tham số không hợp lệ thì exit code 2. Một option chưa được implem
 ### 4.2 Bảng phân loại kết quả item trong dispatcher (dùng chung cho đơn và batch)
 | Kết quả | Hành động | Outcome metric |
 |---|---|---|
-| `Confirmed && Routed` | gọi hook `BeforeMarkPublished`, rồi đưa vào bộ đệm mark | `published` hoặc `lease_lost` |
+| `Confirmed && Routed` | gọi hook `BeforeMarkPublished`, rồi đưa vào bộ đệm mark | `published`, `lease_lost`, `completion_failed`, hoặc `mark_outcome_unknown` |
 | `!Routed` | `HandleMessageFailure("TransportPublishResult:Unroutable")` | `rescheduled` hoặc `dead_lettered` |
 | `!Confirmed` | `HandleMessageFailure("TransportPublishResult:NotConfirmed")` | ″ |
 | `ArgumentException`, `MessageRejectedException` | `MarkDeadLettered(FormatSafeError)` | `dead_lettered` |
@@ -404,8 +404,8 @@ Tham số không hợp lệ thì exit code 2. Một option chưa được implem
 5. `C` (`MaxPublishConcurrency`) là số permit đồng thời trên semaphore (và số key-lane tối đa cho transport không native-batch), không phải giới hạn số item đang bay trong một chunk native-batch; khi một item lỗi reschedule giữa chunk, các item cùng key phía sau **trong cùng chunk** vẫn có thể publish (phạm vi ảnh hưởng tăng từ `≤ C − 1` lên `≤ chunk`; chỉ chuỗi thành công liên tiếp được bảo đảm thứ tự, xem §R1 R10-1 và ADR-041). Mỗi item có một span `outbox dispatch` riêng như hiện tại.
 6. **Mark:**
    - Nếu store implement `IOutboxBatchStore`: flush khi bộ đệm ≥ 100, khi không còn item đang bay, và luôn flush trước bước release cuối.
-   - Delivery trả về là "lost" thì ghi Warning 3062 (chỉ log số lượng) và outcome `lease_lost` cho đúng các delivery đó.
-   - Flush ném exception thì ghi Warning 3061 (chỉ log type) và outcome `lease_lost` cho cả bộ đệm, **không reschedule**.
+   - Delivery trả về là "lost" thì ghi Warning 3062 (chỉ log số lượng) và outcome `lease_lost` cho đúng các delivery đó (hoặc Info 3067 / `mark_outcome_unknown` nếu retry sau lần thử lỗi trước có thể đã commit, bao gồm gọi batch > 500 phần tử chia chunk).
+   - Flush ném exception (hoặc hết retry) thì ghi Warning 3061 (chỉ log type) và outcome `completion_failed` cho cả bộ đệm, **không reschedule**.
    - Nếu store không có `IOutboxBatchStore`: gọi `MarkPublished` cho từng item ngay khi item xong.
 7. **Kết thúc / stop:**
    - Dừng khởi chạy việc mới.

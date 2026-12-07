@@ -95,6 +95,67 @@ public sealed partial class EventIdUniquenessTests
         Assert.Empty(FindDuplicateEventIdsPerPackage(distinctPackagesOnly));
     }
 
+    [Fact]
+    public void ScanTextEventIds_HandlesPositionalNamedMultiLineAndIgnoresCommentsAndStrings()
+    {
+        const string sampleSource = """
+            using Microsoft.Extensions.Logging;
+
+            namespace Sample;
+
+            internal static partial class SampleLog
+            {
+                // [LoggerMessage(9991, LogLevel.Information, "commented positional")]
+                // EventId = 9992
+                /*
+                   [LoggerMessage(EventId = 9993, Level = LogLevel.Warning, Message = "block comment")]
+                   new EventId(9994, "block comment")
+                */
+                [LoggerMessage(2001, LogLevel.Information, "EventId = 9995 new EventId(9996)")]
+                public static partial void Positional(ILogger logger);
+
+                [LoggerMessage(
+                    EventId =
+                        2002,
+                    Level = LogLevel.Warning,
+                    Message = "multi-line named property")]
+                public static partial void MultiLineNamedProperty(ILogger logger);
+
+                [LoggerMessage(
+                    2003,
+                    LogLevel.Error,
+                    "multi-line positional")]
+                public static partial void MultiLinePositional(ILogger logger);
+
+                [LoggerMessage(
+                    level: LogLevel.Debug,
+                    message: "named param ) with parens",
+                    eventId:
+                        2004)]
+                public static partial void NamedEventIdArg(ILogger logger);
+
+                [LoggerMessageAttribute(2005, LogLevel.Information, "attribute suffix")]
+                public static partial void AttributeSuffix(ILogger logger);
+
+                private static readonly EventId InlineCtor = new EventId(
+                    2006,
+                    "multi-line ctor");
+            }
+            """;
+
+        var occurrences = ScanTextEventIds(sampleSource, "Aster.Sample", "src/Sample/SampleLog.cs");
+
+        Assert.Equal(
+            [2001, 2002, 2003, 2004, 2005, 2006],
+            occurrences.Select(static o => o.EventId).ToArray());
+        Assert.Equal(13, occurrences[0].LineNumber);
+        Assert.Equal(18, occurrences[1].LineNumber);
+        Assert.Equal(24, occurrences[2].LineNumber);
+        Assert.Equal(33, occurrences[3].LineNumber);
+        Assert.Equal(36, occurrences[4].LineNumber);
+        Assert.Equal(40, occurrences[5].LineNumber);
+    }
+
     internal static IReadOnlyList<EventIdOccurrence> ScanSrcEventIds()
     {
         var root = ProjectDependencyTests.RepoRoot();
@@ -114,25 +175,264 @@ public sealed partial class EventIdUniquenessTests
                 }
 
                 var relPath = Path.GetRelativePath(root, csFile).Replace('\\', '/');
-                var lines = File.ReadAllLines(csFile);
-                for (var i = 0; i < lines.Length; i++)
-                {
-                    var line = lines[i];
-                    foreach (Match match in EventIdPattern().Matches(line))
-                    {
-                        var rawId = match.Groups["attrId"].Success
-                            ? match.Groups["attrId"].Value
-                            : match.Groups["ctorId"].Value;
-                        if (int.TryParse(rawId, NumberStyles.Integer, CultureInfo.InvariantCulture, out var id))
-                        {
-                            results.Add(new EventIdOccurrence(packageName, id, relPath, i + 1));
-                        }
-                    }
-                }
+                var content = File.ReadAllText(csFile);
+                results.AddRange(ScanTextEventIds(content, packageName, relPath));
             }
         }
 
         return results;
+    }
+
+    internal static IReadOnlyList<EventIdOccurrence> ScanTextEventIds(string source, string packageName, string relativePath)
+    {
+        var sanitized = StripCommentsAndStringLiteralsPreserveNewlines(source);
+        var results = new List<EventIdOccurrence>();
+
+        var lineNumber = 1;
+        var lastIndex = 0;
+
+        foreach (Match match in EventIdPattern().Matches(sanitized))
+        {
+            var idGroup = match.Groups["id"];
+            if (!idGroup.Success
+                || !int.TryParse(idGroup.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var id))
+            {
+                continue;
+            }
+
+            lineNumber += CountNewlines(sanitized, lastIndex, idGroup.Index);
+            lastIndex = idGroup.Index;
+            results.Add(new EventIdOccurrence(packageName, id, relativePath, lineNumber));
+        }
+
+        return results;
+    }
+
+    private static int CountNewlines(string text, int startInclusive, int endExclusive)
+    {
+        var count = 0;
+        for (var i = startInclusive; i < endExclusive; i++)
+        {
+            if (text[i] == '\n')
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    private static string StripCommentsAndStringLiteralsPreserveNewlines(string source)
+    {
+        var buffer = source.ToCharArray();
+        var length = buffer.Length;
+        var i = 0;
+
+        while (i < length)
+        {
+            var ch = buffer[i];
+
+            // Line comment: //...
+            if (ch == '/' && i + 1 < length && buffer[i + 1] == '/')
+            {
+                buffer[i++] = ' ';
+                buffer[i++] = ' ';
+                while (i < length && buffer[i] != '\n')
+                {
+                    if (buffer[i] != '\r')
+                    {
+                        buffer[i] = ' ';
+                    }
+
+                    i++;
+                }
+
+                continue;
+            }
+
+            // Block comment: /*...*/
+            if (ch == '/' && i + 1 < length && buffer[i + 1] == '*')
+            {
+                buffer[i++] = ' ';
+                buffer[i++] = ' ';
+                while (i < length)
+                {
+                    if (buffer[i] == '*' && i + 1 < length && buffer[i + 1] == '/')
+                    {
+                        buffer[i++] = ' ';
+                        buffer[i++] = ' ';
+                        break;
+                    }
+
+                    if (buffer[i] is not ('\r' or '\n'))
+                    {
+                        buffer[i] = ' ';
+                    }
+
+                    i++;
+                }
+
+                continue;
+            }
+
+            // Char literal: '...'
+            if (ch == '\'')
+            {
+                i++;
+                while (i < length)
+                {
+                    if (buffer[i] == '\\' && i + 1 < length)
+                    {
+                        buffer[i++] = ' ';
+                        buffer[i++] = ' ';
+                        continue;
+                    }
+
+                    if (buffer[i] == '\'')
+                    {
+                        i++;
+                        break;
+                    }
+
+                    if (buffer[i] is not ('\r' or '\n'))
+                    {
+                        buffer[i] = ' ';
+                    }
+
+                    i++;
+                }
+
+                continue;
+            }
+
+            // Raw string literal: """...""" (or $"""...""", $$"""...""", etc.)
+            if (ch == '"' || (ch == '$' && i + 1 < length && buffer[i + 1] == '"'))
+            {
+                if (ch == '$')
+                {
+                    while (i < length && buffer[i] == '$')
+                    {
+                        i++;
+                    }
+                }
+
+                var quoteCount = 0;
+                while (i + quoteCount < length && buffer[i + quoteCount] == '"')
+                {
+                    quoteCount++;
+                }
+
+                if (quoteCount >= 3)
+                {
+                    i += quoteCount;
+                    while (i < length)
+                    {
+                        if (buffer[i] == '"')
+                        {
+                            var run = 0;
+                            while (i + run < length && buffer[i + run] == '"')
+                            {
+                                run++;
+                            }
+
+                            if (run >= quoteCount)
+                            {
+                                i += run;
+                                break;
+                            }
+
+                            for (var q = 0; q < run; q++)
+                            {
+                                buffer[i + q] = ' ';
+                            }
+
+                            i += run;
+                            continue;
+                        }
+
+                        if (buffer[i] is not ('\r' or '\n'))
+                        {
+                            buffer[i] = ' ';
+                        }
+
+                        i++;
+                    }
+
+                    continue;
+                }
+
+                // Regular string literal: "..."
+                i++;
+                while (i < length)
+                {
+                    if (buffer[i] == '\\' && i + 1 < length)
+                    {
+                        buffer[i++] = ' ';
+                        buffer[i++] = ' ';
+                        continue;
+                    }
+
+                    if (buffer[i] == '"')
+                    {
+                        i++;
+                        break;
+                    }
+
+                    if (buffer[i] is not ('\r' or '\n'))
+                    {
+                        buffer[i] = ' ';
+                    }
+
+                    i++;
+                }
+
+                continue;
+            }
+
+            // Verbatim string literal: @"..." or $@"..." or @$"..."
+            if ((ch == '@' && i + 1 < length && buffer[i + 1] == '"')
+                || (ch == '$' && i + 2 < length && buffer[i + 1] == '@' && buffer[i + 2] == '"')
+                || (ch == '@' && i + 2 < length && buffer[i + 1] == '$' && buffer[i + 2] == '"'))
+            {
+                while (i < length && buffer[i] != '"')
+                {
+                    i++;
+                }
+
+                if (i < length)
+                {
+                    i++;
+                    while (i < length)
+                    {
+                        if (buffer[i] == '"')
+                        {
+                            if (i + 1 < length && buffer[i + 1] == '"')
+                            {
+                                buffer[i++] = ' ';
+                                buffer[i++] = ' ';
+                                continue;
+                            }
+
+                            i++;
+                            break;
+                        }
+
+                        if (buffer[i] is not ('\r' or '\n'))
+                        {
+                            buffer[i] = ' ';
+                        }
+
+                        i++;
+                    }
+                }
+
+                continue;
+            }
+
+            i++;
+        }
+
+        return new string(buffer);
     }
 
     internal static IReadOnlyList<string> FindDuplicateEventIdsPerPackage(IEnumerable<EventIdOccurrence> occurrences) =>
@@ -147,6 +447,8 @@ public sealed partial class EventIdUniquenessTests
 
     internal sealed record EventIdOccurrence(string Package, int EventId, string RelativePath, int LineNumber);
 
-    [GeneratedRegex(@"(?:\bEventId\s*=\s*(?<attrId>\d+)|\bnew\s+EventId\s*\(\s*(?<ctorId>\d+))", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(
+        @"(?:\bEventId\s*=\s*(?<id>\d+)\b|\[\s*(?:(?:global::)?Microsoft\.Extensions\.Logging\.)?LoggerMessage(?:Attribute)?\s*\(\s*(?:(?:eventId\s*:\s*)?(?<id>\d+)\b|[^\]]*\beventId\s*:\s*(?<id>\d+)\b)|\bnew\s+(?:(?:global::)?Microsoft\.Extensions\.Logging\.)?EventId\s*\(\s*(?<id>\d+)\b)",
+        RegexOptions.CultureInvariant)]
     private static partial Regex EventIdPattern();
 }

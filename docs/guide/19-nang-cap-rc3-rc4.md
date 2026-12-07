@@ -45,7 +45,7 @@ Hỗ trợ `IDapperOutboxPublisher`, `IDapperOutboxBatchPublisher` (`SqlBulkCopy
 
 ## 4. Định Dạng ID Outbox Trên SQL Server & Sửa Race Cleanup
 
-- **ID monotonic theo `SqlGuid` trên SQL Server (`SqlServerOutboxIdGenerator`):** `Aster.Messaging.Persistence.EFCore` (SQL Server), `Aster.Messaging.Persistence.SqlServer`, và `Aster.Messaging.Persistence.Dapper.SqlServer` chuyển `OutboxMessages.Id` & `OutboxDeliveries.Id` sang ID 128-bit RFC 9562 v8 sắp xếp tăng dần theo so sánh `uniqueidentifier` của SQL Server (`bytes[10..15]` Unix ms, `bytes[8..9]` variant + sub-counter 14-bit, `bytes[0..7]` version `8` + 60-bit CSPRNG). PostgreSQL và MongoDB giữ nguyên UUIDv7.
+- **ID monotonic theo `SqlGuid` trên SQL Server (`SqlServerOutboxIdGenerator`):** `Aster.Messaging.Persistence.EFCore` (SQL Server) và `Aster.Messaging.Persistence.SqlServer` chuyển `OutboxMessages.Id` & `OutboxDeliveries.Id` từ UUIDv7 sang ID 128-bit RFC 9562 v8 sắp xếp tăng dần theo so sánh `uniqueidentifier` (`SqlGuid`) của SQL Server (`bytes[10..15]` Unix ms, `bytes[8..9]` variant + sub-counter 14-bit, `bytes[0..7]` version `8` + 60-bit CSPRNG); gói mới `Aster.Messaging.Persistence.Dapper.SqlServer` sử dụng các ID sắp xếp theo SQL này ngay từ bản phát hành đầu tiên. PostgreSQL (`.PostgreSql` và `.Dapper.PostgreSql`) và MongoDB giữ nguyên UUIDv7.
 - **Không cần migration / backfill:** Kiểu cột vẫn là `uniqueidentifier` 16 byte; dữ liệu UUIDv7 từ `rc.1`–`rc.3` sống chung bình thường với ID mới mà không gây downtime.
 - **Sửa lỗi xóa nhầm cleanup ở `READ COMMITTED`:** `SqlServerMessagingCleanupStore.DeletePublishedOlderThan` materialize `@candidates` và kiểm tra lại điều kiện `NOT EXISTS` ngay trong câu `DELETE`; vẫn khuyến nghị bật `READ_COMMITTED_SNAPSHOT` trên SQL Server.
 

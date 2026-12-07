@@ -780,7 +780,7 @@ public sealed class DispatcherConcurrencyUnitTests
     {
         var tp = new FakeTimeProvider();
         var store = new BatchCapableFakeStore();
-        var telemetry = new OutboxDispatcherTelemetry(enabled: true);
+        using var telemetry = new OutboxDispatcherTelemetry(enabled: true);
         var metrics = new ConcurrentQueue<string>();
         using var listener = new MeterListener
         {
@@ -857,7 +857,7 @@ public sealed class DispatcherConcurrencyUnitTests
     public async Task Dispatcher_PerItemOutcome_MixedBatch_OnlySucceededMarked(int concurrency)
     {
         var store = new BatchCapableFakeStore();
-        var telemetry = new OutboxDispatcherTelemetry(enabled: true);
+        using var telemetry = new OutboxDispatcherTelemetry(enabled: true);
         var outcomes = new ConcurrentQueue<string>();
         using var listener = new MeterListener
         {
@@ -940,7 +940,7 @@ public sealed class DispatcherConcurrencyUnitTests
     {
         var store = new BatchCapableFakeStore();
         var logger = new CapturingLogger<OutboxDispatcher>();
-        var telemetry = new OutboxDispatcherTelemetry(enabled: true);
+        using var telemetry = new OutboxDispatcherTelemetry(enabled: true);
         var outcomes = new ConcurrentQueue<string>();
         using var listener = new MeterListener
         {
@@ -999,7 +999,7 @@ public sealed class DispatcherConcurrencyUnitTests
     {
         var store = new BatchCapableFakeStore();
         var logger = new CapturingLogger<OutboxDispatcher>();
-        var telemetry = new OutboxDispatcherTelemetry(enabled: true);
+        using var telemetry = new OutboxDispatcherTelemetry(enabled: true);
         var outcomes = new ConcurrentQueue<string>();
         using var listener = StartOutcomeListener(telemetry, outcomes);
 
@@ -1119,7 +1119,7 @@ public sealed class DispatcherConcurrencyUnitTests
     {
         var store = new BatchCapableFakeStore();
         var logger = new CapturingLogger<OutboxDispatcher>();
-        var telemetry = new OutboxDispatcherTelemetry(enabled: true);
+        using var telemetry = new OutboxDispatcherTelemetry(enabled: true);
         var batchSizes = new ConcurrentQueue<(int Value, IReadOnlyDictionary<string, object?> Tags)>();
         using var listener = new MeterListener
         {
@@ -1196,7 +1196,7 @@ public sealed class DispatcherConcurrencyUnitTests
     public async Task Dispatcher_NativeBatch_OneItemExceedsTransportMaxHeaders_DeadLettersOnlyInvalid_PublishesRest()
     {
         var store = new BatchCapableFakeStore();
-        var telemetry = new OutboxDispatcherTelemetry(enabled: true);
+        using var telemetry = new OutboxDispatcherTelemetry(enabled: true);
         var outcomes = new ConcurrentQueue<string>();
         using var listener = new MeterListener
         {
@@ -1370,7 +1370,7 @@ public sealed class DispatcherConcurrencyUnitTests
     public async Task Dispatcher_NativeBatch_OutcomeLoopThrows_DisposesRemainingActivityScopes()
     {
         var store = new BatchCapableFakeStore();
-        var telemetry = new OutboxDispatcherTelemetry(enabled: true);
+        using var telemetry = new OutboxDispatcherTelemetry(enabled: true);
         var startedCount = 0;
         var stoppedCount = 0;
 
@@ -2241,7 +2241,7 @@ public sealed class DispatcherConcurrencyUnitTests
     {
         var store = new BatchCapableFakeStore();
         var logger = new CapturingLogger<OutboxDispatcher>();
-        var telemetry = new OutboxDispatcherTelemetry(enabled: true);
+        using var telemetry = new OutboxDispatcherTelemetry(enabled: true);
         var outcomes = new ConcurrentQueue<string>();
         using var listener = StartOutcomeListener(telemetry, outcomes);
 
@@ -2295,7 +2295,7 @@ public sealed class DispatcherConcurrencyUnitTests
     {
         var store = new BatchCapableFakeStore();
         var logger = new CapturingLogger<OutboxDispatcher>();
-        var telemetry = new OutboxDispatcherTelemetry(enabled: true);
+        using var telemetry = new OutboxDispatcherTelemetry(enabled: true);
         var outcomes = new ConcurrentQueue<string>();
         using var listener = StartOutcomeListener(telemetry, outcomes);
 
@@ -2357,7 +2357,7 @@ public sealed class DispatcherConcurrencyUnitTests
     {
         var store = new BatchCapableFakeStore();
         var logger = new CapturingLogger<OutboxDispatcher>();
-        var telemetry = new OutboxDispatcherTelemetry(enabled: true);
+        using var telemetry = new OutboxDispatcherTelemetry(enabled: true);
         var outcomes = new ConcurrentQueue<string>();
         using var listener = StartOutcomeListener(telemetry, outcomes);
 
@@ -2414,7 +2414,7 @@ public sealed class DispatcherConcurrencyUnitTests
     {
         var store = new BatchCapableFakeStore();
         var logger = new CapturingLogger<OutboxDispatcher>();
-        var telemetry = new OutboxDispatcherTelemetry(enabled: true);
+        using var telemetry = new OutboxDispatcherTelemetry(enabled: true);
         var outcomes = new ConcurrentQueue<string>();
         using var listener = StartOutcomeListener(telemetry, outcomes);
 
@@ -2471,7 +2471,7 @@ public sealed class DispatcherConcurrencyUnitTests
     {
         var store = new BatchCapableFakeStore();
         var logger = new CapturingLogger<OutboxDispatcher>();
-        var telemetry = new OutboxDispatcherTelemetry(enabled: true);
+        using var telemetry = new OutboxDispatcherTelemetry(enabled: true);
         var outcomes = new ConcurrentQueue<string>();
         using var listener = StartOutcomeListener(telemetry, outcomes);
 
@@ -2517,7 +2517,7 @@ public sealed class DispatcherConcurrencyUnitTests
     {
         var store = new BatchCapableFakeStore();
         var logger = new CapturingLogger<OutboxDispatcher>();
-        var telemetry = new OutboxDispatcherTelemetry(enabled: true);
+        using var telemetry = new OutboxDispatcherTelemetry(enabled: true);
         var outcomes = new ConcurrentQueue<string>();
         using var listener = StartOutcomeListener(telemetry, outcomes);
 
@@ -2572,7 +2572,7 @@ public sealed class DispatcherConcurrencyUnitTests
     {
         var store = new BatchCapableFakeStore();
         var logger = new CapturingLogger<OutboxDispatcher>();
-        var telemetry = new OutboxDispatcherTelemetry(enabled: true);
+        using var telemetry = new OutboxDispatcherTelemetry(enabled: true);
         var outcomes = new ConcurrentQueue<string>();
         using var listener = StartOutcomeListener(telemetry, outcomes);
 
@@ -2608,7 +2608,7 @@ public sealed class DispatcherConcurrencyUnitTests
     {
         var store = new BatchCapableFakeStore();
         var logger = new CapturingLogger<OutboxDispatcher>();
-        var telemetry = new OutboxDispatcherTelemetry(enabled: true);
+        using var telemetry = new OutboxDispatcherTelemetry(enabled: true);
         var outcomes = new ConcurrentQueue<string>();
         using var listener = StartOutcomeListener(telemetry, outcomes);
 
@@ -2650,7 +2650,7 @@ public sealed class DispatcherConcurrencyUnitTests
     {
         var store = new BatchCapableFakeStore();
         var logger = new CapturingLogger<OutboxDispatcher>();
-        var telemetry = new OutboxDispatcherTelemetry(enabled: true);
+        using var telemetry = new OutboxDispatcherTelemetry(enabled: true);
         var outcomes = new ConcurrentQueue<string>();
         using var listener = StartOutcomeListener(telemetry, outcomes);
 
@@ -2721,7 +2721,7 @@ public sealed class DispatcherConcurrencyUnitTests
     {
         var store = new BatchCapableFakeStore();
         var logger = new CapturingLogger<OutboxDispatcher>();
-        var telemetry = new OutboxDispatcherTelemetry(enabled: true);
+        using var telemetry = new OutboxDispatcherTelemetry(enabled: true);
         var outcomes = new ConcurrentQueue<string>();
         using var listener = StartOutcomeListener(telemetry, outcomes);
 
@@ -2778,7 +2778,7 @@ public sealed class DispatcherConcurrencyUnitTests
     {
         var store = new BatchCapableFakeStore();
         var logger = new CapturingLogger<OutboxDispatcher>();
-        var telemetry = new OutboxDispatcherTelemetry(enabled: true);
+        using var telemetry = new OutboxDispatcherTelemetry(enabled: true);
         var outcomes = new ConcurrentQueue<string>();
         using var listener = StartOutcomeListener(telemetry, outcomes);
 
@@ -2832,7 +2832,7 @@ public sealed class DispatcherConcurrencyUnitTests
     {
         var store = new BatchCapableFakeStore();
         var logger = new CapturingLogger<OutboxDispatcher>();
-        var telemetry = new OutboxDispatcherTelemetry(enabled: true);
+        using var telemetry = new OutboxDispatcherTelemetry(enabled: true);
         var outcomes = new ConcurrentQueue<string>();
         using var listener = StartOutcomeListener(telemetry, outcomes);
 
@@ -2878,7 +2878,7 @@ public sealed class DispatcherConcurrencyUnitTests
     {
         var store = new BatchCapableFakeStore();
         var logger = new CapturingLogger<OutboxDispatcher>();
-        var telemetry = new OutboxDispatcherTelemetry(enabled: true);
+        using var telemetry = new OutboxDispatcherTelemetry(enabled: true);
         var outcomes = new ConcurrentQueue<string>();
         using var listener = StartOutcomeListener(telemetry, outcomes);
 

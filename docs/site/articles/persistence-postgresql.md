@@ -61,7 +61,7 @@ services.AddAsterPostgreSqlOutboxStore(postgresConnectionString);
 services.AddAsterOutboxDispatcher();
 ```
 
-- **Claim & batch mark:** `PostgreSqlOutboxStore.Claim` selects and leases due rows in a single round-trip via `FOR UPDATE OF d SKIP LOCKED` with per-row `gen_random_uuid()` lease tokens. `IOutboxBatchStore.MarkPublishedBatch` updates chunks of up to 500 deliveries using `unnest(@ids, @tokens)`.
+- **Claim & batch mark:** `PostgreSqlOutboxStore.Claim` selects and leases due rows in a single round-trip via `FOR UPDATE OF d SKIP LOCKED` with per-row `gen_random_uuid()` lease tokens. `IOutboxBatchStore.MarkPublishedBatch` updates chunks of up to 500 deliveries using `unnest(@ids, @tokens)`, committing each chunk on its own connection without a cross-chunk transaction (so calls `> 500` deliveries may partially commit earlier chunks if a later chunk fails).
 - **Cleanup & cancellation:** Cleanup stores delete published outbox messages, processed inbox entries, and completed sagas via `FOR UPDATE SKIP LOCKED` CTEs. `CancelScheduled` locks the parent message and child deliveries with `FOR UPDATE` so messages are deleted only when every delivery remains `Pending`.
 - **Transient conflicts (`40P01` / `40001`):** Write and claim operations retry PostgreSQL deadlock (`40P01`) and serialization failure (`40001`) errors up to 3 times (`50/100/200 ms ± 50%` jitter), logging Warning `3503`, and fail with `MessagingException` when retries are exhausted.
 - **Connection pool sizing:** Set Npgsql `Max Pool Size >= MaxPublishConcurrency + 4` alongside normal application query headroom.
