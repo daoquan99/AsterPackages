@@ -74,7 +74,8 @@ public sealed class SoakRabbitMqE2EScenario : ILoadScenario
                 mgmtPort,
                 imageInfo,
                 partitionKeySelector: null,
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken,
+                defaultInFlightPerWorker: options.PublishMode == PublishMode.Batch ? 4 : 32).ConfigureAwait(false);
         }
         finally
         {

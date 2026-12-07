@@ -1,7 +1,5 @@
-using Aster.Messaging.Persistence;
 using Aster.Messaging.Persistence.Dapper;
 using Aster.Messaging.Persistence.Dapper.PostgreSql;
-using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -57,8 +55,6 @@ public static class AsterPostgreSqlDapperServiceCollectionExtensions
                 sp.GetService<ILogger<PostgreSqlDapperPersistenceProvider>>()
                     ?? NullLogger<PostgreSqlDapperPersistenceProvider>.Instance),
             configure);
-
-        services.TryAddSingleton<IOutboxIdGenerator>(UuidV7DapperOutboxIdGenerator.Instance);
 
         return services;
     }

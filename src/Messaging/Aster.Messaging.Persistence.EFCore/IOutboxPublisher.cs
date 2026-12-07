@@ -288,8 +288,18 @@ internal sealed class OutboxPublisher<TDbContext> : IOutboxPublisher<TDbContext>
         }
     }
 
+    /// <summary>
+    /// Resolves the outbox ID generator: checks <see cref="AsterOutboxOptions.IdGeneratorOverride"/> first (test/harness
+    /// override), then resolves via model dialect / EF provider name as the single source of truth (falling back to
+    /// <c>_explicitIdGenerator</c> only when the provider cannot be identified).
+    /// </summary>
     private IOutboxIdGenerator ResolveIdGenerator(TDbContext dbContext)
     {
+        if (_options.IdGeneratorOverride is { } overrideGenerator)
+        {
+            return overrideGenerator;
+        }
+
         var dialectValue = dbContext.Model
             .FindEntityType(typeof(OutboxMessage))
             ?.FindAnnotation(AsterMessagingModelBuilderExtensions.StoreDialectAnnotationName)

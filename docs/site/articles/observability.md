@@ -76,7 +76,7 @@ All metric tag keys belong to a fixed allow-list (`messaging.system`, `aster.tra
 
 ## Structured Logging
 
-All internal logging uses `[LoggerMessage]` source generation across assigned EventId bands (`2000–2199` runtime, `2400–2599` Kafka, `2601–2602`/`1001–1005` InMemory, `2701–2704` Request/Reply, `2001–2011`/`3005`/`3060–3065`/`3200–3204` Persistence, `3401–3403` Sagas, `4001–4015` RabbitMQ) and never logs payloads, headers, tenant/partition values, URIs, credentials, or raw exception messages.
+All internal logging uses `[LoggerMessage]` source generation across assigned EventId bands (`2000–2199` runtime, `2400–2599` Kafka, `2601–2602`/`1001–1005` InMemory, `2701–2704` Request/Reply, `2001–2011`/`3005`/`3060–3067`/`3200–3204` Persistence, `3401–3403` Sagas, `4001–4015` RabbitMQ) and never logs payloads, headers, tenant/partition values, URIs, credentials, or raw exception messages.
 
 | EventId | Level | Component | Meaning |
 |---|---|---|---|
@@ -89,3 +89,5 @@ All internal logging uses `[LoggerMessage]` source generation across assigned Ev
 | `3063` | `Warning` | Persistence | `MaxPublishConcurrency > 1` ignored because store lacks `IOutboxBatchStore` |
 | `3064` | `Warning` | Persistence | Native batch result count mismatch; chunk released without attempt penalty |
 | `3065` | `Debug` | Persistence | Per-pass `OutboxDispatcher` timing diagnostics (concurrency, claimed, processed, chunks, claim/publish/mark/release/total ms; zero payload) |
+| `3066` | `Information` | Persistence | Single `MarkPublished` retry returned not-found after an earlier timed-out or interrupted attempt (`mark_outcome_unknown`) |
+| `3067` | `Information` | Persistence | `MarkPublishedBatch` retry returned not-found delivery(s) after an earlier timed-out or interrupted attempt (`mark_outcome_unknown`) |

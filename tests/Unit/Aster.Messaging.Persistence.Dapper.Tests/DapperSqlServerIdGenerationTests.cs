@@ -226,6 +226,47 @@ public sealed class DapperSqlServerIdGenerationTests
 #endif
     }
 
+    [Fact]
+    public async Task DapperOutboxPublisher_ClockGoesBackwards_RemainsStrictlyMonotonic()
+    {
+        var t0 = new DateTimeOffset(2026, 12, 7, 13, 0, 0, TimeSpan.Zero);
+        var clock = new BackwardCapableTimeProvider(t0);
+        var sqlProvider = new StubCapturingDapperProvider("SqlServer");
+
+        await using var sp = BuildDapperSp(sqlProvider, clock);
+        await using var conn = new StubDbConnection();
+        await using var tx = new StubDbTransaction(conn);
+
+        var publisher = sp.GetRequiredService<IDapperOutboxPublisher>();
+        var batchPublisher = sp.GetRequiredService<IDapperOutboxBatchPublisher>();
+
+        await publisher.EnqueueAsync(conn, tx, new DapperSampleEvent("t0"));
+        clock.SetUtcNow(t0.AddSeconds(-10));
+        await publisher.EnqueueAsync(conn, tx, new DapperSampleEvent("t-10s"));
+        clock.SetUtcNow(t0.AddMinutes(-30));
+        await batchPublisher.EnqueueBatchAsync(
+            conn,
+            tx,
+            Enumerable.Range(0, 6).Select(i => new DapperSampleEvent($"batch-{i}")).ToArray());
+
+        Assert.Equal(8, sqlProvider.Messages.Count);
+        Assert.Equal(8, sqlProvider.Deliveries.Count);
+        for (var i = 1; i < sqlProvider.Messages.Count; i++)
+        {
+            Assert.True(new SqlGuid(sqlProvider.Messages[i].Id).CompareTo(new SqlGuid(sqlProvider.Messages[i - 1].Id)) > 0);
+            Assert.True(new SqlGuid(sqlProvider.Deliveries[i].Id).CompareTo(new SqlGuid(sqlProvider.Deliveries[i - 1].Id)) > 0);
+        }
+    }
+
+    private sealed class BackwardCapableTimeProvider(DateTimeOffset initialUtc) : TimeProvider
+    {
+        private long _utcTicks = initialUtc.UtcTicks;
+
+        public void SetUtcNow(DateTimeOffset value) => Volatile.Write(ref _utcTicks, value.UtcTicks);
+
+        public override DateTimeOffset GetUtcNow() => new(Volatile.Read(ref _utcTicks), TimeSpan.Zero);
+    }
+
     private static ServiceProvider BuildDapperSp(StubCapturingDapperProvider provider, TimeProvider timeProvider)
     {
         var services = new ServiceCollection();

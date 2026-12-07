@@ -1,7 +1,5 @@
-using Aster.Messaging.Persistence;
 using Aster.Messaging.Persistence.Dapper;
 using Aster.Messaging.Persistence.Dapper.SqlServer;
-using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace Microsoft.Extensions.DependencyInjection;
 
@@ -51,8 +49,6 @@ public static class AsterSqlServerDapperServiceCollectionExtensions
             SqlServerDapperPersistenceProvider.ValidateSchemaNameStatic,
             static _ => new SqlServerDapperPersistenceProvider(),
             configure);
-
-        services.TryAddSingleton<IOutboxIdGenerator>(SqlServerOutboxIdGenerator.Shared);
 
         return services;
     }

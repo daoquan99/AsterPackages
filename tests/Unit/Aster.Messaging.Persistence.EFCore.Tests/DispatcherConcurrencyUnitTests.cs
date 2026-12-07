@@ -1864,6 +1864,226 @@ public sealed class DispatcherConcurrencyUnitTests
         Assert.Contains("c2-null", publishedIds);
     }
 
+    [Fact]
+    public async Task Dispatcher_NativeBatch_ReleasesPermitsBeforeBatchMarkFlush_OtherTransportDoesNotStall()
+    {
+        var store = new BatchCapableFakeStore();
+        var claimed = new List<ClaimedOutboxDelivery>(104);
+        for (var i = 0; i < 100; i++)
+        {
+            claimed.Add(MakeDelivery($"t1-{i}", transport: "t1"));
+        }
+
+        for (var i = 0; i < 4; i++)
+        {
+            claimed.Add(MakeDelivery($"t2-{i}", transport: "t2", partitionKey: "t2-lane"));
+        }
+
+        store.OnClaim = (_, _, _, _) => Task.FromResult<IReadOnlyList<ClaimedOutboxDelivery>>(claimed);
+
+        var t1MarkEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var t2PublishedDuringMarkFlush = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var t1MarkExited = 0;
+
+        store.OnMarkPublishedBatch = async (refs, ct) =>
+        {
+            if (refs.Count == 100)
+            {
+                t1MarkEntered.TrySetResult();
+                await t2PublishedDuringMarkFlush.Task.WaitAsync(TimeSpan.FromSeconds(1), ct).ConfigureAwait(false);
+                Volatile.Write(ref t1MarkExited, 1);
+            }
+
+            return [];
+        };
+
+        var pub = new FakePublisher();
+        pub.NativeTransports.Add("t1");
+        pub.OnPublish = async (_, _, _) =>
+        {
+            await Task.Yield();
+            if (t1MarkEntered.Task.IsCompleted && Volatile.Read(ref t1MarkExited) == 0)
+            {
+                t2PublishedDuringMarkFlush.TrySetResult();
+            }
+
+            return new TransportPublishResult(true, true);
+        };
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var dispatcher = new OutboxDispatcher(
+            store,
+            pub,
+            new SimpleTopology("t1", "t2"),
+            new SimpleBusState(nativeBatch: true),
+            Options.Create(new OutboxDispatcherOptions
+            {
+                LeaseDuration = TimeSpan.FromSeconds(5),
+                PublishTimeout = TimeSpan.FromSeconds(2),
+                MaxPublishConcurrency = 2,
+            }),
+            new CapturingLogger<OutboxDispatcher>(),
+            new FakeTimeProvider());
+
+        var processed = await dispatcher.RunOnceAsync(cts.Token).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(104, processed);
+        Assert.True(t2PublishedDuringMarkFlush.Task.IsCompletedSuccessfully);
+    }
+
+    [Fact]
+    public async Task Dispatcher_NativeBatch_PendingFlushPreservedWhenLaterItemThrows()
+    {
+        var store = new BatchCapableFakeStore();
+        // 101 items on native-batch transport: 0..99 succeed and pop PendingFlush(100) out of MarkBuffer,
+        // item 100 crashes BeforeMarkPublished. Popped batch 0..99 MUST still be flushed cleanly!
+        var deliveries = Enumerable.Range(0, 101)
+            .Select(i => MakeDelivery($"pf-{i}", transport: "t1"))
+            .ToArray();
+        store.OnClaim = (_, _, _, _) => Task.FromResult<IReadOnlyList<ClaimedOutboxDelivery>>(deliveries);
+
+        var pub = new FakePublisher();
+        pub.NativeTransports.Add("t1");
+        pub.OnPublishBatch = (_, items, _) => Task.FromResult<IReadOnlyList<TransportBatchResult>>(
+            items.Select(static _ => new TransportBatchResult(new TransportPublishResult(true, true))).ToArray());
+
+        using var dispatcher = new OutboxDispatcher(
+            store,
+            pub,
+            new SimpleTopology("t1"),
+            new SimpleBusState(nativeBatch: true),
+            Options.Create(new OutboxDispatcherOptions
+            {
+                LeaseDuration = TimeSpan.FromSeconds(10),
+                PublishTimeout = TimeSpan.FromSeconds(2),
+                MaxPublishConcurrency = 4,
+            }),
+            new CapturingLogger<OutboxDispatcher>(),
+            new FakeTimeProvider());
+
+        dispatcher.BeforeMarkPublished = (delivery, _) =>
+        {
+            if (delivery.DeliveryId == deliveries[100].DeliveryId)
+            {
+                throw new InvalidOperationException("Simulated crash on item 100");
+            }
+
+            return Task.CompletedTask;
+        };
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => dispatcher.RunOnceAsync(CancellationToken.None));
+
+        var marked = store.BatchMarks.SelectMany(b => b).Select(r => r.DeliveryId).ToHashSet();
+        Assert.Equal(100, marked.Count);
+        for (var i = 0; i < 100; i++)
+        {
+            Assert.Contains(deliveries[i].DeliveryId, marked);
+        }
+
+        Assert.DoesNotContain(deliveries[100].DeliveryId, marked);
+    }
+
+    [Fact]
+    public async Task Dispatcher_RescheduleSlow_DoesNotHoldPublishPermits()
+    {
+        var store = new BatchCapableFakeStore();
+        var t1Items = new[]
+        {
+            MakeDelivery("slow-rs-0", transport: "t1"),
+            MakeDelivery("slow-rs-1", transport: "t1"),
+        };
+        var t2Items = Enumerable.Range(0, 2)
+            .Select(i => MakeDelivery($"t2-ok-{i}", transport: "t2", partitionKey: $"p{i}"))
+            .ToArray();
+        store.OnClaim = (_, _, _, _) => Task.FromResult<IReadOnlyList<ClaimedOutboxDelivery>>([.. t1Items, .. t2Items]);
+
+        var t1RescheduleEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowRescheduleFinish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var t2BothPublished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var t2PublishedCount = 0;
+
+        store.OnReschedule = async (_, _, _, _, ct) =>
+        {
+            t1RescheduleEntered.TrySetResult();
+            await allowRescheduleFinish.Task.WaitAsync(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false);
+            return true;
+        };
+
+        var pub = new FakePublisher();
+        pub.NativeTransports.Add("t1");
+        pub.OnPublishBatch = (_, items, _) => Task.FromResult<IReadOnlyList<TransportBatchResult>>(
+            items.Select(static _ => new TransportBatchResult(new TransportPublishResult(true, false, "unroutable"))).ToArray());
+        pub.OnPublish = (_, _, _) =>
+        {
+            if (Interlocked.Increment(ref t2PublishedCount) == 2)
+            {
+                t2BothPublished.TrySetResult();
+            }
+
+            return Task.FromResult(new TransportPublishResult(true, true));
+        };
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var dispatcher = new OutboxDispatcher(
+            store,
+            pub,
+            new SimpleTopology("t1", "t2"),
+            new SimpleBusState(nativeBatch: true),
+            Options.Create(new OutboxDispatcherOptions
+            {
+                LeaseDuration = TimeSpan.FromSeconds(10),
+                PublishTimeout = TimeSpan.FromSeconds(2),
+                // t1 acquires all 2 permits for its native batch; if it held them during slow Reschedule, t2 would stall.
+                MaxPublishConcurrency = 2,
+            }),
+            new CapturingLogger<OutboxDispatcher>(),
+            new FakeTimeProvider());
+
+        var runTask = dispatcher.RunOnceAsync(cts.Token);
+        await t1RescheduleEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await t2BothPublished.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(2, Volatile.Read(ref t2PublishedCount));
+
+        allowRescheduleFinish.TrySetResult();
+        var processed = await runTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(4, processed);
+    }
+
+    [Fact]
+    public async Task Dispatcher_NativeBatch_PublishBatchThrowsRejectedException_DeadLettersChunkAfterReleasingPermits()
+    {
+        var store = new BatchCapableFakeStore();
+        var deliveries = Enumerable.Range(0, 3)
+            .Select(i => MakeDelivery($"batch-rej-{i}", transport: "t1"))
+            .ToArray();
+        store.OnClaim = (_, _, _, _) => Task.FromResult<IReadOnlyList<ClaimedOutboxDelivery>>(deliveries);
+
+        var pub = new FakePublisher();
+        pub.NativeTransports.Add("t1");
+        pub.OnPublishBatch = (_, _, _) => throw new MessageRejectedException("bad schema");
+
+        using var dispatcher = new OutboxDispatcher(
+            store,
+            pub,
+            new SimpleTopology("t1"),
+            new SimpleBusState(nativeBatch: true),
+            Options.Create(new OutboxDispatcherOptions
+            {
+                LeaseDuration = TimeSpan.FromSeconds(10),
+                PublishTimeout = TimeSpan.FromSeconds(2),
+                MaxPublishConcurrency = 4,
+            }),
+            new CapturingLogger<OutboxDispatcher>(),
+            new FakeTimeProvider());
+
+        var processed = await dispatcher.RunOnceAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(3, processed);
+        Assert.Equal(3, store.DeadLetters.Count);
+        Assert.Empty(store.Reschedules);
+        Assert.Empty(store.Releases);
+    }
+
     private sealed class LimitedHeaderNativeTransport : IMessageTransport
     {
         private readonly LimitedPublisher _publisher = new();

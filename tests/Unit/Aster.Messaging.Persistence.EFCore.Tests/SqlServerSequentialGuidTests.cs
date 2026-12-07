@@ -222,6 +222,98 @@ public sealed class SqlServerSequentialGuidTests
         }
     }
 
+    [Fact]
+    public async Task NewId_ClockGoesBackwards_RemainsStrictlyMonotonicAndUnique()
+    {
+        var generator = new SqlServerOutboxIdGenerator();
+        var t0 = new DateTimeOffset(2026, 12, 7, 12, 0, 0, TimeSpan.Zero);
+        var id0 = generator.NewId(t0);
+        var id1 = generator.NewId(t0.AddMilliseconds(-5));
+        var id2 = generator.NewId(t0.AddSeconds(-30));
+        var id3 = generator.NewId(t0.AddHours(-1));
+        var id4 = generator.NewBatchId(t0.AddMinutes(-10), 0);
+        var id5 = generator.NewBatchId(t0.AddMinutes(-10), 1);
+
+        var directIds = new[] { id0, id1, id2, id3, id4, id5 };
+        for (var i = 1; i < directIds.Length; i++)
+        {
+            Assert.True(
+                new SqlGuid(directIds[i]).CompareTo(new SqlGuid(directIds[i - 1])) > 0,
+                $"Direct ID[{i}] not strictly greater than ID[{i - 1}] after backward clock jump.");
+        }
+
+        Assert.Equal(directIds.Length, directIds.Distinct().Count());
+
+        // Verify through EF Core OutboxPublisher with an injected mutable TimeProvider moving backwards.
+        var clock = new BackwardCapableTimeProvider(t0);
+        await using var sp = BuildEfServiceProvider<SqlServerOutboxUnitDbContext>(clock);
+        await using var scope = sp.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<SqlServerOutboxUnitDbContext>();
+        var publisher = scope.ServiceProvider.GetRequiredService<IOutboxPublisher<SqlServerOutboxUnitDbContext>>();
+        var batchPublisher = scope.ServiceProvider.GetRequiredService<IOutboxBatchPublisher<SqlServerOutboxUnitDbContext>>();
+
+        await publisher.EnqueueAsync(new SampleOrderEvent("before-jump"));
+        clock.SetUtcNow(t0.AddSeconds(-15));
+        await publisher.EnqueueAsync(new SampleOrderEvent("after-15s-backward"));
+        clock.SetUtcNow(t0.AddHours(-2));
+        await batchPublisher.EnqueueBatchAsync(
+            Enumerable.Range(0, 8).Select(i => new SampleOrderEvent($"after-2h-backward-{i}")).ToArray());
+
+        var msgIds = db.Set<OutboxMessage>().Local.Select(x => x.Id).ToArray();
+        var delIds = db.Set<OutboxDelivery>().Local.Select(x => x.Id).ToArray();
+
+        Assert.Equal(10, msgIds.Length);
+        Assert.Equal(10, delIds.Length);
+        for (var i = 1; i < msgIds.Length; i++)
+        {
+            Assert.True(new SqlGuid(msgIds[i]).CompareTo(new SqlGuid(msgIds[i - 1])) > 0);
+            Assert.True(new SqlGuid(delIds[i]).CompareTo(new SqlGuid(delIds[i - 1])) > 0);
+        }
+    }
+
+    private sealed class BackwardCapableTimeProvider(DateTimeOffset initialUtc) : TimeProvider
+    {
+        private long _utcTicks = initialUtc.UtcTicks;
+
+        public void SetUtcNow(DateTimeOffset value) => Volatile.Write(ref _utcTicks, value.UtcTicks);
+
+        public override DateTimeOffset GetUtcNow() => new(Volatile.Read(ref _utcTicks), TimeSpan.Zero);
+    }
+
+    [Fact]
+    public async Task OutboxPublisher_InternalIdGeneratorOverride_SwitchesBetweenUuidV7AndSqlServerMonotonic()
+    {
+        var fakeTime = new FakeTimeProvider(new DateTimeOffset(2026, 12, 7, 14, 0, 0, TimeSpan.Zero));
+        var services = new ServiceCollection();
+        services.AddSingleton<TimeProvider>(fakeTime);
+        services.AddDbContext<SqlServerOutboxUnitDbContext>(o =>
+            o.UseSqlServer("Server=127.0.0.1;Database=Dummy;Trusted_Connection=True;"));
+        services.AddAsterMessaging(m =>
+        {
+            m.AddTransport<Aster.Messaging.Transport.InMemory.InMemoryTransport>("inmemory");
+            m.AddMessageContract<SampleOrderEvent>();
+        });
+        services.AddAsterOutbox<SqlServerOutboxUnitDbContext>(o =>
+        {
+            o.DefaultTransport = "inmemory";
+            o.IdGeneratorOverride = UuidV7EfOutboxIdGenerator.Instance;
+        });
+
+        await using var sp = services.BuildServiceProvider();
+        await using var scope = sp.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<SqlServerOutboxUnitDbContext>();
+        var publisher = scope.ServiceProvider.GetRequiredService<IOutboxPublisher<SqlServerOutboxUnitDbContext>>();
+
+        await publisher.EnqueueAsync(new SampleOrderEvent("override-v7"));
+        var msg = Assert.Single(db.Set<OutboxMessage>().Local);
+        var version = msg.Id.ToByteArray(bigEndian: true)[6] >> 4;
+#if NET9_0_OR_GREATER
+        Assert.Equal(7, version);
+#else
+        Assert.Equal(4, version);
+#endif
+    }
+
     private static ServiceProvider BuildEfServiceProvider<TDbContext>(TimeProvider timeProvider)
         where TDbContext : DbContext
     {

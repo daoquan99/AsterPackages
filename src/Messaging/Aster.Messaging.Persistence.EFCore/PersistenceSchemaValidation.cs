@@ -1,8 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using Aster.Messaging.Persistence;
-using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace Aster.Messaging.Persistence.EntityFrameworkCore;
 
@@ -68,9 +66,6 @@ internal static partial class PersistenceSchemaValidation
 
         return new Guid(bytes, bigEndian: true);
     }
-
-    internal static void TryAddSqlServerOutboxIdGenerator(IServiceCollection services) =>
-        services.TryAddSingleton<IOutboxIdGenerator>(SqlServerOutboxIdGenerator.Shared);
 }
 
 internal sealed class UuidV7EfOutboxIdGenerator : IOutboxIdGenerator

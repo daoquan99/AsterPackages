@@ -64,6 +64,89 @@ public sealed class OutboxClusteredIndexFragmentationTests(SqlServerContainerFix
             $"Expected PK_OutboxDeliveries fragmentation < 10%, observed {delFrag.AvgFragmentationPercent:F2}% across {delFrag.PageCount} pages.");
     }
 
+    [Fact]
+    public async Task Enqueue50kMessages_Concurrent8Writers_MaintainsPageDensityAndBoundedLeafSplits()
+    {
+        await using var db = await fixture.CreateDatabaseAsync();
+
+        var services = new ServiceCollection();
+        services.AddDbContext<OrdersDbContext>(o => o.UseSqlServer(db.ConnectionString));
+        services.AddAsterMessaging(m =>
+        {
+            m.AddTransport<Aster.Messaging.Transport.InMemory.InMemoryTransport>("inmemory");
+            m.AddMessageContract<FragmentationTestEvent>();
+        });
+        services.AddAsterOutbox<OrdersDbContext>(o => o.DefaultTransport = "inmemory");
+        services.AddAsterSqlServerOutboxStore(db.ConnectionString);
+
+        await using var sp = services.BuildServiceProvider();
+
+        const int writerCount = 8;
+        const int txBatchesPerWriter = 25;
+        const int txBatchSize = 250;
+        const int totalMessages = writerCount * txBatchesPerWriter * txBatchSize; // 50,000
+
+        var startGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var writers = new Task[writerCount];
+        for (var w = 0; w < writerCount; w++)
+        {
+            var writerId = w;
+            writers[w] = Task.Run(async () =>
+            {
+                await startGate.Task.ConfigureAwait(false);
+                var baseSeq = writerId * txBatchesPerWriter * txBatchSize;
+                for (var b = 0; b < txBatchesPerWriter; b++)
+                {
+                    await using var scope = sp.CreateAsyncScope();
+                    var ctx = scope.ServiceProvider.GetRequiredService<OrdersDbContext>();
+                    var publisher = scope.ServiceProvider.GetRequiredService<IOutboxPublisher<OrdersDbContext>>();
+
+                    await using var tx = await ctx.Database.BeginTransactionAsync();
+                    for (var i = 0; i < txBatchSize; i++)
+                    {
+                        await publisher.EnqueueAsync(ctx, new FragmentationTestEvent(baseSeq + (b * txBatchSize) + i));
+                        await ctx.SaveChangesAsync();
+                        ctx.ChangeTracker.Clear();
+                    }
+
+                    await tx.CommitAsync();
+                }
+            });
+        }
+
+        startGate.SetResult();
+        await Task.WhenAll(writers);
+
+        var msgStats = await QuerySampledAndOperationalStatsAsync(db.ConnectionString, "[messaging].[OutboxMessages]", "PK_OutboxMessages");
+        var delStats = await QuerySampledAndOperationalStatsAsync(db.ConnectionString, "[messaging].[OutboxDeliveries]", "PK_OutboxDeliveries");
+
+        Assert.True(msgStats.PageCount > 50, $"Expected > 50 leaf pages for 50k OutboxMessages, saw {msgStats.PageCount}.");
+        Assert.True(delStats.PageCount > 50, $"Expected > 50 leaf pages for 50k OutboxDeliveries, saw {delStats.PageCount}.");
+
+        // Concurrent writers still contend on the rightmost B-tree tail pages (~ln(2)=69.3% split equilibrium,
+        // ~45-61% logical fragmentation vs ~99% table-wide random splits under UUIDv7), so SqlServerOutboxIdGenerator
+        // maintains high page density (>= 64% loose floor around ~70%), avoids mid-tree fragmentation (< 75%), and bounds leaf splits.
+        Assert.True(
+            msgStats.AvgPageSpaceUsedPercent >= 64.0,
+            $"Expected PK_OutboxMessages SAMPLED avg_page_space_used_in_percent >= 64%, observed {msgStats.AvgPageSpaceUsedPercent:F2}% (frag={msgStats.AvgFragmentationPercent:F2}%, pages={msgStats.PageCount}, leafSplits={msgStats.LeafAllocationCount}).");
+        Assert.True(
+            delStats.AvgPageSpaceUsedPercent >= 64.0,
+            $"Expected PK_OutboxDeliveries SAMPLED avg_page_space_used_in_percent >= 64%, observed {delStats.AvgPageSpaceUsedPercent:F2}% (frag={delStats.AvgFragmentationPercent:F2}%, pages={delStats.PageCount}, leafSplits={delStats.LeafAllocationCount}).");
+        Assert.True(
+            msgStats.AvgFragmentationPercent < 75.0,
+            $"Expected PK_OutboxMessages SAMPLED fragmentation < 75% (not random table-wide splits), observed {msgStats.AvgFragmentationPercent:F2}%.");
+        Assert.True(
+            delStats.AvgFragmentationPercent < 75.0,
+            $"Expected PK_OutboxDeliveries SAMPLED fragmentation < 75% (not random table-wide splits), observed {delStats.AvgFragmentationPercent:F2}%.");
+
+        Assert.True(
+            msgStats.LeafAllocationCount > 0 && msgStats.LeafAllocationCount <= (long)(totalMessages * 0.20),
+            $"Expected PK_OutboxMessages leaf_allocation_count <= {totalMessages * 0.20:F0} for {totalMessages} rows, observed {msgStats.LeafAllocationCount} (pages={msgStats.PageCount}, inserts={msgStats.LeafInsertCount}).");
+        Assert.True(
+            delStats.LeafAllocationCount > 0 && delStats.LeafAllocationCount <= (long)(totalMessages * 0.20),
+            $"Expected PK_OutboxDeliveries leaf_allocation_count <= {totalMessages * 0.20:F0} for {totalMessages} rows, observed {delStats.LeafAllocationCount} (pages={delStats.PageCount}, inserts={delStats.LeafInsertCount}).");
+    }
+
     private static async Task<(double AvgFragmentationPercent, long PageCount)> QueryFragmentationAsync(
         string connectionString,
         string objectName,
@@ -88,6 +171,42 @@ public sealed class OutboxClusteredIndexFragmentationTests(SqlServerContainerFix
         await using var reader = await cmd.ExecuteReaderAsync();
         Assert.True(await reader.ReadAsync(), $"Expected DMV physical stats row for {objectName}.{indexName}.");
         return (reader.GetDouble(0), reader.GetInt64(1));
+    }
+
+    private static async Task<(double AvgFragmentationPercent, double AvgPageSpaceUsedPercent, long PageCount, long LeafAllocationCount, long LeafInsertCount)>
+        QuerySampledAndOperationalStatsAsync(
+            string connectionString,
+            string objectName,
+            string indexName)
+    {
+        await using var conn = new SqlConnection(connectionString);
+        await conn.OpenAsync();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT
+                CAST(ips.avg_fragmentation_in_percent AS float) AS AvgFrag,
+                CAST(ips.avg_page_space_used_in_percent AS float) AS AvgSpaceUsed,
+                CAST(ips.page_count AS bigint) AS PageCnt,
+                CAST(ISNULL(ios.leaf_allocation_count, 0) AS bigint) AS LeafSplits,
+                CAST(ISNULL(ios.leaf_insert_count, 0) AS bigint) AS LeafInserts
+            FROM sys.indexes AS i
+            CROSS APPLY sys.dm_db_index_physical_stats(DB_ID(), i.object_id, i.index_id, NULL, 'SAMPLED') AS ips
+            OUTER APPLY sys.dm_db_index_operational_stats(DB_ID(), i.object_id, i.index_id, NULL) AS ios
+            WHERE i.object_id = OBJECT_ID(@obj)
+              AND i.name = @idx
+              AND ips.index_level = 0;
+            """;
+        cmd.Parameters.AddWithValue("@obj", objectName);
+        cmd.Parameters.AddWithValue("@idx", indexName);
+
+        await using var reader = await cmd.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync(), $"Expected DMV SAMPLED physical/operational stats row for {objectName}.{indexName}.");
+        return (
+            reader.GetDouble(0),
+            reader.GetDouble(1),
+            reader.GetInt64(2),
+            reader.GetInt64(3),
+            reader.GetInt64(4));
     }
 
     [AsterMessage("frag.test.ef", 1)]

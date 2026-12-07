@@ -44,6 +44,11 @@ public sealed class AsterOutboxOptions
     /// Gets or sets the default target transport name used when <see cref="OutboxPublishOptions.Transports"/> is empty.
     /// </summary>
     public string? DefaultTransport { get; set; }
+
+    /// <summary>
+    /// Internal test/harness-only override for outbox ID generation (used by load harness A/B comparisons).
+    /// </summary>
+    internal IOutboxIdGenerator? IdGeneratorOverride { get; set; }
 }
 
 /// <summary>

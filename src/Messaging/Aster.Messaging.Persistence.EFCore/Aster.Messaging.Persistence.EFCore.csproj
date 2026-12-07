@@ -19,5 +19,6 @@
     <InternalsVisibleTo Include="Aster.Messaging.Persistence.SqlServer.IntegrationTests" />
     <InternalsVisibleTo Include="Aster.Messaging.Persistence.EFCore.Tests" />
     <InternalsVisibleTo Include="Aster.Messaging.Persistence.PostgreSql.IntegrationTests" />
+    <InternalsVisibleTo Include="Aster.LoadHarness" />
   </ItemGroup>
 </Project>

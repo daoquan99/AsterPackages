@@ -46,7 +46,6 @@ public static class AsterSqlServerMessagingServiceCollectionExtensions
         services.AddSingleton<IMessagingCleanupStore>(sp => sp.GetRequiredService<SqlServerMessagingCleanupStore>());
         services.AddSingleton<ISagaCleanupStore>(sp => sp.GetRequiredService<SqlServerMessagingCleanupStore>());
         services.TryAddSingleton<IDbUniqueViolationClassifier, SqlServerUniqueViolationClassifier>();
-        PersistenceSchemaValidation.TryAddSqlServerOutboxIdGenerator(services);
 
         services.AddSingleton<IHostedService>(sp =>
         {
@@ -84,7 +83,6 @@ public static class AsterSqlServerMessagingServiceCollectionExtensions
 
         services.AddSingleton(new AsterMessagingSchemaOptions(schema));
         services.TryAddSingleton<IDbUniqueViolationClassifier, SqlServerUniqueViolationClassifier>();
-        PersistenceSchemaValidation.TryAddSqlServerOutboxIdGenerator(services);
 
         var migrationsAssembly = typeof(AsterMessagingSchemaDbContext).Assembly.GetName().Name;
         services.AddDbContext<AsterMessagingSchemaDbContext>(options =>

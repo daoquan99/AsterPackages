@@ -214,14 +214,29 @@ internal sealed class MessagingCleanupService : BackgroundService
             errors.Add($"MessagingCleanupOptions.Interval must be between 10 seconds and 1 day (actual: {_options.Interval}).");
         }
 
-        if (_options.PublishedOutboxRetention < MinRetention)
+        if (_options.AllowShortRetentionForTesting)
         {
-            errors.Add($"MessagingCleanupOptions.PublishedOutboxRetention must be at least 1 hour (actual: {_options.PublishedOutboxRetention}).");
-        }
+            if (_options.PublishedOutboxRetention <= TimeSpan.Zero)
+            {
+                errors.Add($"MessagingCleanupOptions.PublishedOutboxRetention must be positive (actual: {_options.PublishedOutboxRetention}).");
+            }
 
-        if (_options.ProcessedInboxRetention < MinRetention)
+            if (_options.ProcessedInboxRetention <= TimeSpan.Zero)
+            {
+                errors.Add($"MessagingCleanupOptions.ProcessedInboxRetention must be positive (actual: {_options.ProcessedInboxRetention}).");
+            }
+        }
+        else
         {
-            errors.Add($"MessagingCleanupOptions.ProcessedInboxRetention must be at least 1 hour (actual: {_options.ProcessedInboxRetention}).");
+            if (_options.PublishedOutboxRetention < MinRetention)
+            {
+                errors.Add($"MessagingCleanupOptions.PublishedOutboxRetention must be at least 1 hour (actual: {_options.PublishedOutboxRetention}).");
+            }
+
+            if (_options.ProcessedInboxRetention < MinRetention)
+            {
+                errors.Add($"MessagingCleanupOptions.ProcessedInboxRetention must be at least 1 hour (actual: {_options.ProcessedInboxRetention}).");
+            }
         }
 
         if (_options.CompletedSagaRetention is { } sagaRetention && sagaRetention <= TimeSpan.Zero)

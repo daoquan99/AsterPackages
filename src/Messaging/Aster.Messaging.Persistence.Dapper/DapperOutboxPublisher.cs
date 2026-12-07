@@ -23,6 +23,11 @@ internal sealed class DapperOutboxPublisher(
     private readonly AsterDapperMessagingOptions _options = optionsAccessor.Value;
     private readonly IOutboxIdGenerator _idGenerator = ResolveIdGenerator(provider, idGenerator);
 
+    /// <summary>
+    /// Resolves the outbox ID generator using <see cref="IDapperPersistenceProvider.ProviderName"/> as the single
+    /// source of truth (<c>"SqlServer"</c> vs <c>"PostgreSql"</c>); <paramref name="explicitGenerator"/> serves only
+    /// as a fallback for custom/unrecognized providers in unit tests.
+    /// </summary>
     private static IOutboxIdGenerator ResolveIdGenerator(
         IDapperPersistenceProvider provider,
         IOutboxIdGenerator? explicitGenerator)

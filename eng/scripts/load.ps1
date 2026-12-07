@@ -497,7 +497,7 @@ try {
         }
         $scRuns = @($allRuns | Where-Object { $_.scenario -eq $sc -or $_.scenario -eq "$sc-noconsumer" })
         $validRuns = @($scRuns | Where-Object { ($_.status -in @('PASSED', 'PASSED_NO_CONSUMER')) -and [int64]$_.missingMessages -eq 0 })
-        $hasNoConsumer = @($scRuns | Where-Object { $_.noConsumer -eq $true -or $_.status -eq 'PASSED_NO_CONSUMER' }).Count -gt 0
+        $hasNoConsumer = @($scRuns | Where-Object { $_.status -eq 'PASSED_NO_CONSUMER' -or ($_.PSObject.Properties['noConsumer'] -and $_.PSObject.Properties['noConsumer'].Value -eq $true) }).Count -gt 0
         $allPassed = ($scRuns.Count -gt 0) -and ($validRuns.Count -eq $scRuns.Count)
         if (-not $allPassed) { $anyFailed = $true }
 

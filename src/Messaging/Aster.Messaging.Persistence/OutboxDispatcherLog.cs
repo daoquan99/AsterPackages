@@ -112,6 +112,18 @@ internal static partial class OutboxDispatcherLog
         double totalMs);
 
     [LoggerMessage(
+        EventId = 3066,
+        Level = LogLevel.Information,
+        Message = "Outbox delivery {DeliveryId} on transport '{TransportName}' returned not-found during {Operation} retry after an earlier timed-out or interrupted attempt; outcome is unknown (likely already marked published).")]
+    public static partial void MarkOutcomeUnknown(ILogger logger, Guid deliveryId, string transportName, string operation);
+
+    [LoggerMessage(
+        EventId = 3067,
+        Level = LogLevel.Information,
+        Message = "Outbox dispatcher MarkPublishedBatch returned {UnknownCount} delivery(s) not-found on retry after an earlier timed-out or interrupted attempt; outcome is unknown (likely already marked published).")]
+    public static partial void BatchMarkOutcomeUnknown(ILogger logger, int unknownCount);
+
+    [LoggerMessage(
         EventId = 3204,
         Level = LogLevel.Warning,
         Message = "Outbox dispatcher failed to refresh outbox statistics snapshot with {ExceptionType}.")]

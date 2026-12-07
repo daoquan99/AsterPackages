@@ -644,4 +644,38 @@ public sealed class SoakAndChaosHarnessTests
             }
         }
     }
+
+    [Fact]
+    public void SoakSharedRunner_ResolvePacing_KeepsSequentialDefaultForKafka_AndRestoresBatchPerTickWhenInFlightIs1()
+    {
+        var kafkaDefaults = ParseResult.Parse(["--scenario", "soak.kafka.e2e"]).Options!;
+        var kafkaPacing = Aster.LoadHarness.Scenarios.Soak.SoakSharedRunner.ResolvePacing(
+            kafkaDefaults, targetRate: 20_000.0, workerCount: 16, defaultInFlightPerWorker: 1);
+        Assert.Equal(1, kafkaPacing.MaxInFlightPerWorker);
+        Assert.Equal(50, kafkaPacing.MaxBatchPerTick);
+
+        var kafkaOptIn = ParseResult.Parse(["--scenario", "soak.kafka.e2e", "--soak-in-flight", "16"]).Options!;
+        var kafkaOptInPacing = Aster.LoadHarness.Scenarios.Soak.SoakSharedRunner.ResolvePacing(
+            kafkaOptIn, targetRate: 20_000.0, workerCount: 16, defaultInFlightPerWorker: 1);
+        Assert.Equal(16, kafkaOptInPacing.MaxInFlightPerWorker);
+        Assert.Equal(1, kafkaOptInPacing.MaxBatchPerTick);
+
+        var rmqDefaults = ParseResult.Parse(["--scenario", "soak.rabbitmq.e2e"]).Options!;
+        var rmqPacing = Aster.LoadHarness.Scenarios.Soak.SoakSharedRunner.ResolvePacing(
+            rmqDefaults, targetRate: 8_000.0, workerCount: 16, defaultInFlightPerWorker: 32);
+        Assert.Equal(32, rmqPacing.MaxInFlightPerWorker);
+        Assert.Equal(1, rmqPacing.MaxBatchPerTick);
+
+        var rmqLegacySingle = ParseResult.Parse(["--scenario", "soak.rabbitmq.e2e", "--soak-in-flight", "1"]).Options!;
+        var rmqLegacyPacing = Aster.LoadHarness.Scenarios.Soak.SoakSharedRunner.ResolvePacing(
+            rmqLegacySingle, targetRate: 8_000.0, workerCount: 16, defaultInFlightPerWorker: 32);
+        Assert.Equal(1, rmqLegacyPacing.MaxInFlightPerWorker);
+        Assert.Equal(25, rmqLegacyPacing.MaxBatchPerTick);
+
+        var batchOpts = ParseResult.Parse(["--scenario", "soak.rabbitmq.e2e", "--publish-mode", "batch", "--batch-size", "75"]).Options!;
+        var batchPacing = Aster.LoadHarness.Scenarios.Soak.SoakSharedRunner.ResolvePacing(
+            batchOpts, targetRate: 8_000.0, workerCount: 16, defaultInFlightPerWorker: 4);
+        Assert.Equal(4, batchPacing.MaxInFlightPerWorker);
+        Assert.Equal(75, batchPacing.MaxBatchPerTick);
+    }
 }

@@ -1,6 +1,5 @@
 using System.Data;
 using System.Globalization;
-using System.Security.Cryptography;
 using Aster.LoadHarness.Reporting;
 using Aster.LoadHarness.Scenarios.SqlServer;
 using Aster.Messaging;
@@ -26,7 +25,6 @@ public sealed class SoakOutboxSqlServerRabbitMqScenario : ILoadScenario
     private static readonly TimeSpan SoakOutboxRetention = TimeSpan.FromMinutes(3);
     private static readonly TimeSpan SoakOrdersPruneInterval = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan SoakOrdersRetention = TimeSpan.FromMinutes(3);
-    private static long s_orderStamp;
 
     public async Task<LoadRunResult> RunAsync(LoadOptions options, LoadRunContext context, CancellationToken cancellationToken)
     {
@@ -34,6 +32,10 @@ public sealed class SoakOutboxSqlServerRabbitMqScenario : ILoadScenario
         LoadCapabilities.EnsurePublishModeSupported(
             options.PublishMode,
             requireNativeRabbitMqBatch: options.PublishMode == PublishMode.Batch);
+
+        var idModeRaw = Environment.GetEnvironmentVariable("ASTER_LOAD_OUTBOX_ID_MODE");
+        var useLegacyUuidV7 = string.Equals(idModeRaw, "legacy-uuidv7", StringComparison.OrdinalIgnoreCase);
+        Console.WriteLine($"[soak-id-mode] mode={(useLegacyUuidV7 ? "legacy-uuidv7" : "sqlserver-monotonic")}");
 
         var sqlContainer = LoadContainerHelpers.BuildSqlServerContainer(
             sqlMemoryMb: options.ResolveSqlMemoryMb(),
@@ -46,7 +48,6 @@ public sealed class SoakOutboxSqlServerRabbitMqScenario : ILoadScenario
         ServiceProvider? provider = null;
         CancellationTokenSource? maintenanceCts = null;
         Task? orderPruneTask = null;
-        Task? outboxCleanupTask = null;
         using var warningLoggerProvider = new SoakWarningLoggerProvider();
 
         try
@@ -111,7 +112,14 @@ public sealed class SoakOutboxSqlServerRabbitMqScenario : ILoadScenario
                     e.ConcurrentMessageLimit = options.ConsumerConcurrency;
                 });
             });
-            services.AddAsterOutbox<LoadOrdersDbContext>(o => o.DefaultTransport = "rabbit");
+            services.AddAsterOutbox<LoadOrdersDbContext>(o =>
+            {
+                o.DefaultTransport = "rabbit";
+                if (useLegacyUuidV7)
+                {
+                    o.IdGeneratorOverride = UuidV7EfOutboxIdGenerator.Instance;
+                }
+            });
             services.AddAsterSqlServerOutboxStore(db.ConnectionString);
             services.AddAsterOutboxDispatcher(o =>
             {
@@ -122,15 +130,24 @@ public sealed class SoakOutboxSqlServerRabbitMqScenario : ILoadScenario
                 o.PublishTimeout = TimeSpan.FromSeconds(10);
                 o.StatisticsInterval = TimeSpan.Zero;
             });
+            services.AddAsterMessagingCleanup(o =>
+            {
+                o.Enabled = true;
+                o.Interval = SoakCleanupInterval;
+                o.PublishedOutboxRetention = SoakOutboxRetention;
+                o.ProcessedInboxRetention = SoakOutboxRetention;
+                o.ReplayHorizon = TimeSpan.Zero;
+                o.BatchSize = 5_000;
+                o.MaxBatchesPerRun = 100;
+                o.AllowShortRetentionForTesting = true;
+            });
 
             provider = services.BuildServiceProvider();
             await LoadScenarioExecution.StartHostedServicesAsync(provider, includeOutboxDispatcher: true, cancellationToken)
                 .ConfigureAwait(false);
 
-            var cleanupStore = provider.GetRequiredService<IMessagingCleanupStore>();
             maintenanceCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             orderPruneTask = PruneOldOrdersLoopAsync(db, maintenanceCts.Token);
-            outboxCleanupTask = SoakOutboxCleanupLoopAsync(cleanupStore, maintenanceCts.Token);
 
             var (totalDuration, warmupDuration, measuredDuration) = SoakSharedRunner.ResolveDurations(options);
             var targetRate = options.TargetRate ?? DefaultTargetRateMsgPerSec;
@@ -252,17 +269,14 @@ public sealed class SoakOutboxSqlServerRabbitMqScenario : ILoadScenario
                 maintenanceCts.Dispose();
             }
 
-            foreach (var task in new[] { orderPruneTask, outboxCleanupTask })
+            if (orderPruneTask is not null)
             {
-                if (task is not null)
+                try
                 {
-                    try
-                    {
-                        await task.ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                    }
+                    await orderPruneTask.ConfigureAwait(false);
+                }
+                catch
+                {
                 }
             }
 
@@ -303,7 +317,7 @@ public sealed class SoakOutboxSqlServerRabbitMqScenario : ILoadScenario
                     var key = string.Create(CultureInfo.InvariantCulture, $"{runId}:{seq}");
                     db.Orders.Add(new LoadOrderEntity
                     {
-                        Id = CreateSqlSequentialGuid(DateTimeOffset.UtcNow),
+                        Id = SqlServerOutboxIdGenerator.Shared.NewId(DateTimeOffset.UtcNow),
                         OrderNumber = key,
                         Amount = 100.00m + (seq % 100),
                     });
@@ -377,55 +391,6 @@ public sealed class SoakOutboxSqlServerRabbitMqScenario : ILoadScenario
         return false;
     }
 
-    private static Guid CreateSqlSequentialGuid(DateTimeOffset utcNow)
-    {
-        var baseStamp = Math.Clamp(utcNow.ToUnixTimeMilliseconds(), 0L, (1L << 48) - 1) << 14;
-        var spinner = default(SpinWait);
-        long stamp;
-        while (true)
-        {
-            var prev = Volatile.Read(ref s_orderStamp);
-            var next = baseStamp > prev ? baseStamp : prev + 1;
-            if (Interlocked.CompareExchange(ref s_orderStamp, next, prev) == prev)
-            {
-                stamp = next;
-                break;
-            }
-
-            spinner.SpinOnce();
-        }
-
-        var ms = stamp >> 14;
-        var seq = (int)(stamp & 0x3FFF);
-        Span<byte> bytes = stackalloc byte[16];
-        RandomNumberGenerator.Fill(bytes[..8]);
-        bytes[6] = (byte)(0x80 | (bytes[6] & 0x0F));
-        bytes[8] = (byte)(0x80 | ((seq >> 8) & 0x3F));
-        bytes[9] = (byte)(seq & 0xFF);
-        bytes[10] = (byte)(ms >> 40);
-        bytes[11] = (byte)(ms >> 32);
-        bytes[12] = (byte)(ms >> 24);
-        bytes[13] = (byte)(ms >> 16);
-        bytes[14] = (byte)(ms >> 8);
-        bytes[15] = (byte)ms;
-        return new Guid(bytes, bigEndian: true);
-    }
-
-    private static Guid CreateSqlSequentialLowerBound(DateTimeOffset cutoffUtc)
-    {
-        var ms = Math.Clamp(cutoffUtc.ToUnixTimeMilliseconds(), 0L, (1L << 48) - 1);
-        Span<byte> bytes = stackalloc byte[16];
-        bytes.Clear();
-        bytes[8] = 0x80;
-        bytes[10] = (byte)(ms >> 40);
-        bytes[11] = (byte)(ms >> 32);
-        bytes[12] = (byte)(ms >> 24);
-        bytes[13] = (byte)(ms >> 16);
-        bytes[14] = (byte)(ms >> 8);
-        bytes[15] = (byte)ms;
-        return new Guid(bytes, bigEndian: true);
-    }
-
     private static async Task SetSimpleRecoveryAsync(SqlServerLoadDatabase db, CancellationToken cancellationToken)
     {
         await using var conn = new SqlConnection(db.ConnectionString);
@@ -435,36 +400,6 @@ public sealed class SoakOutboxSqlServerRabbitMqScenario : ILoadScenario
         await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private static async Task SoakOutboxCleanupLoopAsync(IMessagingCleanupStore cleanupStore, CancellationToken cancellationToken)
-    {
-        while (!cancellationToken.IsCancellationRequested)
-        {
-            try
-            {
-                await Task.Delay(SoakCleanupInterval, cancellationToken).ConfigureAwait(false);
-                for (var batch = 0; batch < 100 && !cancellationToken.IsCancellationRequested; batch++)
-                {
-                    var deleted = await cleanupStore.DeletePublishedOlderThan(
-                        SoakOutboxRetention,
-                        batchSize: 5_000,
-                        cancellationToken).ConfigureAwait(false);
-                    if (deleted < 5_000)
-                    {
-                        break;
-                    }
-                }
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (Exception ex)
-            {
-                Console.Error.WriteLine($"[soak-outbox-cleanup-warn] {ex.GetType().Name}: {ex.Message}");
-            }
-        }
-    }
-
     private static async Task PruneOldOrdersLoopAsync(SqlServerLoadDatabase db, CancellationToken cancellationToken)
     {
         while (!cancellationToken.IsCancellationRequested)
@@ -472,7 +407,7 @@ public sealed class SoakOutboxSqlServerRabbitMqScenario : ILoadScenario
             try
             {
                 await Task.Delay(SoakOrdersPruneInterval, cancellationToken).ConfigureAwait(false);
-                var cutoffId = CreateSqlSequentialLowerBound(DateTimeOffset.UtcNow - SoakOrdersRetention);
+                var cutoffId = SqlServerOutboxIdGenerator.CreateLowerBound(DateTimeOffset.UtcNow - SoakOrdersRetention);
                 await using var conn = new SqlConnection(db.ConnectionString);
                 await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
 
@@ -515,9 +450,13 @@ public sealed class SoakOutboxSqlServerRabbitMqScenario : ILoadScenario
                     OBJECT_NAME(i.object_id) AS TableName,
                     i.name AS IndexName,
                     CAST(ips.avg_fragmentation_in_percent AS float) AS AvgFragPct,
-                    CAST(ips.page_count AS bigint) AS PageCnt
+                    CAST(ips.avg_page_space_used_in_percent AS float) AS AvgPageSpaceUsedPct,
+                    CAST(ips.page_count AS bigint) AS PageCnt,
+                    CAST(ISNULL(ios.leaf_allocation_count, 0) AS bigint) AS LeafSplits,
+                    CAST(ISNULL(ios.leaf_insert_count, 0) AS bigint) AS LeafInserts
                 FROM sys.indexes AS i
-                CROSS APPLY sys.dm_db_index_physical_stats(DB_ID(), i.object_id, i.index_id, NULL, 'LIMITED') AS ips
+                CROSS APPLY sys.dm_db_index_physical_stats(DB_ID(), i.object_id, i.index_id, NULL, 'SAMPLED') AS ips
+                OUTER APPLY sys.dm_db_index_operational_stats(DB_ID(), i.object_id, i.index_id, NULL) AS ios
                 WHERE i.object_id IN (OBJECT_ID('[messaging].[OutboxMessages]'), OBJECT_ID('[messaging].[OutboxDeliveries]'))
                   AND i.name IN ('PK_OutboxMessages', 'PK_OutboxDeliveries')
                   AND ips.index_level = 0
@@ -529,7 +468,7 @@ public sealed class SoakOutboxSqlServerRabbitMqScenario : ILoadScenario
             {
                 Console.WriteLine(string.Create(
                     CultureInfo.InvariantCulture,
-                    $"[soak-dmv] {reader.GetString(0)}.{reader.GetString(1)} frag={reader.GetDouble(2):F2}% pages={reader.GetInt64(3)}"));
+                    $"[soak-dmv] {reader.GetString(0)}.{reader.GetString(1)} frag={reader.GetDouble(2):F2}% spaceUsed={reader.GetDouble(3):F2}% pages={reader.GetInt64(4)} leafSplits={reader.GetInt64(5)} leafInserts={reader.GetInt64(6)}"));
             }
         }
         catch (Exception ex)
