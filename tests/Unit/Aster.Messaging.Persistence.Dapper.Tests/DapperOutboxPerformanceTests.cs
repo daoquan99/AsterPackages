@@ -9,6 +9,7 @@ using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Npgsql;
+using NpgsqlTypes;
 using Xunit;
 
 namespace Aster.Messaging.Persistence.Dapper.Tests;
@@ -1384,6 +1385,483 @@ public sealed class DapperOutboxPerformanceTests
             protected override void Dispose(bool disposing)
             {
                 if (disposing) innerCmd.Dispose();
+                base.Dispose(disposing);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task SqlServerHotPath_WhenCommandDisposeThrows_ReturnsPooledArrayExactlyOnce()
+    {
+        var createdUtc = new DateTime(2026, 12, 7, 12, 0, 0, DateTimeKind.Utc);
+        var msg = CreateMessage(1, createdUtc);
+        var del = CreateDelivery(msg.Id, 0, scheduledUtc: null, routingKey: "rk");
+        var schemaCache = SqlServerHotPath.GetSchemaCache("messaging");
+        var inbox = new InboxInsertRecord("c1", "rabbit", "m1", "evt", createdUtc);
+        var leaseRefs = new[] { new OutboxLeaseRef(Guid.NewGuid(), Guid.NewGuid()) };
+
+        async Task AssertSingleReturn(Func<PooledLifecycleTestDbConnection, DbTransaction, FixedObjectPool<SqlParameter[]>, Task> invoke)
+        {
+            var pool = new FixedObjectPool<SqlParameter[]>(4);
+            using var conn = new PooledLifecycleTestDbConnection { ThrowOnDispose = true };
+            conn.Open();
+            using var tx = conn.BeginTransaction();
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() => invoke(conn, tx, pool));
+
+            Assert.Equal(1, conn.DisposeCallCount);
+            var first = pool.TryRent();
+            var second = pool.TryRent();
+            Assert.NotNull(first);
+            Assert.Null(second);
+        }
+
+        await AssertSingleReturn((c, tx, p) => SqlServerHotPath.EnqueueSingleDeliveryFastAsync(
+            c, tx, "messaging", msg, del, TimeSpan.FromSeconds(10), CancellationToken.None, p));
+        await AssertSingleReturn((c, tx, p) => SqlServerHotPath.EnqueueSingleZeroFastAsync(
+            c, tx, schemaCache, msg, 10, CancellationToken.None, p));
+        await AssertSingleReturn((c, tx, p) => SqlServerHotPath.ExistsInboxAsync(
+            c, tx, "messaging", "c1", "rabbit", "m1", TimeSpan.FromSeconds(10), CancellationToken.None, p));
+        await AssertSingleReturn((c, tx, p) => SqlServerHotPath.TryInsertInboxFirstAsync(
+            c, tx, "messaging", inbox, TimeSpan.FromSeconds(10), CancellationToken.None, p));
+        await AssertSingleReturn((c, _, p) => SqlServerHotPath.RescheduleAsync(
+            c, "messaging", Guid.NewGuid(), Guid.NewGuid(), TimeSpan.FromSeconds(5), "err", TimeSpan.FromSeconds(10), CancellationToken.None, p));
+        await AssertSingleReturn((c, _, p) => SqlServerHotPath.ClaimAsync(
+            c, "messaging", 10, TimeSpan.FromSeconds(30), ["rabbit"], TimeSpan.FromSeconds(10), CancellationToken.None, p));
+        await AssertSingleReturn((c, _, p) => SqlServerHotPath.MarkPublishedBatchAsync(
+            c, "messaging", leaseRefs, TimeSpan.FromSeconds(10), CancellationToken.None, p));
+    }
+
+    [Fact]
+    public async Task PostgreSqlHotPath_WhenCommandDisposeThrows_ReturnsPooledArrayExactlyOnce()
+    {
+        var createdUtc = new DateTime(2026, 12, 7, 12, 0, 0, DateTimeKind.Utc);
+        var msg = CreateMessage(1, createdUtc);
+        var del = CreateDelivery(msg.Id, 0, scheduledUtc: null, routingKey: "rk");
+        var schemaCache = PostgreSqlHotPath.GetSchemaCache("messaging");
+        var inbox = new InboxInsertRecord("c1", "rabbit", "m1", "evt", createdUtc);
+        var leaseRefs = new[] { new OutboxLeaseRef(Guid.NewGuid(), Guid.NewGuid()) };
+
+        async Task AssertSingleReturn(Func<PooledLifecycleTestDbConnection, DbTransaction, FixedObjectPool<NpgsqlParameter[]>, Task> invoke)
+        {
+            var pool = new FixedObjectPool<NpgsqlParameter[]>(4);
+            using var conn = new PooledLifecycleTestDbConnection { ThrowOnDispose = true };
+            conn.Open();
+            using var tx = conn.BeginTransaction();
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() => invoke(conn, tx, pool));
+
+            Assert.Equal(1, conn.DisposeCallCount);
+            var first = pool.TryRent();
+            var second = pool.TryRent();
+            Assert.NotNull(first);
+            Assert.Null(second);
+        }
+
+        await AssertSingleReturn((c, tx, p) => PostgreSqlHotPath.EnqueueSingleDeliveryFastAsync(
+            c, tx, "messaging", msg, del, TimeSpan.FromSeconds(10), CancellationToken.None, p));
+        await AssertSingleReturn((c, tx, p) => PostgreSqlHotPath.EnqueueSingleZeroFastAsync(
+            c, tx, schemaCache, msg, 10, CancellationToken.None, p));
+        await AssertSingleReturn((c, tx, p) => PostgreSqlHotPath.ExistsInboxAsync(
+            c, tx, "messaging", "c1", "rabbit", "m1", TimeSpan.FromSeconds(10), CancellationToken.None, p));
+        await AssertSingleReturn((c, tx, p) => PostgreSqlHotPath.TryInsertInboxFirstAsync(
+            c, tx, "messaging", inbox, TimeSpan.FromSeconds(10), CancellationToken.None, p));
+        await AssertSingleReturn((c, _, p) => PostgreSqlHotPath.RescheduleAsync(
+            c, "messaging", Guid.NewGuid(), Guid.NewGuid(), TimeSpan.FromSeconds(5), "err", TimeSpan.FromSeconds(10), CancellationToken.None, p));
+        await AssertSingleReturn((c, _, p) => PostgreSqlHotPath.ClaimAsync(
+            c, "messaging", 10, TimeSpan.FromSeconds(30), ["rabbit"], TimeSpan.FromSeconds(10), CancellationToken.None, p));
+        await AssertSingleReturn((c, _, p) => PostgreSqlHotPath.MarkPublishedBatchAsync(
+            c, "messaging", leaseRefs, TimeSpan.FromSeconds(10), CancellationToken.None, p));
+    }
+
+    [Fact]
+    public async Task SqlServerHotPath_PendingExecuteTask_DoesNotReturnPooledArrayUntilTaskCompletes()
+    {
+        var createdUtc = new DateTime(2026, 12, 7, 12, 0, 0, DateTimeKind.Utc);
+        var msg = CreateMessage(1, createdUtc);
+        var del = CreateDelivery(msg.Id, 0, scheduledUtc: null, routingKey: "rk");
+        var schemaCache = SqlServerHotPath.GetSchemaCache("messaging");
+        var inbox = new InboxInsertRecord("c1", "rabbit", "m1", "evt", createdUtc);
+        var leaseRefs = new[] { new OutboxLeaseRef(Guid.NewGuid(), Guid.NewGuid()) };
+
+        async Task AssertPendingHoldsPool<TResult>(
+            Func<PooledLifecycleTestDbConnection, DbTransaction, FixedObjectPool<SqlParameter[]>, Task> invoke,
+            Action<PooledLifecycleTestDbConnection, TaskCompletionSource<TResult>> attachTcs,
+            Action<TaskCompletionSource<TResult>> completeTcs,
+            bool expectFault = false)
+        {
+            var pool = new FixedObjectPool<SqlParameter[]>(4);
+            using var warmupConn = new PooledLifecycleTestDbConnection();
+            warmupConn.Open();
+            using var warmupTx = warmupConn.BeginTransaction();
+            await invoke(warmupConn, warmupTx, pool);
+
+            var seeded = pool.TryRent();
+            Assert.NotNull(seeded);
+            pool.Return(seeded);
+
+            var tcs = new TaskCompletionSource<TResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var conn = new PooledLifecycleTestDbConnection();
+            conn.Open();
+            using var tx = conn.BeginTransaction();
+            attachTcs(conn, tcs);
+
+            var inFlight = invoke(conn, tx, pool);
+            Assert.False(inFlight.IsCompleted);
+            Assert.Null(pool.TryRent());
+
+            completeTcs(tcs);
+            if (expectFault)
+            {
+                await Assert.ThrowsAsync<InvalidOperationException>(() => inFlight);
+            }
+            else
+            {
+                await inFlight;
+            }
+
+            var returned = pool.TryRent();
+            Assert.Same(seeded, returned);
+            Assert.Null(pool.TryRent());
+        }
+
+        await AssertPendingHoldsPool<int>(
+            (c, tx, p) => SqlServerHotPath.EnqueueSingleDeliveryFastAsync(c, tx, "messaging", msg, del, TimeSpan.FromSeconds(10), CancellationToken.None, p),
+            (c, tcs) => c.PendingNonQueryTasks.Enqueue(tcs.Task),
+            tcs => tcs.SetResult(1));
+
+        await AssertPendingHoldsPool<int>(
+            (c, tx, p) => SqlServerHotPath.EnqueueSingleDeliveryFastAsync(c, tx, "messaging", msg, del, TimeSpan.FromSeconds(10), CancellationToken.None, p),
+            (c, tcs) => c.PendingNonQueryTasks.Enqueue(tcs.Task),
+            tcs => tcs.SetException(new InvalidOperationException("Simulated async failure")),
+            expectFault: true);
+
+        await AssertPendingHoldsPool<int>(
+            (c, tx, p) => SqlServerHotPath.EnqueueSingleZeroFastAsync(c, tx, schemaCache, msg, 10, CancellationToken.None, p),
+            (c, tcs) => c.PendingNonQueryTasks.Enqueue(tcs.Task),
+            tcs => tcs.SetResult(1));
+
+        await AssertPendingHoldsPool<object?>(
+            (c, tx, p) => SqlServerHotPath.ExistsInboxAsync(c, tx, "messaging", "c1", "rabbit", "m1", TimeSpan.FromSeconds(10), CancellationToken.None, p),
+            (c, tcs) => c.PendingScalarTasks.Enqueue(tcs.Task),
+            tcs => tcs.SetResult(1));
+
+        await AssertPendingHoldsPool<object?>(
+            (c, tx, p) => SqlServerHotPath.TryInsertInboxFirstAsync(c, tx, "messaging", inbox, TimeSpan.FromSeconds(10), CancellationToken.None, p),
+            (c, tcs) => c.PendingScalarTasks.Enqueue(tcs.Task),
+            tcs => tcs.SetResult(1));
+
+        await AssertPendingHoldsPool<int>(
+            (c, _, p) => SqlServerHotPath.RescheduleAsync(c, "messaging", Guid.NewGuid(), Guid.NewGuid(), TimeSpan.FromSeconds(5), "err", TimeSpan.FromSeconds(10), CancellationToken.None, p),
+            (c, tcs) => c.PendingNonQueryTasks.Enqueue(tcs.Task),
+            tcs => tcs.SetResult(1));
+
+        await AssertPendingHoldsPool<DbDataReader>(
+            (c, _, p) => SqlServerHotPath.ClaimAsync(c, "messaging", 10, TimeSpan.FromSeconds(30), ["rabbit"], TimeSpan.FromSeconds(10), CancellationToken.None, p),
+            (c, tcs) => c.PendingReaderTasks.Enqueue(tcs.Task),
+            tcs => tcs.SetResult(new Fakes.EmptyDbDataReader()));
+
+        await AssertPendingHoldsPool<DbDataReader>(
+            (c, _, p) => SqlServerHotPath.MarkPublishedBatchAsync(c, "messaging", leaseRefs, TimeSpan.FromSeconds(10), CancellationToken.None, p),
+            (c, tcs) => c.PendingReaderTasks.Enqueue(tcs.Task),
+            tcs => tcs.SetResult(new Fakes.EmptyDbDataReader()));
+    }
+
+    [Fact]
+    public async Task PostgreSqlHotPath_PendingExecuteTask_DoesNotReturnPooledArrayUntilTaskCompletes()
+    {
+        var createdUtc = new DateTime(2026, 12, 7, 12, 0, 0, DateTimeKind.Utc);
+        var msg = CreateMessage(1, createdUtc);
+        var del = CreateDelivery(msg.Id, 0, scheduledUtc: null, routingKey: "rk");
+        var schemaCache = PostgreSqlHotPath.GetSchemaCache("messaging");
+        var inbox = new InboxInsertRecord("c1", "rabbit", "m1", "evt", createdUtc);
+        var leaseRefs = new[] { new OutboxLeaseRef(Guid.NewGuid(), Guid.NewGuid()) };
+
+        async Task AssertPendingHoldsPool<TResult>(
+            Func<PooledLifecycleTestDbConnection, DbTransaction, FixedObjectPool<NpgsqlParameter[]>, Task> invoke,
+            Action<PooledLifecycleTestDbConnection, TaskCompletionSource<TResult>> attachTcs,
+            Action<TaskCompletionSource<TResult>> completeTcs,
+            bool expectFault = false)
+        {
+            var pool = new FixedObjectPool<NpgsqlParameter[]>(4);
+            using var warmupConn = new PooledLifecycleTestDbConnection();
+            warmupConn.Open();
+            using var warmupTx = warmupConn.BeginTransaction();
+            await invoke(warmupConn, warmupTx, pool);
+
+            var seeded = pool.TryRent();
+            Assert.NotNull(seeded);
+            pool.Return(seeded);
+
+            var tcs = new TaskCompletionSource<TResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var conn = new PooledLifecycleTestDbConnection();
+            conn.Open();
+            using var tx = conn.BeginTransaction();
+            attachTcs(conn, tcs);
+
+            var inFlight = invoke(conn, tx, pool);
+            Assert.False(inFlight.IsCompleted);
+            Assert.Null(pool.TryRent());
+
+            completeTcs(tcs);
+            if (expectFault)
+            {
+                await Assert.ThrowsAsync<InvalidOperationException>(() => inFlight);
+            }
+            else
+            {
+                await inFlight;
+            }
+
+            var returned = pool.TryRent();
+            Assert.Same(seeded, returned);
+            Assert.Null(pool.TryRent());
+        }
+
+        await AssertPendingHoldsPool<int>(
+            (c, tx, p) => PostgreSqlHotPath.EnqueueSingleDeliveryFastAsync(c, tx, "messaging", msg, del, TimeSpan.FromSeconds(10), CancellationToken.None, p),
+            (c, tcs) => c.PendingNonQueryTasks.Enqueue(tcs.Task),
+            tcs => tcs.SetResult(1));
+
+        await AssertPendingHoldsPool<int>(
+            (c, tx, p) => PostgreSqlHotPath.EnqueueSingleDeliveryFastAsync(c, tx, "messaging", msg, del, TimeSpan.FromSeconds(10), CancellationToken.None, p),
+            (c, tcs) => c.PendingNonQueryTasks.Enqueue(tcs.Task),
+            tcs => tcs.SetException(new InvalidOperationException("Simulated async failure")),
+            expectFault: true);
+
+        await AssertPendingHoldsPool<int>(
+            (c, tx, p) => PostgreSqlHotPath.EnqueueSingleZeroFastAsync(c, tx, schemaCache, msg, 10, CancellationToken.None, p),
+            (c, tcs) => c.PendingNonQueryTasks.Enqueue(tcs.Task),
+            tcs => tcs.SetResult(1));
+
+        await AssertPendingHoldsPool<object?>(
+            (c, tx, p) => PostgreSqlHotPath.ExistsInboxAsync(c, tx, "messaging", "c1", "rabbit", "m1", TimeSpan.FromSeconds(10), CancellationToken.None, p),
+            (c, tcs) => c.PendingScalarTasks.Enqueue(tcs.Task),
+            tcs => tcs.SetResult(1));
+
+        await AssertPendingHoldsPool<object?>(
+            (c, tx, p) => PostgreSqlHotPath.TryInsertInboxFirstAsync(c, tx, "messaging", inbox, TimeSpan.FromSeconds(10), CancellationToken.None, p),
+            (c, tcs) => c.PendingScalarTasks.Enqueue(tcs.Task),
+            tcs => tcs.SetResult(1));
+
+        await AssertPendingHoldsPool<int>(
+            (c, _, p) => PostgreSqlHotPath.RescheduleAsync(c, "messaging", Guid.NewGuid(), Guid.NewGuid(), TimeSpan.FromSeconds(5), "err", TimeSpan.FromSeconds(10), CancellationToken.None, p),
+            (c, tcs) => c.PendingNonQueryTasks.Enqueue(tcs.Task),
+            tcs => tcs.SetResult(1));
+
+        await AssertPendingHoldsPool<DbDataReader>(
+            (c, _, p) => PostgreSqlHotPath.ClaimAsync(c, "messaging", 10, TimeSpan.FromSeconds(30), ["rabbit"], TimeSpan.FromSeconds(10), CancellationToken.None, p),
+            (c, tcs) => c.PendingReaderTasks.Enqueue(tcs.Task),
+            tcs => tcs.SetResult(new Fakes.EmptyDbDataReader()));
+
+        await AssertPendingHoldsPool<DbDataReader>(
+            (c, _, p) => PostgreSqlHotPath.MarkPublishedBatchAsync(c, "messaging", leaseRefs, TimeSpan.FromSeconds(10), CancellationToken.None, p),
+            (c, tcs) => c.PendingReaderTasks.Enqueue(tcs.Task),
+            tcs => tcs.SetResult(new Fakes.EmptyDbDataReader()));
+    }
+
+    [Fact]
+    public async Task DapperOutboxPublisher_EnqueueAsync_PreservesOperationCanceledExceptionInstanceAndToken()
+    {
+        using var conn = new InspectingDbConnection(useSqlParams: true);
+        conn.Open();
+        using var tx = conn.BeginTransaction();
+        var provider = new SqlServerDapperPersistenceProvider();
+        var options = Options.Create(new AsterDapperMessagingOptions { Schema = "messaging", DefaultTransport = "rabbit" });
+        var timeProvider = new StaticTimeProvider(DateTimeOffset.UtcNow);
+
+        // 1. Pre-canceled token throws exact OperationCanceledException (not TaskCanceledException) with matching token
+        var publisher = new DapperOutboxPublisher(
+            provider,
+            options,
+            new StaticEnvelopeFactory(timeProvider.GetUtcNow()),
+            timeProvider,
+            NullLogger<DapperOutboxPublisher>.Instance);
+        using var cts = new CancellationTokenSource();
+        await cts.CancelAsync();
+
+        var preCanceledTask = publisher.EnqueueAsync(conn, tx, "cancelled-payload", null, cts.Token);
+        Assert.True(preCanceledTask.IsCanceled);
+        Assert.False(preCanceledTask.IsFaulted);
+        var preEx = await Assert.ThrowsAsync<OperationCanceledException>(() => preCanceledTask);
+        Assert.Equal(cts.Token, preEx.CancellationToken);
+
+        // 2. Custom OperationCanceledException thrown inside factory preserves exact instance, Canceled status, and token
+        using var customCts = new CancellationTokenSource();
+        await customCts.CancelAsync();
+        var customOce = new OperationCanceledException("Factory canceled with inner token", customCts.Token);
+        var customFactoryPublisher = new DapperOutboxPublisher(
+            provider,
+            options,
+            new ThrowingEnvelopeFactory(customOce),
+            timeProvider,
+            NullLogger<DapperOutboxPublisher>.Instance);
+
+        var customTask = customFactoryPublisher.EnqueueAsync(conn, tx, "custom-oce", null, CancellationToken.None);
+        Assert.True(customTask.IsCanceled);
+        Assert.False(customTask.IsFaulted);
+        var caughtCustom = await Assert.ThrowsAsync<OperationCanceledException>(() => customTask);
+        Assert.Same(customOce, caughtCustom);
+        Assert.Equal(customCts.Token, caughtCustom.CancellationToken);
+
+        // 3. OperationCanceledException with CancellationToken.None preserves Canceled status and exact instance
+        var noneTokenOce = new OperationCanceledException("Canceled without token");
+        var noneTokenPublisher = new DapperOutboxPublisher(
+            provider,
+            options,
+            new ThrowingEnvelopeFactory(noneTokenOce),
+            timeProvider,
+            NullLogger<DapperOutboxPublisher>.Instance);
+
+        var noneTask = noneTokenPublisher.EnqueueAsync(conn, tx, "none-oce", null, CancellationToken.None);
+        Assert.True(noneTask.IsCanceled);
+        Assert.False(noneTask.IsFaulted);
+        var caughtNone = await Assert.ThrowsAsync<OperationCanceledException>(() => noneTask);
+        Assert.Same(noneTokenOce, caughtNone);
+        Assert.Equal(CancellationToken.None, caughtNone.CancellationToken);
+    }
+
+    [Fact]
+    public async Task PostgreSqlHotPath_EnqueueSingle_UsesUniqueNonRepeatingSavepointNamesAcrossOver64Calls()
+    {
+        using var conn = new InspectingDbConnection(useSqlParams: false);
+        conn.Open();
+        using var tx = conn.BeginTransaction();
+        var schemaCache = PostgreSqlHotPath.GetSchemaCache("pg_sp_unique_probe");
+        var createdUtc = new DateTime(2026, 12, 7, 13, 0, 0, DateTimeKind.Utc);
+
+        var seenSavepoints = new HashSet<string>(100, StringComparer.Ordinal);
+        for (var i = 0; i < 100; i++)
+        {
+            var msg = CreateMessage(i, createdUtc);
+            if (i % 3 == 0)
+            {
+                await PostgreSqlHotPath.EnqueueSingleZeroFastAsync(conn, tx, schemaCache, msg, 15, CancellationToken.None);
+            }
+            else
+            {
+                var del = CreateDelivery(msg.Id, i, scheduledUtc: i % 2 == 0 ? createdUtc.AddMinutes(1) : null, routingKey: null);
+                await PostgreSqlHotPath.EnqueueSingleDeliveryFastAsync(
+                    conn, tx, "pg_sp_unique_probe", msg, del, TimeSpan.FromSeconds(15), CancellationToken.None);
+            }
+
+            var sql = conn.RecordedCommands[^1].CommandText;
+            var semi = sql.IndexOf(';', StringComparison.Ordinal);
+            Assert.True(semi > "SAVEPOINT ".Length);
+            var spName = sql["SAVEPOINT ".Length..semi];
+            Assert.Matches(@"\Aaster_[0-9a-f]{24}\z", spName);
+            Assert.EndsWith($"RELEASE SAVEPOINT {spName};", sql, StringComparison.Ordinal);
+            Assert.True(seenSavepoints.Add(spName), $"Savepoint '{spName}' was reused at iteration {i}.");
+        }
+
+        Assert.Equal(100, seenSavepoints.Count);
+    }
+
+    [Fact]
+    public void PostgreSqlHotPath_PooledParameters_AllUseExplicitNpgsqlDbType_WithoutInference()
+    {
+        NpgsqlParameter[][] sets =
+        [
+            PostgreSqlHotPath.CreateSingleZeroParams(),
+            PostgreSqlHotPath.CreateSingleOneImmediateParams(),
+            PostgreSqlHotPath.CreateSingleOneScheduledParams(),
+            PostgreSqlHotPath.CreateClaimNativeParams(),
+            PostgreSqlHotPath.CreateMarkNativeParams(),
+            PostgreSqlHotPath.CreateExistsInboxParams(),
+            PostgreSqlHotPath.CreateTryInsertInboxParams(),
+            PostgreSqlHotPath.CreateRescheduleNativeParams(),
+        ];
+
+        foreach (var set in sets)
+        {
+            foreach (var param in set)
+            {
+                Assert.NotEqual(NpgsqlDbType.Unknown, param.NpgsqlDbType);
+                param.Value = DBNull.Value;
+                Assert.NotEqual(NpgsqlDbType.Unknown, param.NpgsqlDbType);
+            }
+        }
+    }
+
+    private sealed class ThrowingEnvelopeFactory(Exception toThrow) : IMessageEnvelopeFactory
+    {
+        public MessageEnvelope Create(object message, MessageOptions? options = null) => throw toThrow;
+    }
+
+    private sealed class PooledLifecycleTestDbConnection : DbConnection
+    {
+        private ConnectionState _state = ConnectionState.Closed;
+        private string _connectionString = string.Empty;
+
+        public bool ThrowOnDispose { get; set; }
+        public int DisposeCallCount { get; private set; }
+        public Queue<Task<int>> PendingNonQueryTasks { get; } = new();
+        public Queue<Task<object?>> PendingScalarTasks { get; } = new();
+        public Queue<Task<DbDataReader>> PendingReaderTasks { get; } = new();
+
+        internal void OnCommandDispose()
+        {
+            DisposeCallCount++;
+            if (ThrowOnDispose)
+            {
+                throw new InvalidOperationException("Simulated Dispose failure.");
+            }
+        }
+
+        [AllowNull]
+        public override string ConnectionString { get => _connectionString; set => _connectionString = value ?? string.Empty; }
+        public override string Database => "PoolTestDb";
+        public override string DataSource => "PoolTestSource";
+        public override string ServerVersion => "1.0";
+        public override ConnectionState State => _state;
+        public override void ChangeDatabase(string databaseName) { }
+        public override void Close() => _state = ConnectionState.Closed;
+        public override void Open() => _state = ConnectionState.Open;
+        protected override DbTransaction BeginDbTransaction(IsolationLevel isolationLevel) => new PooledTestTx(this, isolationLevel);
+        protected override DbCommand CreateDbCommand() => new PooledTestCmd(this);
+
+        private sealed class PooledTestTx(PooledLifecycleTestDbConnection conn, IsolationLevel level) : DbTransaction
+        {
+            public override IsolationLevel IsolationLevel => level;
+            protected override DbConnection DbConnection => conn;
+            public override void Commit() { }
+            public override Task CommitAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+            public override void Rollback() { }
+        }
+
+        private sealed class PooledTestCmd(PooledLifecycleTestDbConnection owner) : DbCommand
+        {
+            private readonly Fakes.FakeDbParameterCollection _parameters = new();
+            private string _commandText = string.Empty;
+
+            [AllowNull]
+            public override string CommandText { get => _commandText; set => _commandText = value ?? string.Empty; }
+            public override int CommandTimeout { get; set; } = 30;
+            public override CommandType CommandType { get; set; } = CommandType.Text;
+            public override bool DesignTimeVisible { get; set; }
+            public override UpdateRowSource UpdatedRowSource { get; set; }
+            protected override DbConnection? DbConnection { get; set; } = owner;
+            protected override DbParameterCollection DbParameterCollection => _parameters;
+            protected override DbTransaction? DbTransaction { get; set; }
+            public override void Cancel() { }
+            public override void Prepare() { }
+            protected override DbParameter CreateDbParameter() => new Fakes.FakeDbParameter();
+            public override int ExecuteNonQuery() => 1;
+            public override Task<int> ExecuteNonQueryAsync(CancellationToken cancellationToken) =>
+                owner.PendingNonQueryTasks.TryDequeue(out var pending) ? pending : Task.FromResult(1);
+            public override object? ExecuteScalar() => 1;
+            public override Task<object?> ExecuteScalarAsync(CancellationToken cancellationToken) =>
+                owner.PendingScalarTasks.TryDequeue(out var pending) ? pending : Task.FromResult<object?>(1);
+            protected override DbDataReader ExecuteDbDataReader(CommandBehavior behavior) => new Fakes.EmptyDbDataReader();
+            protected override Task<DbDataReader> ExecuteDbDataReaderAsync(CommandBehavior behavior, CancellationToken cancellationToken) =>
+                owner.PendingReaderTasks.TryDequeue(out var pending) ? pending : Task.FromResult<DbDataReader>(new Fakes.EmptyDbDataReader());
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing)
+                {
+                    owner.OnCommandDispose();
+                }
+
                 base.Dispose(disposing);
             }
         }

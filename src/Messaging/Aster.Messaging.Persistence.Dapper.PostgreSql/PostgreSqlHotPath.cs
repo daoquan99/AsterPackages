@@ -16,14 +16,10 @@ internal static class PostgreSqlHotPath
 {
     private const int MaxCachedSchemas = 128;
     private const int PoolCapacity = 64;
-    private const int SingleSavepointSlotCount = 64;
-    private const int SingleSavepointMask = SingleSavepointSlotCount - 1;
     private const int ClaimCachedTransportMax = 8;
 
     private static readonly ConcurrentDictionary<string, PgSchemaCache> SchemaCaches = new(StringComparer.Ordinal);
     private static PgSchemaCache? s_lastSchemaCache;
-
-    private static readonly string?[] RollbackSavepointSqls = new string?[SingleSavepointSlotCount];
 
     internal static readonly FixedObjectPool<NpgsqlParameter[]> PoolSingleZero = new(PoolCapacity);
     internal static readonly FixedObjectPool<NpgsqlParameter[]> PoolSingleOneImmediate = new(PoolCapacity);
@@ -83,7 +79,8 @@ internal static class PostgreSqlHotPath
         OutboxMessageRecord message,
         OutboxDeliveryRecord delivery,
         TimeSpan commandTimeout,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        FixedObjectPool<NpgsqlParameter[]>? testPool = null)
     {
         var schemaCache = GetSchemaCache(schema);
         var timeoutSec = ToTimeoutSeconds(commandTimeout);
@@ -93,10 +90,10 @@ internal static class PostgreSqlHotPath
         cancellationToken.ThrowIfCancellationRequested();
 
         var isScheduled = delivery.ScheduledNextAttemptAtUtc.HasValue;
-        var slot = DapperGuidGenerator.NextSavepointSlot(SingleSavepointMask);
-        var sql = schemaCache.GetSingleOneSql(slot, isScheduled);
+        var savepointSeq = DapperGuidGenerator.NextUniqueSavepointSequence();
+        var sql = schemaCache.BuildSingleOneSql(savepointSeq, isScheduled);
 
-        DbCommand cmd = connection.CreateCommand();
+        DbCommand? cmd = connection.CreateCommand();
         NpgsqlParameter[]? pooled = null;
         FixedObjectPool<NpgsqlParameter[]>? pool = null;
         try
@@ -106,12 +103,19 @@ internal static class PostgreSqlHotPath
             cmd.Transaction = transaction;
             cmd.CommandTimeout = timeoutSec;
 
-            if (connection is NpgsqlConnection && cmd is NpgsqlCommand npgCmd)
+            if (testPool is not null || (connection is NpgsqlConnection && cmd is NpgsqlCommand))
             {
-                pool = isScheduled ? PoolSingleOneScheduled : PoolSingleOneImmediate;
+                pool = testPool ?? (isScheduled ? PoolSingleOneScheduled : PoolSingleOneImmediate);
                 pooled = pool.TryRent() ?? (isScheduled ? CreateSingleOneScheduledParams() : CreateSingleOneImmediateParams());
                 PopulateSingleOneNpgsqlParams(pooled, message, delivery, isScheduled);
-                AttachNpgsqlParams(npgCmd, pooled);
+                if (cmd is NpgsqlCommand npgCmd)
+                {
+                    AttachNpgsqlParams(npgCmd, pooled);
+                }
+                else
+                {
+                    AttachDbParams(cmd, pooled);
+                }
             }
             else
             {
@@ -125,25 +129,29 @@ internal static class PostgreSqlHotPath
             }
             catch (Exception syncEx)
             {
-                return FinishSavepointSlotEnqueueAsync(
-                    cmd, Task.FromException<int>(syncEx), pooled, pool, connection, transaction, slot, timeoutSec);
+                var syncCmd = cmd;
+                var syncPooled = pooled;
+                cmd = null;
+                pooled = null;
+                return FinishSavepointEnqueueAsync(
+                    syncCmd, Task.FromException<int>(syncEx), syncPooled, pool, connection, transaction, savepointSeq, timeoutSec);
             }
 
             if (execTask.IsCompletedSuccessfully)
             {
                 _ = execTask.GetAwaiter().GetResult();
-                ReleasePooledParams(cmd, pooled, pool);
-                cmd.Dispose();
                 return Task.CompletedTask;
             }
 
-            return FinishSavepointSlotEnqueueAsync(cmd, execTask, pooled, pool, connection, transaction, slot, timeoutSec);
+            var handoffCmd = cmd;
+            var handoffPooled = pooled;
+            cmd = null;
+            pooled = null;
+            return FinishSavepointEnqueueAsync(handoffCmd, execTask, handoffPooled, pool, connection, transaction, savepointSeq, timeoutSec);
         }
-        catch
+        finally
         {
-            ReleasePooledParams(cmd, pooled, pool);
-            cmd.Dispose();
-            throw;
+            ReleaseAndDispose(ref cmd, ref pooled, pool);
         }
     }
 
@@ -153,16 +161,18 @@ internal static class PostgreSqlHotPath
         PgSchemaCache schemaCache,
         OutboxMessageRecord message,
         int timeoutSec,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        FixedObjectPool<NpgsqlParameter[]>? testPool = null)
     {
         DapperSchemaValidation.ValidateOutboxMessage(message);
         cancellationToken.ThrowIfCancellationRequested();
 
-        var slot = DapperGuidGenerator.NextSavepointSlot(SingleSavepointMask);
-        var sql = schemaCache.GetSingleZeroSql(slot);
+        var savepointSeq = DapperGuidGenerator.NextUniqueSavepointSequence();
+        var sql = schemaCache.BuildSingleZeroSql(savepointSeq);
 
-        DbCommand cmd = connection.CreateCommand();
+        DbCommand? cmd = connection.CreateCommand();
         NpgsqlParameter[]? pooled = null;
+        FixedObjectPool<NpgsqlParameter[]>? pool = null;
         try
         {
             cmd.CommandText = sql;
@@ -170,11 +180,19 @@ internal static class PostgreSqlHotPath
             cmd.Transaction = transaction;
             cmd.CommandTimeout = timeoutSec;
 
-            if (connection is NpgsqlConnection && cmd is NpgsqlCommand npgCmd)
+            if (testPool is not null || (connection is NpgsqlConnection && cmd is NpgsqlCommand))
             {
-                pooled = PoolSingleZero.TryRent() ?? CreateSingleZeroParams();
+                pool = testPool ?? PoolSingleZero;
+                pooled = pool.TryRent() ?? CreateSingleZeroParams();
                 PopulateSingleMessageNpgsqlParams(pooled, message);
-                AttachNpgsqlParams(npgCmd, pooled);
+                if (cmd is NpgsqlCommand npgCmd)
+                {
+                    AttachNpgsqlParams(npgCmd, pooled);
+                }
+                else
+                {
+                    AttachDbParams(cmd, pooled);
+                }
             }
             else
             {
@@ -188,25 +206,29 @@ internal static class PostgreSqlHotPath
             }
             catch (Exception syncEx)
             {
-                return FinishSavepointSlotEnqueueAsync(
-                    cmd, Task.FromException<int>(syncEx), pooled, PoolSingleZero, connection, transaction, slot, timeoutSec);
+                var syncCmd = cmd;
+                var syncPooled = pooled;
+                cmd = null;
+                pooled = null;
+                return FinishSavepointEnqueueAsync(
+                    syncCmd, Task.FromException<int>(syncEx), syncPooled, pool, connection, transaction, savepointSeq, timeoutSec);
             }
 
             if (execTask.IsCompletedSuccessfully)
             {
                 _ = execTask.GetAwaiter().GetResult();
-                ReleasePooledParams(cmd, pooled, PoolSingleZero);
-                cmd.Dispose();
                 return Task.CompletedTask;
             }
 
-            return FinishSavepointSlotEnqueueAsync(cmd, execTask, pooled, PoolSingleZero, connection, transaction, slot, timeoutSec);
+            var handoffCmd = cmd;
+            var handoffPooled = pooled;
+            cmd = null;
+            pooled = null;
+            return FinishSavepointEnqueueAsync(handoffCmd, execTask, handoffPooled, pool, connection, transaction, savepointSeq, timeoutSec);
         }
-        catch
+        finally
         {
-            ReleasePooledParams(cmd, pooled, PoolSingleZero);
-            cmd.Dispose();
-            throw;
+            ReleaseAndDispose(ref cmd, ref pooled, pool);
         }
     }
 
@@ -217,7 +239,8 @@ internal static class PostgreSqlHotPath
         TimeSpan leaseDuration,
         IReadOnlyCollection<string> transportNames,
         TimeSpan commandTimeout,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        FixedObjectPool<NpgsqlParameter[]>? testPool = null)
     {
         var schemaCache = GetSchemaCache(schema);
         var timeoutSec = ToTimeoutSeconds(commandTimeout);
@@ -233,13 +256,13 @@ internal static class PostgreSqlHotPath
                 transports[i], DapperSchemaValidation.MaxTransportNameLength, nameof(transportNames));
         }
 
-        var isNative = connection is NpgsqlConnection;
+        var isNative = connection is NpgsqlConnection || testPool is not null;
         var sql = schemaCache.GetClaimSql(isNative, transports.Length);
 
         var tx = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
         await using (tx.ConfigureAwait(false))
         {
-            DbCommand cmd = connection.CreateCommand();
+            DbCommand? cmd = connection.CreateCommand();
             NpgsqlParameter[]? pooled = null;
             FixedObjectPool<NpgsqlParameter[]>? pool = null;
             try
@@ -249,14 +272,21 @@ internal static class PostgreSqlHotPath
                 cmd.Transaction = tx;
                 cmd.CommandTimeout = timeoutSec;
 
-                if (isNative && cmd is NpgsqlCommand npgCmd)
+                if (testPool is not null || (connection is NpgsqlConnection && cmd is NpgsqlCommand))
                 {
-                    pool = PoolClaimNative;
+                    pool = testPool ?? PoolClaimNative;
                     pooled = pool.TryRent() ?? CreateClaimNativeParams();
                     pooled[0].Value = batchSize;
                     pooled[1].Value = leaseDuration <= TimeSpan.Zero ? TimeSpan.Zero : leaseDuration;
                     pooled[2].Value = transports;
-                    AttachNpgsqlParams(npgCmd, pooled);
+                    if (cmd is NpgsqlCommand npgCmd)
+                    {
+                        AttachNpgsqlParams(npgCmd, pooled);
+                    }
+                    else
+                    {
+                        AttachDbParams(cmd, pooled);
+                    }
                 }
                 else
                 {
@@ -279,8 +309,7 @@ internal static class PostgreSqlHotPath
             }
             finally
             {
-                ReleasePooledParams(cmd, pooled, pool);
-                cmd.Dispose();
+                ReleaseAndDispose(ref cmd, ref pooled, pool);
             }
         }
     }
@@ -290,17 +319,18 @@ internal static class PostgreSqlHotPath
         string schema,
         IReadOnlyList<OutboxLeaseRef> deliveries,
         TimeSpan commandTimeout,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        FixedObjectPool<NpgsqlParameter[]>? testPool = null)
     {
         var schemaCache = GetSchemaCache(schema);
         var timeoutSec = ToTimeoutSeconds(commandTimeout);
-        var isNative = connection is NpgsqlConnection;
+        var isNative = connection is NpgsqlConnection || testPool is not null;
         List<Guid>? lost = null;
 
         for (var offset = 0; offset < deliveries.Count; offset += 500)
         {
             var chunkCount = Math.Min(500, deliveries.Count - offset);
-            DbCommand cmd = connection.CreateCommand();
+            DbCommand? cmd = connection.CreateCommand();
             NpgsqlParameter[]? pooled = null;
             FixedObjectPool<NpgsqlParameter[]>? pool = null;
             try
@@ -308,7 +338,7 @@ internal static class PostgreSqlHotPath
                 cmd.CommandType = CommandType.Text;
                 cmd.CommandTimeout = timeoutSec;
 
-                if (isNative && cmd is NpgsqlCommand npgCmd)
+                if (testPool is not null || (connection is NpgsqlConnection && cmd is NpgsqlCommand))
                 {
                     cmd.CommandText = schemaCache.MarkPublishedNativeSql;
                     var ids = new Guid[chunkCount];
@@ -320,11 +350,18 @@ internal static class PostgreSqlHotPath
                         tokens[i] = item.LeaseToken;
                     }
 
-                    pool = PoolMarkNative;
+                    pool = testPool ?? PoolMarkNative;
                     pooled = pool.TryRent() ?? CreateMarkNativeParams();
                     pooled[0].Value = ids;
                     pooled[1].Value = tokens;
-                    AttachNpgsqlParams(npgCmd, pooled);
+                    if (cmd is NpgsqlCommand npgCmd)
+                    {
+                        AttachNpgsqlParams(npgCmd, pooled);
+                    }
+                    else
+                    {
+                        AttachDbParams(cmd, pooled);
+                    }
                 }
                 else
                 {
@@ -357,8 +394,7 @@ internal static class PostgreSqlHotPath
             }
             finally
             {
-                ReleasePooledParams(cmd, pooled, pool);
-                cmd.Dispose();
+                ReleaseAndDispose(ref cmd, ref pooled, pool);
             }
         }
 
@@ -373,7 +409,8 @@ internal static class PostgreSqlHotPath
         string transportName,
         string messageId,
         TimeSpan commandTimeout,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        FixedObjectPool<NpgsqlParameter[]>? testPool = null)
     {
         DapperSchemaValidation.ValidateRequiredMaxLength(consumerName, DapperSchemaValidation.MaxConsumerNameLength, nameof(consumerName));
         DapperSchemaValidation.ValidateRequiredMaxLength(transportName, DapperSchemaValidation.MaxTransportNameLength, nameof(transportName));
@@ -381,8 +418,9 @@ internal static class PostgreSqlHotPath
         var schemaCache = GetSchemaCache(schema);
         var timeoutSec = ToTimeoutSeconds(commandTimeout);
 
-        DbCommand cmd = connection.CreateCommand();
+        DbCommand? cmd = connection.CreateCommand();
         NpgsqlParameter[]? pooled = null;
+        FixedObjectPool<NpgsqlParameter[]>? pool = null;
         try
         {
             cmd.CommandText = schemaCache.ExistsInboxSql;
@@ -390,13 +428,21 @@ internal static class PostgreSqlHotPath
             cmd.Transaction = transaction;
             cmd.CommandTimeout = timeoutSec;
 
-            if (connection is NpgsqlConnection && cmd is NpgsqlCommand npgCmd)
+            if (testPool is not null || (connection is NpgsqlConnection && cmd is NpgsqlCommand))
             {
-                pooled = PoolExistsInbox.TryRent() ?? CreateExistsInboxParams();
+                pool = testPool ?? PoolExistsInbox;
+                pooled = pool.TryRent() ?? CreateExistsInboxParams();
                 pooled[0].Value = consumerName;
                 pooled[1].Value = transportName;
                 pooled[2].Value = messageId;
-                AttachNpgsqlParams(npgCmd, pooled);
+                if (cmd is NpgsqlCommand npgCmd)
+                {
+                    AttachNpgsqlParams(npgCmd, pooled);
+                }
+                else
+                {
+                    AttachDbParams(cmd, pooled);
+                }
             }
             else
             {
@@ -409,18 +455,18 @@ internal static class PostgreSqlHotPath
             if (scalarTask.IsCompletedSuccessfully)
             {
                 var result = scalarTask.GetAwaiter().GetResult();
-                ReleasePooledParams(cmd, pooled, PoolExistsInbox);
-                cmd.Dispose();
                 return result is not null && result != DBNull.Value ? CompletedTrueTask : CompletedFalseTask;
             }
 
-            return FinishScalarBoolAsync(cmd, scalarTask, pooled, PoolExistsInbox);
+            var handoffCmd = cmd;
+            var handoffPooled = pooled;
+            cmd = null;
+            pooled = null;
+            return FinishScalarBoolAsync(handoffCmd, scalarTask, handoffPooled, pool);
         }
-        catch
+        finally
         {
-            ReleasePooledParams(cmd, pooled, PoolExistsInbox);
-            cmd.Dispose();
-            throw;
+            ReleaseAndDispose(ref cmd, ref pooled, pool);
         }
     }
 
@@ -430,7 +476,8 @@ internal static class PostgreSqlHotPath
         string schema,
         InboxInsertRecord record,
         TimeSpan commandTimeout,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        FixedObjectPool<NpgsqlParameter[]>? testPool = null)
     {
         DapperSchemaValidation.ValidateRequiredMaxLength(record.ConsumerName, DapperSchemaValidation.MaxConsumerNameLength, nameof(record.ConsumerName));
         DapperSchemaValidation.ValidateRequiredMaxLength(record.TransportName, DapperSchemaValidation.MaxTransportNameLength, nameof(record.TransportName));
@@ -439,8 +486,9 @@ internal static class PostgreSqlHotPath
         var schemaCache = GetSchemaCache(schema);
         var timeoutSec = ToTimeoutSeconds(commandTimeout);
 
-        DbCommand cmd = connection.CreateCommand();
+        DbCommand? cmd = connection.CreateCommand();
         NpgsqlParameter[]? pooled = null;
+        FixedObjectPool<NpgsqlParameter[]>? pool = null;
         try
         {
             cmd.CommandText = schemaCache.TryInsertInboxFirstSql;
@@ -448,15 +496,23 @@ internal static class PostgreSqlHotPath
             cmd.Transaction = transaction;
             cmd.CommandTimeout = timeoutSec;
 
-            if (connection is NpgsqlConnection && cmd is NpgsqlCommand npgCmd)
+            if (testPool is not null || (connection is NpgsqlConnection && cmd is NpgsqlCommand))
             {
-                pooled = PoolTryInsertInbox.TryRent() ?? CreateTryInsertInboxParams();
+                pool = testPool ?? PoolTryInsertInbox;
+                pooled = pool.TryRent() ?? CreateTryInsertInboxParams();
                 pooled[0].Value = record.ConsumerName;
                 pooled[1].Value = record.TransportName;
                 pooled[2].Value = record.MessageId;
                 pooled[3].Value = record.MessageType;
                 pooled[4].Value = DapperEnvelopeMapper.EnsureUtc(record.ProcessedAtUtc);
-                AttachNpgsqlParams(npgCmd, pooled);
+                if (cmd is NpgsqlCommand npgCmd)
+                {
+                    AttachNpgsqlParams(npgCmd, pooled);
+                }
+                else
+                {
+                    AttachDbParams(cmd, pooled);
+                }
             }
             else
             {
@@ -467,29 +523,32 @@ internal static class PostgreSqlHotPath
                 AddDbParam(cmd, "@processedAtUtc", DbType.DateTime, DapperEnvelopeMapper.EnsureUtc(record.ProcessedAtUtc));
             }
 
-            var scalarTask = cmd.ExecuteScalarAsync(cancellationToken);
+            Task<object?> scalarTask;
+            try
+            {
+                scalarTask = cmd.ExecuteScalarAsync(cancellationToken);
+            }
+            catch (PostgresException ex) when (ex.SqlState == "23505"
+                && string.Equals(ex.ConstraintName, "PK_InboxMessages", StringComparison.Ordinal))
+            {
+                return CompletedFalseTask;
+            }
+
             if (scalarTask.IsCompletedSuccessfully)
             {
                 var result = scalarTask.GetAwaiter().GetResult();
-                ReleasePooledParams(cmd, pooled, PoolTryInsertInbox);
-                cmd.Dispose();
                 return result is not null && result != DBNull.Value ? CompletedTrueTask : CompletedFalseTask;
             }
 
-            return FinishTryInsertInboxAsync(cmd, scalarTask, pooled);
+            var handoffCmd = cmd;
+            var handoffPooled = pooled;
+            cmd = null;
+            pooled = null;
+            return FinishTryInsertInboxAsync(handoffCmd, scalarTask, handoffPooled, pool);
         }
-        catch (PostgresException ex) when (ex.SqlState == "23505"
-            && string.Equals(ex.ConstraintName, "PK_InboxMessages", StringComparison.Ordinal))
+        finally
         {
-            ReleasePooledParams(cmd, pooled, PoolTryInsertInbox);
-            cmd.Dispose();
-            return CompletedFalseTask;
-        }
-        catch
-        {
-            ReleasePooledParams(cmd, pooled, PoolTryInsertInbox);
-            cmd.Dispose();
-            throw;
+            ReleaseAndDispose(ref cmd, ref pooled, pool);
         }
     }
 
@@ -501,14 +560,15 @@ internal static class PostgreSqlHotPath
         TimeSpan delay,
         string error,
         TimeSpan commandTimeout,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        FixedObjectPool<NpgsqlParameter[]>? testPool = null)
     {
         var schemaCache = GetSchemaCache(schema);
         var timeoutSec = ToTimeoutSeconds(commandTimeout);
         var truncatedError = DapperEnvelopeMapper.TruncateError(error);
-        var isNative = connection is NpgsqlConnection;
+        var isNative = connection is NpgsqlConnection || testPool is not null;
 
-        DbCommand cmd = connection.CreateCommand();
+        DbCommand? cmd = connection.CreateCommand();
         NpgsqlParameter[]? pooled = null;
         FixedObjectPool<NpgsqlParameter[]>? pool = null;
         try
@@ -517,15 +577,22 @@ internal static class PostgreSqlHotPath
             cmd.CommandType = CommandType.Text;
             cmd.CommandTimeout = timeoutSec;
 
-            if (isNative && cmd is NpgsqlCommand npgCmd)
+            if (testPool is not null || (connection is NpgsqlConnection && cmd is NpgsqlCommand))
             {
-                pool = PoolRescheduleNative;
+                pool = testPool ?? PoolRescheduleNative;
                 pooled = pool.TryRent() ?? CreateRescheduleNativeParams();
                 pooled[0].Value = deliveryId;
                 pooled[1].Value = leaseToken;
                 pooled[2].Value = truncatedError;
                 pooled[3].Value = delay <= TimeSpan.Zero ? TimeSpan.Zero : delay;
-                AttachNpgsqlParams(npgCmd, pooled);
+                if (cmd is NpgsqlCommand npgCmd)
+                {
+                    AttachNpgsqlParams(npgCmd, pooled);
+                }
+                else
+                {
+                    AttachDbParams(cmd, pooled);
+                }
             }
             else
             {
@@ -539,18 +606,18 @@ internal static class PostgreSqlHotPath
             if (execTask.IsCompletedSuccessfully)
             {
                 var rows = execTask.GetAwaiter().GetResult();
-                ReleasePooledParams(cmd, pooled, pool);
-                cmd.Dispose();
                 return rows == 1 ? CompletedTrueTask : CompletedFalseTask;
             }
 
-            return FinishNonQueryRowsEq1Async(cmd, execTask, pooled, pool);
+            var handoffCmd = cmd;
+            var handoffPooled = pooled;
+            cmd = null;
+            pooled = null;
+            return FinishNonQueryRowsEq1Async(handoffCmd, execTask, handoffPooled, pool);
         }
-        catch
+        finally
         {
-            ReleasePooledParams(cmd, pooled, pool);
-            cmd.Dispose();
-            throw;
+            ReleaseAndDispose(ref cmd, ref pooled, pool);
         }
     }
 
@@ -579,16 +646,18 @@ internal static class PostgreSqlHotPath
         }
     }
 
-    private static async Task FinishSavepointSlotEnqueueAsync(
+    private static async Task FinishSavepointEnqueueAsync(
         DbCommand cmd,
         Task<int> execTask,
         NpgsqlParameter[]? pooled,
         FixedObjectPool<NpgsqlParameter[]>? pool,
         DbConnection connection,
         DbTransaction transaction,
-        int slot,
+        long savepointSeq,
         int timeoutSec)
     {
+        DbCommand? localCmd = cmd;
+        NpgsqlParameter[]? localPooled = pooled;
         try
         {
             _ = await execTask.ConfigureAwait(false);
@@ -597,33 +666,32 @@ internal static class PostgreSqlHotPath
         {
             if (await IsTransactionAbortedRawAsync(connection, transaction, timeoutSec).ConfigureAwait(false))
             {
-                await TryRollbackSlotAsync(connection, transaction, slot, timeoutSec).ConfigureAwait(false);
+                await TryRollbackSavepointAsync(connection, transaction, savepointSeq, timeoutSec).ConfigureAwait(false);
             }
 
             throw;
         }
         catch
         {
-            await TryRollbackSlotAsync(connection, transaction, slot, timeoutSec).ConfigureAwait(false);
+            await TryRollbackSavepointAsync(connection, transaction, savepointSeq, timeoutSec).ConfigureAwait(false);
             throw;
         }
         finally
         {
-            ReleasePooledParams(cmd, pooled, pool);
-            cmd.Dispose();
+            ReleaseAndDispose(ref localCmd, ref localPooled, pool);
         }
     }
 
-    private static async Task TryRollbackSlotAsync(
+    private static async Task TryRollbackSavepointAsync(
         DbConnection connection,
         DbTransaction transaction,
-        int slot,
+        long savepointSeq,
         int timeoutSec)
     {
         try
         {
             using var cmd = connection.CreateCommand();
-            cmd.CommandText = GetRollbackSql(slot);
+            cmd.CommandText = BuildRollbackSql(savepointSeq);
             cmd.CommandType = CommandType.Text;
             cmd.Transaction = transaction;
             cmd.CommandTimeout = timeoutSec;
@@ -635,18 +703,15 @@ internal static class PostgreSqlHotPath
         }
     }
 
-    private static string GetRollbackSql(int slot)
-    {
-        var existing = Volatile.Read(ref RollbackSavepointSqls[slot]);
-        if (existing is not null)
+    private static string BuildRollbackSql(long seq) =>
+        string.Create(103, seq, static (span, s) =>
         {
-            return existing;
-        }
-
-        var sp = DapperGuidGenerator.GetSavepointName(slot);
-        var created = $"ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp};";
-        return Interlocked.CompareExchange(ref RollbackSavepointSqls[slot], created, null) ?? created;
-    }
+            "ROLLBACK TO SAVEPOINT ".CopyTo(span);
+            DapperGuidGenerator.WriteSavepointName(span.Slice(22, DapperGuidGenerator.SavepointNameLength), s);
+            "; RELEASE SAVEPOINT ".CopyTo(span[52..]);
+            DapperGuidGenerator.WriteSavepointName(span.Slice(72, DapperGuidGenerator.SavepointNameLength), s);
+            span[102] = ';';
+        });
 
     private static bool ContainsPostgresException(Exception ex)
     {
@@ -667,6 +732,8 @@ internal static class PostgreSqlHotPath
         NpgsqlParameter[]? pooled,
         FixedObjectPool<NpgsqlParameter[]>? pool)
     {
+        DbCommand? localCmd = cmd;
+        NpgsqlParameter[]? localPooled = pooled;
         try
         {
             var result = await scalarTask.ConfigureAwait(false);
@@ -674,16 +741,18 @@ internal static class PostgreSqlHotPath
         }
         finally
         {
-            ReleasePooledParams(cmd, pooled, pool);
-            cmd.Dispose();
+            ReleaseAndDispose(ref localCmd, ref localPooled, pool);
         }
     }
 
     private static async Task<bool> FinishTryInsertInboxAsync(
         DbCommand cmd,
         Task<object?> scalarTask,
-        NpgsqlParameter[]? pooled)
+        NpgsqlParameter[]? pooled,
+        FixedObjectPool<NpgsqlParameter[]>? pool)
     {
+        DbCommand? localCmd = cmd;
+        NpgsqlParameter[]? localPooled = pooled;
         try
         {
             var result = await scalarTask.ConfigureAwait(false);
@@ -696,8 +765,7 @@ internal static class PostgreSqlHotPath
         }
         finally
         {
-            ReleasePooledParams(cmd, pooled, PoolTryInsertInbox);
-            cmd.Dispose();
+            ReleaseAndDispose(ref localCmd, ref localPooled, pool);
         }
     }
 
@@ -707,14 +775,39 @@ internal static class PostgreSqlHotPath
         NpgsqlParameter[]? pooled,
         FixedObjectPool<NpgsqlParameter[]>? pool)
     {
+        DbCommand? localCmd = cmd;
+        NpgsqlParameter[]? localPooled = pooled;
         try
         {
             return await execTask.ConfigureAwait(false) == 1;
         }
         finally
         {
-            ReleasePooledParams(cmd, pooled, pool);
-            cmd.Dispose();
+            ReleaseAndDispose(ref localCmd, ref localPooled, pool);
+        }
+    }
+
+    private static void ReleaseAndDispose(
+        ref DbCommand? cmd,
+        ref NpgsqlParameter[]? pooled,
+        FixedObjectPool<NpgsqlParameter[]>? pool)
+    {
+        var localCmd = cmd;
+        var localPooled = pooled;
+        cmd = null;
+        pooled = null;
+        if (localCmd is null)
+        {
+            return;
+        }
+
+        try
+        {
+            ReleasePooledParams(localCmd, localPooled, pool);
+        }
+        finally
+        {
+            localCmd.Dispose();
         }
     }
 
@@ -740,6 +833,15 @@ internal static class PostgreSqlHotPath
     private static void AttachNpgsqlParams(NpgsqlCommand npgCmd, NpgsqlParameter[] pooled)
     {
         var collection = npgCmd.Parameters;
+        for (var i = 0; i < pooled.Length; i++)
+        {
+            collection.Add(pooled[i]);
+        }
+    }
+
+    private static void AttachDbParams(DbCommand cmd, NpgsqlParameter[] pooled)
+    {
+        var collection = cmd.Parameters;
         for (var i = 0; i < pooled.Length; i++)
         {
             collection.Add(pooled[i]);
@@ -872,27 +974,27 @@ internal static class PostgreSqlHotPath
         AddDbParam(cmd, "@PartitionKey", DbType.String, (object?)m.PartitionKey ?? DBNull.Value);
     }
 
-    private static NpgsqlParameter[] CreateClaimNativeParams() =>
+    internal static NpgsqlParameter[] CreateClaimNativeParams() =>
     [
         new("@batchSize", NpgsqlDbType.Integer),
         new("@leaseDuration", NpgsqlDbType.Interval),
         new("@transports", NpgsqlDbType.Array | NpgsqlDbType.Text),
     ];
 
-    private static NpgsqlParameter[] CreateMarkNativeParams() =>
+    internal static NpgsqlParameter[] CreateMarkNativeParams() =>
     [
         new("@ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid),
         new("@tokens", NpgsqlDbType.Array | NpgsqlDbType.Uuid),
     ];
 
-    private static NpgsqlParameter[] CreateExistsInboxParams() =>
+    internal static NpgsqlParameter[] CreateExistsInboxParams() =>
     [
         new("@consumerName", NpgsqlDbType.Text),
         new("@transportName", NpgsqlDbType.Text),
         new("@messageId", NpgsqlDbType.Text),
     ];
 
-    private static NpgsqlParameter[] CreateTryInsertInboxParams() =>
+    internal static NpgsqlParameter[] CreateTryInsertInboxParams() =>
     [
         new("@consumerName", NpgsqlDbType.Text),
         new("@transportName", NpgsqlDbType.Text),
@@ -901,7 +1003,7 @@ internal static class PostgreSqlHotPath
         new("@processedAtUtc", NpgsqlDbType.TimestampTz),
     ];
 
-    private static NpgsqlParameter[] CreateRescheduleNativeParams() =>
+    internal static NpgsqlParameter[] CreateRescheduleNativeParams() =>
     [
         new("@id", NpgsqlDbType.Uuid),
         new("@leaseToken", NpgsqlDbType.Uuid),
@@ -975,9 +1077,11 @@ internal static class PostgreSqlHotPath
         public readonly string ClaimNativeSql;
         public readonly string MarkPublishedNativeSql;
 
-        private readonly string?[] _zeroDelSqls = new string?[SingleSavepointSlotCount];
-        private readonly string?[] _oneDelImmediateSqls = new string?[SingleSavepointSlotCount];
-        private readonly string?[] _oneDelScheduledSqls = new string?[SingleSavepointSlotCount];
+        private const string SavepointPrefix = "SAVEPOINT ";
+
+        private readonly string _singleZeroMiddle;
+        private readonly string _singleOneImmediateMiddle;
+        private readonly string _singleOneScheduledMiddle;
         private readonly string?[] _claimWrappedSqlByCount = new string?[ClaimCachedTransportMax];
         private readonly string?[] _markWrappedBucketSql = new string?[4];
 
@@ -985,6 +1089,9 @@ internal static class PostgreSqlHotPath
         {
             Schema = schema;
             QuotedSchema = $"\"{schema.Replace("\"", "\"\"", StringComparison.Ordinal)}\"";
+            _singleZeroMiddle = $"; INSERT INTO {QuotedSchema}.\"OutboxMessages\" (\"Id\", \"MessageId\", \"MessageType\", \"SchemaVersion\", \"ContentType\", \"Payload\", \"Headers\", \"CreatedAtUtc\", \"CorrelationId\", \"CausationId\", \"TraceParent\", \"TenantId\", \"PartitionKey\") VALUES (@Id, @MessageId, @MessageType, @SchemaVersion, @ContentType, @Payload, @Headers, @CreatedAtUtc, @CorrelationId, @CausationId, @TraceParent, @TenantId, @PartitionKey); RELEASE SAVEPOINT ";
+            _singleOneImmediateMiddle = BuildSingleOneMiddleSql(QuotedSchema, scheduled: false);
+            _singleOneScheduledMiddle = BuildSingleOneMiddleSql(QuotedSchema, scheduled: true);
             ExistsInboxSql = $"""
                 SELECT 1
                 FROM {QuotedSchema}."InboxMessages"
@@ -1037,34 +1144,30 @@ internal static class PostgreSqlHotPath
                 """;
         }
 
-        public string GetSingleZeroSql(int slot)
-        {
-            var cached = Volatile.Read(ref _zeroDelSqls[slot]);
-            if (cached is not null)
+        public string BuildSingleZeroSql(long seq) =>
+            BuildSavepointWrappedSql(_singleZeroMiddle, seq);
+
+        public string BuildSingleOneSql(long seq, bool scheduled) =>
+            BuildSavepointWrappedSql(scheduled ? _singleOneScheduledMiddle : _singleOneImmediateMiddle, seq);
+
+        private static string BuildSavepointWrappedSql(string middle, long seq) =>
+            string.Create(71 + middle.Length, (middle, seq), static (span, state) =>
             {
-                return cached;
-            }
+                SavepointPrefix.CopyTo(span);
+                DapperGuidGenerator.WriteSavepointName(span.Slice(10, DapperGuidGenerator.SavepointNameLength), state.seq);
+                state.middle.CopyTo(span[40..]);
+                var tailStart = 40 + state.middle.Length;
+                DapperGuidGenerator.WriteSavepointName(span.Slice(tailStart, DapperGuidGenerator.SavepointNameLength), state.seq);
+                span[tailStart + DapperGuidGenerator.SavepointNameLength] = ';';
+            });
 
-            var sp = DapperGuidGenerator.GetSavepointName(slot);
-            var created = $"SAVEPOINT {sp}; INSERT INTO {QuotedSchema}.\"OutboxMessages\" (\"Id\", \"MessageId\", \"MessageType\", \"SchemaVersion\", \"ContentType\", \"Payload\", \"Headers\", \"CreatedAtUtc\", \"CorrelationId\", \"CausationId\", \"TraceParent\", \"TenantId\", \"PartitionKey\") VALUES (@Id, @MessageId, @MessageType, @SchemaVersion, @ContentType, @Payload, @Headers, @CreatedAtUtc, @CorrelationId, @CausationId, @TraceParent, @TenantId, @PartitionKey); RELEASE SAVEPOINT {sp};";
-            return Interlocked.CompareExchange(ref _zeroDelSqls[slot], created, null) ?? created;
-        }
-
-        public string GetSingleOneSql(int slot, bool scheduled)
+        private static string BuildSingleOneMiddleSql(string quotedSchema, bool scheduled)
         {
-            var arr = scheduled ? _oneDelScheduledSqls : _oneDelImmediateSqls;
-            var cached = Volatile.Read(ref arr[slot]);
-            if (cached is not null)
-            {
-                return cached;
-            }
-
-            var sp = DapperGuidGenerator.GetSavepointName(slot);
             var sb = new StringBuilder(1024);
-            sb.Append("SAVEPOINT ").Append(sp).Append("; WITH ins_msg AS (INSERT INTO ").Append(QuotedSchema).Append(".\"OutboxMessages\" ")
+            sb.Append("; WITH ins_msg AS (INSERT INTO ").Append(quotedSchema).Append(".\"OutboxMessages\" ")
                 .Append("(\"Id\", \"MessageId\", \"MessageType\", \"SchemaVersion\", \"ContentType\", \"Payload\", \"Headers\", \"CreatedAtUtc\", \"CorrelationId\", \"CausationId\", \"TraceParent\", \"TenantId\", \"PartitionKey\") ")
                 .Append("VALUES (@Id, @MessageId, @MessageType, @SchemaVersion, @ContentType, @Payload, @Headers, @CreatedAtUtc, @CorrelationId, @CausationId, @TraceParent, @TenantId, @PartitionKey) RETURNING \"Id\") ")
-                .Append("INSERT INTO ").Append(QuotedSchema).Append(".\"OutboxDeliveries\" ")
+                .Append("INSERT INTO ").Append(quotedSchema).Append(".\"OutboxDeliveries\" ")
                 .Append("(\"Id\", \"OutboxMessageId\", \"TransportName\", \"Destination\", \"RoutingKey\", \"Status\", \"AttemptCount\"");
             if (scheduled)
             {
@@ -1089,9 +1192,8 @@ internal static class PostgreSqlHotPath
                 sb.Append(", na");
             }
 
-            sb.Append(") CROSS JOIN ins_msg ORDER BY v.ord; RELEASE SAVEPOINT ").Append(sp).Append(';');
-            var created = sb.ToString();
-            return Interlocked.CompareExchange(ref arr[slot], created, null) ?? created;
+            sb.Append(") CROSS JOIN ins_msg ORDER BY v.ord; RELEASE SAVEPOINT ");
+            return sb.ToString();
         }
 
         public string GetClaimSql(bool isNative, int transportCount)

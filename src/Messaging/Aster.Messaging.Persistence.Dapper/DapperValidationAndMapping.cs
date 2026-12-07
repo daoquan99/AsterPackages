@@ -262,10 +262,7 @@ internal static class DapperGuidGenerator
         return new Guid(bytes, bigEndian: true);
     }
 
-    private const int PgSavepointSlotCount = 64;
-    private static readonly string s_pgPrefix = BuildSavepointPrefix(hexLength: 16);
-    private static readonly string?[] s_pgSlotNames = new string?[PgSavepointSlotCount];
-    private static int s_pgSlotSequence;
+    internal const int SavepointNameLength = 30;
 
     private static readonly string s_uniquePrefix = BuildSavepointPrefix(hexLength: 12);
     private static long s_uniqueSavepointCounter;
@@ -279,42 +276,26 @@ internal static class DapperGuidGenerator
             hex[..len].CopyTo(span[6..]);
         });
 
-    /// <summary>
-    /// Returns the next PostgreSQL savepoint ring slot index masked by <paramref name="mask"/>.
-    /// Safe only on providers with explicit <c>RELEASE SAVEPOINT</c> per execution.
-    /// </summary>
-    internal static int NextSavepointSlot(int mask = PgSavepointSlotCount - 1) =>
-        Interlocked.Increment(ref s_pgSlotSequence) & mask;
+    /// <summary>Returns the next non-wrapping 48-bit monotonic savepoint counter value.</summary>
+    internal static long NextUniqueSavepointSequence() =>
+        Interlocked.Increment(ref s_uniqueSavepointCounter) & 0xFFFF_FFFF_FFFFL;
 
-    /// <summary>Gets or lazily creates the formatted PostgreSQL savepoint identifier for <paramref name="slot"/>.</summary>
-    internal static string GetSavepointName(int slot)
+    /// <summary>Formats a 30-character savepoint identifier directly into <paramref name="destination"/>.</summary>
+    internal static void WriteSavepointName(Span<char> destination, long seq)
     {
-        var existing = Volatile.Read(ref s_pgSlotNames[slot]);
-        if (existing is not null)
-        {
-            return existing;
-        }
-
-        var created = string.Create(30, slot, static (span, s) =>
-        {
-            s_pgPrefix.CopyTo(span);
-            s.TryFormat(span[22..], out _, "x8", CultureInfo.InvariantCulture);
-        });
-        return Interlocked.CompareExchange(ref s_pgSlotNames[slot], created, null) ?? created;
+        s_uniquePrefix.CopyTo(destination);
+        seq.TryFormat(destination[18..], out _, "x12", CultureInfo.InvariantCulture);
     }
 
     /// <summary>
     /// Creates a non-wrapping per-call SQL savepoint identifier (<c>aster_</c> + 12-char process hex prefix + 12-char
-    /// 48-bit monotonic hex counter; 30 chars total, safe for SQL Server transactions that cannot release savepoints).
+    /// 48-bit monotonic hex counter; 30 chars total, safe for SQL Server and PostgreSQL transactions).
     /// </summary>
     public static string CreateSavepointName()
     {
-        var seq = Interlocked.Increment(ref s_uniqueSavepointCounter) & 0xFFFF_FFFF_FFFFL;
-        return string.Create(30, seq, static (span, counter) =>
-        {
-            s_uniquePrefix.CopyTo(span);
-            counter.TryFormat(span[18..], out _, "x12", CultureInfo.InvariantCulture);
-        });
+        var seq = NextUniqueSavepointSequence();
+        return string.Create(SavepointNameLength, seq, static (span, counter) =>
+            WriteSavepointName(span, counter));
     }
 }
 

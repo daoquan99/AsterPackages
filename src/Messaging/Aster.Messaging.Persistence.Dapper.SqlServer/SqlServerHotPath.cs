@@ -77,7 +77,8 @@ internal static class SqlServerHotPath
         OutboxMessageRecord message,
         OutboxDeliveryRecord delivery,
         TimeSpan commandTimeout,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        FixedObjectPool<SqlParameter[]>? testPool = null)
     {
         var schemaCache = GetSchemaCache(schema);
         var timeoutSec = ToTimeoutSeconds(commandTimeout);
@@ -90,7 +91,7 @@ internal static class SqlServerHotPath
         var savepointName = DapperGuidGenerator.CreateSavepointName();
         var sql = isScheduled ? schemaCache.EnqueueSingleOneScheduledSql : schemaCache.EnqueueSingleOneImmediateSql;
 
-        DbCommand cmd = connection.CreateCommand();
+        DbCommand? cmd = connection.CreateCommand();
         SqlParameter[]? pooled = null;
         FixedObjectPool<SqlParameter[]>? pool = null;
         try
@@ -100,12 +101,19 @@ internal static class SqlServerHotPath
             cmd.Transaction = transaction;
             cmd.CommandTimeout = timeoutSec;
 
-            if (connection is SqlConnection && cmd is SqlCommand sqlCmd)
+            if (testPool is not null || (connection is SqlConnection && cmd is SqlCommand))
             {
-                pool = isScheduled ? PoolSingleOneScheduled : PoolSingleOneImmediate;
+                pool = testPool ?? (isScheduled ? PoolSingleOneScheduled : PoolSingleOneImmediate);
                 pooled = pool.TryRent() ?? (isScheduled ? CreateSingleOneScheduledParams() : CreateSingleOneImmediateParams());
                 PopulateSingleOneSqlParams(pooled, savepointName, message, delivery, isScheduled);
-                AttachSqlParams(sqlCmd, pooled);
+                if (cmd is SqlCommand sqlCmd)
+                {
+                    AttachSqlParams(sqlCmd, pooled);
+                }
+                else
+                {
+                    AttachDbParams(cmd, pooled);
+                }
             }
             else
             {
@@ -119,25 +127,29 @@ internal static class SqlServerHotPath
             }
             catch (Exception syncEx)
             {
+                var syncCmd = cmd;
+                var syncPooled = pooled;
+                cmd = null;
+                pooled = null;
                 return FinishSavepointEnqueueAsync(
-                    cmd, Task.FromException<int>(syncEx), pooled, pool, connection, transaction, savepointName, timeoutSec);
+                    syncCmd, Task.FromException<int>(syncEx), syncPooled, pool, connection, transaction, savepointName, timeoutSec);
             }
 
             if (execTask.IsCompletedSuccessfully)
             {
                 _ = execTask.GetAwaiter().GetResult();
-                ReleasePooledParams(cmd, pooled, pool);
-                cmd.Dispose();
                 return Task.CompletedTask;
             }
 
-            return FinishSavepointEnqueueAsync(cmd, execTask, pooled, pool, connection, transaction, savepointName, timeoutSec);
+            var handoffCmd = cmd;
+            var handoffPooled = pooled;
+            cmd = null;
+            pooled = null;
+            return FinishSavepointEnqueueAsync(handoffCmd, execTask, handoffPooled, pool, connection, transaction, savepointName, timeoutSec);
         }
-        catch
+        finally
         {
-            ReleasePooledParams(cmd, pooled, pool);
-            cmd.Dispose();
-            throw;
+            ReleaseAndDispose(ref cmd, ref pooled, pool);
         }
     }
 
@@ -147,13 +159,15 @@ internal static class SqlServerHotPath
         SqlSchemaCache schemaCache,
         OutboxMessageRecord message,
         int timeoutSec,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        FixedObjectPool<SqlParameter[]>? testPool = null)
     {
         DapperSchemaValidation.ValidateOutboxMessage(message);
         cancellationToken.ThrowIfCancellationRequested();
 
-        DbCommand cmd = connection.CreateCommand();
+        DbCommand? cmd = connection.CreateCommand();
         SqlParameter[]? pooled = null;
+        FixedObjectPool<SqlParameter[]>? pool = null;
         try
         {
             cmd.CommandText = schemaCache.EnqueueSingleZeroSql;
@@ -161,11 +175,19 @@ internal static class SqlServerHotPath
             cmd.Transaction = transaction;
             cmd.CommandTimeout = timeoutSec;
 
-            if (connection is SqlConnection && cmd is SqlCommand sqlCmd)
+            if (testPool is not null || (connection is SqlConnection && cmd is SqlCommand))
             {
-                pooled = PoolSingleZero.TryRent() ?? CreateSingleZeroParams();
+                pool = testPool ?? PoolSingleZero;
+                pooled = pool.TryRent() ?? CreateSingleZeroParams();
                 PopulateSingleMessageSqlParams(pooled, 0, message);
-                AttachSqlParams(sqlCmd, pooled);
+                if (cmd is SqlCommand sqlCmd)
+                {
+                    AttachSqlParams(sqlCmd, pooled);
+                }
+                else
+                {
+                    AttachDbParams(cmd, pooled);
+                }
             }
             else
             {
@@ -176,18 +198,18 @@ internal static class SqlServerHotPath
             if (execTask.IsCompletedSuccessfully)
             {
                 _ = execTask.GetAwaiter().GetResult();
-                ReleasePooledParams(cmd, pooled, PoolSingleZero);
-                cmd.Dispose();
                 return Task.CompletedTask;
             }
 
-            return FinishNonQueryAsync(cmd, execTask, pooled, PoolSingleZero);
+            var handoffCmd = cmd;
+            var handoffPooled = pooled;
+            cmd = null;
+            pooled = null;
+            return FinishNonQueryAsync(handoffCmd, execTask, handoffPooled, pool);
         }
-        catch
+        finally
         {
-            ReleasePooledParams(cmd, pooled, PoolSingleZero);
-            cmd.Dispose();
-            throw;
+            ReleaseAndDispose(ref cmd, ref pooled, pool);
         }
     }
 
@@ -206,7 +228,7 @@ internal static class SqlServerHotPath
         var (sql, mp) = SqlServerDapperPersistenceProvider.BuildEnqueueSingleWithDeliveriesCommand(
             schema, savepointName, message, deliveries);
 
-        DbCommand cmd = connection.CreateCommand();
+        DbCommand? cmd = connection.CreateCommand();
         try
         {
             cmd.CommandText = sql;
@@ -222,23 +244,27 @@ internal static class SqlServerHotPath
             }
             catch (Exception syncEx)
             {
+                var syncCmd = cmd;
+                cmd = null;
                 return FinishSavepointEnqueueAsync(
-                    cmd, Task.FromException<int>(syncEx), pooled: null, pool: null, connection, transaction, savepointName, timeoutSec);
+                    syncCmd, Task.FromException<int>(syncEx), pooled: null, pool: null, connection, transaction, savepointName, timeoutSec);
             }
 
             if (execTask.IsCompletedSuccessfully)
             {
                 _ = execTask.GetAwaiter().GetResult();
-                cmd.Dispose();
                 return Task.CompletedTask;
             }
 
-            return FinishSavepointEnqueueAsync(cmd, execTask, pooled: null, pool: null, connection, transaction, savepointName, timeoutSec);
+            var handoffCmd = cmd;
+            cmd = null;
+            return FinishSavepointEnqueueAsync(handoffCmd, execTask, pooled: null, pool: null, connection, transaction, savepointName, timeoutSec);
         }
-        catch
+        finally
         {
-            cmd.Dispose();
-            throw;
+            var localCmd = cmd;
+            cmd = null;
+            localCmd?.Dispose();
         }
     }
 
@@ -286,7 +312,8 @@ internal static class SqlServerHotPath
         TimeSpan leaseDuration,
         IReadOnlyCollection<string> transportNames,
         TimeSpan commandTimeout,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        FixedObjectPool<SqlParameter[]>? testPool = null)
     {
         var schemaCache = GetSchemaCache(schema);
         var timeoutSec = ToTimeoutSeconds(commandTimeout);
@@ -308,7 +335,7 @@ internal static class SqlServerHotPath
         var tx = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
         await using (tx.ConfigureAwait(false))
         {
-            DbCommand cmd = connection.CreateCommand();
+            DbCommand? cmd = connection.CreateCommand();
             SqlParameter[]? pooled = null;
             FixedObjectPool<SqlParameter[]>? pool = null;
             try
@@ -318,15 +345,22 @@ internal static class SqlServerHotPath
                 cmd.Transaction = tx;
                 cmd.CommandTimeout = timeoutSec;
 
-                if (connection is SqlConnection && cmd is SqlCommand sqlCmd && transports.Count == 1)
+                if (transports.Count == 1 && (testPool is not null || (connection is SqlConnection && cmd is SqlCommand)))
                 {
-                    pool = PoolClaimOne;
+                    pool = testPool ?? PoolClaimOne;
                     pooled = pool.TryRent() ?? CreateClaimOneParams();
                     pooled[0].Value = batchSize;
                     pooled[1].Value = leaseSec;
                     pooled[2].Value = leaseMs;
                     pooled[3].Value = transports[0];
-                    AttachSqlParams(sqlCmd, pooled);
+                    if (cmd is SqlCommand sqlCmd)
+                    {
+                        AttachSqlParams(sqlCmd, pooled);
+                    }
+                    else
+                    {
+                        AttachDbParams(cmd, pooled);
+                    }
                 }
                 else
                 {
@@ -351,8 +385,7 @@ internal static class SqlServerHotPath
             }
             finally
             {
-                ReleasePooledParams(cmd, pooled, pool);
-                cmd.Dispose();
+                ReleaseAndDispose(ref cmd, ref pooled, pool);
             }
         }
     }
@@ -362,7 +395,8 @@ internal static class SqlServerHotPath
         string schema,
         IReadOnlyList<OutboxLeaseRef> deliveries,
         TimeSpan commandTimeout,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        FixedObjectPool<SqlParameter[]>? testPool = null)
     {
         var schemaCache = GetSchemaCache(schema);
         var timeoutSec = ToTimeoutSeconds(commandTimeout);
@@ -375,7 +409,7 @@ internal static class SqlServerHotPath
             var bucketIdx = SelectMarkBucketIndex(chunkCount, out var bucket);
             var sql = schemaCache.GetMarkPublishedBatchSql(bucketIdx, bucket);
 
-            DbCommand cmd = connection.CreateCommand();
+            DbCommand? cmd = connection.CreateCommand();
             SqlParameter[]? pooled = null;
             FixedObjectPool<SqlParameter[]>? pool = null;
             try
@@ -384,9 +418,9 @@ internal static class SqlServerHotPath
                 cmd.CommandType = CommandType.Text;
                 cmd.CommandTimeout = timeoutSec;
 
-                if (isNative && cmd is SqlCommand sqlCmd && bucket <= 32)
+                if (bucket <= 32 && (testPool is not null || (isNative && cmd is SqlCommand)))
                 {
-                    pool = bucket == 8 ? PoolMarkBucket8 : PoolMarkBucket32;
+                    pool = testPool ?? (bucket == 8 ? PoolMarkBucket8 : PoolMarkBucket32);
                     pooled = pool.TryRent() ?? CreateMarkParams(bucket);
                     for (var i = 0; i < bucket; i++)
                     {
@@ -403,7 +437,14 @@ internal static class SqlServerHotPath
                         }
                     }
 
-                    AttachSqlParams(sqlCmd, pooled);
+                    if (cmd is SqlCommand sqlCmd)
+                    {
+                        AttachSqlParams(sqlCmd, pooled);
+                    }
+                    else
+                    {
+                        AttachDbParams(cmd, pooled);
+                    }
                 }
                 else
                 {
@@ -434,8 +475,7 @@ internal static class SqlServerHotPath
             }
             finally
             {
-                ReleasePooledParams(cmd, pooled, pool);
-                cmd.Dispose();
+                ReleaseAndDispose(ref cmd, ref pooled, pool);
             }
         }
 
@@ -450,7 +490,8 @@ internal static class SqlServerHotPath
         string transportName,
         string messageId,
         TimeSpan commandTimeout,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        FixedObjectPool<SqlParameter[]>? testPool = null)
     {
         var schemaCache = GetSchemaCache(schema);
         DapperSchemaValidation.ValidateRequiredMaxLength(consumerName, DapperSchemaValidation.MaxConsumerNameLength, nameof(consumerName));
@@ -458,8 +499,9 @@ internal static class SqlServerHotPath
         DapperSchemaValidation.ValidateRequiredMaxLength(messageId, DapperSchemaValidation.MaxMessageIdLength, nameof(messageId));
         var timeoutSec = ToTimeoutSeconds(commandTimeout);
 
-        DbCommand cmd = connection.CreateCommand();
+        DbCommand? cmd = connection.CreateCommand();
         SqlParameter[]? pooled = null;
+        FixedObjectPool<SqlParameter[]>? pool = null;
         try
         {
             cmd.CommandText = schemaCache.ExistsInboxSql;
@@ -467,13 +509,21 @@ internal static class SqlServerHotPath
             cmd.Transaction = transaction;
             cmd.CommandTimeout = timeoutSec;
 
-            if (connection is SqlConnection && cmd is SqlCommand sqlCmd)
+            if (testPool is not null || (connection is SqlConnection && cmd is SqlCommand))
             {
-                pooled = PoolExistsInbox.TryRent() ?? CreateExistsInboxParams();
+                pool = testPool ?? PoolExistsInbox;
+                pooled = pool.TryRent() ?? CreateExistsInboxParams();
                 pooled[0].Value = consumerName;
                 pooled[1].Value = transportName;
                 pooled[2].Value = messageId;
-                AttachSqlParams(sqlCmd, pooled);
+                if (cmd is SqlCommand sqlCmd)
+                {
+                    AttachSqlParams(sqlCmd, pooled);
+                }
+                else
+                {
+                    AttachDbParams(cmd, pooled);
+                }
             }
             else
             {
@@ -486,18 +536,18 @@ internal static class SqlServerHotPath
             if (scalarTask.IsCompletedSuccessfully)
             {
                 var result = scalarTask.GetAwaiter().GetResult();
-                ReleasePooledParams(cmd, pooled, PoolExistsInbox);
-                cmd.Dispose();
                 return result is not null && result != DBNull.Value ? CompletedTrueTask : CompletedFalseTask;
             }
 
-            return FinishScalarBoolAsync(cmd, scalarTask, pooled, PoolExistsInbox);
+            var handoffCmd = cmd;
+            var handoffPooled = pooled;
+            cmd = null;
+            pooled = null;
+            return FinishScalarBoolAsync(handoffCmd, scalarTask, handoffPooled, pool);
         }
-        catch
+        finally
         {
-            ReleasePooledParams(cmd, pooled, PoolExistsInbox);
-            cmd.Dispose();
-            throw;
+            ReleaseAndDispose(ref cmd, ref pooled, pool);
         }
     }
 
@@ -507,7 +557,8 @@ internal static class SqlServerHotPath
         string schema,
         InboxInsertRecord record,
         TimeSpan commandTimeout,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        FixedObjectPool<SqlParameter[]>? testPool = null)
     {
         var schemaCache = GetSchemaCache(schema);
         DapperSchemaValidation.ValidateRequiredMaxLength(record.ConsumerName, DapperSchemaValidation.MaxConsumerNameLength, nameof(record.ConsumerName));
@@ -516,8 +567,9 @@ internal static class SqlServerHotPath
         DapperSchemaValidation.ValidateRequiredMaxLength(record.MessageType, DapperSchemaValidation.MaxMessageTypeLength, nameof(record.MessageType));
         var timeoutSec = ToTimeoutSeconds(commandTimeout);
 
-        DbCommand cmd = connection.CreateCommand();
+        DbCommand? cmd = connection.CreateCommand();
         SqlParameter[]? pooled = null;
+        FixedObjectPool<SqlParameter[]>? pool = null;
         try
         {
             cmd.CommandText = schemaCache.TryInsertInboxFirstSql;
@@ -525,15 +577,23 @@ internal static class SqlServerHotPath
             cmd.Transaction = transaction;
             cmd.CommandTimeout = timeoutSec;
 
-            if (connection is SqlConnection && cmd is SqlCommand sqlCmd)
+            if (testPool is not null || (connection is SqlConnection && cmd is SqlCommand))
             {
-                pooled = PoolTryInsertInbox.TryRent() ?? CreateTryInsertInboxParams();
+                pool = testPool ?? PoolTryInsertInbox;
+                pooled = pool.TryRent() ?? CreateTryInsertInboxParams();
                 pooled[0].Value = record.ConsumerName;
                 pooled[1].Value = record.TransportName;
                 pooled[2].Value = record.MessageId;
                 pooled[3].Value = record.MessageType;
                 pooled[4].Value = record.ProcessedAtUtc;
-                AttachSqlParams(sqlCmd, pooled);
+                if (cmd is SqlCommand sqlCmd)
+                {
+                    AttachSqlParams(sqlCmd, pooled);
+                }
+                else
+                {
+                    AttachDbParams(cmd, pooled);
+                }
             }
             else
             {
@@ -544,28 +604,31 @@ internal static class SqlServerHotPath
                 AddDbParam(cmd, "@processedAtUtc", DbType.DateTime2, 0, record.ProcessedAtUtc);
             }
 
-            var scalarTask = cmd.ExecuteScalarAsync(cancellationToken);
+            Task<object?> scalarTask;
+            try
+            {
+                scalarTask = cmd.ExecuteScalarAsync(cancellationToken);
+            }
+            catch (SqlException ex) when (SqlServerDapperPersistenceProvider.IsConstraintViolationInternal(ex, "PK_InboxMessages"))
+            {
+                return CompletedFalseTask;
+            }
+
             if (scalarTask.IsCompletedSuccessfully)
             {
                 var result = scalarTask.GetAwaiter().GetResult();
-                ReleasePooledParams(cmd, pooled, PoolTryInsertInbox);
-                cmd.Dispose();
                 return result is not null && result != DBNull.Value ? CompletedTrueTask : CompletedFalseTask;
             }
 
-            return FinishTryInsertInboxAsync(cmd, scalarTask, pooled);
+            var handoffCmd = cmd;
+            var handoffPooled = pooled;
+            cmd = null;
+            pooled = null;
+            return FinishTryInsertInboxAsync(handoffCmd, scalarTask, handoffPooled, pool);
         }
-        catch (SqlException ex) when (SqlServerDapperPersistenceProvider.IsConstraintViolationInternal(ex, "PK_InboxMessages"))
+        finally
         {
-            ReleasePooledParams(cmd, pooled, PoolTryInsertInbox);
-            cmd.Dispose();
-            return CompletedFalseTask;
-        }
-        catch
-        {
-            ReleasePooledParams(cmd, pooled, PoolTryInsertInbox);
-            cmd.Dispose();
-            throw;
+            ReleaseAndDispose(ref cmd, ref pooled, pool);
         }
     }
 
@@ -577,29 +640,39 @@ internal static class SqlServerHotPath
         TimeSpan delay,
         string error,
         TimeSpan commandTimeout,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        FixedObjectPool<SqlParameter[]>? testPool = null)
     {
         var schemaCache = GetSchemaCache(schema);
         SqlServerDapperPersistenceProvider.SplitDurationInternal(delay, out var delaySec, out var delayMs);
         var timeoutSec = ToTimeoutSeconds(commandTimeout);
 
-        DbCommand cmd = connection.CreateCommand();
+        DbCommand? cmd = connection.CreateCommand();
         SqlParameter[]? pooled = null;
+        FixedObjectPool<SqlParameter[]>? pool = null;
         try
         {
             cmd.CommandText = schemaCache.RescheduleSql;
             cmd.CommandType = CommandType.Text;
             cmd.CommandTimeout = timeoutSec;
 
-            if (connection is SqlConnection && cmd is SqlCommand sqlCmd)
+            if (testPool is not null || (connection is SqlConnection && cmd is SqlCommand))
             {
-                pooled = PoolReschedule.TryRent() ?? CreateRescheduleParams();
+                pool = testPool ?? PoolReschedule;
+                pooled = pool.TryRent() ?? CreateRescheduleParams();
                 pooled[0].Value = deliveryId;
                 pooled[1].Value = leaseToken;
                 pooled[2].Value = delaySec;
                 pooled[3].Value = delayMs;
                 pooled[4].Value = error ?? (object)DBNull.Value;
-                AttachSqlParams(sqlCmd, pooled);
+                if (cmd is SqlCommand sqlCmd)
+                {
+                    AttachSqlParams(sqlCmd, pooled);
+                }
+                else
+                {
+                    AttachDbParams(cmd, pooled);
+                }
             }
             else
             {
@@ -614,18 +687,18 @@ internal static class SqlServerHotPath
             if (execTask.IsCompletedSuccessfully)
             {
                 var rows = execTask.GetAwaiter().GetResult();
-                ReleasePooledParams(cmd, pooled, PoolReschedule);
-                cmd.Dispose();
                 return rows == 1 ? CompletedTrueTask : CompletedFalseTask;
             }
 
-            return FinishNonQueryRowsEq1Async(cmd, execTask, pooled, PoolReschedule);
+            var handoffCmd = cmd;
+            var handoffPooled = pooled;
+            cmd = null;
+            pooled = null;
+            return FinishNonQueryRowsEq1Async(handoffCmd, execTask, handoffPooled, pool);
         }
-        catch
+        finally
         {
-            ReleasePooledParams(cmd, pooled, PoolReschedule);
-            cmd.Dispose();
-            throw;
+            ReleaseAndDispose(ref cmd, ref pooled, pool);
         }
     }
 
@@ -638,14 +711,15 @@ internal static class SqlServerHotPath
         SqlParameter[]? pooled,
         FixedObjectPool<SqlParameter[]>? pool)
     {
+        DbCommand? localCmd = cmd;
+        SqlParameter[]? localPooled = pooled;
         try
         {
             _ = await execTask.ConfigureAwait(false);
         }
         finally
         {
-            ReleasePooledParams(cmd, pooled, pool);
-            cmd.Dispose();
+            ReleaseAndDispose(ref localCmd, ref localPooled, pool);
         }
     }
 
@@ -659,6 +733,8 @@ internal static class SqlServerHotPath
         string savepointName,
         int timeoutSec)
     {
+        DbCommand? localCmd = cmd;
+        SqlParameter[]? localPooled = pooled;
         try
         {
             _ = await execTask.ConfigureAwait(false);
@@ -672,8 +748,7 @@ internal static class SqlServerHotPath
         }
         finally
         {
-            ReleasePooledParams(cmd, pooled, pool);
-            cmd.Dispose();
+            ReleaseAndDispose(ref localCmd, ref localPooled, pool);
         }
     }
 
@@ -683,6 +758,8 @@ internal static class SqlServerHotPath
         SqlParameter[]? pooled,
         FixedObjectPool<SqlParameter[]>? pool)
     {
+        DbCommand? localCmd = cmd;
+        SqlParameter[]? localPooled = pooled;
         try
         {
             var result = await scalarTask.ConfigureAwait(false);
@@ -690,16 +767,18 @@ internal static class SqlServerHotPath
         }
         finally
         {
-            ReleasePooledParams(cmd, pooled, pool);
-            cmd.Dispose();
+            ReleaseAndDispose(ref localCmd, ref localPooled, pool);
         }
     }
 
     private static async Task<bool> FinishTryInsertInboxAsync(
         DbCommand cmd,
         Task<object?> scalarTask,
-        SqlParameter[]? pooled)
+        SqlParameter[]? pooled,
+        FixedObjectPool<SqlParameter[]>? pool)
     {
+        DbCommand? localCmd = cmd;
+        SqlParameter[]? localPooled = pooled;
         try
         {
             var result = await scalarTask.ConfigureAwait(false);
@@ -711,8 +790,7 @@ internal static class SqlServerHotPath
         }
         finally
         {
-            ReleasePooledParams(cmd, pooled, PoolTryInsertInbox);
-            cmd.Dispose();
+            ReleaseAndDispose(ref localCmd, ref localPooled, pool);
         }
     }
 
@@ -722,14 +800,39 @@ internal static class SqlServerHotPath
         SqlParameter[]? pooled,
         FixedObjectPool<SqlParameter[]>? pool)
     {
+        DbCommand? localCmd = cmd;
+        SqlParameter[]? localPooled = pooled;
         try
         {
             return await execTask.ConfigureAwait(false) == 1;
         }
         finally
         {
-            ReleasePooledParams(cmd, pooled, pool);
-            cmd.Dispose();
+            ReleaseAndDispose(ref localCmd, ref localPooled, pool);
+        }
+    }
+
+    private static void ReleaseAndDispose(
+        ref DbCommand? cmd,
+        ref SqlParameter[]? pooled,
+        FixedObjectPool<SqlParameter[]>? pool)
+    {
+        var localCmd = cmd;
+        var localPooled = pooled;
+        cmd = null;
+        pooled = null;
+        if (localCmd is null)
+        {
+            return;
+        }
+
+        try
+        {
+            ReleasePooledParams(localCmd, localPooled, pool);
+        }
+        finally
+        {
+            localCmd.Dispose();
         }
     }
 
@@ -755,6 +858,15 @@ internal static class SqlServerHotPath
     private static void AttachSqlParams(SqlCommand sqlCmd, SqlParameter[] pooled)
     {
         var collection = sqlCmd.Parameters;
+        for (var i = 0; i < pooled.Length; i++)
+        {
+            collection.Add(pooled[i]);
+        }
+    }
+
+    private static void AttachDbParams(DbCommand cmd, SqlParameter[] pooled)
+    {
+        var collection = cmd.Parameters;
         for (var i = 0; i < pooled.Length; i++)
         {
             collection.Add(pooled[i]);

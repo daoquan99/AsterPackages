@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Data;
 using System.Data.Common;
+using System.Runtime.CompilerServices;
 using Aster.Messaging.Transport;
 using Aster.Messaging.Persistence;
 using Microsoft.Extensions.Logging;
@@ -136,10 +137,9 @@ internal sealed class DapperOutboxPublisher(
         }
         catch (OperationCanceledException oce)
         {
-            var token = oce.CancellationToken.IsCancellationRequested
-                ? oce.CancellationToken
-                : cancellationToken;
-            return token.IsCancellationRequested ? Task.FromCanceled(token) : Task.FromException(oce);
+            var builder = AsyncTaskMethodBuilder.Create();
+            builder.SetException(oce);
+            return builder.Task;
         }
         catch (Exception ex)
         {
