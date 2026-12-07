@@ -12,9 +12,11 @@
 .PARAMETER Label
     Report label used in docs/benchmarks/load-<label>-<sha>.md (e.g. 'before', 'after', 'smoke'). Defaults to 'before'.
 .PARAMETER Smoke
-    Applies short smoke defaults (Messages=50, Warmup=10, Repeat=1, MaxDuration=45s, Producers=4, ConsumerConcurrency=4,
-    Prefetch=16, OutboxBatch=25) when not explicitly provided, and writes the Markdown report under ArtifactsDir unless
-    -OutputPath is specified (preventing accidental creation of official docs/benchmarks/load-before-<sha>.md per R10-21).
+    Applies short smoke defaults (Messages=50, Warmup=10, Repeat=1, MaxDuration=120s, Producers=4, ConsumerConcurrency=4,
+    Prefetch=16 for non-soak/chaos scenarios that use it, OutboxBatch=25, Label='smoke') when not explicitly provided,
+    and writes the Markdown report under ArtifactsDir unless -OutputPath is specified (preventing accidental creation of
+    official docs/benchmarks/load-before-<sha>.md per R10-21). Note: soak.*/chaos.* scenarios receive --prefetch,
+    --max-duration, --outbox-concurrency, and --outbox-batch only when explicitly specified by the user.
 .PARAMETER OutputPath
     Explicit Markdown output path. Defaults to docs/benchmarks/load-<label>-<sha>.md (or inside ArtifactsDir under -Smoke).
 .PARAMETER ArtifactsDir

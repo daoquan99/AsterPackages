@@ -19,7 +19,26 @@ public sealed partial class EventIdUniquenessTests
     public void EventIds_UniqueWithinEachPackage()
     {
         var occurrences = ScanSrcEventIds();
-        Assert.NotEmpty(occurrences);
+        Assert.True(
+            occurrences.Count >= 151,
+            $"Expected at least 151 EventId declarations across src/, found {occurrences.Count}.");
+
+        var singleLineBaseline = ScanSrcEventIdsSingleLineBaseline();
+        Assert.True(
+            singleLineBaseline.Count >= 151,
+            $"Expected independent single-line baseline to find at least 151 EventId declarations across src/, found {singleLineBaseline.Count}.");
+        Assert.True(
+            occurrences.Count >= singleLineBaseline.Count,
+            $"Scanner found {occurrences.Count} EventId declarations, fewer than independent single-line baseline ({singleLineBaseline.Count}).");
+        foreach (var expected in singleLineBaseline)
+        {
+            Assert.Contains(
+                occurrences,
+                actual => actual.Package == expected.Package
+                          && actual.EventId == expected.EventId
+                          && actual.RelativePath == expected.RelativePath
+                          && actual.LineNumber == expected.LineNumber);
+        }
 
         var duplicates = FindDuplicateEventIdsPerPackage(occurrences);
         Assert.True(
@@ -177,6 +196,50 @@ public sealed partial class EventIdUniquenessTests
                 var relPath = Path.GetRelativePath(root, csFile).Replace('\\', '/');
                 var content = File.ReadAllText(csFile);
                 results.AddRange(ScanTextEventIds(content, packageName, relPath));
+            }
+        }
+
+        return results;
+    }
+
+    internal static IReadOnlyList<EventIdOccurrence> ScanSrcEventIdsSingleLineBaseline()
+    {
+        var root = ProjectDependencyTests.RepoRoot();
+        var results = new List<EventIdOccurrence>();
+
+        foreach (var csproj in ProjectDependencyTests.SrcProjects())
+        {
+            var packageName = Path.GetFileNameWithoutExtension(csproj);
+            var projectDir = Path.GetDirectoryName(csproj)!;
+
+            foreach (var csFile in Directory.GetFiles(projectDir, "*.cs", SearchOption.AllDirectories))
+            {
+                if (csFile.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                    .Any(static segment => segment is "bin" or "obj"))
+                {
+                    continue;
+                }
+
+                var relPath = Path.GetRelativePath(root, csFile).Replace('\\', '/');
+                var lineNumber = 0;
+                foreach (var line in File.ReadLines(csFile))
+                {
+                    lineNumber++;
+                    if (line.TrimStart().StartsWith("//", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    foreach (Match match in SingleLineBaselinePattern().Matches(line))
+                    {
+                        var idGroup = match.Groups["id"];
+                        if (idGroup.Success
+                            && int.TryParse(idGroup.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var id))
+                        {
+                            results.Add(new EventIdOccurrence(packageName, id, relPath, lineNumber));
+                        }
+                    }
+                }
             }
         }
 
@@ -451,4 +514,9 @@ public sealed partial class EventIdUniquenessTests
         @"(?:\bEventId\s*=\s*(?<id>\d+)\b|\[\s*(?:(?:global::)?Microsoft\.Extensions\.Logging\.)?LoggerMessage(?:Attribute)?\s*\(\s*(?:(?:eventId\s*:\s*)?(?<id>\d+)\b|[^\]]*\beventId\s*:\s*(?<id>\d+)\b)|\bnew\s+(?:(?:global::)?Microsoft\.Extensions\.Logging\.)?EventId\s*\(\s*(?<id>\d+)\b)",
         RegexOptions.CultureInvariant)]
     private static partial Regex EventIdPattern();
+
+    [GeneratedRegex(
+        @"^\s*(?:EventId\s*=\s*(?<id>\d+)\b|\[\s*(?:(?:global::)?Microsoft\.Extensions\.Logging\.)?LoggerMessage(?:Attribute)?\s*\(\s*(?:eventId\s*:\s*)?(?<id>\d+)\b)",
+        RegexOptions.CultureInvariant)]
+    private static partial Regex SingleLineBaselinePattern();
 }

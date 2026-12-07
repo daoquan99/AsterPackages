@@ -4,6 +4,7 @@ using System.Net.Http.Headers;
 using System.Net.NetworkInformation;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Aster.LoadHarness.Reporting;
 
@@ -25,7 +26,11 @@ public sealed record SoakSample(
     long UniqueReceivedCount,
     long DuplicateCount,
     long InFlightBacklog,
-    double RateMsgPerSec);
+    double RateMsgPerSec,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? IntervalLatencyP50Ms = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? IntervalLatencyP99Ms = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? IntervalLatencyMaxMs = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? IntervalLatencySampleCount = null);
 
 public sealed record SoakLeakVerdict(
     bool Passed,
@@ -40,7 +45,8 @@ public static class SoakLeakEvaluator
         string? samplesFile = null,
         double durationSeconds = 0,
         double warmupSeconds = 0,
-        double targetRateMsgPerSec = 0)
+        double targetRateMsgPerSec = 0,
+        IReadOnlyList<SoakLatencyWindow>? latencyWindows = null)
     {
         ArgumentNullException.ThrowIfNull(samples);
         if (samples.Count == 0)
@@ -54,6 +60,7 @@ public static class SoakLeakEvaluator
                     WarmupSeconds = warmupSeconds,
                     TargetRateMsgPerSec = targetRateMsgPerSec,
                     SamplesFile = samplesFile,
+                    LatencyWindows = latencyWindows is { Count: > 0 } ? latencyWindows : null,
                 });
         }
 
@@ -179,6 +186,7 @@ public static class SoakLeakEvaluator
             FinalBrokerChannels = finalChan,
             PeakBrokerChannels = peakChan,
             SamplesFile = samplesFile,
+            LatencyWindows = latencyWindows is { Count: > 0 } ? latencyWindows : null,
         };
 
         return new SoakLeakVerdict(
@@ -242,9 +250,10 @@ public sealed class SoakMetricsMonitor : IAsyncDisposable
     private readonly HttpClient? _rabbitManagementClient;
     private readonly Func<(long Published, long Received, long Duplicates)> _countersProvider;
     private readonly Func<string> _phaseProvider;
+    private readonly Func<(double P50Ms, double P99Ms, double MaxMs, long SampleCount)?>? _intervalLatencyProvider;
     private readonly List<SoakSample> _samples = [];
     private readonly object _samplesLock = new();
-    private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private readonly SemaphoreSlim _captureLock = new(1, 1);
 
     private CancellationTokenSource? _cts;
     private Task? _loopTask;
@@ -259,13 +268,15 @@ public sealed class SoakMetricsMonitor : IAsyncDisposable
         string? rabbitManagementHost,
         int? rabbitManagementPort,
         Func<(long Published, long Received, long Duplicates)> countersProvider,
-        Func<string> phaseProvider)
+        Func<string> phaseProvider,
+        Func<(double P50Ms, double P99Ms, double MaxMs, long SampleCount)?>? intervalLatencyProvider = null)
     {
         _interval = interval;
         _samplesPath = samplesPath;
         _watchedPorts = [.. watchedPorts.Where(static p => p > 0)];
         _countersProvider = countersProvider;
         _phaseProvider = phaseProvider;
+        _intervalLatencyProvider = intervalLatencyProvider;
 
         if (!string.IsNullOrWhiteSpace(rabbitManagementHost) && rabbitManagementPort is > 0)
         {
@@ -347,7 +358,7 @@ public sealed class SoakMetricsMonitor : IAsyncDisposable
 
         _cts?.Dispose();
         _rabbitManagementClient?.Dispose();
-        _writeLock.Dispose();
+        _captureLock.Dispose();
     }
 
     private async Task RunLoopAsync(CancellationToken ct)
@@ -361,81 +372,90 @@ public sealed class SoakMetricsMonitor : IAsyncDisposable
 
     private async Task CaptureSampleAsync(CancellationToken ct)
     {
-        long workingSet = 0;
-        long privateBytes = 0;
-        var handleCount = 0;
+        await _captureLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            using var proc = Process.GetCurrentProcess();
-            proc.Refresh();
-            workingSet = proc.WorkingSet64;
-            privateBytes = proc.PrivateMemorySize64;
-            handleCount = proc.HandleCount;
-        }
-        catch
-        {
-        }
-
-        var managedHeap = GC.GetTotalMemory(forceFullCollection: false);
-        var gen0 = GC.CollectionCount(0);
-        var gen1 = GC.CollectionCount(1);
-        var gen2 = GC.CollectionCount(2);
-
-        var tcpCount = CountEstablishedTcpConnections(_watchedPorts);
-        var (brokerConns, brokerChans) = await QueryRabbitMqCountsAsync(ct).ConfigureAwait(false);
-
-        var nowTs = Stopwatch.GetTimestamp();
-        var totalElapsed = Stopwatch.GetElapsedTime(_startTimestamp, nowTs).TotalSeconds;
-        var intervalSec = Math.Max(Stopwatch.GetElapsedTime(_lastSampleTimestamp, nowTs).TotalSeconds, 1e-6);
-
-        var (published, received, duplicates) = _countersProvider();
-        var deltaReceived = Math.Max(0L, received - _lastUniqueReceived);
-        var rate = totalElapsed < 0.01 ? 0.0 : deltaReceived / intervalSec;
-
-        _lastSampleTimestamp = nowTs;
-        _lastUniqueReceived = received;
-
-        var sample = new SoakSample(
-            TimestampUtc: DateTimeOffset.UtcNow,
-            ElapsedSeconds: totalElapsed,
-            Phase: _phaseProvider(),
-            WorkingSetBytes: workingSet,
-            PrivateMemoryBytes: privateBytes,
-            ManagedHeapBytes: managedHeap,
-            Gen0Count: gen0,
-            Gen1Count: gen1,
-            Gen2Count: gen2,
-            HandleCount: handleCount,
-            TcpEstablishedCount: tcpCount,
-            BrokerConnectionCount: brokerConns,
-            BrokerChannelCount: brokerChans,
-            PublishedCount: published,
-            UniqueReceivedCount: received,
-            DuplicateCount: duplicates,
-            InFlightBacklog: Math.Max(0L, published - received),
-            RateMsgPerSec: rate);
-
-        lock (_samplesLock)
-        {
-            _samples.Add(sample);
-        }
-
-        Console.WriteLine(string.Create(
-            CultureInfo.InvariantCulture,
-            $"[soak {sample.Phase} {sample.ElapsedSeconds:F0}s] pub={sample.PublishedCount} recv={sample.UniqueReceivedCount} dup={sample.DuplicateCount} backlog={sample.InFlightBacklog} rate={sample.RateMsgPerSec:F0}/s rss={sample.WorkingSetBytes / (1024.0 * 1024.0):F1}MiB gen2={sample.Gen2Count} handles={sample.HandleCount} tcp={sample.TcpEstablishedCount} rmqConn={sample.BrokerConnectionCount?.ToString(CultureInfo.InvariantCulture) ?? "-"} rmqCh={sample.BrokerChannelCount?.ToString(CultureInfo.InvariantCulture) ?? "-"}"));
-
-        if (!string.IsNullOrWhiteSpace(_samplesPath))
-        {
-            var line = JsonSerializer.Serialize(sample, JsonOptions) + "\n";
-            await _writeLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+            long workingSet = 0;
+            long privateBytes = 0;
+            var handleCount = 0;
             try
             {
+                using var proc = Process.GetCurrentProcess();
+                proc.Refresh();
+                workingSet = proc.WorkingSet64;
+                privateBytes = proc.PrivateMemorySize64;
+                handleCount = proc.HandleCount;
+            }
+            catch
+            {
+            }
+
+            var managedHeap = GC.GetTotalMemory(forceFullCollection: false);
+            var gen0 = GC.CollectionCount(0);
+            var gen1 = GC.CollectionCount(1);
+            var gen2 = GC.CollectionCount(2);
+
+            var tcpCount = CountEstablishedTcpConnections(_watchedPorts);
+            var (brokerConns, brokerChans) = await QueryRabbitMqCountsAsync(ct).ConfigureAwait(false);
+
+            var nowTs = Stopwatch.GetTimestamp();
+            var totalElapsed = Stopwatch.GetElapsedTime(_startTimestamp, nowTs).TotalSeconds;
+            var intervalSec = Math.Max(Stopwatch.GetElapsedTime(_lastSampleTimestamp, nowTs).TotalSeconds, 1e-6);
+
+            var (published, received, duplicates) = _countersProvider();
+            var deltaReceived = Math.Max(0L, received - _lastUniqueReceived);
+            var rate = totalElapsed < 0.01 ? 0.0 : deltaReceived / intervalSec;
+            var intervalLatency = _intervalLatencyProvider?.Invoke();
+
+            _lastSampleTimestamp = nowTs;
+            _lastUniqueReceived = received;
+
+            var sample = new SoakSample(
+                TimestampUtc: DateTimeOffset.UtcNow,
+                ElapsedSeconds: totalElapsed,
+                Phase: _phaseProvider(),
+                WorkingSetBytes: workingSet,
+                PrivateMemoryBytes: privateBytes,
+                ManagedHeapBytes: managedHeap,
+                Gen0Count: gen0,
+                Gen1Count: gen1,
+                Gen2Count: gen2,
+                HandleCount: handleCount,
+                TcpEstablishedCount: tcpCount,
+                BrokerConnectionCount: brokerConns,
+                BrokerChannelCount: brokerChans,
+                PublishedCount: published,
+                UniqueReceivedCount: received,
+                DuplicateCount: duplicates,
+                InFlightBacklog: Math.Max(0L, published - received),
+                RateMsgPerSec: rate,
+                IntervalLatencyP50Ms: intervalLatency?.P50Ms,
+                IntervalLatencyP99Ms: intervalLatency?.P99Ms,
+                IntervalLatencyMaxMs: intervalLatency?.MaxMs,
+                IntervalLatencySampleCount: intervalLatency?.SampleCount);
+
+            lock (_samplesLock)
+            {
+                _samples.Add(sample);
+            }
+
+            var latencyLogText = intervalLatency is { } il
+                ? string.Create(CultureInfo.InvariantCulture, $" p50={il.P50Ms:F1}ms p99={il.P99Ms:F1}ms")
+                : string.Empty;
+
+            Console.WriteLine(string.Create(
+                CultureInfo.InvariantCulture,
+                $"[soak {sample.Phase} {sample.ElapsedSeconds:F0}s] pub={sample.PublishedCount} recv={sample.UniqueReceivedCount} dup={sample.DuplicateCount} backlog={sample.InFlightBacklog} rate={sample.RateMsgPerSec:F0}/s{latencyLogText} rss={sample.WorkingSetBytes / (1024.0 * 1024.0):F1}MiB gen2={sample.Gen2Count} handles={sample.HandleCount} tcp={sample.TcpEstablishedCount} rmqConn={sample.BrokerConnectionCount?.ToString(CultureInfo.InvariantCulture) ?? "-"} rmqCh={sample.BrokerChannelCount?.ToString(CultureInfo.InvariantCulture) ?? "-"}"));
+
+            if (!string.IsNullOrWhiteSpace(_samplesPath))
+            {
+                var line = JsonSerializer.Serialize(sample, JsonOptions) + "\n";
                 await File.AppendAllTextAsync(_samplesPath, line, Utf8NoBom, CancellationToken.None).ConfigureAwait(false);
             }
-            finally
-            {
-                _writeLock.Release();
-            }
+        }
+        finally
+        {
+            _captureLock.Release();
         }
     }
 

@@ -1626,42 +1626,8 @@ public sealed class DispatcherMarkRetryUnitTests
         };
 
         using var telemetry = new OutboxDispatcherTelemetry(enabled: true);
-        var dispatched = new ConcurrentQueue<(string Outcome, string? ErrorType)>();
-        using var listener = new MeterListener
-        {
-            InstrumentPublished = (instrument, l) =>
-            {
-                if (ReferenceEquals(instrument.Meter, telemetry.Meter))
-                {
-                    l.EnableMeasurementEvents(instrument);
-                }
-            },
-        };
-        listener.SetMeasurementEventCallback<long>((instrument, _, tags, _) =>
-        {
-            if (instrument.Name == "aster.messaging.outbox.dispatched")
-            {
-                string? outcome = null;
-                string? errorType = null;
-                foreach (var tag in tags)
-                {
-                    if (tag.Key == "outcome")
-                    {
-                        outcome = tag.Value?.ToString();
-                    }
-                    else if (tag.Key == "error.type")
-                    {
-                        errorType = tag.Value?.ToString();
-                    }
-                }
-
-                if (outcome is not null)
-                {
-                    dispatched.Enqueue((outcome, errorType));
-                }
-            }
-        });
-        listener.Start();
+        var dispatched = new ConcurrentQueue<(string Outcome, string? ErrorType, long Value)>();
+        using var listener = StartDispatchedOutcomeListener(telemetry, dispatched);
 
         var logger = new TestLogger<OutboxDispatcher>();
         using var dispatcher = new OutboxDispatcher(
@@ -1696,8 +1662,13 @@ public sealed class DispatcherMarkRetryUnitTests
         var expectedErrorType = mode == "reschedule_throws"
             ? typeof(InvalidOperationException).FullName
             : typeof(TimeoutException).FullName;
-        Assert.Contains(events, e => e.Outcome == "completion_failed" && e.ErrorType == expectedErrorType);
-        Assert.Contains(events, e => e.Outcome == "released");
+        Assert.Equal(2, events.Length);
+        var completionFailed = Assert.Single(events, e => e.Outcome == "completion_failed");
+        Assert.Equal(expectedErrorType, completionFailed.ErrorType);
+        Assert.Equal(1L, completionFailed.Value);
+        var released = Assert.Single(events, e => e.Outcome == "released");
+        Assert.Equal(1L, released.Value);
+        Assert.DoesNotContain(logger.Entries, e => e.Message.Contains("ASTER-SECRET-SENTINEL", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -1711,9 +1682,10 @@ public sealed class DispatcherMarkRetryUnitTests
         store.OnMarkDeadLettered = (_, _, _, _) => throw new TimeoutException("ASTER-SECRET-SENTINEL step2 deadletter timeout");
 
         using var telemetry = new OutboxDispatcherTelemetry(enabled: true);
-        var outcomes = new ConcurrentQueue<string>();
-        using var listener = StartMarkAndOutcomeListener(telemetry, outcomes, static _ => { });
+        var dispatched = new ConcurrentQueue<(string Outcome, string? ErrorType, long Value)>();
+        using var listener = StartDispatchedOutcomeListener(telemetry, dispatched);
 
+        var logger = new TestLogger<OutboxDispatcher>();
         using var dispatcher = new OutboxDispatcher(
             store,
             new StubTransportPublisher(),
@@ -1727,7 +1699,7 @@ public sealed class DispatcherMarkRetryUnitTests
                 PublishTimeout = TimeSpan.FromSeconds(5),
                 MaxPublishConcurrency = 4,
             }),
-            new TestLogger<OutboxDispatcher>(),
+            logger,
             fakeTime,
             telemetry: telemetry);
 
@@ -1735,9 +1707,110 @@ public sealed class DispatcherMarkRetryUnitTests
 
         // Item 0 stayed leased (itemStates[0] == 1); item 1 (itemStates[1] == 0) was released in finally.
         Assert.Equal(1, store.ReleaseLeaseCalls);
-        var outcomeArray = outcomes.ToArray();
-        Assert.Contains("completion_failed", outcomeArray);
-        Assert.Contains("released", outcomeArray);
+        var events = dispatched.ToArray();
+        Assert.Equal(2, events.Length);
+        var completionFailed = Assert.Single(events, e => e.Outcome == "completion_failed");
+        Assert.Equal(typeof(TimeoutException).FullName, completionFailed.ErrorType);
+        Assert.Equal(1L, completionFailed.Value);
+        var released = Assert.Single(events, e => e.Outcome == "released");
+        Assert.Equal(1L, released.Value);
+        Assert.DoesNotContain(logger.Entries, e => e.Message.Contains("ASTER-SECRET-SENTINEL", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("sequential_reschedule", 1, false)]
+    [InlineData("sequential_max_attempts_deadletter", 1, false)]
+    [InlineData("sequential_rejected_deadletter", 1, false)]
+    [InlineData("concurrent_step2_max_attempts_deadletter", 4, false)]
+    [InlineData("sequential_reschedule", 1, true)]
+    [InlineData("concurrent_step2_max_attempts_deadletter", 4, true)]
+    public async Task Dispatcher_SequentialAndStep2_CompletionTimeoutConcurrentWithHostShutdown_EmitsNoOutcomeForFailedItemKeepsLeaseAndPropagatesOce(
+        string mode,
+        int concurrency,
+        bool includeUnstartedSecondItem)
+    {
+        var fakeTime = new FakeTimeProvider(new DateTimeOffset(2026, 12, 7, 11, 40, 0, TimeSpan.Zero));
+        var store = new RetryStubOutboxStore(fakeTime);
+        var firstAttemptCount = mode.Contains("max_attempts", StringComparison.Ordinal) ? 6 : 1;
+        var failedDeliveryId = store.EnqueuePending("shutdown-timeout-0", attemptCount: firstAttemptCount);
+        Guid? unstartedDeliveryId = includeUnstartedSecondItem
+            ? store.EnqueuePending("shutdown-unstarted-1")
+            : null;
+
+        using var shutdownCts = new CancellationTokenSource();
+        store.OnReschedule = async (_, _, _, _, ct) =>
+        {
+            Assert.NotEqual(shutdownCts.Token, ct);
+            Assert.True(ct.CanBeCanceled);
+            await Task.Yield();
+            shutdownCts.Cancel();
+            using var completionTimeoutCts = new CancellationTokenSource();
+            completionTimeoutCts.Cancel();
+            throw new OperationCanceledException("simulated completion timeout", completionTimeoutCts.Token);
+        };
+        store.OnMarkDeadLettered = async (_, _, _, ct) =>
+        {
+            Assert.NotEqual(shutdownCts.Token, ct);
+            Assert.True(ct.CanBeCanceled);
+            await Task.Yield();
+            shutdownCts.Cancel();
+            using var completionTimeoutCts = new CancellationTokenSource();
+            completionTimeoutCts.Cancel();
+            throw new OperationCanceledException("simulated completion timeout", completionTimeoutCts.Token);
+        };
+
+        var transport = new StubTransportPublisher
+        {
+            OnPublishEnvelope = _ =>
+            {
+                if (mode == "sequential_rejected_deadletter")
+                {
+                    throw new MessageRejectedException("rejected");
+                }
+
+                return new TransportPublishResult(Confirmed: false, Routed: true, Reason: "nack");
+            },
+        };
+
+        using var telemetry = new OutboxDispatcherTelemetry(enabled: true);
+        var outcomes = new ConcurrentQueue<string>();
+        using var listener = StartMarkAndOutcomeListener(telemetry, outcomes, static _ => { });
+
+        var logger = new TestLogger<OutboxDispatcher>();
+        using var dispatcher = new OutboxDispatcher(
+            store,
+            transport,
+            new StubTopology(),
+            new StartedBusState(),
+            Options.Create(new OutboxDispatcherOptions
+            {
+                BatchSize = 10,
+                MaxAttempts = 5,
+                LeaseDuration = TimeSpan.FromSeconds(30),
+                PublishTimeout = TimeSpan.FromSeconds(5),
+                MaxPublishConcurrency = concurrency,
+            }),
+            logger,
+            fakeTime,
+            telemetry: telemetry);
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() => dispatcher.RunOnceAsync(shutdownCts.Token));
+
+        Assert.DoesNotContain(failedDeliveryId, store.ReleasedDeliveryIds);
+        if (includeUnstartedSecondItem)
+        {
+            Assert.Equal(1, store.ReleaseLeaseCalls);
+            Assert.Equal([unstartedDeliveryId!.Value], store.ReleasedDeliveryIds.ToArray());
+            Assert.Equal(["released"], outcomes.ToArray());
+        }
+        else
+        {
+            Assert.Equal(0, store.ReleaseLeaseCalls);
+            Assert.Empty(store.ReleasedDeliveryIds);
+            Assert.Empty(outcomes);
+        }
+
+        Assert.DoesNotContain("completion_failed", outcomes);
     }
 
     private static MeterListener StartMarkAndOutcomeListener(
@@ -1769,6 +1842,48 @@ public sealed class DispatcherMarkRetryUnitTests
                     {
                         outcomes.Enqueue(val);
                     }
+                }
+            }
+        });
+        listener.Start();
+        return listener;
+    }
+
+    private static MeterListener StartDispatchedOutcomeListener(
+        OutboxDispatcherTelemetry telemetry,
+        ConcurrentQueue<(string Outcome, string? ErrorType, long Value)> dispatched)
+    {
+        var listener = new MeterListener
+        {
+            InstrumentPublished = (instrument, l) =>
+            {
+                if (ReferenceEquals(instrument.Meter, telemetry.Meter))
+                {
+                    l.EnableMeasurementEvents(instrument);
+                }
+            },
+        };
+        listener.SetMeasurementEventCallback<long>((instrument, measurement, tags, _) =>
+        {
+            if (instrument.Name == "aster.messaging.outbox.dispatched")
+            {
+                string? outcome = null;
+                string? errorType = null;
+                foreach (var tag in tags)
+                {
+                    if (tag.Key == "outcome")
+                    {
+                        outcome = tag.Value?.ToString();
+                    }
+                    else if (tag.Key == "error.type")
+                    {
+                        errorType = tag.Value?.ToString();
+                    }
+                }
+
+                if (outcome is not null)
+                {
+                    dispatched.Enqueue((outcome, errorType, measurement));
                 }
             }
         });
@@ -1865,6 +1980,7 @@ public sealed class DispatcherMarkRetryUnitTests
         private readonly ConcurrentDictionary<Guid, Guid> _activeLeases = new();
 
         public ConcurrentBag<Guid> PublishedDeliveryIds { get; } = [];
+        public ConcurrentBag<Guid> ReleasedDeliveryIds { get; } = [];
         public int RescheduleCalls => _rescheduleCalls;
         public int ReleaseLeaseCalls => _releaseLeaseCalls;
         public int DeadLetterCalls => _deadLetterCalls;
@@ -1878,7 +1994,7 @@ public sealed class DispatcherMarkRetryUnitTests
         public Func<Guid, Guid, TimeSpan, string, CancellationToken, Task<bool>>? OnReschedule { get; set; }
         public Func<Guid, Guid, string, CancellationToken, Task<bool>>? OnMarkDeadLettered { get; set; }
 
-        public void EnqueuePending(string messageId, string secretBody = "payload", int attemptCount = 1)
+        public Guid EnqueuePending(string messageId, string secretBody = "payload", int attemptCount = 1)
         {
             var deliveryId = Guid.NewGuid();
             var leaseToken = Guid.NewGuid();
@@ -1905,6 +2021,7 @@ public sealed class DispatcherMarkRetryUnitTests
                 $"{OutboxDestinations.PublishPrefix}unit.retry.event/v1",
                 null,
                 env));
+            return deliveryId;
         }
 
         public bool CommitSinglePublished(Guid deliveryId, Guid leaseToken)
@@ -1978,6 +2095,7 @@ public sealed class DispatcherMarkRetryUnitTests
         public Task<bool> ReleaseLease(Guid deliveryId, Guid leaseToken, CancellationToken cancellationToken = default)
         {
             Interlocked.Increment(ref _releaseLeaseCalls);
+            ReleasedDeliveryIds.Add(deliveryId);
             return Task.FromResult(true);
         }
     }

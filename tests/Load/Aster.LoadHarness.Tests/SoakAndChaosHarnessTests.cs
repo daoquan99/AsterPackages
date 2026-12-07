@@ -791,4 +791,226 @@ public sealed class SoakAndChaosHarnessTests
             }
         }
     }
+
+    [Fact]
+    public void SoakSequenceTracker_TracksPerWindowAndIntervalLatency_WithoutDistortingOverallHistogram()
+    {
+        var time = new FakeTestTimeProvider(new DateTimeOffset(2026, 12, 7, 12, 0, 0, TimeSpan.Zero));
+        var tracker = new SoakSequenceTracker(time, TimeSpan.FromMinutes(10));
+
+        // Advance 2m before measured phase begins; BeginLatencyWindows() should anchor Window 0 at measured start.
+        time.Advance(TimeSpan.FromMinutes(2));
+        tracker.BeginLatencyWindows();
+
+        // Window 0 [0..600s): clean 10-20ms deliveries.
+        time.Advance(TimeSpan.FromMinutes(1));
+        for (var i = 0; i < 100; i++)
+        {
+            var sent = time.GetTimestamp();
+            time.Advance(TimeSpan.FromMilliseconds(i < 50 ? 10 : 20));
+            tracker.RecordDelivery(i, sent);
+        }
+
+        var interval0 = tracker.ConsumeIntervalLatencySummaryMs();
+        Assert.NotNull(interval0);
+        Assert.Equal(100, interval0!.Value.SampleCount);
+        Assert.InRange(interval0.Value.P50Ms, 9.0, 11.0);
+        Assert.InRange(interval0.Value.P99Ms, 19.0, 21.0);
+        Assert.Null(tracker.ConsumeIntervalLatencySummaryMs());
+
+        // Window 1 [600..1200s): noisy window with 25_000ms tail spike.
+        time.Advance(TimeSpan.FromMinutes(10));
+        for (var i = 100; i < 200; i++)
+        {
+            var sent = time.GetTimestamp();
+            time.Advance(TimeSpan.FromMilliseconds(i >= 195 ? 25_000 : 15));
+            tracker.RecordDelivery(i, sent);
+        }
+
+        // Skip Window 2 [1200..1800s) completely, then record clean Window 3 [1800..2400s).
+        time.Advance(TimeSpan.FromMinutes(20));
+        for (var i = 200; i < 300; i++)
+        {
+            var sent = time.GetTimestamp();
+            time.Advance(TimeSpan.FromMilliseconds(i < 250 ? 5 : 10));
+            tracker.RecordDelivery(i, sent);
+        }
+
+        var windows = tracker.GetLatencyWindowsMs();
+        Assert.Equal(4, windows.Count);
+
+        Assert.Equal(0, windows[0].WindowIndex);
+        Assert.Equal(0.0, windows[0].StartSeconds);
+        Assert.Equal(600.0, windows[0].EndSeconds);
+        Assert.Equal(100, windows[0].SampleCount);
+        Assert.InRange(windows[0].P50Ms, 9.0, 11.0);
+        Assert.InRange(windows[0].P99Ms, 19.0, 21.0);
+
+        Assert.Equal(1, windows[1].WindowIndex);
+        Assert.Equal(600.0, windows[1].StartSeconds);
+        Assert.Equal(1200.0, windows[1].EndSeconds);
+        Assert.Equal(100, windows[1].SampleCount);
+        Assert.InRange(windows[1].P99Ms, 24_000.0, 26_000.0);
+        Assert.InRange(windows[1].MaxMs, 24_900.0, 25_100.0);
+
+        Assert.Equal(2, windows[2].WindowIndex);
+        Assert.Equal(1200.0, windows[2].StartSeconds);
+        Assert.Equal(1800.0, windows[2].EndSeconds);
+        Assert.Equal(0, windows[2].SampleCount);
+        Assert.Equal(0.0, windows[2].P50Ms);
+        Assert.Equal(0.0, windows[2].P99Ms);
+
+        Assert.Equal(3, windows[3].WindowIndex);
+        Assert.Equal(1800.0, windows[3].StartSeconds);
+        Assert.True(windows[3].EndSeconds > 1800.0 && windows[3].EndSeconds <= 2400.0);
+        Assert.Equal(100, windows[3].SampleCount);
+        Assert.InRange(windows[3].P50Ms, 4.0, 6.0);
+        Assert.InRange(windows[3].P99Ms, 9.0, 11.0);
+
+        var overall = tracker.GetLatencySummaryMs();
+        Assert.InRange(overall.P99Ms, 24_000.0, 26_000.0);
+    }
+
+    [Fact]
+    public async Task SoakMetricsMonitor_CapturesIntervalLatency_InSamplesJsonl()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"aster-soak-samples-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var samplesPath = Path.Combine(tempDir, "soak.outbox.sqlserver.rabbitmq.soak-samples.jsonl");
+            var callCount = 0;
+            await using (var monitor = new SoakMetricsMonitor(
+                TimeSpan.FromMinutes(1),
+                samplesPath,
+                [],
+                rabbitManagementHost: null,
+                rabbitManagementPort: null,
+                () => (1000, 1000, 0),
+                () => "measured",
+                () =>
+                {
+                    var call = Interlocked.Increment(ref callCount);
+                    return call == 1 ? null : (12.5, 45.25, 88.0, 500L);
+                }))
+            {
+                await monitor.StartAsync(CancellationToken.None);
+                await monitor.CaptureSampleNowAsync(CancellationToken.None);
+            }
+
+            var lines = await File.ReadAllLinesAsync(samplesPath);
+            Assert.True(lines.Length >= 2);
+            using var firstDoc = JsonDocument.Parse(lines[0]);
+            Assert.False(firstDoc.RootElement.TryGetProperty("intervalLatencyP50Ms", out _));
+
+            using var secondDoc = JsonDocument.Parse(lines[1]);
+            Assert.Equal(12.5, secondDoc.RootElement.GetProperty("intervalLatencyP50Ms").GetDouble(), precision: 2);
+            Assert.Equal(45.25, secondDoc.RootElement.GetProperty("intervalLatencyP99Ms").GetDouble(), precision: 2);
+            Assert.Equal(88.0, secondDoc.RootElement.GetProperty("intervalLatencyMaxMs").GetDouble(), precision: 2);
+            Assert.Equal(500L, secondDoc.RootElement.GetProperty("intervalLatencySampleCount").GetInt64());
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task LoadReporter_WritesSoakLatencyWindows_ToJsonlAndSummaryMarkdown()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"aster-soak-latwin-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var run = new LoadRunResult
+            {
+                Scenario = "soak.outbox.sqlserver.rabbitmq",
+                RunIndex = 1,
+                Passed = true,
+                ExpectedMessages = 100_000,
+                UniqueReceivedMessages = 100_000,
+                DuplicateMessages = 0,
+                ElapsedSeconds = 1200.0,
+                MessagesPerSecond = 83.3,
+                Soak = new SoakSummary
+                {
+                    DurationSeconds = 1200.0,
+                    WarmupSeconds = 60.0,
+                    TargetRateMsgPerSec = 500.0,
+                    SampleCount = 20,
+                    BaselineRssBytes = 150_000_000L,
+                    PeakRssBytes = 160_000_000L,
+                    FinalRssBytes = 155_000_000L,
+                    RssNetGrowthPercent = 3.33,
+                    RssGrowthPercentPerHour = 1.5,
+                    Gen2Delta = 1,
+                    BaselineHandles = 500,
+                    FinalHandles = 505,
+                    PeakHandles = 510,
+                    BaselineTcpConnections = 10,
+                    FinalTcpConnections = 10,
+                    PeakTcpConnections = 12,
+                    LatencyWindows =
+                    [
+                        new SoakLatencyWindow(0, 0.0, 600.0, 50_000, 14.20, 40.50, 29000.00, 43000.00),
+                        new SoakLatencyWindow(1, 600.0, 1200.0, 50_000, 8.10, 18.40, 42.75, 110.50),
+                    ],
+                },
+            };
+
+            var opts = new LoadOptions
+            {
+                Scenario = "soak.outbox.sqlserver.rabbitmq",
+                SoakDuration = TimeSpan.FromMinutes(20),
+                SoakWarmup = TimeSpan.FromMinutes(1),
+                Repeat = 1,
+            };
+
+            await LoadReporter.WriteReportsAsync(tempDir, "abc1234", opts, [run], "repro");
+
+            var jsonl = await File.ReadAllLinesAsync(Path.Combine(tempDir, "soak.outbox.sqlserver.rabbitmq.jsonl"));
+            Assert.Single(jsonl);
+            using (var doc = JsonDocument.Parse(jsonl[0]))
+            {
+                var windowsEl = doc.RootElement.GetProperty("soak").GetProperty("latencyWindows");
+                Assert.Equal(2, windowsEl.GetArrayLength());
+                Assert.Equal(0, windowsEl[0].GetProperty("windowIndex").GetInt32());
+                Assert.Equal(29000.0, windowsEl[0].GetProperty("p99Ms").GetDouble(), precision: 2);
+                Assert.Equal(1, windowsEl[1].GetProperty("windowIndex").GetInt32());
+                Assert.Equal(8.1, windowsEl[1].GetProperty("p50Ms").GetDouble(), precision: 2);
+                Assert.Equal(42.75, windowsEl[1].GetProperty("p99Ms").GetDouble(), precision: 2);
+            }
+
+            var md = await File.ReadAllTextAsync(Path.Combine(tempDir, "summary.md"));
+            Assert.Contains("Soak Latency Windows", md, StringComparison.Ordinal);
+            Assert.Contains("29000.00", md, StringComparison.Ordinal);
+            Assert.Contains("42.75", md, StringComparison.Ordinal);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    private sealed class FakeTestTimeProvider(DateTimeOffset startUtc) : TimeProvider
+    {
+        private DateTimeOffset _utcNow = startUtc;
+        private long _timestampTicks = startUtc.UtcTicks;
+
+        public override DateTimeOffset GetUtcNow() => _utcNow;
+
+        public override long GetTimestamp() => _timestampTicks;
+
+        public void Advance(TimeSpan delta)
+        {
+            _utcNow += delta;
+            _timestampTicks += delta.Ticks;
+        }
+    }
 }

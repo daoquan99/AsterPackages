@@ -270,6 +270,26 @@ public static class LoadReporter
                     $"| {r.RunIndex} | {s.DurationSeconds:F1} | {s.WarmupSeconds:F1} | {s.TargetRateMsgPerSec:F1} | {s.SampleCount} | {s.BaselineRssBytes / (1024.0 * 1024.0):F1} | {s.PeakRssBytes / (1024.0 * 1024.0):F1} | {s.FinalRssBytes / (1024.0 * 1024.0):F1} | {s.RssNetGrowthPercent:F2} | {s.RssGrowthPercentPerHour:F2} | {s.Gen2Delta} | {s.BaselineHandles}/{s.PeakHandles}/{s.FinalHandles} | {s.BaselineTcpConnections}/{s.PeakTcpConnections}/{s.FinalTcpConnections} | {connText} | {chText} |"));
             }
 
+            if (runs.Any(static r => r.Soak?.LatencyWindows is { Count: > 0 }))
+            {
+                sb.AppendLine();
+                sb.AppendLine("### Soak Latency Windows");
+                sb.AppendLine();
+                sb.AppendLine("| Run | Window | Elapsed (s) | Samples | p50 (ms) | p90 (ms) | p99 (ms) | Max (ms) |");
+                sb.AppendLine("|---:|---|---|---:|---:|---:|---:|---:|");
+                foreach (var r in runs.Where(static r => r.Soak?.LatencyWindows is { Count: > 0 }))
+                {
+                    foreach (var w in r.Soak!.LatencyWindows!)
+                    {
+                        var windowLabel = string.Create(CultureInfo.InvariantCulture, $"{w.StartSeconds / 60.0:0.#}–{w.EndSeconds / 60.0:0.#}m");
+                        var elapsedLabel = string.Create(CultureInfo.InvariantCulture, $"{w.StartSeconds:F0}–{w.EndSeconds:F0}");
+                        sb.AppendLine(string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"| {r.RunIndex} | {windowLabel} | {elapsedLabel} | {w.SampleCount} | {w.P50Ms:F2} | {w.P90Ms:F2} | {w.P99Ms:F2} | {w.MaxMs:F2} |"));
+                    }
+                }
+            }
+
             if (runs.Any(static r => r.Soak is { } s && (s.OutboxIdMode is not null || s.CleanupDeadlockCount.HasValue || s.TotalWarningCount.HasValue || s.OutboxIndexStats is { Count: > 0 })))
             {
                 sb.AppendLine();

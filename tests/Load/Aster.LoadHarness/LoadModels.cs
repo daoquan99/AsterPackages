@@ -82,7 +82,19 @@ public sealed record SoakSummary
     public int? TotalWarningCount { get; init; }
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<SoakOutboxIndexStats>? OutboxIndexStats { get; init; }
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<SoakLatencyWindow>? LatencyWindows { get; init; }
 }
+
+public sealed record SoakLatencyWindow(
+    int WindowIndex,
+    double StartSeconds,
+    double EndSeconds,
+    long SampleCount,
+    double P50Ms,
+    double P90Ms,
+    double P99Ms,
+    double MaxMs);
 
 public sealed record SoakOutboxIndexStats(
     string TableName,

@@ -1301,6 +1301,8 @@ public sealed class DispatcherConcurrencyUnitTests
         }
     }
 
+    // Note: Reschedule/DeadLetter errors in key-lane/native-batch are isolated per item (EventId 3068) rather than
+    // faulting the worker loop; unhandled faults inside BeforeMarkPublished still halt sibling workers and release unstarted items.
     [Fact]
     public async Task Dispatcher_WorkerFaultInBeforeMark_HaltsOtherWorkers_ReleasesUnstarted()
     {
@@ -2706,9 +2708,10 @@ public sealed class DispatcherConcurrencyUnitTests
         Assert.Contains("kl-ok-1", publishedIds);
         var released = Assert.Single(store.Releases);
         Assert.Equal(trailingK0.DeliveryId, released.Id);
-        Assert.Contains("completion_failed", outcomes);
-        Assert.Contains("published", outcomes);
-        Assert.Contains("released", outcomes);
+        Assert.Equal(3, outcomes.Count);
+        Assert.Equal(1, outcomes.Count(static o => o == "completion_failed"));
+        Assert.Equal(1, outcomes.Count(static o => o == "published"));
+        Assert.Equal(1, outcomes.Count(static o => o == "released"));
         Assert.DoesNotContain("lease_lost", outcomes);
         var warn3068 = Assert.Single(logger.Entries, e => e.EventId.Id == 3068);
         Assert.Equal(LogLevel.Warning, warn3068.Level);
@@ -2820,8 +2823,9 @@ public sealed class DispatcherConcurrencyUnitTests
 
         Assert.Equal(2, processed);
         Assert.Empty(store.Releases);
-        Assert.Equal(1, outcomes.Count(o => o == "lease_lost"));
-        Assert.Equal(1, outcomes.Count(o => o == "completion_failed"));
+        Assert.Equal(2, outcomes.Count);
+        Assert.Equal(1, outcomes.Count(static o => o == "lease_lost"));
+        Assert.Equal(1, outcomes.Count(static o => o == "completion_failed"));
         Assert.Single(logger.Entries, e => e.EventId.Id == 2001);
         var warn3068 = Assert.Single(logger.Entries, e => e.EventId.Id == 3068);
         Assert.DoesNotContain("ASTER-SECRET-SENTINEL", warn3068.Message, StringComparison.Ordinal);

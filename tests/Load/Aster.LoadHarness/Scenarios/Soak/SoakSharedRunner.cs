@@ -81,10 +81,13 @@ internal static class SoakSharedRunner
             watchedPorts,
             rabbitManagementHost,
             rabbitManagementPort,
-            () => currentPhase == "warmup"
+            () => Volatile.Read(ref currentPhase) == "warmup"
                 ? (Volatile.Read(ref warmupPublished), warmupTracker.UniqueReceived, warmupTracker.DuplicateDeliveries)
                 : (Volatile.Read(ref measuredPublished), measuredTracker.UniqueReceived, measuredTracker.DuplicateDeliveries),
-            () => currentPhase);
+            () => Volatile.Read(ref currentPhase),
+            () => Volatile.Read(ref currentPhase) == "warmup"
+                ? warmupTracker.ConsumeIntervalLatencySummaryMs()
+                : measuredTracker.ConsumeIntervalLatencySummaryMs());
 
         context.SetActiveProgressProvider(
             () => (Volatile.Read(ref measuredPublished), measuredTracker.UniqueReceived, measuredTracker.DuplicateDeliveries),
@@ -119,7 +122,7 @@ internal static class SoakSharedRunner
 
             if (warmupDuration > TimeSpan.Zero)
             {
-                currentPhase = "warmup";
+                Volatile.Write(ref currentPhase, "warmup");
                 Console.WriteLine($"[soak] {scenarioId}: warmup {warmupDuration} at {targetRate:F0} msg/s (producers={workerCount}, inFlightPerProducer={maxInFlightPerWorker})...");
                 var wCount = await SoakRatePacer.RunAsync(
                     targetRate,
@@ -135,7 +138,8 @@ internal static class SoakSharedRunner
                 await warmupTracker.WaitForAllPublishedReceivedAsync(wCount, TimeSpan.FromMinutes(3), cancellationToken).ConfigureAwait(false);
             }
 
-            currentPhase = "measured";
+            Volatile.Write(ref currentPhase, "measured");
+            measuredTracker.BeginLatencyWindows();
             await monitor.CaptureSampleNowAsync(cancellationToken).ConfigureAwait(false);
             Console.WriteLine($"[soak] {scenarioId}: measured {measuredDuration} at {targetRate:F0} msg/s (producers={workerCount}, inFlightPerProducer={maxInFlightPerWorker})...");
 
@@ -163,7 +167,8 @@ internal static class SoakSharedRunner
                 samplesPath is null ? null : samplesFileName,
                 totalDuration.TotalSeconds,
                 warmupDuration.TotalSeconds,
-                targetRate);
+                targetRate,
+                measuredTracker.GetLatencyWindowsMs());
 
             var latency = measuredTracker.GetLatencySummaryMs();
             var result = LoadCorrectnessTracker.EvaluateResult(

@@ -176,10 +176,13 @@ public sealed class SoakOutboxSqlServerRabbitMqScenario : ILoadScenario
                 [sqlPort, amqpPort],
                 rabbitContainer.Hostname,
                 mgmtPort,
-                () => currentPhase == "warmup"
+                () => Volatile.Read(ref currentPhase) == "warmup"
                     ? (Volatile.Read(ref warmupPublished), warmupTracker.UniqueReceived, warmupTracker.DuplicateDeliveries)
                     : (Volatile.Read(ref measuredPublished), measuredTracker.UniqueReceived, measuredTracker.DuplicateDeliveries),
-                () => currentPhase);
+                () => Volatile.Read(ref currentPhase),
+                () => Volatile.Read(ref currentPhase) == "warmup"
+                    ? warmupTracker.ConsumeIntervalLatencySummaryMs()
+                    : measuredTracker.ConsumeIntervalLatencySummaryMs());
 
             context.SetActiveProgressProvider(
                 () => (Volatile.Read(ref measuredPublished), measuredTracker.UniqueReceived, measuredTracker.DuplicateDeliveries),
@@ -194,7 +197,7 @@ public sealed class SoakOutboxSqlServerRabbitMqScenario : ILoadScenario
 
                 if (warmupDuration > TimeSpan.Zero)
                 {
-                    currentPhase = "warmup";
+                    Volatile.Write(ref currentPhase, "warmup");
                     Console.WriteLine($"[soak] outbox.sqlserver.rabbitmq: warmup {warmupDuration} at {targetRate:F0} msg/s...");
                     var wCount = await SoakRatePacer.RunAsync(
                         targetRate,
@@ -209,7 +212,8 @@ public sealed class SoakOutboxSqlServerRabbitMqScenario : ILoadScenario
                     await warmupTracker.WaitForAllPublishedReceivedAsync(wCount, TimeSpan.FromMinutes(3), cancellationToken).ConfigureAwait(false);
                 }
 
-                currentPhase = "measured";
+                Volatile.Write(ref currentPhase, "measured");
+                measuredTracker.BeginLatencyWindows();
                 await monitor.CaptureSampleNowAsync(cancellationToken).ConfigureAwait(false);
                 Console.WriteLine($"[soak] outbox.sqlserver.rabbitmq: measured {measuredDuration} at {targetRate:F0} msg/s...");
 
@@ -238,7 +242,8 @@ public sealed class SoakOutboxSqlServerRabbitMqScenario : ILoadScenario
                     samplesPath is null ? null : samplesFileName,
                     totalDuration.TotalSeconds,
                     warmupDuration.TotalSeconds,
-                    targetRate);
+                    targetRate,
+                    measuredTracker.GetLatencyWindowsMs());
 
                 var latency = measuredTracker.GetLatencySummaryMs();
                 var result = LoadCorrectnessTracker.EvaluateResult(
