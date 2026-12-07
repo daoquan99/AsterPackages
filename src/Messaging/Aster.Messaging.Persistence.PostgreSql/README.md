@@ -1,6 +1,54 @@
 # Aster.Messaging.Persistence.PostgreSql
 
-PostgreSQL persistence provider for ASTER Messaging outbox, inbox, saga store, and cleanup.
+PostgreSQL Entity Framework Core persistence provider for ASTER Messaging (`AddAsterPostgreSqlOutboxStore`, `AddAsterPostgreSqlMessagingSchema`, `AsterPostgreSqlMessagingSchemaMigrator`) implementing `FOR UPDATE SKIP LOCKED` atomic claim, `unnest` batch completion marking (`IOutboxBatchStore`), `bytea` saga optimistic concurrency, `40P01`/`40001` conflict retries, `Include Error Detail=false` and `Enlist=false` enforcement, and `messaging`-schema migrations. Delivery guarantees are at-least-once (not exactly-once).
 
-- Uses `FOR UPDATE SKIP LOCKED` atomic claim and `unnest` batch marking (`IOutboxBatchStore`).
-- Enforces `Include Error Detail=false` and `Enlist=false` on store connections.
+## Installation
+
+```bash
+dotnet add package Aster.Messaging --prerelease
+dotnet add package Aster.Messaging.Persistence.EFCore --prerelease
+dotnet add package Aster.Messaging.Persistence.PostgreSql --prerelease
+```
+
+## Quick Start
+
+Configure the PostgreSQL dialect on your `DbContext`:
+
+```csharp
+using Aster.Messaging.Persistence.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore;
+
+public sealed class OrdersDbContext(DbContextOptions<OrdersDbContext> options) : DbContext(options)
+{
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
+    {
+        modelBuilder.ConfigureAsterOutboxEntities(AsterStoreDialect.PostgreSql);
+        modelBuilder.ConfigureAsterInboxEntities(AsterStoreDialect.PostgreSql);
+        modelBuilder.ConfigureAsterSagaEntities(AsterStoreDialect.PostgreSql);
+    }
+}
+```
+
+Register the store, outbox/inbox, dispatcher, and apply migrations:
+
+```csharp
+using Aster.Messaging.Persistence.EntityFrameworkCore;
+using Aster.Messaging.Persistence.PostgreSql;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+
+services.AddDbContext<OrdersDbContext>(o => o.UseNpgsql(postgresConnectionString));
+services.AddAsterPostgreSqlMessagingSchema(postgresConnectionString);
+services.AddAsterPostgreSqlOutboxStore(postgresConnectionString);
+services.AddAsterOutbox<OrdersDbContext>(o => o.DefaultTransport = "rabbit");
+services.AddAsterInbox<OrdersDbContext>(o => o.Consumers.Add(typeof(OrderCreatedConsumer)));
+services.AddAsterOutboxDispatcher();
+
+// Apply messaging schema migrations explicitly during deployment/startup:
+await AsterPostgreSqlMessagingSchemaMigrator.MigrateAsync(serviceProvider, cancellationToken);
+```
+
+## Documentation
+
+- See the *PostgreSQL Persistence Guide* article in the ASTER documentation (`docs/site/articles/persistence-postgresql.md`).
+- See the *Outbox, Inbox & Scheduling Guide* article in the ASTER documentation (`docs/site/articles/outbox-inbox.md`).

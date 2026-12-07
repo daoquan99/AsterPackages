@@ -84,4 +84,4 @@ messaging.AddTransport<KafkaTransport>("kafka", t =>
 
 ## Contract Suite Skip Whitelist
 
-`KafkaTransportContractTests` runs the shared transport contract suite with five strictly enforced whitelist skips (including `R3-K1`), three of which have mandatory Kafka replacement tests (`Kafka_ConcurrencyLimit_KeyedAcrossPartitions`, `Kafka_Stop_QueuedNotStarted_RedeliveredAfterRestart`, and `Kafka_Provision_Idempotent_SameSet_NoDuplicateBindings`).
+`KafkaTransportContractTests` runs the shared transport contract suite with five strictly enforced whitelist skips, three of which have mandatory Kafka replacement tests (`Kafka_ConcurrencyLimit_KeyedAcrossPartitions`, `Kafka_Stop_QueuedNotStarted_RedeliveredAfterRestart`, and `Kafka_Provision_Idempotent_SameSet_NoDuplicateBindings`).

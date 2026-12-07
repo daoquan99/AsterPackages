@@ -4,10 +4,10 @@
 
 ## Defining Contracts and Consumers
 
-Every message contract must be decorated with `[AsterMessage(name, Version = N)]` (naming rules enforce lowercase segments and version >= 1):
+Every message contract must be decorated with `[AsterMessage(name, version)]` (naming rules enforce lowercase segments and `version >= 1`, defaulting to `1`):
 
 ```csharp
-[AsterMessage("orders.order-created", Version = 1)]
+[AsterMessage("orders.order-created", 1)]
 public sealed record OrderCreated(Guid OrderId, decimal Total);
 
 public sealed class ReserveInventoryConsumer : IConsumer<OrderCreated>

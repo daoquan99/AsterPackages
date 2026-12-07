@@ -5,10 +5,10 @@
 ## Configuring a Request Client
 
 ```csharp
-[AsterMessage("inventory.check-stock", Version = 1)]
+[AsterMessage("inventory.check-stock", 1)]
 public sealed record CheckStock(string Sku);
 
-[AsterMessage("inventory.stock-status", Version = 1)]
+[AsterMessage("inventory.stock-status", 1)]
 public sealed record StockStatus(string Sku, int Available);
 
 messaging.AddRequestClient<CheckStock, StockStatus>(rc =>

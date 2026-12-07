@@ -2,6 +2,24 @@
 
 This guide covers upgrading between ASTER versions and migrating cleanly from MediatR and AutoMapper patterns to ASTER's explicit, startup-validated design.
 
+## Upgrading from `1.0.0-rc.3` to `1.0.0-rc.4`
+
+### RabbitMQ Publisher Confirm Pipelining & Memory Budget (`ADR-040`)
+
+- **Single-channel confirm pipelining (`MaxInFlightPublishesPerChannel`):** `RabbitMqTransport.MaxInFlightPublishesPerChannel` defaults to **`128`** (valid range `1..4096`; immutable after `Start()`). Pooled publisher and dead-letter channels pipeline concurrent `BasicPublishAsync` confirmations without holding a lock across broker RTT. Set `MaxInFlightPublishesPerChannel = 1` to restore strict 1-in-flight-per-channel serialization.
+- **Per-endpoint prefetch memory budget (`ConsumerPrefetchMemoryBudgetBytes`):** Defaults to **`256 MiB`** (`null` disables the cap). When `EndpointDefinition.PrefetchCount` is `null`, the automatic prefetch target (`256..1024` for durable quorum queues; `16..64` for temporary reply queues) is capped at `(int)Math.Clamp(budget / MaxMessageSizeBytes, 1L, ushort.MaxValue)` while keeping a floor of `ConcurrentMessageLimit`. With the default `MaxMessageSizeBytes = 16 MiB` and `concurrency <= 16`, automatic prefetch drops to `16` unless you lower `MaxMessageSizeBytes`, adjust `ConsumerPrefetchMemoryBudgetBytes`, or set an explicit `PrefetchCount`.
+- **Publish-outage & `connection.blocked` handling:** `RabbitMqTransport` monitors `ConnectionBlockedAsync` / `ConnectionUnblockedAsync` on the publish connection, reports `Degraded` (`"publish-connection-blocked"` / `"durable-consumer-paused"`), pauses durable consumers cleanly without pushing valid in-flight deliveries to the DLQ, and resumes automatically on recovery or unblock.
+
+### Dapper Persistence Packages (`Aster.Messaging.Persistence.Dapper*`, ADR-039)
+
+- Three new EF Core-free packages — `Aster.Messaging.Persistence.Dapper`, `Aster.Messaging.Persistence.Dapper.SqlServer`, and `Aster.Messaging.Persistence.Dapper.PostgreSql` — provide atomic outbox publishing (`IDapperOutboxPublisher`, `IDapperOutboxBatchPublisher` with `SqlBulkCopy` / `COPY BINARY`), inbox deduplication (`IDapperConsumeSession`), saga persistence (`AddAsterDapperSagaStore`), cleanup, and an opt-in schema initializer (`IDapperMessagingSchemaInitializer.EnsureSchemaAsync`) compatible with existing EF Core `messaging` schemas. See [Dapper Persistence](persistence-dapper.md).
+
+### SQL Server Cleanup Recheck Fix
+
+- `SqlServerMessagingCleanupStore.DeletePublishedOlderThan` materializes candidate IDs and re-evaluates delivery eligibility on `DELETE` to prevent `READ COMMITTED` (`READ_COMMITTED_SNAPSHOT` OFF) index-spool phantom deletes; enabling `READ_COMMITTED_SNAPSHOT` remains recommended.
+
+---
+
 ## Upgrading from `1.0.0-rc.2` to `1.0.0-rc.3`
 
 ### RabbitMQ Separate Publish & Consume Connections (`SeparateConsumerConnection = true`, ADR-038)
@@ -20,7 +38,7 @@ messaging.AddTransport<RabbitMqTransport>("rabbit", t =>
 });
 ```
 
-### RabbitMQ Default Quorum-Queue Prefetch (`R11-01`)
+### RabbitMQ Default Quorum-Queue Prefetch
 
 When `EndpointDefinition.PrefetchCount` is `null`, `RabbitMqTransportConsumer` now defaults to:
 
@@ -28,20 +46,20 @@ When `EndpointDefinition.PrefetchCount` is `null`, `RabbitMqTransportConsumer` n
 Math.Clamp(Math.Max(256, concurrency * 64), 1, 1024)
 ```
 
-(`256` at `concurrency = 1`, `1024` at `concurrency = 16`, capped at `1024`; explicit `PrefetchCount` values `1..65535` remain unchanged.)
+(`256` at `concurrency = 1`, `1024` at `concurrency = 16`, capped at `1024`; explicit `PrefetchCount` values `1..65535` remain unchanged. Note that `1.0.0-rc.4` further caps automatic prefetch via `ConsumerPrefetchMemoryBudgetBytes`.)
 
-- **Measured justification:** Because RabbitMQ quorum queues incur Raft consensus latency per batch/ack, the `1.0.0-rc.2` default of `64` starved the consumer pipeline. On `rabbitmq.e2e` with `SeparateConsumerConnection = true`, `concurrency = 16`, `512 B` payloads, and batch size `100` (`artifacts/p11-step4/load/`), raising default prefetch from `64` to `1024` increased median throughput from **`10,684.9 msg/s`** (`9,139.9–11,328.7`, `p50` `4,481.02 ms`) to **`22,156.7 msg/s`** (`21,477.9–25,039.8`, `p50` `197.89 ms`, `p99` `495.10 ms`, broker peak RAM `185.1 MiB`, `0` missing, `0` duplicate).
+- **Measured justification:** Because RabbitMQ quorum queues incur Raft consensus latency per batch/ack, the `1.0.0-rc.2` default of `64` starved the consumer pipeline. On `rabbitmq.e2e` with `SeparateConsumerConnection = true`, `concurrency = 16`, `512 B` payloads, and batch size `100`, raising default prefetch from `64` to `1024` increased median throughput from **`10,684.9 msg/s`** (`9,139.9–11,328.7`, `p50` `4,481.02 ms`) to **`22,156.7 msg/s`** (`21,477.9–25,039.8`, `p50` `197.89 ms`, `p99` `495.10 ms`, broker peak RAM `185.1 MiB`, `0` missing, `0` duplicate).
 - **Memory planning:** Specify `ep.PrefetchCount` explicitly on endpoints handling multi-megabyte payloads or running in memory-constrained containers.
 
-### RabbitMQ `PublisherChannelCount` Ceiling (`1..128`, `R11-03`)
+### RabbitMQ `PublisherChannelCount` Ceiling (`1..128`)
 
 `RabbitMqTransport.PublisherChannelCount` now accepts **`1..128`** (raised from `1..16`), while preserving the default **`Math.Clamp(Environment.ProcessorCount, 1, 16)`**:
 
-- **Trade-off behind keeping default `<= 16`:** Raising the default on top of `SeparateConsumerConnection = true` would multiply open broker AMQP channels per instance by `2×`–`4×`, while single-hop `16`-producer workloads (C1) already saturate at `16`–`32` channels (`3,799.1` vs `4,055.9` msg/s, overlapping).
-- **Measured C2 justification (`artifacts/p11-step5/load/compare-wave2-pubchan/`):** When single-publish concurrency exceeds `16` (for example C2's `16` producers + `16` step-1 consumers = `32` concurrent publishers), raising `PublisherChannelCount` from `16` to `32` increases throughput by **`+70.5%`–`+71.2%`** (`1,996.7 → 3,417.6 msg/s` at `prefetch = 64`; `2,018.0 → 3,440.6` at `1024`) and cuts median latency **`-86.8%`–`-92.0%`** (`1,759.23 → 232.70 ms`; `1,513.47 → 120.70 ms`), non-overlapping across all 7 metrics; raising to `64` further reduces `p50` to `71.55–76.16 ms` at the cost of `4×` publisher channels per instance on the broker.
-- **`1.0.0-rc.4` pipelining deferral:** Intra-channel `BasicPublishAsync` confirm pipelining is explicitly deferred to `1.0.0-rc.4` (not shipped in `1.0.0-rc.3`) subject to 5 mandatory safety/verification gates (RED test first, pending-publish channel-reset failure propagation with zero false confirms, `_declaredExchanges` cache safety, mid-publish channel-kill IT, and independent concurrency review).
+- **Trade-off behind keeping default `<= 16`:** Raising the default on top of `SeparateConsumerConnection = true` would multiply open broker AMQP channels per instance by `2×`–`4×`, while single-hop `16`-producer workloads already saturate at `16`–`32` channels (`3,799.1` vs `4,055.9` msg/s, overlapping).
+- **Measured two-hop justification:** When single-publish concurrency exceeds `16` (for example `16` producers + `16` step-1 consumers = `32` concurrent publishers), raising `PublisherChannelCount` from `16` to `32` increases throughput by **`+70.5%`–`+71.2%`** (`1,996.7 → 3,417.6 msg/s` at `prefetch = 64`; `2,018.0 → 3,440.6` at `1024`) and cuts median latency **`-86.8%`–`-92.0%`** (`1,759.23 → 232.70 ms`; `1,513.47 → 120.70 ms`), non-overlapping across all 7 metrics; raising to `64` further reduces `p50` to `71.55–76.16 ms` at the cost of `4×` publisher channels per instance on the broker.
+- **Confirm pipelining in `1.0.0-rc.4`:** Intra-channel `BasicPublishAsync` confirm pipelining remained deferred in `1.0.0-rc.3` and shipped in `1.0.0-rc.4` via `MaxInFlightPublishesPerChannel` (see [RabbitMQ Transport](transports-rabbitmq.md)).
 
-### `ChannelAckBatcher` Post-Recovery Recreation & Drift Fix (ADR-035 N1)
+### `ChannelAckBatcher` Post-Recovery Recreation & Drift Fix (ADR-035)
 
 - **Post-recovery ack batching:** In `1.0.0-rc.2`, auto-recovered `RabbitMQ.Client` channels remained permanently on individual acknowledgements after a connection drop. In `1.0.0-rc.3`, consumers proactively close the prior `IChannel` after connection recovery and attach a fresh `IChannel` + `ChannelAckBatcher` so cumulative `basic.ack(multiple: true)` batching resumes safely. Generation checks re-validated inside `_channelOpGate` prevent stale delivery tags from settling on the new channel; any unacked deliveries on the old channel are redelivered once by the broker.
 - **Counter-drift reconciliation:** `ChannelAckBatcher.DrainAboveWatermarkReadyToAckLocked` resets `_aboveWatermarkReadyCount` and ready-tag bounds to `0`, and `FlushLoopAsync` clears pending flags when idle, preventing spin loops or shutdown hangs under counter drift.
@@ -55,7 +73,7 @@ Shipped `IOutboxPublisher<TDbContext>` and `IMongoOutboxPublisher` interfaces re
 
 ### `OutboxDelivery.Sequence` IDENTITY Migration & Large-Table Lock Notes (`AddOutboxDeliverySequence`)
 
-`OutboxDelivery` adds `Sequence` (`long`) alongside `AddOutboxDeliverySequence` EF Core migrations in both `Aster.Messaging.Persistence.SqlServer` and `Aster.Messaging.Persistence.PostgreSql`, updating `IX_OutboxDeliveries_Claim` to `(NextAttemptAtUtc, CreatedAtUtc, Sequence)` so claims remain strictly deterministic FIFO even when back-to-back inserts share the same timestamp tick (resolving `R10-26`):
+`OutboxDelivery` adds `Sequence` (`long`) alongside `AddOutboxDeliverySequence` EF Core migrations in both `Aster.Messaging.Persistence.SqlServer` and `Aster.Messaging.Persistence.PostgreSql`, updating `IX_OutboxDeliveries_Claim` to `(NextAttemptAtUtc, CreatedAtUtc, Sequence)` so claims remain strictly deterministic FIFO even when back-to-back inserts share the same timestamp tick:
 
 - **SQL Server:** `ALTER TABLE [messaging].[OutboxDeliveries] ADD [Sequence] bigint NOT NULL IDENTITY(1,1)` populates existing rows under a **`Sch-M`** schema-modification lock and rebuilds `IX_OutboxDeliveries_Claim`.
 - **PostgreSQL:** `ALTER TABLE "messaging"."OutboxDeliveries" ADD COLUMN "Sequence" bigint GENERATED ALWAYS AS IDENTITY NOT NULL` acquires an **`ACCESS EXCLUSIVE`** lock while populating existing rows, and `CREATE INDEX` acquires a **`SHARE`** lock (blocking concurrent writes).
@@ -70,9 +88,9 @@ Shipped `IOutboxPublisher<TDbContext>` and `IMongoOutboxPublisher` interfaces re
 - **PostgreSQL (`INSERT ... ON CONFLICT DO NOTHING RETURNING 1`):** Suppresses normal duplicates without throwing `23505` or aborting the transaction (`25P02`). Under `REPEATABLE READ` or `SERIALIZABLE` isolation, concurrent serialization conflicts raise `40001` as a transient retryable error rather than a duplicate key violation.
 - **No-change consumer `SaveChangesAsync` skip:** Post-`next()` `SaveChangesAsync` now runs only when `dbContext.ChangeTracker.HasChanges()` is `true`. If your application relies on `ISaveChangesInterceptor` hooks (`SavingChanges` / `SavedChanges`) firing even for read-only messages with zero tracked EF entities, invoke `await dbContext.SaveChangesAsync(ct)` explicitly inside the consumer.
 
-### MongoDB TTL Mismatch Fail-Fast (`3609`, `R11-02`) & Non-UUID Poison Warning (`3613`)
+### MongoDB TTL Mismatch Fail-Fast (`3609`) & Non-UUID Poison Warning (`3613`)
 
-- **`R11-02` TTL mismatch fail-fast (`EventId 3609`):** Even with `CreateIndexes = true`, `MongoMessagingStartupValidator` now fails fast (`MessagingConfigurationException`, EventId **`3609`**) before running `collMod` if any TTL index (`ix_ttl_published`, `ix_ttl_processed`, `ix_ttl_completed`) has a mismatched key or `partialFilterExpression`, preventing MongoDB's TTL monitor from deleting `Pending`, `Leased`, or `DeadLettered` records. Non-TTL secondary indexes (`ix_msg`, `ix_env_id`, `ix_dlq`) continue to log Warning `3607`. To remediate `3609`, drop the misdefined TTL index (e.g., `db.<prefix>outbox.dropIndex("ix_ttl_published")`) and restart or recreate it with the expected definition.
+- **TTL mismatch fail-fast (`EventId 3609`):** Even with `CreateIndexes = true`, `MongoMessagingStartupValidator` now fails fast (`MessagingConfigurationException`, EventId **`3609`**) before running `collMod` if any TTL index (`ix_ttl_published`, `ix_ttl_processed`, `ix_ttl_completed`) has a mismatched key or `partialFilterExpression`, preventing MongoDB's TTL monitor from deleting `Pending`, `Leased`, or `DeadLettered` records. Non-TTL secondary indexes (`ix_msg`, `ix_env_id`, `ix_dlq`) continue to log Warning `3607`. To remediate `3609`, drop the misdefined TTL index (e.g., `db.<prefix>outbox.dropIndex("ix_ttl_published")`) and restart or recreate it with the expected definition.
 - **Non-UUID `_id` skip warning (`EventId 3613`):** Step 1 of `MongoOutboxStore.Claim` filters `_id: { $type: "binData" }` in MongoDB so non-binary `_id` poison documents (`ObjectId`, `string`, `int`, etc.) are excluded without blocking valid deliveries or logging `3613`. Non-UUID `binData` `_id` documents are skipped and emit rate-limited Warning `3613` (`30 s` cooldown, collection name and cumulative skip-event count only). Inspect out-of-band without reading `env.body` via `db.<prefix>outbox.find({ _id: { $not: { $type: "binData" } } }, { _id: 1, status: 1, transportName: 1, createdAtUtc: 1 })` (and check `binData` subtype/length if `3613` fires).
 
 See [RabbitMQ Transport](transports-rabbitmq.md), [Outbox, Inbox & Scheduling](outbox-inbox.md), [PostgreSQL Persistence](persistence-postgresql.md), and [MongoDB Persistence](persistence-mongodb.md) for full details.
@@ -206,7 +224,7 @@ Review the following breaking and behavioral changes when updating preview code 
 
 ### Persistence & Saga Store Note
 
-- **`Aster.Messaging.Persistence.EFCore` & `SqlServer`:** On branches prior to the `w3-saga-store` merge, `AddAsterSagaStore<TDbContext>` and `ConfigureAsterSagaEntities` remain unimplemented stubs (`NotImplementedException`). Once saga persistence (`AddSagaStates` migration) is included in your target release, run `AsterMessagingSchemaMigrator.MigrateAsync` (or generate and apply your EF Core schema migration) before starting consumers that persist saga state.
+- **`Aster.Messaging.Persistence.EFCore` & `SqlServer`:** When upgrading from `0.1.0-preview.1` to `1.0.0-rc.1` or newer (which includes the `AddSagaStates` migration and `AddAsterSagaStore<TDbContext>`), run `AsterMessagingSchemaMigrator.MigrateAsync` (or generate and apply your EF Core schema migration) before starting consumers that persist saga state.
 - **Validation Warning `3005`:** If you enable both a retrying EF Core execution strategy and ASTER endpoint retries (`MaxAttempts > 1`), `AsterPersistenceValidationHostedService` logs Warning `3005`. Align retry responsibility to one layer.
 
 ---

@@ -1,7 +1,39 @@
 # Aster.Messaging.Persistence.Dapper.SqlServer
 
-SQL Server Dapper persistence store for ASTER Messaging (`IOutboxStore`, `IOutboxBatchStore`, `IOutboxAdmin`, `IMessagingCleanupStore`, `ISagaCleanupStore`, `ISagaStore`, `IDapperOutboxPublisher`, `IDapperOutboxBatchPublisher`, `IDapperConsumeSession`, inbox middleware, and opt-in `IDapperMessagingSchemaInitializer`), with zero Entity Framework Core, PostgreSQL driver, or commercial Dapper Plus dependencies.
+SQL Server Dapper persistence store for ASTER Messaging (`IOutboxStore`, `IOutboxBatchStore`, `IOutboxAdmin`, `IMessagingCleanupStore`, `ISagaCleanupStore`, `ISagaStore`, `IDapperOutboxPublisher`, `IDapperOutboxBatchPublisher`, `IDapperConsumeSession`, inbox middleware, and opt-in `IDapperMessagingSchemaInitializer`), with zero Entity Framework Core, PostgreSQL driver, or commercial Dapper Plus dependencies. Uses lease-based `UPDLOCK, READPAST, ROWLOCK, READCOMMITTEDLOCK` claim ordering (`NextAttemptAtUtc, CreatedAtUtc, Sequence, Id`), streaming `SqlBulkCopy` batching at `>= BulkInsertThreshold` (`32`), savepoint-guarded atomic enqueue, conditional `OUTPUT 1 WHERE NOT EXISTS` inbox deduplication, `rowversion` saga optimistic concurrency, deadlock `1205` retries, and full schema interoperability with `Aster.Messaging.Persistence.SqlServer`. Delivery guarantees are **at-least-once** (not **exactly-once**).
 
-- **Registration:** Call `services.AddAsterDapperSqlServer(connectionString, ...)` plus optional `AddAsterDapperInbox`, `AddAsterDapperSagaStore`, `AddAsterDapperMessagingCleanup`, and `AddAsterOutboxDispatcher`.
-- **Execution model:** Uses lease-based `UPDLOCK, READPAST, ROWLOCK, READCOMMITTEDLOCK` claim ordering (`NextAttemptAtUtc, CreatedAtUtc, Sequence, Id`), zero-`DataTable` streaming `SqlBulkCopy` (`KeepNulls | CheckConstraints` + `ColumnOrderHints` on dual-monotonic 48-random-bit UUIDv7 IDs so foreign keys stay trusted and FIFO `Sequence` stays ordered) at `>= BulkInsertThreshold` (`32`), savepoint-guarded atomic enqueue with ordered `INSERT ... SELECT ... ORDER BY` multi-row fallback (also supporting wrapped `DbConnection`/`DbTransaction`), conditional `OUTPUT 1 WHERE NOT EXISTS` inbox deduplication (`NOCOUNT`-safe + `2627`/`2601` fallback), `rowversion` saga optimistic concurrency, deadlock `1205` retries, and full schema interoperability with `Aster.Messaging.Persistence.SqlServer`.
-- **Delivery guarantee:** ASTER provides **at-least-once** delivery and does not guarantee **exactly-once** semantics.
+## Installation
+
+```bash
+dotnet add package Aster.Messaging --prerelease
+dotnet add package Aster.Messaging.Persistence --prerelease
+dotnet add package Aster.Messaging.Persistence.Dapper.SqlServer --prerelease
+```
+
+## Quick Start
+
+```csharp
+using Aster.Messaging.Persistence;
+using Aster.Messaging.Persistence.Dapper;
+using Microsoft.Extensions.DependencyInjection;
+
+services.AddAsterDapperSqlServer(sqlConnectionString, o =>
+{
+    o.DefaultTransport = "rabbit";
+    o.BulkInsertThreshold = 32;
+});
+services.AddAsterDapperInbox(o =>
+{
+    o.DuplicateCheck = InboxDuplicateCheck.InsertFirst;
+    o.Consumers.Add(typeof(OrderCreatedConsumer));
+});
+services.AddAsterOutboxDispatcher(o => o.BatchSize = 100);
+
+// Optional opt-in DDL initializer when not using EF Core migrations:
+// await sp.GetRequiredService<IDapperMessagingSchemaInitializer>().EnsureSchemaAsync(ct);
+```
+
+## Documentation
+
+- See the *Dapper Persistence Guide* article in the ASTER documentation (`docs/site/articles/persistence-dapper.md`).
+- See the *Delivery Semantics* article in the ASTER documentation (`docs/site/articles/delivery-semantics.md`).

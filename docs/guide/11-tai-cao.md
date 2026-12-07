@@ -1,6 +1,6 @@
-# 11 — Hướng dẫn cấu hình tải cao (`1.0.0-rc.3`)
+# 11 — Hướng dẫn cấu hình tải cao (`1.0.0-rc.4`)
 
-Tài liệu này hướng dẫn các cơ chế tăng thông lượng (mục tiêu dải **chục nghìn – trăm nghìn msg/s** trên hạ tầng phù hợp), quy tắc đánh đổi bộ nhớ/độ trễ/thứ tự, và cách chạy bộ đo tải `Aster.LoadHarness` trong ASTER `1.0.0-rc.3`.
+Tài liệu này hướng dẫn các cơ chế tăng thông lượng (mục tiêu dải **chục nghìn – trăm nghìn msg/s** trên hạ tầng phù hợp), quy tắc đánh đổi bộ nhớ/độ trễ/thứ tự, và cách chạy bộ đo tải `Aster.LoadHarness` trong ASTER `1.0.0-rc.4`.
 
 > **Lưu ý về ngữ nghĩa giao nhận:** Mọi đường dẫn batch và song song trong ASTER đều giữ nguyên ngữ nghĩa **at-least-once**. Khi có lỗi hoặc timeout giữa lúc xác nhận và cập nhật trạng thái, hệ thống có thể phát sinh bản ghi trùng lặp (chống trùng ở consumer bằng Transactional Inbox hoặc handler idempotent), không làm mất message đã confirm.
 
@@ -37,7 +37,7 @@ public sealed class TelemetryIngestService(IBatchPublishEndpoint batchPublisher)
 
 | Transport | Cơ chế `ITransportBatchPublisher` | Ghi chú hiệu năng & an toàn |
 |---|---|---|
-| **RabbitMQ** | Chọn 1 slot qua `SelectIdleFirstSlot`, giữ `slot.Gate` suốt batch, khai báo exchange thiếu (nếu có), phát tuần tự lệnh `BasicPublishAsync` không await từng cái rồi chờ confirm theo thứ tự index với deadline `PublishTimeout` chung. | Khi batch bị timeout, transport đóng/reset channel **trước khi** nhả `slot.Gate`. Tăng `PublisherChannelCount` (`1..128`, mặc định `Math.Clamp(ProcessorCount, 1, 16)`) để nhiều worker/request chạy batch song song trên các channel khác nhau. |
+| **RabbitMQ** | Chọn slot qua `SelectIdleFirstSlot`, khai báo exchange thiếu (nếu có) dưới write gate ngắn, và pipeline đồng thời tối đa `MaxInFlightPublishesPerChannel` (`128` mặc định) `BasicPublishAsync` confirm trên mỗi kênh với deadline `PublishTimeout` chung (ADR-040). | Khi batch bị timeout, transport đóng/reset channel để các confirm kẹt thất bại với `TransportUnavailableException`. Tăng `PublisherChannelCount` (`1..128`, mặc định `Math.Clamp(ProcessorCount, 1, 16)`) hoặc `MaxInFlightPublishesPerChannel` (`1..4096`) cho tải song song cao. |
 | **Kafka** | Kiểm tra trước tất cả item (mỗi đích `Send` kiểm tra topic 1 lần qua cache), gọi `ProduceAsync` liên tiếp không `await` từng item (producer `enable.idempotence=true`, `MaxInFlight=5` giữ thứ tự theo partition), rồi `Task.WhenAll` với `PublishTimeout` chung. | Kết hợp với `ProducerLinger` + `ProducerBatchSizeBytes` + `ProducerCompression` để `librdkafka` gom thành các RecordBatch lớn gửi broker. |
 | **Redis Streams** | Kiểm tra và định tuyến toàn bộ item trước, rồi pipeline mọi lệnh `XADD` trong một `IBatch` duy nhất của `StackExchange.Redis`. | Giảm mạnh chi phí RTT mạng so với `XADD` đơn lẻ. |
 | **Transport không hỗ trợ native** (vd. `InMemory`) | Fallback gọi đường đơn tuần tự cho từng item và gom kết quả/exception từng phần tử tương đương. | Giữ đúng hành vi ngoại lệ từng item (`ArgumentException` / `BatchPublishException`). |
@@ -102,10 +102,10 @@ services.AddAsterOutboxDispatcher(o =>
 
 - Khi dùng mặc định `MaxPublishConcurrency = 1`, `OutboxDispatcher` phát từng delivery tuần tự và gọi `MarkPublished` từng dòng; thông lượng bị chặn bởi `1 / (RTT broker + RTT DB)`.
 - Đặt `MaxPublishConcurrency > 1` (ví dụ `8`–`32`) cùng `BatchSize` tương ứng (`100`–`500`) khi cần đẩy backlog lớn hoặc đạt thông lượng cao.
-- **Yêu cầu `IOutboxBatchStore` (R10-9):** `MaxPublishConcurrency > 1` chỉ có hiệu lực khi store implement `IOutboxBatchStore` (các provider chính thức **SQL Server**, **PostgreSQL** và **MongoDB** đều implement sẵn). Nếu store không hỗ trợ `IOutboxBatchStore`, dispatcher ghi **Warning `3063`** và tự chạy với `MaxPublishConcurrency = 1`.
+- **Yêu cầu `IOutboxBatchStore`:** `MaxPublishConcurrency > 1` chỉ có hiệu lực khi store implement `IOutboxBatchStore` (các provider chính thức **SQL Server**, **PostgreSQL**, **Dapper** và **MongoDB** đều implement sẵn). Nếu store không hỗ trợ `IOutboxBatchStore`, dispatcher ghi **Warning `3063`** và tự chạy với `MaxPublishConcurrency = 1`.
 - **Cơ chế batch mark:** Các delivery confirm thành công được gom vào bộ đệm và flush qua `IOutboxBatchStore.MarkPublishedBatch` (tối đa **500** dòng/round-trip) khi đạt **100** item, khi không còn item đang bay, hoặc trước bước release cuối. Nếu `MarkPublishedBatch` thất bại (Warning `3061`), dispatcher **không** reschedule mà để lease hết hạn để claim lại (tối đa gây trùng lặp, không mất message); các delivery mất lease được ghi nhận `lease_lost` (Warning `3062`).
 
-### Công thức Lease & Budget thời gian (R10-8)
+### Công thức Lease & Budget thời gian
 
 - Cấu hình tĩnh bắt buộc: `LeaseDuration > 2 × PublishTimeout`.
 - Trong lúc chạy `RunOnceAsync`, trước khi khởi chạy một item hoặc chunk batch mới, dispatcher kiểm tra ngân sách lease với đồng hồ đo `elapsed` tính từ **trước** lúc gọi `Claim`:
@@ -113,7 +113,7 @@ services.AddAsterOutboxDispatcher(o =>
   $$\text{safetyMargin} = \max(1\text{ s},\ 10\% \times \text{LeaseDuration})$$
 - Các item còn lại chưa kịp khởi chạy sẽ được `Release` ngay để worker/vòng sau claim lại **mà không bị tăng `AttemptCount`**.
 
-### Cảnh báo thứ tự khi `MaxPublishConcurrency > 1` (ADR-026 §3, R10-1)
+### Cảnh báo thứ tự khi `MaxPublishConcurrency > 1` (ADR-026 §3)
 
 | Chế độ | Thứ tự giữa các message **không** `PartitionKey` hoặc **khác** `PartitionKey` | Thứ tự trong cùng `(transport, PartitionKey)` trong 1 batch |
 |---|---|---|
@@ -168,9 +168,9 @@ Từ `1.0.0-rc.2`, `Aster.Messaging.Persistence.MongoDb` thay index claim cũ `i
 
 ---
 
-## 6. Redis Streams: `MaxMessageBytes`, Poll, Claim & Trim (ADR-029, R10-23)
+## 6. Redis Streams: `MaxMessageBytes`, Poll, Claim & Trim (ADR-029)
 
-- **`MaxMessageBytes` (R10-23):** Mặc định `4_202_496` bytes (`4 MiB + 8 KiB` header budget, khớp `AsterMessagingBuilder.MaxMessageBodyBytes = 4 MiB` để cấu hình mặc định khởi động được ngay). Tuy nhiên, **Redis giữ toàn bộ stream trong RAM** — với tải cao hoặc payload lớn, hãy giảm `MaxMessageBytes` (và `MaxMessageBodyBytes`) để tránh cạn RAM hoặc chạm ngưỡng `maxmemory`.
+- **`MaxMessageBytes`:** Mặc định `4_202_496` bytes (`4 MiB + 8 KiB` header budget, khớp `AsterMessagingBuilder.MaxMessageBodyBytes = 4 MiB` để cấu hình mặc định khởi động được ngay). Tuy nhiên, **Redis giữ toàn bộ stream trong RAM** — với tải cao hoặc payload lớn, hãy giảm `MaxMessageBytes` (và `MaxMessageBodyBytes`) để tránh cạn RAM hoặc chạm ngưỡng `maxmemory`.
 - **Bắt buộc `maxmemory-policy noeviction`:** Không dùng chính sách eviction tự xóa key (`allkeys-lru`, `volatile-lru`...). Lúc `Start`, `RedisTransport` kiểm tra `INFO memory` bằng một kết nối admin ngắn hạn và ghi Warning `2802` (`eviction-policy-unsafe`) nếu khác `noeviction`.
 - **`MaxPollInterval` (mặc định `100 ms`, `10 ms..5 s`):** Do `StackExchange.Redis` không dùng `XREADGROUP BLOCK`, mỗi consumer backoff từ `1 ms` lên tới `MaxPollInterval` khi stream rỗng. Giảm `MaxPollInterval` xuống `10`–`20 ms` nếu cần độ trễ thấp khi tải thưa (tăng nhẹ số lệnh `XREADGROUP` khi rảnh).
 - **`ClaimIdleTime` & `ClaimInterval`:** Giữ `ClaimIdleTime` (mặc định `60 s`) lớn hơn thời gian xử lý thực tế tối đa của consumer; heartbeat `XCLAIM 0 JUSTID` gia hạn mỗi `ClaimIdleTime / 3` cho mọi ID đang giữ trong PEL (gồm cả prefetch buffer).
@@ -178,14 +178,15 @@ Từ `1.0.0-rc.2`, `Aster.Messaging.Persistence.MongoDb` thay index claim cũ `i
 
 ---
 
-## 7. Tinh chỉnh RabbitMQ: Tách kết nối, Ack Batching & Prefetch (ADR-035, ADR-038)
+## 7. Tinh chỉnh RabbitMQ: Tách kết nối, Confirm Pipelining, Ack Batching & Prefetch (ADR-035, ADR-038, ADR-040)
 
 ```csharp
 messaging.AddTransport<RabbitMqTransport>("rabbitmq", t =>
 {
     t.ConnectionString(rabbitUri);
     t.SeparateConsumerConnection = true;                  // Mặc định true (<name>-publish / <name>-consume; 2 connection/instance)
-    t.PublisherChannelCount = 16;                         // 1..128, mặc định Clamp(ProcessorCount, 1, 16) (R11-03)
+    t.PublisherChannelCount = 16;                         // 1..128, mặc định Clamp(ProcessorCount, 1, 16)
+    t.MaxInFlightPublishesPerChannel = 128;               // 1..4096, mặc định 128 (ADR-040 pipelining)
     t.ConsumerPrefetchMemoryBudgetBytes = 256L * 1024 * 1024; // Mặc định 256 MiB/endpoint (null để tắt giới hạn ngân sách)
     t.ConsumerAckBatchSize = 32;                          // 1..4096, mặc định 32
     t.ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(5); // >0..30s, mặc định 5 ms
@@ -193,8 +194,8 @@ messaging.AddTransport<RabbitMqTransport>("rabbitmq", t =>
 ```
 
 - **Tách kết nối Publish/Consume (`SeparateConsumerConnection = true`, ADR-038):** Mặc định mở **`2` kết nối độc lập mỗi instance** (`<ClientProvidedName>-publish` cho publish/send/redelivery/DLQ/admin và `<ClientProvidedName>-consume` cho consumer và temporary reply queue), tránh tình trạng `basic.ack` xếp sau frame publish lớn hoặc bị nghẽn theo TCP backpressure/credit-flow của publisher. Lưu ý tính gấp đôi số kết nối vào giới hạn `max-connections` của broker (hoặc đặt `SeparateConsumerConnection = false` nếu cần giữ hành vi dùng chung 1 kết nối như `1.0.0-rc.2`). Khi tăng `PublisherChannelCount` lên mức lớn (`32`–`128`), cần bảo đảm `channel_max` của broker lớn hơn `PublisherChannelCount + 2` (kênh DLQ/redelivery) `+ 1` (provision/admin); lúc `Start`, transport kiểm tra `IConnection.ChannelMax` và ghi Warning `4020` nếu vượt ngưỡng. Khi publish connection mất, bị `connection.blocked` (kèm thời gian tạm dừng tối thiểu `1 s` và hysteresis tới `8 s` nếu cảnh báo dao động), hoặc gặp publish-confirm timeout, consumer bền vững tự tạm dừng (`Degraded` `"durable-consumer-paused"`) để không đẩy message sang DLQ vì lỗi hạ tầng và tự phục hồi khi publish hoạt động lại ở cả hai chế độ `SeparateConsumerConnection = true` và `false` (còn temporary reply consumer vẫn chạy bình thường).
-- **Cumulative Ack Batching & Phục hồi kênh (ADR-035 + N1):** Consumer gom `basic.ack(multiple: true)` theo dải `DeliveryTag` liên tục theo `ConsumerAckBatchSize` (tự giới hạn `<= Math.Max(1, prefetch / 2)`) và `ConsumerAckFlushInterval`, tự mở kẹt head-of-line khi có handler chậm. Kết nối consume đặt `TopologyRecoveryFilter { ConsumerFilter = _ => false }` để sau khi kết nối phục hồi, consumer chỉ đóng kênh cũ và tạo `IChannel` mới + `ChannelAckBatcher` mới mà không bị requeue hai lần (`x-delivery-count` chỉ +1).
-- **Prefetch cho Quorum Queue & Giới hạn bộ nhớ client (`R11-01` + Phase 12):** Khi `PrefetchCount == null`, quorum queue bền vững hướng tới `Math.Clamp(Math.Max(256, concurrency * 64), 1, 1024)` và temporary exclusive reply queue dùng `Math.Clamp(Math.Max(16, concurrency * 4), 1, 64)`. Nếu `ConsumerPrefetchMemoryBudgetBytes` được đặt (`256 MiB` mặc định), giá trị mục tiêu được chặn trên theo `(int)Math.Clamp(budget / MaxMessageSizeBytes, 1L, ushort.MaxValue)` trước khi lấy `Math.Clamp(Math.Max(..., concurrency), 1, ushort.MaxValue)` (giữ sàn `ConcurrentMessageLimit` ở cả hai chế độ có ngân sách lẫn `ConsumerPrefetchMemoryBudgetBytes = null`). Chi phí bộ nhớ tệ nhất mỗi endpoint khi đặt ngân sách là `max(budget, concurrency * MaxMessageSizeBytes)` (ví dụ `256 MiB` ở `MaxMessageSizeBytes = 16 MiB` khi `concurrency <= 16`, hoặc `512 MiB` khi `concurrency = 32`, thay vì `16 GiB` ở `1024 × 16 MiB`). Workload payload nhỏ (`512 B`) muốn giữ prefetch tự động `256`–`1024` trên quorum queue nên đặt `MaxMessageSizeBytes` sát kích thước thật, tăng/đặt `ConsumerPrefetchMemoryBudgetBytes = null`, hoặc cấu hình `Endpoint.PrefetchCount` tường minh (`1..65535`). Kết quả đo trên `rabbitmq.e2e` với `SeparateConsumerConnection = true` và `PrefetchCount` tường minh (batch `100`, `concurrency = 16`, 512 B payload):
+- **Cumulative Ack Batching & Phục hồi kênh (ADR-035):** Consumer gom `basic.ack(multiple: true)` theo dải `DeliveryTag` liên tục theo `ConsumerAckBatchSize` (tự giới hạn `<= Math.Max(1, prefetch / 2)`) và `ConsumerAckFlushInterval`, tự mở kẹt head-of-line khi có handler chậm. Kết nối consume đặt `TopologyRecoveryFilter { ConsumerFilter = _ => false }` để sau khi kết nối phục hồi, consumer chỉ đóng kênh cũ và tạo `IChannel` mới + `ChannelAckBatcher` mới mà không bị requeue hai lần (`x-delivery-count` chỉ +1).
+- **Prefetch cho Quorum Queue & Giới hạn bộ nhớ client (`ConsumerPrefetchMemoryBudgetBytes`):** Khi `PrefetchCount == null`, quorum queue bền vững hướng tới `Math.Clamp(Math.Max(256, concurrency * 64), 1, 1024)` và temporary exclusive reply queue dùng `Math.Clamp(Math.Max(16, concurrency * 4), 1, 64)`. Nếu `ConsumerPrefetchMemoryBudgetBytes` được đặt (`256 MiB` mặc định), giá trị mục tiêu được chặn trên theo `(int)Math.Clamp(budget / MaxMessageSizeBytes, 1L, ushort.MaxValue)` trước khi lấy `Math.Clamp(Math.Max(..., concurrency), 1, ushort.MaxValue)` (giữ sàn `ConcurrentMessageLimit` ở cả hai chế độ có ngân sách lẫn `ConsumerPrefetchMemoryBudgetBytes = null`). Chi phí bộ nhớ tệ nhất mỗi endpoint khi đặt ngân sách là `max(budget, concurrency * MaxMessageSizeBytes)` (ví dụ `256 MiB` ở `MaxMessageSizeBytes = 16 MiB` khi `concurrency <= 16`, hoặc `512 MiB` khi `concurrency = 32`, thay vì `16 GiB` ở `1024 × 16 MiB`). Workload payload nhỏ (`512 B`) muốn giữ prefetch tự động `256`–`1024` trên quorum queue nên đặt `MaxMessageSizeBytes` sát kích thước thật, tăng/đặt `ConsumerPrefetchMemoryBudgetBytes = null`, hoặc cấu hình `Endpoint.PrefetchCount` tường minh (`1..65535`). Kết quả đo trên `rabbitmq.e2e` với `SeparateConsumerConnection = true` và `PrefetchCount` tường minh (batch `100`, `concurrency = 16`, 512 B payload):
   - `prefetch = 64`: `10.7k–11.5k msg/s`, `p50 ~4.1–4.5 s`
   - `prefetch = 256`: `21.1k msg/s`
   - `prefetch = 512`: `21.3k msg/s`

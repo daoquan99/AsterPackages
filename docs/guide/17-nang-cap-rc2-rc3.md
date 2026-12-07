@@ -31,7 +31,7 @@ messaging.AddTransport<RabbitMqTransport>("rabbit", t =>
 
 ---
 
-## 2. `R11-01`: Prefetch mặc định mới cho Quorum Queue (`Clamp(Max(256, concurrency * 64), 1, 1024)`)
+## 2. Prefetch mặc định mới cho Quorum Queue (`Clamp(Max(256, concurrency * 64), 1, 1024)`)
 
 Khi `EndpointDefinition.PrefetchCount` để `null` (mặc định), `RabbitMqTransportConsumer` nâng prefetch mặc định từ `Math.Clamp(Math.Max(64, concurrency * 4), 1, 65535)` lên:
 
@@ -39,7 +39,7 @@ Khi `EndpointDefinition.PrefetchCount` để `null` (mặc định), `RabbitMqTr
 Math.Clamp(Math.Max(256, concurrency * 64), 1, 1024)
 ```
 
-| `ConcurrentMessageLimit` | `rc.2` mặc định | `rc.3` mặc định (`R11-01`) |
+| `ConcurrentMessageLimit` | `rc.2` mặc định | `rc.3` mặc định |
 |---:|---:|---:|
 | `1` (mặc định) | `64` | **`256`** |
 | `4` | `64` | **`256`** |
@@ -49,7 +49,7 @@ Math.Clamp(Math.Max(256, concurrency * 64), 1, 1024)
 
 ### Căn cứ đo lường (`rabbitmq.e2e`, quorum queue, `SeparateConsumerConnection = true`, `concurrency = 16`)
 
-Với **quorum queue**, mỗi xác nhận ghi/ack đều đi qua vòng Raft phía broker nên độ trễ cao hơn classic queue; prefetch `64` khiến consumer bị đói pipeline. Đo đạc thực tế bằng `Aster.LoadHarness` (100k message, batch `100`, payload `512 B`, 3 lần lặp, `artifacts/p11-step4/load/`):
+Với **quorum queue**, mỗi xác nhận ghi/ack đều đi qua vòng Raft phía broker nên độ trễ cao hơn classic queue; prefetch `64` khiến consumer bị đói pipeline. Đo đạc thực tế bằng `Aster.LoadHarness` (100k message, batch `100`, payload `512 B`, 3 lần lặp):
 
 | Cấu hình prefetch | Median thông lượng | Min–Max | Median `p50` | `p99` (median) | Ghi chú |
 |---|---:|---:|---:|---:|---|
@@ -62,19 +62,19 @@ Với **quorum queue**, mỗi xác nhận ghi/ack đều đi qua vòng Raft phí
 
 ---
 
-## 2A. `R11-03`: Trần `PublisherChannelCount` mở rộng `1..128` (mặc định giữ nguyên `Clamp(ProcessorCount, 1, 16)`)
+## 2A. Trần `PublisherChannelCount` mở rộng `1..128` (mặc định giữ nguyên `Clamp(ProcessorCount, 1, 16)`)
 
 Từ `1.0.0-rc.3`, giới hạn cấu hình của `RabbitMqTransport.PublisherChannelCount` được nâng từ `1..16` lên **`1..128`**, trong khi **giá trị mặc định giữ nguyên `Math.Clamp(Environment.ProcessorCount, 1, 16)`**:
 
-- **Vì sao giữ mặc định `<= 16`:** Mỗi `PublisherChannelSlot` giữ 1 `SemaphoreSlim(1, 1)` (tối đa 1 `BasicPublishAsync` confirm đang bay trên mỗi kênh). Vì `1.0.0-rc.3` đã mặc định tách 2 kết nối (`SeparateConsumerConnection = true`), việc tự động nhân đôi hoặc nhân bốn mặc định số kênh publisher lên `32`/`64` sẽ tăng tương ứng số kênh AMQP mở trên broker cho mỗi pod/service trong khi kịch bản single-hop `16` producer (C1) đã bão hòa ở `16`–`32` kênh (`3,799.1` vs `4,055.9` msg/s, chồng lấn).
-- **Khi nào nên tăng lên `32` hoặc `64`:** Ở workload nhiều chặng (multi-hop) hoặc publish đơn (`PublishMode.Single`) có `> 16` luồng gọi `Publish`/`Send` đồng thời trên cùng transport — ví dụ kịch bản C2 (`16` producer + `16` consumer bước 1 = `32` caller đồng thời, `artifacts/p11-step5/load/compare-wave2-pubchan/`) — nâng `PublisherChannelCount` từ `16` lên `32` tăng thông lượng **+70.5%–+71.2%** (`1,996.7 → 3,417.6` ở `p64`; `2,018.0 → 3,440.6` ở `p1024`) và giảm độ trễ `p50` **-86.8%–-92.0%** (`1,759.23 → 232.70 ms`; `1,513.47 → 120.70 ms`), không chồng lấn trên cả 7 chỉ số; nâng lên `64` tiếp tục cắt `p50` xuống `71.55–76.16 ms` (`-95%–-96%` so với `16`), đánh đổi bằng `2×`–`4×` số kênh AMQP phía broker mỗi instance.
-- **Lộ trình `1.0.0-rc.4` (hoãn pipelining trên 1 kênh):** Cơ chế cho phép nhiều `BasicPublishAsync` confirm song song trên cùng một `IChannel` (bỏ giới hạn 1-in-flight/slot) **không** đưa vào `1.0.0-rc.3` mà hoãn sang **`1.0.0-rc.4`**, bắt buộc vượt qua đủ 5 cổng kiểm định trước khi merge: (1) viết RED test trước, (2) xử lý reset kênh khi có nhiều publish đang pending (mọi caller đang chờ phải fail đúng, không bao giờ ghi nhận confirm giả), (3) bảo toàn tính đúng đắn của cache `_declaredExchanges` (tránh hồi quy lỗi P1 Phase 10 khi exchange bị xóa ngoài luồng), (4) integration test ngắt kênh RabbitMQ giữa chừng khi đang publish đồng thời, và (5) review concurrency độc lập.
+- **Vì sao giữ mặc định `<= 16`:** Mỗi `PublisherChannelSlot` giữ 1 `SemaphoreSlim(1, 1)` (tối đa 1 `BasicPublishAsync` confirm đang bay trên mỗi kênh). Vì `1.0.0-rc.3` đã mặc định tách 2 kết nối (`SeparateConsumerConnection = true`), việc tự động nhân đôi hoặc nhân bốn mặc định số kênh publisher lên `32`/`64` sẽ tăng tương ứng số kênh AMQP mở trên broker cho mỗi pod/service trong khi kịch bản single-hop `16` producer đã bão hòa ở `16`–`32` kênh (`3,799.1` vs `4,055.9` msg/s, chồng lấn).
+- **Khi nào nên tăng lên `32` hoặc `64`:** Ở workload nhiều chặng (multi-hop) hoặc publish đơn (`PublishMode.Single`) có `> 16` luồng gọi `Publish`/`Send` đồng thời trên cùng transport (ví dụ `16` producer + `16` consumer bước 1 = `32` caller đồng thời) — nâng `PublisherChannelCount` từ `16` lên `32` tăng thông lượng **+70.5%–+71.2%** (`1,996.7 → 3,417.6` ở `p64`; `2,018.0 → 3,440.6` ở `p1024`) và giảm độ trễ `p50` **-86.8%–-92.0%** (`1,759.23 → 232.70 ms`; `1,513.47 → 120.70 ms`), không chồng lấn trên cả 7 chỉ số; nâng lên `64` tiếp tục cắt `p50` xuống `71.55–76.16 ms` (`-95%–-96%` so với `16`), đánh đổi bằng `2×`–`4×` số kênh AMQP phía broker mỗi instance.
+- **Cập nhật ở `1.0.0-rc.4`:** Cơ chế pipelining nhiều `BasicPublishAsync` confirm trên cùng một `IChannel` đã được bổ sung ở `1.0.0-rc.4` qua `RabbitMqTransport.MaxInFlightPublishesPerChannel` (ADR-040).
 
 ---
 
-## 3. `ChannelAckBatcher`: Phục hồi kênh sau Recovery (ADR-035 N1) & Chống trôi bộ đếm
+## 3. `ChannelAckBatcher`: Phục hồi kênh sau Recovery (ADR-035) & Chống trôi bộ đếm
 
-1. **Khôi phục batch ack sau mất kết nối (`ADR-035 N1`):** Ở `1.0.0-rc.2`, khi kết nối rớt và `RabbitMQ.Client` tự phục hồi `AutorecoveringChannel`, consumer giữ kênh cũ ở trạng thái ack đơn vĩnh viễn (`_permanentlyIndividualAck = true`). Từ `1.0.0-rc.3`, sau khi connection recovery hoàn tất, consumer chủ động đóng kênh cũ và tạo **`IChannel` mới** + **`ChannelAckBatcher` mới** để khôi phục cumulative `basic.ack(multiple: true)`.
+1. **Khôi phục batch ack sau mất kết nối (`ADR-035`):** Ở `1.0.0-rc.2`, khi kết nối rớt và `RabbitMQ.Client` tự phục hồi `AutorecoveringChannel`, consumer giữ kênh cũ ở trạng thái ack đơn vĩnh viễn (`_permanentlyIndividualAck = true`). Từ `1.0.0-rc.3`, sau khi connection recovery hoàn tất, consumer chủ động đóng kênh cũ và tạo **`IChannel` mới** + **`ChannelAckBatcher` mới** để khôi phục cumulative `basic.ack(multiple: true)`.
    - Hàng rào thế hệ (`IsGenerationActive` được kiểm tra lại bên trong `_channelOpGate`) ngăn tuyệt đối việc gửi `BasicAck`/`BasicNack`/`BasicReject` bằng delivery tag của kênh cũ sang kênh mới. Các delivery đang in-flight/unacked trên kênh cũ tại thời điểm recovery sẽ được broker redeliver một lần sang kênh mới (giữ nguyên **at-least-once**).
 2. **Sửa lỗi trôi `_aboveWatermarkReadyCount`:** `ChannelAckBatcher.DrainAboveWatermarkReadyToAckLocked` nay luôn đồng bộ `_aboveWatermarkReadyCount` và biên `_readyMinTag`/`_readyMaxTag` về `0`, đồng thời `FlushLoopAsync` xóa sạch cờ chờ khi hết việc, loại bỏ nguy cơ spin loop hoặc treo khi `Stop()`/`DisposeAsync()`.
 
@@ -108,7 +108,7 @@ await mongoOutboxBatch.EnqueueBatchAsync(session, events, cancellationToken: txC
 
 ## 5. `OutboxDelivery.Sequence`: Migration IDENTITY & Lưu ý khóa bảng lớn
 
-Để bảo đảm thứ tự claim FIFO tất định khi nhiều bản ghi trùng `NextAttemptAtUtc` và `CreatedAtUtc` (khắc phục hoàn toàn lỗi `R10-26` do độ phân giải đồng hồ ~4 ms trong container SQL Server), `OutboxDelivery` bổ sung thuộc tính `Sequence` (`long`) kèm migration **`AddOutboxDeliverySequence`** trong cả `Aster.Messaging.Persistence.SqlServer` và `Aster.Messaging.Persistence.PostgreSql`:
+Để bảo đảm thứ tự claim FIFO tất định khi nhiều bản ghi trùng `NextAttemptAtUtc` và `CreatedAtUtc` (khắc phục tình trạng trùng timestamp do độ phân giải đồng hồ ~4 ms trong container SQL Server), `OutboxDelivery` bổ sung thuộc tính `Sequence` (`long`) kèm migration **`AddOutboxDeliverySequence`** trong cả `Aster.Messaging.Persistence.SqlServer` và `Aster.Messaging.Persistence.PostgreSql`:
 
 - Nếu bạn dùng `AsterMessagingSchemaMigrator.MigrateAsync(...)` hoặc `AsterPostgreSqlMessagingSchemaMigrator.MigrateAsync(...)`, migration mới sẽ áp dụng khi chạy bước nâng cấp schema.
 - **Nếu ứng dụng tự map outbox trong `DbContext` riêng** (tức gọi `modelBuilder.ConfigureAsterOutboxEntities(..., excludeFromMigrations: false)` để EF Core của `DbContext` nghiệp vụ tự quản lý schema thay vì dùng `AsterMessagingSchemaMigrator`): bạn **bắt buộc phải tự sinh và áp dụng EF Core migration** cho `DbContext` đó (`dotnet ef migrations add ...`) để bổ sung cột `Sequence` và tạo lại index `IX_OutboxDeliveries_Claim`.
@@ -143,9 +143,9 @@ Chi tiết xem thêm tại [06 — Outbox, Inbox & SQL Server](06-outbox-inbox-s
 
 ---
 
-## 7. MongoDB: `R11-02` Fail-Fast Sai Định Nghĩa TTL (`3609`) & Cảnh Báo Document Non-UUID (`3613`)
+## 7. MongoDB: Fail-Fast Sai Định Nghĩa TTL (`3609`) & Cảnh Báo Document Non-UUID (`3613`)
 
-### A. `R11-02` — Fail-fast khi index TTL sai định nghĩa (`EventId 3609`)
+### A. Fail-fast khi index TTL sai định nghĩa (`EventId 3609`)
 
 Từ `1.0.0-rc.3`, ngay cả khi bật **`CreateIndexes = true`**, `MongoMessagingStartupValidator` sẽ **fail-fast ngay lúc khởi động** (`MessagingConfigurationException`, EventId **`3609`**) nếu một trong các index TTL (`ix_ttl_published`, `ix_ttl_processed`, `ix_ttl_completed`) đã tồn tại trên MongoDB nhưng **lệch key hoặc `partialFilterExpression`** (kiểm tra **trước** khi chạy `collMod`).
 

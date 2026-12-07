@@ -8,9 +8,9 @@
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="Aster.Mediator" Version="1.0.0-rc.1" />
+  <PackageReference Include="Aster.Mediator" Version="1.0.0-rc.4" />
   <!-- Khuyến nghị thêm Source Generator (chỉ dùng lúc build, không đóng gói thành runtime dependency) -->
-  <PackageReference Include="Aster.Mediator.SourceGenerator" Version="1.0.0-rc.1" PrivateAssets="all" />
+  <PackageReference Include="Aster.Mediator.SourceGenerator" Version="1.0.0-rc.4" PrivateAssets="all" />
 </ItemGroup>
 ```
 

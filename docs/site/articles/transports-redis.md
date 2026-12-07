@@ -81,7 +81,7 @@ builder.Services.AddAsterMessaging(m =>
 
 ## Contract Suite Skip Whitelist
 
-The `Aster.Messaging.Transport.Redis.IntegrationTests` suite enforces the exact contract whitelist from tech design §7.6:
+The `Aster.Messaging.Transport.Redis.IntegrationTests` suite enforces the transport contract test whitelist:
 
 | Skipped `TransportContractTests` Case | Reason / Replacement |
 |---|---|

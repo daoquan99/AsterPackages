@@ -8,9 +8,9 @@ Package `Aster.Messaging.Persistence.MongoDb` (kết hợp cùng `Aster.Messagin
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="Aster.Messaging" Version="1.0.0-rc.2" />
-  <PackageReference Include="Aster.Messaging.Persistence" Version="1.0.0-rc.2" /> <!-- Bắt buộc để chạy AddAsterOutboxDispatcher -->
-  <PackageReference Include="Aster.Messaging.Persistence.MongoDb" Version="1.0.0-rc.2" />
+  <PackageReference Include="Aster.Messaging" Version="1.0.0-rc.4" />
+  <PackageReference Include="Aster.Messaging.Persistence" Version="1.0.0-rc.4" /> <!-- Bắt buộc để chạy AddAsterOutboxDispatcher -->
+  <PackageReference Include="Aster.Messaging.Persistence.MongoDb" Version="1.0.0-rc.4" />
   <PackageReference Include="MongoDB.Driver" Version="3.14.1" />
 </ItemGroup>
 ```
@@ -164,7 +164,7 @@ MongoDB không cần hosted service dọn dẹp nền (`IMessagingCleanupStore`/
 
 - TTL outbox dùng `partialFilterExpression: { status: 2 }` nên **không bao giờ** xoá bản ghi `Pending`, `Leased` hoặc `DeadLettered`.
 - Document saga đang hoạt động không có trường `completedAtUtc` nên TTL chỉ xoá saga đã hoàn tất (`CompletedAtUtc != null`).
-- Khi thay đổi retention lúc `CreateIndexes = true`, `MongoMessagingStartupValidator` tự chạy `collMod` cập nhật `expireAfterSeconds` và ghi Warning **3602**. Khi đổi về `null`, index TTL cũ sẽ được drop (bắt qua `IndexNotFound` khi nhiều instance khởi động đồng thời). Nếu index `ix_claim_v2` có sẵn nhưng lệch key hoặc partial filter dù `CreateIndexes = true`, validator sẽ fail-fast (**3606**). Tương tự, theo quyết định `R11-02`, nếu index TTL (`ix_ttl_published`, `ix_ttl_processed`, `ix_ttl_completed`) có sẵn nhưng lệch key hoặc `partialFilterExpression` dù `CreateIndexes = true`, validator cũng fail-fast trước khi chạy `collMod` (**3609**) để tránh MongoDB TTL monitor xóa nhầm bản ghi `Pending`/`Leased`/`DeadLettered` (khi xử lý, drop index TTL sai rồi khởi động lại hoặc tạo lại đúng định nghĩa, ví dụ `db.<prefix>outbox.dropIndex("ix_ttl_published")`). Các index phụ khác (`ix_msg`, `ix_env_id`, `ix_dlq`) lệch định nghĩa tiếp tục ghi Warning (**3607**). Nếu còn index cũ `ix_claim` trên collection outbox, validator không tự drop mà chấp nhận và ghi Warning (**3608**). Lưu ý TTL monitor của MongoDB chạy theo chu kỳ (~60 s) nên retention là **ngưỡng tối thiểu**.
+- Khi thay đổi retention lúc `CreateIndexes = true`, `MongoMessagingStartupValidator` tự chạy `collMod` cập nhật `expireAfterSeconds` và ghi Warning **3602**. Khi đổi về `null`, index TTL cũ sẽ được drop (bắt qua `IndexNotFound` khi nhiều instance khởi động đồng thời). Nếu index `ix_claim_v2` có sẵn nhưng lệch key hoặc partial filter dù `CreateIndexes = true`, validator sẽ fail-fast (**3606**). Tương tự, nếu index TTL (`ix_ttl_published`, `ix_ttl_processed`, `ix_ttl_completed`) có sẵn nhưng lệch key hoặc `partialFilterExpression` dù `CreateIndexes = true`, validator cũng fail-fast trước khi chạy `collMod` (**3609**) để tránh MongoDB TTL monitor xóa nhầm bản ghi `Pending`/`Leased`/`DeadLettered` (khi xử lý, drop index TTL sai rồi khởi động lại hoặc tạo lại đúng định nghĩa, ví dụ `db.<prefix>outbox.dropIndex("ix_ttl_published")`). Các index phụ khác (`ix_msg`, `ix_env_id`, `ix_dlq`) lệch định nghĩa tiếp tục ghi Warning (**3607**). Nếu còn index cũ `ix_claim` trên collection outbox, validator không tự drop mà chấp nhận và ghi Warning (**3608**). Lưu ý TTL monitor của MongoDB chạy theo chu kỳ (~60 s) nên retention là **ngưỡng tối thiểu**.
 - **Lưu ý nâng cấp `ix_claim` → `ix_claim_v2` (`1.0.0-rc.2`):**
   - Với collection lớn, nên tạo trước `ix_claim_v2` ngoài giờ cao điểm trước khi rollout vì `CreateIndexes = true` chờ build index ngay trong `StartAsync` (probe liveness/startup của orchestrator có thể restart pod nếu build index lâu); khi `CreateIndexes = false`, việc tạo trước là bắt buộc (`3603`):
     ```js
@@ -232,7 +232,7 @@ MongoDB không cần hosted service dọn dẹp nền (`IMessagingCleanupStore`/
 | **3606** | `Error` | Index `ix_claim_v2` có sẵn nhưng khác key hoặc `partialFilterExpression` dù `CreateIndexes = true`. Sửa hoặc xoá index `ix_claim_v2` sai để validator tạo lại đúng định nghĩa. |
 | **3607** | `Warning` | Index phụ không phải TTL (`ix_msg`, `ix_env_id`, `ix_dlq`) có sẵn nhưng lệch key / `partialFilterExpression` khi `CreateIndexes = true`. |
 | **3608** | `Warning` | Index `ix_claim` cũ còn tồn tại song song với `ix_claim_v2`. Validator giữ nguyên không tự drop; có thể drop thủ công (`dropIndex("ix_claim")`) sau khi xác nhận nâng cấp xong để giảm chi phí ghi index. |
-| **3609** | `Error` | (`R11-02`) Index TTL (`ix_ttl_published`, `ix_ttl_processed`, `ix_ttl_completed`) có sẵn nhưng lệch key hoặc `partialFilterExpression` dù `CreateIndexes = true`. Drop index TTL sai (`db.<prefix>outbox.dropIndex("ix_ttl_published")`) rồi khởi động lại hoặc tạo lại đúng định nghĩa để tránh TTL monitor xoá nhầm dữ liệu chưa publish. |
+| **3609** | `Error` | Index TTL (`ix_ttl_published`, `ix_ttl_processed`, `ix_ttl_completed`) có sẵn nhưng lệch key hoặc `partialFilterExpression` dù `CreateIndexes = true`. Drop index TTL sai (`db.<prefix>outbox.dropIndex("ix_ttl_published")`) rồi khởi động lại hoặc tạo lại đúng định nghĩa để tránh TTL monitor xoá nhầm dữ liệu chưa publish. |
 | **3610** | `Debug` | Inbox đã chặn thành công một delivery trùng lặp. |
 | **3611** | `Warning` | `CommitTransaction` của Inbox trả về `UnknownTransactionCommitResult` và đang được retry tự động (tối đa 3 lần). |
 | **3612** | `Warning` | `CommitTransaction` của `IOutboxAdmin.CancelScheduled` trả về `UnknownTransactionCommitResult` và đang được retry tự động (tối đa 3 lần). |

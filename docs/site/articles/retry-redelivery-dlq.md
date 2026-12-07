@@ -1,6 +1,6 @@
 # Retry, Delayed Redelivery & Dead-Letter Queues
 
-ASTER provides a two-tier failure pipeline (`Aster.Messaging.Abstractions` + `Aster.Messaging`) plus dead-letter observers and cross-transport DLQ administration. By default, **immediate retries (`MaxAttempts = 1`) and delayed redelivery (`Intervals = []`) are disabled** so Phase 3–5 behavior is unchanged unless configured.
+ASTER provides a two-tier failure pipeline (`Aster.Messaging.Abstractions` + `Aster.Messaging`) plus dead-letter observers and cross-transport DLQ administration. By default, **immediate retries (`MaxAttempts = 1`) and delayed redelivery (`Intervals = []`) are disabled** so baseline delivery behavior is unchanged unless configured.
 
 ## Tier 1: Immediate In-Process Retries (`IRetryPolicy`)
 
@@ -54,7 +54,7 @@ messaging.DefaultRedelivery.Intervals.Add(TimeSpan.FromMinutes(2));
 - Intervals are strictly ascending, between `1 s` and `24 h`, whole milliseconds, at most `10` entries.
 - Choose progressively increasing intervals to mitigate thundering-herd spikes (RabbitMQ retry queues use deterministic per-queue TTLs with **no** jitter).
 - Transports with `Capabilities.DelayedRedelivery == false` (such as Kafka in v1) fail startup validation with `UnsupportedTransportCapabilityException` if any endpoint configures redelivery intervals.
-- **Shutdown precedence (`NIT1`):** Cancellation of the runtime `stopToken` during `ScheduleRedelivery` abandons the delivery (`OperationCanceledException`) instead of dead-lettering it.
+- **Shutdown precedence:** Cancellation of the runtime `stopToken` during `ScheduleRedelivery` abandons the delivery (`OperationCanceledException`) instead of dead-lettering it.
 - Only after `ScheduleRedelivery` confirms acceptance does the runtime return and ACK the original message.
 - On `InMemoryTransport`, delayed redelivery uses `InMemoryTransport.TimeProvider` timers (deterministic with `FakeTimeProvider` in tests, lost on `Stop`).
 

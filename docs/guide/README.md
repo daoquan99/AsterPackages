@@ -1,6 +1,6 @@
 # Hướng dẫn sử dụng ASTER
 
-Bộ tài liệu hướng dẫn thực hành từng bước bằng tiếng Việt cho hệ sinh thái thư viện **ASTER** (`1.0.0-rc.3`, giấy phép `Apache-2.0`): từ build mã nguồn trên máy, nhúng package vào ứng dụng thật (Minimal API & Worker Service), cấu hình tải cao, đến đóng gói và phát hành lên NuGet.
+Bộ tài liệu hướng dẫn thực hành từng bước bằng tiếng Việt cho hệ sinh thái thư viện **ASTER** (`1.0.0-rc.4`, giấy phép `Apache-2.0`): từ build mã nguồn trên máy, nhúng package vào ứng dụng thật (Minimal API & Worker Service), cấu hình tải cao, đến đóng gói và phát hành lên NuGet.
 
 > **Lưu ý về ngữ nghĩa giao nhận:** ASTER chỉ cung cấp **at-least-once** trên mọi transport. Mọi consumer, saga và `IDeadLetterObserver` phải được thiết kế theo hướng idempotent (hoặc bật Transactional Inbox).
 
@@ -26,7 +26,7 @@ Bộ tài liệu hướng dẫn thực hành từng bước bằng tiếng Việ
 | 14 | [Outbox, Inbox & Saga với MongoDB](14-mongodb.md) | `Aster.Messaging.Persistence.MongoDb`, Replica Set/Sharded Cluster, `$$NOW` & `ix_claim_v2`, `IMongoConsumeSession`, TTL index, EventId `3601`–`3613` |
 | 15 | [Serializer `Newtonsoft.Json` cho Legacy](15-newtonsoft-json.md) | `Aster.Messaging.Serialization.NewtonsoftJson`, `UseNewtonsoftJson`, `AllowListSerializationBinder`, `MaxDepth`, UTF-8 & trailing content |
 | 16 | [Hướng dẫn nâng cấp `1.0.0-rc.1` → `1.0.0-rc.2`](16-nang-cap-rc1-rc2.md) | Tách `Aster.Messaging.Persistence`, Kafka `ClientProperties` deny-list & `PartitionQueueCapacity`, Mongo `ix_claim_v2`, các package mới rc.2 |
-| 17 | [Hướng dẫn nâng cấp `1.0.0-rc.2` → `1.0.0-rc.3`](17-nang-cap-rc2-rc3.md) | RabbitMQ `SeparateConsumerConnection` & prefetch `R11-01`, `ChannelAckBatcher` recovery, Outbox batch enqueue, `Sequence` IDENTITY, Inbox `OUTPUT 1`/`RETURNING 1`, Mongo `3609`/`3613` |
+| 17 | [Hướng dẫn nâng cấp `1.0.0-rc.2` → `1.0.0-rc.3`](17-nang-cap-rc2-rc3.md) | RabbitMQ `SeparateConsumerConnection` & prefetch mặc định mới, `ChannelAckBatcher` recovery, Outbox batch enqueue, `Sequence` IDENTITY, Inbox `OUTPUT 1`/`RETURNING 1`, Mongo `3609`/`3613` |
 | 18 | [Outbox, Inbox & Saga với Dapper (SQL Server & PostgreSQL)](18-dapper.md) | `Aster.Messaging.Persistence.Dapper*`, không EF Core, `IDapperConsumeSession`, `SqlBulkCopy` / `COPY BINARY`, tương thích EF Core, EventId `3701`–`3717` |
 
 ---

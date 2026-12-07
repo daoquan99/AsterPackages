@@ -8,9 +8,9 @@
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="Aster.Mapping" Version="1.0.0-rc.1" />
+  <PackageReference Include="Aster.Mapping" Version="1.0.0-rc.4" />
   <!-- Khuyến nghị thêm Source Generator nếu dùng [GenerateMappings] -->
-  <PackageReference Include="Aster.Mapping.SourceGenerator" Version="1.0.0-rc.1" PrivateAssets="all" />
+  <PackageReference Include="Aster.Mapping.SourceGenerator" Version="1.0.0-rc.4" PrivateAssets="all" />
 </ItemGroup>
 ```
 

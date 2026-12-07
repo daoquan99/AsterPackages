@@ -8,10 +8,10 @@ Bộ package `Aster.Messaging.Persistence.EFCore`, `Aster.Messaging.Persistence.
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="Aster.Messaging" Version="1.0.0-rc.1" />
-  <PackageReference Include="Aster.Messaging.Persistence" Version="1.0.0-rc.1" /> <!-- Worker chạy AddAsterOutboxDispatcher -->
-  <PackageReference Include="Aster.Messaging.Persistence.EFCore" Version="1.0.0-rc.1" />
-  <PackageReference Include="Aster.Messaging.Persistence.SqlServer" Version="1.0.0-rc.1" />
+  <PackageReference Include="Aster.Messaging" Version="1.0.0-rc.4" />
+  <PackageReference Include="Aster.Messaging.Persistence" Version="1.0.0-rc.4" /> <!-- Worker chạy AddAsterOutboxDispatcher -->
+  <PackageReference Include="Aster.Messaging.Persistence.EFCore" Version="1.0.0-rc.4" />
+  <PackageReference Include="Aster.Messaging.Persistence.SqlServer" Version="1.0.0-rc.4" />
   <PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" Version="10.0.15" />
 </ItemGroup>
 ```
