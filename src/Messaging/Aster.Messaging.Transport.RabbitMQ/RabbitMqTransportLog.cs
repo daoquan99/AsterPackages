@@ -220,6 +220,30 @@ internal static partial class RabbitMqTransportLog
         string transportName,
         string endpointName);
 
+    [LoggerMessage(
+        EventId = 4024,
+        Level = LogLevel.Information,
+        Message = "Automatic consumer prefetch on transport '{TransportName}' endpoint '{EndpointName}' was capped by ConsumerPrefetchMemoryBudgetBytes from {DesiredPrefetch} to {EffectivePrefetch} (budgetBytes={BudgetBytes}, maxMessageSizeBytes={MaxMessageSizeBytes}).")]
+    public static partial void ConsumerPrefetchCappedByMemoryBudget(
+        ILogger logger,
+        string transportName,
+        string endpointName,
+        int desiredPrefetch,
+        ushort effectivePrefetch,
+        long budgetBytes,
+        int maxMessageSizeBytes);
+
+    [LoggerMessage(
+        EventId = 4025,
+        Level = LogLevel.Debug,
+        Message = "Consumer channel opened on transport '{TransportName}' endpoint '{EndpointName}' with effective prefetch {EffectivePrefetch} (source='{Source}').")]
+    public static partial void ConsumerEffectivePrefetch(
+        ILogger logger,
+        string transportName,
+        string endpointName,
+        ushort effectivePrefetch,
+        string source);
+
     private const int MaxLoggedValueLength = 128;
 
     /// <summary>

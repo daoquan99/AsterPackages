@@ -90,10 +90,13 @@ public sealed class RabbitMqOptionsAndValidationTests
     public void ConsumerPrefetchMemoryBudgetBytes_DefaultAndValidation()
     {
         var transport = new RabbitMqTransport();
-        Assert.Equal(256L * 1024 * 1024, transport.ConsumerPrefetchMemoryBudgetBytes);
+        Assert.Null(transport.ConsumerPrefetchMemoryBudgetBytes);
 
         Assert.Throws<ArgumentOutOfRangeException>(() => transport.ConsumerPrefetchMemoryBudgetBytes = 0);
         Assert.Throws<ArgumentOutOfRangeException>(() => transport.ConsumerPrefetchMemoryBudgetBytes = -1);
+
+        transport.ConsumerPrefetchMemoryBudgetBytes = 256L * 1024 * 1024;
+        Assert.Equal(256L * 1024 * 1024, transport.ConsumerPrefetchMemoryBudgetBytes);
 
         transport.ConsumerPrefetchMemoryBudgetBytes = null;
         Assert.Null(transport.ConsumerPrefetchMemoryBudgetBytes);
@@ -229,11 +232,11 @@ public sealed class RabbitMqOptionsAndValidationTests
     }
 
     [Theory]
-    [InlineData(16 * 1024 * 1024, false, null, null, 16, 1)]
-    [InlineData(16 * 1024 * 1024, false, null, 16, 16, 16)]
-    [InlineData(16 * 1024 * 1024, false, null, 32, 32, 32)]
-    [InlineData(512 * 1024 * 1024, false, null, 8, 8, 8)]
-    [InlineData(16 * 1024 * 1024, true, null, 32, 32, 32)]
+    [InlineData(16 * 1024 * 1024, false, null, null, 256, 1)]
+    [InlineData(16 * 1024 * 1024, false, null, 16, 1024, 16)]
+    [InlineData(16 * 1024 * 1024, false, null, 32, 1024, 32)]
+    [InlineData(512 * 1024 * 1024, false, null, 8, 512, 8)]
+    [InlineData(16 * 1024 * 1024, true, null, 32, 64, 32)]
     [InlineData(16 * 1024 * 1024, true, null, 128, 128, 128)]
     [InlineData(256 * 1024, false, null, null, 256, 1)]
     [InlineData(256 * 1024, false, null, 4, 256, 4)]
@@ -257,6 +260,59 @@ public sealed class RabbitMqOptionsAndValidationTests
         var connection = new FakeRabbitMqConnection();
         await using var transport = new RabbitMqTransport
         {
+            MaxMessageSizeBytes = maxMessageSizeBytes,
+        }.ConnectionString("amqp://guest:guest@localhost:5672/");
+        transport.TestHooks = new RabbitMqTestHooks
+        {
+            CreateConnectionOverride = (_, _) => Task.FromResult<global::RabbitMQ.Client.IConnection>(connection),
+        };
+
+        await transport.Start("rmq");
+
+        var ep = new EndpointDefinition(
+            temporary ? "orders.reply" : "orders",
+            "rmq",
+            temporary ? [] : [new MessageContractId("orders.created", 1)],
+            PrefetchCount: configuredPrefetch,
+            ConcurrentMessageLimit: configuredConcurrency,
+            Durable: !temporary)
+        {
+            Temporary = temporary,
+        };
+        await transport.Provisioner.Provision(ep);
+
+        await using var consumer = transport.CreateConsumer(ep, (_, _) => Task.CompletedTask);
+        await consumer.Start();
+
+        var ch = connection.LatestConsumerChannel;
+        Assert.NotNull(ch);
+        Assert.Equal(expectedPrefetch, ch!.PrefetchCount);
+        Assert.False(ch.PrefetchGlobal);
+        Assert.Equal(expectedConcurrency, ch.DispatchConcurrency);
+
+        await consumer.Stop();
+        await transport.Stop();
+    }
+
+    [Theory]
+    [InlineData(16 * 1024 * 1024, false, null, null, 16, 1)]
+    [InlineData(16 * 1024 * 1024, false, null, 16, 16, 16)]
+    [InlineData(16 * 1024 * 1024, false, null, 32, 32, 32)]
+    [InlineData(512 * 1024 * 1024, false, null, 8, 8, 8)]
+    [InlineData(16 * 1024 * 1024, true, null, 32, 32, 32)]
+    [InlineData(16 * 1024 * 1024, true, null, 128, 128, 128)]
+    public async Task AttachConsumer_With256MiBBudget_CapsAutomaticPrefetchWithConcurrencyFloor(
+        int maxMessageSizeBytes,
+        bool temporary,
+        int? configuredPrefetch,
+        int? configuredConcurrency,
+        ushort expectedPrefetch,
+        ushort expectedConcurrency)
+    {
+        var connection = new FakeRabbitMqConnection();
+        await using var transport = new RabbitMqTransport
+        {
+            ConsumerPrefetchMemoryBudgetBytes = 256L * 1024 * 1024,
             MaxMessageSizeBytes = maxMessageSizeBytes,
         }.ConnectionString("amqp://guest:guest@localhost:5672/");
         transport.TestHooks = new RabbitMqTestHooks
