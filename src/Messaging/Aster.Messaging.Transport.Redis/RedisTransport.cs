@@ -135,7 +135,7 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
     }
 
     /// <summary>
-    /// Gets or sets the key prefix used as the Redis hash tag for stream keys.
+    /// Gets or sets the key prefix used as the Redis hash tag for stream keys. Defaults to <c>"aster"</c>.
     /// </summary>
     public string KeyPrefix
     {
@@ -152,7 +152,7 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
     }
 
     /// <summary>
-    /// Gets or sets the target Redis database index (0 to 255).
+    /// Gets or sets the target Redis database index (0 to 255). Defaults to 0.
     /// </summary>
     public int Database
     {
@@ -169,7 +169,7 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
     }
 
     /// <summary>
-    /// Gets or sets the optional Redis client name.
+    /// Gets or sets the optional Redis client name. Defaults to <see langword="null"/>.
     /// </summary>
     public string? ClientName
     {
@@ -186,7 +186,7 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
     }
 
     /// <summary>
-    /// Gets or sets how <see cref="Start"/> behaves while connecting to Redis.
+    /// Gets or sets how <see cref="Start"/> behaves while connecting to Redis. Defaults to <see cref="RedisStartupConnectMode.Block"/>.
     /// </summary>
     public RedisStartupConnectMode StartupConnectMode
     {
@@ -207,7 +207,7 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
     }
 
     /// <summary>
-    /// Gets or sets the initial Redis connection timeout (1 s to 60 s).
+    /// Gets or sets the initial Redis connection timeout (1 s to 60 s). Defaults to 5 seconds.
     /// </summary>
     public TimeSpan ConnectTimeout
     {
@@ -224,7 +224,7 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
     }
 
     /// <summary>
-    /// Gets or sets the publish/send command timeout (100 ms to 5 min).
+    /// Gets or sets the publish/send command timeout (100 ms to 5 min). Defaults to 10 seconds.
     /// </summary>
     public TimeSpan PublishTimeout
     {
@@ -241,7 +241,7 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
     }
 
     /// <summary>
-    /// Gets or sets the maximum adaptive polling backoff interval (10 ms to 5 s).
+    /// Gets or sets the maximum adaptive polling backoff interval (10 ms to 5 s). Defaults to 100 milliseconds.
     /// </summary>
     public TimeSpan MaxPollInterval
     {
@@ -258,7 +258,7 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
     }
 
     /// <summary>
-    /// Gets or sets the minimum idle duration before pending entries are claimed by <c>XAUTOCLAIM</c> (5 s to 1 h).
+    /// Gets or sets the minimum idle duration before pending entries are claimed by <c>XAUTOCLAIM</c> (5 s to 1 h). Defaults to 60 seconds.
     /// </summary>
     public TimeSpan ClaimIdleTime
     {
@@ -275,7 +275,7 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
     }
 
     /// <summary>
-    /// Gets or sets how often <c>XAUTOCLAIM</c> sweeps run (1 s to 1 h; must not exceed <see cref="ClaimIdleTime"/> / 2 at <see cref="Start"/>).
+    /// Gets or sets how often <c>XAUTOCLAIM</c> sweeps run (1 s to 1 h; must not exceed <see cref="ClaimIdleTime"/> / 2 at <see cref="Start"/>). Defaults to 5 seconds.
     /// </summary>
     public TimeSpan ClaimInterval
     {
@@ -292,7 +292,7 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
     }
 
     /// <summary>
-    /// Gets or sets the maximum delivery attempts before moving an entry to the dead-letter stream (2 to 1000).
+    /// Gets or sets the maximum delivery attempts before moving an entry to the dead-letter stream (2 to 1000). Defaults to 20.
     /// </summary>
     public int MaxDeliveryCount
     {
@@ -309,7 +309,7 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
     }
 
     /// <summary>
-    /// Gets or sets the maximum total message wire size in bytes (1024 to 67,108,864).
+    /// Gets or sets the maximum total message wire size in bytes (1024 to 67,108,864). Defaults to 4,202,496.
     /// </summary>
     public int MaxMessageBytes
     {
@@ -326,7 +326,7 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
     }
 
     /// <summary>
-    /// Gets or sets how often safe <c>XTRIM MINID ~</c> sweeps run (<see cref="TimeSpan.Zero"/> disables trimming, or 5 s to 1 h).
+    /// Gets or sets how often safe <c>XTRIM MINID ~</c> sweeps run (<see cref="TimeSpan.Zero"/> disables trimming, or 5 s to 1 h). Defaults to 30 seconds.
     /// </summary>
     public TimeSpan TrimInterval
     {
@@ -343,7 +343,7 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
     }
 
     /// <summary>
-    /// Gets or sets an optional approximate max length for endpoint dead-letter streams (<see langword="null"/> or 1,000 to 1,000,000,000).
+    /// Gets or sets an optional approximate max length for endpoint dead-letter streams (<see langword="null"/> or 1,000 to 1,000,000,000). Defaults to <see langword="null"/>.
     /// </summary>
     public long? DeadLetterMaxLength
     {
@@ -360,7 +360,7 @@ public sealed class RedisTransport : IMessageTransport, ITransportHealthProbe, I
     }
 
     /// <summary>
-    /// Gets or sets the periodic health <c>PING</c> interval (1 s to 5 min).
+    /// Gets or sets the periodic health <c>PING</c> interval (1 s to 5 min). Defaults to 10 seconds.
     /// </summary>
     public TimeSpan HealthInterval
     {

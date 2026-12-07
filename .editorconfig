@@ -41,3 +41,19 @@ dotnet_diagnostic.CA1515.severity = none
 dotnet_diagnostic.CA1812.severity = none
 dotnet_diagnostic.CA1303.severity = none
 dotnet_diagnostic.CA1852.severity = none
+
+# Frozen Phase 3-5 test files (eng/frozen-tests.sha256) cannot be modified when rc.1-rc.3 APIs are obsoleted.
+[tests/Integration/RabbitMQ/Aster.Messaging.Transport.RabbitMQ.IntegrationTests/RabbitMqDisruptiveRecoveryTests.cs]
+dotnet_diagnostic.CS0618.severity = none
+
+[tests/Integration/RabbitMQ/Aster.Messaging.Transport.RabbitMQ.IntegrationTests/RabbitMqTransportTests.cs]
+dotnet_diagnostic.CS0618.severity = none
+
+[tests/Integration/SqlServer/Aster.Messaging.Persistence.SqlServer.IntegrationTests/CleanupAndSecretsTests.cs]
+dotnet_diagnostic.CS0618.severity = none
+
+[tests/Integration/SqlServer/Aster.Messaging.Persistence.SqlServer.IntegrationTests/MigrationAndSchemaTests.cs]
+dotnet_diagnostic.CS0618.severity = none
+
+[tests/Integration/SqlServer/Aster.Messaging.Persistence.SqlServer.IntegrationTests/OutboxDispatcherTests.cs]
+dotnet_diagnostic.CS0618.severity = none

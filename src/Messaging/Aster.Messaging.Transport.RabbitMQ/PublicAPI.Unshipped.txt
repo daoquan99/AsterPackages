@@ -1,5 +1,12 @@
 #nullable enable
+Aster.Messaging.Transport.RabbitMQ.RabbitMqStartupConnectMode
+Aster.Messaging.Transport.RabbitMQ.RabbitMqStartupConnectMode.Background = 1 -> Aster.Messaging.Transport.RabbitMQ.RabbitMqStartupConnectMode
+Aster.Messaging.Transport.RabbitMQ.RabbitMqStartupConnectMode.Block = 0 -> Aster.Messaging.Transport.RabbitMQ.RabbitMqStartupConnectMode
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ConnectMode.get -> Aster.Messaging.Transport.RabbitMQ.RabbitMqStartupConnectMode
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ConnectMode.set -> void
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ConsumerPrefetchMemoryBudgetBytes.get -> long?
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.ConsumerPrefetchMemoryBudgetBytes.set -> void
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.MaxInFlightPublishesPerChannel.get -> int
 Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.MaxInFlightPublishesPerChannel.set -> void
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.MaxMessageBytes.get -> int
+Aster.Messaging.Transport.RabbitMQ.RabbitMqTransport.MaxMessageBytes.set -> void

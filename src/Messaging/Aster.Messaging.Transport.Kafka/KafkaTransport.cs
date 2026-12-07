@@ -141,7 +141,7 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
     }
 
     /// <summary>
-    /// Gets or sets the optional librdkafka <c>client.id</c> value.
+    /// Gets or sets the optional librdkafka <c>client.id</c> value. Defaults to <see langword="null"/>.
     /// </summary>
     public string? ClientId
     {
@@ -163,7 +163,7 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
     }
 
     /// <summary>
-    /// Gets or sets the optional prefix prepended to endpoint names when forming Kafka consumer group IDs.
+    /// Gets or sets the optional prefix prepended to endpoint names when forming Kafka consumer group IDs. Defaults to <see langword="null"/>.
     /// </summary>
     public string? ConsumerGroupPrefix
     {
@@ -185,7 +185,7 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
     }
 
     /// <summary>
-    /// Gets or sets how <see cref="Start"/> behaves when initial broker metadata is unreachable.
+    /// Gets or sets how <see cref="Start"/> behaves when initial broker metadata is unreachable. Defaults to <see cref="KafkaStartupConnectMode.Block"/>.
     /// </summary>
     public KafkaStartupConnectMode StartupConnectMode
     {
@@ -207,7 +207,7 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
     }
 
     /// <summary>
-    /// Gets or sets the initial delay between startup metadata connection retries (doubles up to 30 seconds).
+    /// Gets or sets the initial delay between startup metadata connection retries (doubles up to 30 seconds). Defaults to 1 second.
     /// </summary>
     public TimeSpan InitialConnectRetryDelay
     {
@@ -229,7 +229,7 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
     }
 
     /// <summary>
-    /// Gets or sets the producer delivery timeout (<c>message.timeout.ms</c>).
+    /// Gets or sets the producer delivery timeout (<c>message.timeout.ms</c>). Defaults to 30 seconds.
     /// </summary>
     public TimeSpan PublishTimeout
     {
@@ -317,7 +317,7 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
     }
 
     /// <summary>
-    /// Gets or sets a value indicating whether missing topics are automatically created during provisioning and publishing.
+    /// Gets or sets a value indicating whether missing topics are automatically created during provisioning and publishing. Defaults to <see langword="true"/>.
     /// </summary>
     public bool CreateTopics
     {
@@ -339,7 +339,7 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
     }
 
     /// <summary>
-    /// Gets or sets the periodic offset auto-commit interval (<c>auto.commit.interval.ms</c>, 100 ms to 60 s).
+    /// Gets or sets the periodic offset auto-commit interval (<c>auto.commit.interval.ms</c>, 100 ms to 60 s). Defaults to 5 seconds.
     /// </summary>
     public TimeSpan CommitInterval
     {
@@ -361,7 +361,7 @@ public sealed class KafkaTransport : IMessageTransport, ITransportHealthProbe, I
     }
 
     /// <summary>
-    /// Gets or sets the periodic broker metadata probe interval for <see cref="GetHealth"/>.
+    /// Gets or sets the periodic broker metadata probe interval for <see cref="GetHealth"/>. Defaults to 30 seconds.
     /// </summary>
     public TimeSpan HealthInterval
     {

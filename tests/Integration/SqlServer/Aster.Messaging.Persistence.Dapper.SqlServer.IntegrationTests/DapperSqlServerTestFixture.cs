@@ -76,9 +76,9 @@ public sealed class DapperSqlServerContainerFixture : IAsyncLifetime
         if (migrateEfSchema)
         {
             var services = new ServiceCollection();
-            services.AddAsterMessagingSchema(dbConnectionString);
+            services.AddAsterSqlServerMessagingSchema(dbConnectionString);
             await using var sp = services.BuildServiceProvider();
-            await AsterMessagingSchemaMigrator.MigrateAsync(sp, ct);
+            await AsterSqlServerMessagingSchemaMigrator.MigrateAsync(sp, ct);
         }
         else if (initializeDapperSchema)
         {

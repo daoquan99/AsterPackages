@@ -7,6 +7,12 @@ namespace Aster.Messaging.Persistence.SqlServer;
 /// Dedicated EF Core <see cref="DbContext"/> that owns migrations for the shared ASTER Messaging
 /// outbox and inbox tables in the <c>messaging</c> schema. Not intended for business entities.
 /// </summary>
+/// <remarks>
+/// This type retains the <c>AsterMessagingSchemaDbContext</c> name (rather than being renamed alongside
+/// <see cref="AsterSqlServerMessagingServiceCollectionExtensions.AddAsterSqlServerMessagingSchema"/> and
+/// <see cref="AsterSqlServerMessagingSchemaMigrator"/>) so EF Core migration discovery (<c>[DbContext]</c>),
+/// <c>ModelSnapshot</c>, and existing user migration histories remain valid without breaking upgrades.
+/// </remarks>
 public sealed class AsterMessagingSchemaDbContext : DbContext
 {
     /// <summary>

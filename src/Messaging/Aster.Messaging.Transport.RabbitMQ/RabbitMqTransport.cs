@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.ComponentModel;
 using System.IO;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -32,10 +33,10 @@ namespace Aster.Messaging.Transport.RabbitMQ;
 /// </para>
 /// <para>
 /// <b>Oversized messages &amp; prefetch memory planning:</b> <c>RabbitMQ.Client</c> 7.x assembles and buffers whole
-/// message bodies in an unbounded client dispatcher queue before ASTER checks <see cref="MaxMessageSizeBytes"/>; once
-/// delivered to ASTER, a message larger than <see cref="MaxMessageSizeBytes"/> is not copied again and is rejected
+/// message bodies in an unbounded client dispatcher queue before ASTER checks <see cref="MaxMessageBytes"/>; once
+/// delivered to ASTER, a message larger than <see cref="MaxMessageBytes"/> is not copied again and is rejected
 /// without requeue so the broker dead-letter exchange routes the original payload intact to the endpoint's dead-letter queue
-/// (reason recorded in broker <c>x-death</c>). Because <see cref="MaxMessageSizeBytes"/> does not bound pre-handler
+/// (reason recorded in broker <c>x-death</c>). Because <see cref="MaxMessageBytes"/> does not bound pre-handler
 /// client buffering, automatic prefetch (<see cref="EndpointDefinition.PrefetchCount"/> == <see langword="null"/>) is
 /// count-bounded by default (like the ASTER-managed part of Kafka and Redis; note <c>librdkafka</c> also enforces its own
 /// <c>queued.max.messages.kbytes</c> byte cap) with <see cref="ConsumerPrefetchMemoryBudgetBytes"/> defaulting to
@@ -43,7 +44,7 @@ namespace Aster.Messaging.Transport.RabbitMQ;
 /// <c>effectivePrefetch * min(broker max_message_size, actual message size)</c> — up to <c>1024 * broker max_message_size</c>
 /// at defaults (e.g., 16 GiB/endpoint at RabbitMQ 4.x's 16 MiB <c>max_message_size</c>). To cap buffering, set an explicit
 /// <see cref="EndpointDefinition.PrefetchCount"/> or opt into <see cref="ConsumerPrefetchMemoryBudgetBytes"/> (which acts as
-/// a hard byte bound only when the broker's <c>max_message_size &lt;= MaxMessageSizeBytes</c>).
+/// a hard byte bound only when the broker's <c>max_message_size &lt;= MaxMessageBytes</c>).
 /// </para>
 /// </summary>
 public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRedeliveryScheduler, IDeadLetterQueueAdmin, ITransportHealthProbe
@@ -113,7 +114,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
     private TimeSpan _publishTimeout = TimeSpan.FromSeconds(30);
     private int _publisherChannelCount = Math.Clamp(Environment.ProcessorCount, MinPublisherChannelCount, DefaultMaxPublisherChannelCount);
     private int _maxInFlightPublishesPerChannel = DefaultMaxInFlightPublishesPerChannel;
-    private StartupConnectMode _startupConnectMode = StartupConnectMode.Block;
+    private RabbitMqStartupConnectMode _connectMode = RabbitMqStartupConnectMode.Block;
     private int _maxMessageSizeBytes = 16 * 1024 * 1024;
     private int _consumerAckBatchSize = 32;
     private TimeSpan _consumerAckFlushInterval = TimeSpan.FromMilliseconds(5);
@@ -364,19 +365,44 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
     }
 
     /// <summary>
-    /// Gets or sets how <see cref="Start"/> behaves while establishing the initial broker connection. Defaults to <see cref="StartupConnectMode.Block"/>.
+    /// Gets or sets how <see cref="Start"/> behaves while establishing the initial broker connection. Defaults to <see cref="RabbitMqStartupConnectMode.Block"/>.
     /// </summary>
-    /// <exception cref="ArgumentOutOfRangeException">Assigned value is not a defined <see cref="StartupConnectMode"/>.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">Assigned value is not a defined <see cref="RabbitMqStartupConnectMode"/>.</exception>
     /// <exception cref="InvalidOperationException">Assigned after the transport has started.</exception>
-    public StartupConnectMode StartupConnectMode
+    public RabbitMqStartupConnectMode ConnectMode
     {
         get
         {
             lock (_gate)
             {
-                return _startupConnectMode;
+                return _connectMode;
             }
         }
+        set
+        {
+            if (!Enum.IsDefined(value))
+            {
+                throw new ArgumentOutOfRangeException(nameof(value), "ConnectMode must be a valid RabbitMqStartupConnectMode value.");
+            }
+
+            lock (_gate)
+            {
+                EnsureMutableLocked(nameof(ConnectMode));
+                _connectMode = value;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Obsolete alias for <see cref="ConnectMode"/> using <see cref="RabbitMQ.StartupConnectMode"/>. This alias will be removed in 2.0.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">Assigned value is not a defined <see cref="RabbitMQ.StartupConnectMode"/>.</exception>
+    /// <exception cref="InvalidOperationException">Assigned after the transport has started.</exception>
+    [Obsolete("Use ConnectMode with RabbitMqStartupConnectMode. This alias will be removed in 2.0.")]
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public StartupConnectMode StartupConnectMode
+    {
+        get => (StartupConnectMode)ConnectMode;
         set
         {
             if (!Enum.IsDefined(value))
@@ -384,11 +410,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
                 throw new ArgumentOutOfRangeException(nameof(value), "StartupConnectMode must be a valid enum value.");
             }
 
-            lock (_gate)
-            {
-                EnsureMutableLocked(nameof(StartupConnectMode));
-                _startupConnectMode = value;
-            }
+            ConnectMode = (RabbitMqStartupConnectMode)value;
         }
     }
 
@@ -397,7 +419,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException">Assigned value is less than or equal to 0.</exception>
     /// <exception cref="InvalidOperationException">Assigned after the transport has started.</exception>
-    public int MaxMessageSizeBytes
+    public int MaxMessageBytes
     {
         get
         {
@@ -410,15 +432,28 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         {
             if (value <= 0)
             {
-                throw new ArgumentOutOfRangeException(nameof(value), "MaxMessageSizeBytes must be greater than zero.");
+                throw new ArgumentOutOfRangeException(nameof(value), "MaxMessageBytes must be greater than zero.");
             }
 
             lock (_gate)
             {
-                EnsureMutableLocked(nameof(MaxMessageSizeBytes));
+                EnsureMutableLocked(nameof(MaxMessageBytes));
                 _maxMessageSizeBytes = value;
             }
         }
+    }
+
+    /// <summary>
+    /// Obsolete alias for <see cref="MaxMessageBytes"/>. This alias will be removed in 2.0.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">Assigned value is less than or equal to 0.</exception>
+    /// <exception cref="InvalidOperationException">Assigned after the transport has started.</exception>
+    [Obsolete("Use MaxMessageBytes. This alias will be removed in 2.0.")]
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public int MaxMessageSizeBytes
+    {
+        get => MaxMessageBytes;
+        set => MaxMessageBytes = value;
     }
 
     /// <summary>
@@ -528,7 +563,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
     /// starts from <c>Math.Clamp(Math.Max(256, concurrency * 64), 1, 1024)</c> for durable queues or
     /// <c>Math.Clamp(Math.Max(16, concurrency * 4), 1, 64)</c> for temporary exclusive reply queues. When this property
     /// is set to a positive value, that target is capped at
-    /// <c>(int)Math.Clamp(budget / MaxMessageSizeBytes, 1L, (long)ushort.MaxValue)</c>; both budgeted and uncapped
+    /// <c>(int)Math.Clamp(budget / MaxMessageBytes, 1L, (long)ushort.MaxValue)</c>; both budgeted and uncapped
     /// (<see langword="null"/>) modes preserve a floor of <c>concurrency</c>
     /// (<c>Math.Clamp(Math.Max(capped, concurrency), 1, ushort.MaxValue)</c>) so
     /// <see cref="EndpointDefinition.ConcurrentMessageLimit"/> is never starved and AMQP <c>prefetchCount: 0</c>
@@ -538,12 +573,12 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
     /// </para>
     /// <para>
     /// <b>Worst-case client buffering caveat:</b> <c>RabbitMQ.Client</c> 7.x assembles and buffers whole message bodies in
-    /// an unbounded dispatcher queue before ASTER checks <see cref="MaxMessageSizeBytes"/>, so
-    /// <see cref="MaxMessageSizeBytes"/> alone does not bound client buffering; the real per-message ceiling is the broker's
+    /// an unbounded dispatcher queue before ASTER checks <see cref="MaxMessageBytes"/>, so
+    /// <see cref="MaxMessageBytes"/> alone does not bound client buffering; the real per-message ceiling is the broker's
     /// <c>max_message_size</c>. Worst-case client buffering per endpoint is approximately
     /// <c>effectivePrefetch * min(broker max_message_size, actual message size)</c> (default worst case =
     /// <c>1024 * broker max_message_size</c>, e.g., 16 GiB/endpoint on RabbitMQ 4.x's 16 MiB default). This budget acts as a
-    /// hard byte bound only when the broker's <c>max_message_size &lt;= MaxMessageSizeBytes</c> (and <c>concurrency</c> does
+    /// hard byte bound only when the broker's <c>max_message_size &lt;= MaxMessageBytes</c> (and <c>concurrency</c> does
     /// not exceed the cap); configure broker <c>max_message_size</c> accordingly and cap buffering via explicit
     /// <see cref="EndpointDefinition.PrefetchCount"/> or <see cref="ConsumerPrefetchMemoryBudgetBytes"/>.
     /// </para>
@@ -592,19 +627,25 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         if (endpoint.PrefetchCount is { } explicitPrefetch)
         {
             var clampedExplicit = (ushort)Math.Clamp(explicitPrefetch, 1, ushort.MaxValue);
+            int explicitMaxMessageSize;
+            lock (_gate)
+            {
+                explicitMaxMessageSize = _maxMessageSizeBytes;
+            }
+
             return new EffectivePrefetchInfo(
                 EffectivePrefetch: clampedExplicit,
                 DesiredPrefetch: clampedExplicit,
                 BudgetBytes: null,
-                MaxMessageSizeBytes: 0,
+                MaxMessageSizeBytes: explicitMaxMessageSize,
                 Source: PrefetchSourceExplicit,
                 IsBudgetCapped: false);
         }
 
         var concurrency = (int)(endpoint.ConcurrentMessageLimit ?? 1);
         var desired = endpoint.Temporary
-            ? Math.Clamp(Math.Max(16, concurrency * 4), 1, 64)
-            : Math.Clamp(Math.Max(256, concurrency * 64), 1, 1024);
+            ? (int)Math.Clamp(Math.Max(16L, (long)concurrency * 4), 1L, 64L)
+            : (int)Math.Clamp(Math.Max(256L, (long)concurrency * 64), 1L, 1024L);
 
         long? budget;
         int maxMessageSize;
@@ -1373,7 +1414,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
         cancellationToken.ThrowIfCancellationRequested();
 
         string? uriString;
-        StartupConnectMode connectMode;
+        RabbitMqStartupConnectMode connectMode;
         bool separateConsumerConnection;
         ConnectionFactory publishFactory;
         ConnectionFactory? consumerFactory;
@@ -1386,7 +1427,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
             }
 
             uriString = _connectionUriString;
-            connectMode = _startupConnectMode;
+            connectMode = _connectMode;
             separateConsumerConnection = _separateConsumerConnection;
             _transportName = transportName;
             _frozenCapabilities = BuildCapabilitiesLocked();
@@ -1412,7 +1453,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
 
             InitializePublisherPool();
 
-            if (connectMode == StartupConnectMode.Background)
+            if (connectMode == RabbitMqStartupConnectMode.Background)
             {
                 lock (_gate)
                 {
@@ -2713,7 +2754,7 @@ public sealed partial class RabbitMqTransport : IMessageTransport, ITransportRed
 
             throw;
         }
-        catch (Exception) when (_startupConnectMode == StartupConnectMode.Background && !cancellationToken.IsCancellationRequested)
+        catch (Exception) when (_connectMode == RabbitMqStartupConnectMode.Background && !cancellationToken.IsCancellationRequested)
         {
             // In Background mode, keep the endpoint registered and retry provisioning with backoff (1s -> 30s).
             ScheduleBackgroundEndpointProvisionRetry(endpoint);

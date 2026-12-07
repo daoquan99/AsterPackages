@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using Aster.Messaging.Persistence.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -72,7 +73,7 @@ public static class AsterSqlServerMessagingServiceCollectionExtensions
     /// <exception cref="ArgumentNullException"><paramref name="services"/> or <paramref name="schema"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException"><paramref name="schema"/> does not match <c>\A[A-Za-z_][A-Za-z0-9_]{0,127}\z</c>.</exception>
     /// <exception cref="MessagingConfigurationException"><paramref name="connectionString"/> is missing or invalid.</exception>
-    public static IServiceCollection AddAsterMessagingSchema(
+    public static IServiceCollection AddAsterSqlServerMessagingSchema(
         this IServiceCollection services,
         string connectionString,
         string schema = "messaging")
@@ -93,6 +94,24 @@ public static class AsterSqlServerMessagingServiceCollectionExtensions
 
         return services;
     }
+
+    /// <summary>
+    /// Obsolete alias for <see cref="AddAsterSqlServerMessagingSchema"/>. This alias will be removed in 2.0.
+    /// </summary>
+    /// <param name="services">The target service collection.</param>
+    /// <param name="connectionString">The SQL Server connection string. Never logged or exposed in exception messages.</param>
+    /// <param name="schema">The database schema for migrations (v1 migrations only support <c>"messaging"</c>).</param>
+    /// <returns>The <paramref name="services"/> collection for chaining.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="services"/> or <paramref name="schema"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException"><paramref name="schema"/> does not match <c>\A[A-Za-z_][A-Za-z0-9_]{0,127}\z</c>.</exception>
+    /// <exception cref="MessagingConfigurationException"><paramref name="connectionString"/> is missing or invalid.</exception>
+    [Obsolete("Use AddAsterSqlServerMessagingSchema. This alias will be removed in 2.0.")]
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public static IServiceCollection AddAsterMessagingSchema(
+        this IServiceCollection services,
+        string connectionString,
+        string schema = "messaging") =>
+        AddAsterSqlServerMessagingSchema(services, connectionString, schema);
 
     private static (List<Type> AllModuleContexts, HashSet<Type> OutboxContexts) CollectModuleDbContextTypes(IServiceCollection services)
     {

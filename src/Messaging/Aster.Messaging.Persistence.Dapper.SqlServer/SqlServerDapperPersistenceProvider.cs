@@ -30,6 +30,9 @@ internal sealed partial class SqlServerDapperPersistenceProvider : IDapperPersis
         SAVE TRANSACTION @sp;
         """;
 
+    // Invariant: RollbackSavepointSql MUST stay parameterized (passing @savepointName via SqlParameterList so Dapper
+    // executes it through sp_executesql). SET XACT_ABORT OFF is scoped to that sp_executesql batch and reverts on exit;
+    // running this SQL unparameterized would leak SET XACT_ABORT OFF onto the caller's session/transaction.
     private const string RollbackSavepointSql = """
         IF @@TRANCOUNT > 0 AND XACT_STATE() = 1
         BEGIN

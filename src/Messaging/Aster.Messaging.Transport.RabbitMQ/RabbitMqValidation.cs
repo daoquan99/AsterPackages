@@ -183,7 +183,7 @@ internal static class RabbitMqValidation
         if (envelope.Body.Length > maxMessageSizeBytes)
         {
             throw new ArgumentException(
-                $"Message body size ({envelope.Body.Length} bytes) exceeds MaxMessageSizeBytes ({maxMessageSizeBytes}).",
+                $"Message body size ({envelope.Body.Length} bytes) exceeds MaxMessageBytes ({maxMessageSizeBytes}).",
                 nameof(envelope));
         }
 

@@ -4,7 +4,7 @@ Demonstrates two independent EF Core modules sharing a single SQL Server databas
 
 - **Orders module** (`orders` schema, `OrdersDbContext`): handles `CreateOrderCommand` via `Aster.Mediator`, persists an `Order`, and enqueues `OrderCreated` via `IOutboxPublisher<OrdersDbContext>` in the same SQL transaction.
 - **Inventory module** (`inventory` schema, `InventoryDbContext`): consumes `OrderCreated` inside the `Aster.Messaging.Persistence.EFCore` transactional Inbox middleware and invokes `DecrementStockCommand` via `Aster.Mediator`.
-- **Shared messaging schema** (`messaging` schema): mapped on both module DbContexts with `excludeFromMigrations: true` and migrated explicitly once via `AsterMessagingSchemaMigrator.MigrateAsync`.
+- **Shared messaging schema** (`messaging` schema): mapped on both module DbContexts with `excludeFromMigrations: true` and migrated explicitly once via `AsterSqlServerMessagingSchemaMigrator.MigrateAsync`.
 
 ## Prerequisites
 

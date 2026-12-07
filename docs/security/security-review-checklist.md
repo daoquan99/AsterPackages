@@ -9,7 +9,7 @@ Use this checklist when auditing ASTER code changes or reviewing a service deplo
 - [ ] **Kafka SASL/TLS secrets** use `KafkaSecurityOptions.SaslPasswordProvider` and `SslKeyPasswordProvider`, which are invoked once at `KafkaTransport.Start` to populate in-memory librdkafka configuration and are never persisted in fields, `ToString()`, logs, or exceptions.
 - [ ] **Kafka `AllowPlaintextCredentials`** remains `false` in production; `KafkaSecurityProtocol.SaslPlaintext` + `KafkaSaslMechanism.Plain` is rejected unless explicitly enabled for controlled test environments.
 - [ ] **Kafka `Ssl` / `SaslSsl`** keeps certificate verification (`enable.ssl.certificate.verification=true`) and HTTPS endpoint identification (`ssl.endpoint.identification.algorithm=https`) enabled (cannot be disabled).
-- [ ] **SQL Server connection strings** passed to `AddAsterSqlServerOutboxStore` / `AddAsterMessagingSchema` are never logged or embedded in `MessagingConfigurationException` messages.
+- [ ] **SQL Server connection strings** passed to `AddAsterSqlServerOutboxStore` / `AddAsterSqlServerMessagingSchema` are never logged or embedded in `MessagingConfigurationException` messages.
 - [ ] **Forbidden Kafka `ClientProperties`** (`bootstrap.servers`, `group.id`, `security.protocol`, `sasl.*`, `ssl.key.password`, `ssl.keystore.password`, `enable.ssl.certificate.verification`, `ssl.endpoint.identification.algorithm`, `ssl.key.pem`, `ssl.certificate.pem`, `ssl_key`, `plugin.library.paths`, `ssl.engine.location`, etc.) remain blocked.
 
 ## 2. Log, Exception, and Telemetry Privacy
@@ -27,7 +27,7 @@ Use this checklist when auditing ASTER code changes or reviewing a service deplo
 ## 3. Deserialization, Payload Size, and Header Limits
 
 - [ ] Deserialization targets only contracts explicitly registered in `IMessageContractRegistry` (`[AsterMessage]` or `AddMessageContract<T>`); unallow-listed contracts are rejected as `MessageRejectedException` and dead-lettered as `rejected`.
-- [ ] `AsterMessagingBuilder.MaxMessageBodyBytes` (default 4 MiB), `RabbitMqTransport.MaxMessageSizeBytes` (default 16 MiB), and `KafkaTransport.MaxMessageBytes` (default 4,521,984 B with 327,680 B header budget) are sized appropriately to prevent memory exhaustion.
+- [ ] `AsterMessagingBuilder.MaxMessageBodyBytes` (default 4 MiB), `RabbitMqTransport.MaxMessageBytes` (default 16 MiB), and `KafkaTransport.MaxMessageBytes` (default 4,521,984 B with 327,680 B header budget) are sized appropriately to prevent memory exhaustion.
 - [ ] Oversized RabbitMQ deliveries are rejected (`basic.reject(requeue: false)`) without copying the payload into memory so the broker DLX moves them safely.
 - [ ] Reserved headers (`aster-*`, `traceparent`, `tracestate` in `MessageOptions.Headers`) are rejected on send/publish; incoming unknown `aster-*` headers and broker `x-*` headers are ignored (user `x-*` headers round-trip escaped as `aster-u-x-*` on RabbitMQ).
 - [ ] Kafka header validation enforces strict UTF-8 decoding, max 64 user headers, duplicate header key rejection, and max field lengths (`128`/`256`/`4096`).

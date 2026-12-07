@@ -55,7 +55,7 @@ Installing a package only pulls in what it needs. For example, `Aster.Mediator` 
 
 - **RabbitMQ:**
   - If the broker hangs on shutdown, `basic.cancel` times out after 2 s. Channel closing continues in the background after `Stop` returns.
-  - Oversized messages (`> MaxMessageSizeBytes`) are rejected without requeue so the broker dead-letter exchange routes the original payload intact; the rejection reason appears only in `x-death`.
+  - Oversized messages (`> MaxMessageBytes`) are rejected without requeue so the broker dead-letter exchange routes the original payload intact; the rejection reason appears only in `x-death`.
   - Quorum queues in RabbitMQ 4.x apply a default `delivery-limit` of 20. Repeated shutdown abandons or failed DLQ rotation fallbacks increment broker delivery attempts toward that limit.
   - Registering an endpoint named `<x>.dead-letter` is rejected when endpoint `<x>` is already registered (because `<x>` reserves `<x>.dead-letter`).
   - `IDeadLetterQueueAdmin.Inspect` rotates messages (`basic.get` + confirmed republish to the DLQ tail + ack), which changes DLQ order and can duplicate an entry if a crash occurs between publish and ack. DLQ copies retain only allow-listed AMQP properties (`MessageId`, `CorrelationId`, `ContentType`, `Type`, `DeliveryMode`, `Timestamp`, and headers), omitting `UserId`, `Expiration`, `AppId`, `Priority`, and `ReplyTo`.

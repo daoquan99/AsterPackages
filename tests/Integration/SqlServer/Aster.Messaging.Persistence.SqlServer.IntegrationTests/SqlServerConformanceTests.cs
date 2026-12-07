@@ -533,7 +533,7 @@ public sealed class SqlServerMigrationConformanceTests(SqlServerContainerFixture
         await using var db = await fixture.CreateDatabaseAsync(migrateMessagingSchema: true);
 
         var services = new ServiceCollection();
-        services.AddAsterMessagingSchema(db.ConnectionString);
+        services.AddAsterSqlServerMessagingSchema(db.ConnectionString);
         await using var sp = services.BuildServiceProvider();
         await using var scope = sp.CreateAsyncScope();
         var ctx = scope.ServiceProvider.GetRequiredService<AsterMessagingSchemaDbContext>();
