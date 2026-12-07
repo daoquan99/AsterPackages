@@ -385,9 +385,10 @@ public sealed class DapperOutboxUnitTests
         var publisher = sp.GetRequiredService<IDapperOutboxPublisher>();
 
         await publisher.EnqueueAsync(fakeConn, tx, new SampleDapperEvent("sql-sp-1"), new DapperOutboxPublishOptions { MessageId = "sql-sp-1" });
-        var firstCmd = Assert.Single(fakeConn.Commands).CommandText;
-        var sp1 = Regex.Match(firstCmd, @"SAVE TRANSACTION (?<name>aster_[0-9a-f]{24});").Groups["name"].Value;
-        Assert.False(string.IsNullOrEmpty(sp1));
+        var firstCmd = Assert.Single(fakeConn.Commands);
+        Assert.Contains("SAVE TRANSACTION @sp;", firstCmd.CommandText, StringComparison.Ordinal);
+        var sp1 = Assert.IsType<string>(firstCmd.Parameters["@savepointName"]);
+        Assert.Matches(@"\Aaster_[0-9a-f]{24}\z", sp1);
         Assert.True(sp1.Length < 32);
 
         // Pre-cancelled direct provider call must not issue a rollback at all.
@@ -405,8 +406,8 @@ public sealed class DapperOutboxUnitTests
                 preCancelled.Token));
         Assert.Single(fakeConn.Commands);
 
-        // Even when cancelled inside ExecuteNonQueryAsync (after passing pre-flight checks), the second call uses a distinct
-        // savepoint name and never rolls back sp1.
+        // Even when cancelled inside ExecuteNonQueryAsync (after passing pre-flight checks), the second call uses constant SQL
+        // with a distinct @savepointName parameter and never rolls back sp1.
         using var hookCts = new CancellationTokenSource();
         using var hookConn = new HookedPreCancelDbConnection(fakeConn, () => hookCts.Cancel());
         using var hookTx = hookConn.WrapExistingTransaction(tx);
@@ -415,14 +416,16 @@ public sealed class DapperOutboxUnitTests
             publisher.EnqueueAsync(hookConn, hookTx, new SampleDapperEvent("sql-sp-2"), new DapperOutboxPublishOptions { MessageId = "sql-sp-2" }, hookCts.Token));
 
         var secondBatch = hookConn.AttemptedCommandTexts[0];
-        var sp2 = Regex.Match(secondBatch, @"SAVE TRANSACTION (?<name>aster_[0-9a-f]{24});").Groups["name"].Value;
-        Assert.False(string.IsNullOrEmpty(sp2));
+        Assert.Equal(firstCmd.CommandText, secondBatch);
+        var sp2 = Assert.IsType<string>(hookConn.AttemptedParameters[0]["@savepointName"]);
+        Assert.Matches(@"\Aaster_[0-9a-f]{24}\z", sp2);
         Assert.NotEqual(sp1, sp2);
 
         foreach (var cmd in fakeConn.Commands.Skip(1))
         {
             Assert.DoesNotContain(sp1, cmd.CommandText, StringComparison.Ordinal);
-            Assert.Contains(sp2, cmd.CommandText, StringComparison.Ordinal);
+            Assert.Contains("ROLLBACK TRANSACTION @sp;", cmd.CommandText, StringComparison.Ordinal);
+            Assert.Equal(sp2, cmd.Parameters["@savepointName"]);
         }
     }
 
@@ -502,6 +505,7 @@ public sealed class DapperOutboxUnitTests
     private sealed class HookedPreCancelDbConnection(FakeDbConnection inner, Action beforeNonQuery) : DbConnection
     {
         public List<string> AttemptedCommandTexts { get; } = [];
+        public List<IReadOnlyDictionary<string, object?>> AttemptedParameters { get; } = [];
         [System.Diagnostics.CodeAnalysis.AllowNull]
         public override string ConnectionString { get => inner.ConnectionString; set => inner.ConnectionString = value ?? string.Empty; }
         public override string Database => inner.Database;
@@ -543,8 +547,19 @@ public sealed class DapperOutboxUnitTests
             }
             public override void Cancel() => innerCmd.Cancel();
             public override void Prepare() => innerCmd.Prepare();
-            public override int ExecuteNonQuery() { conn.AttemptedCommandTexts.Add(CommandText); beforeNonQuery(); return innerCmd.ExecuteNonQuery(); }
-            public override Task<int> ExecuteNonQueryAsync(CancellationToken cancellationToken) { conn.AttemptedCommandTexts.Add(CommandText); beforeNonQuery(); return innerCmd.ExecuteNonQueryAsync(cancellationToken); }
+            public override int ExecuteNonQuery() { RecordAttempt(); beforeNonQuery(); return innerCmd.ExecuteNonQuery(); }
+            public override Task<int> ExecuteNonQueryAsync(CancellationToken cancellationToken) { RecordAttempt(); beforeNonQuery(); return innerCmd.ExecuteNonQueryAsync(cancellationToken); }
+            private void RecordAttempt()
+            {
+                conn.AttemptedCommandTexts.Add(CommandText);
+                var dict = new Dictionary<string, object?>(StringComparer.Ordinal);
+                foreach (DbParameter p in innerCmd.Parameters)
+                {
+                    dict[p.ParameterName] = p.Value;
+                }
+
+                conn.AttemptedParameters.Add(dict);
+            }
             public override object? ExecuteScalar() => innerCmd.ExecuteScalar();
             public override Task<object?> ExecuteScalarAsync(CancellationToken cancellationToken) => innerCmd.ExecuteScalarAsync(cancellationToken);
             protected override DbDataReader ExecuteDbDataReader(CommandBehavior behavior) => innerCmd.ExecuteReader(behavior);

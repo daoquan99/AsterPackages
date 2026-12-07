@@ -896,6 +896,325 @@ public sealed class DapperPostgreSqlProviderIntegrationTests(DapperPostgreSqlCon
         Assert.Equal(events.Select(e => e.OrderNumber).ToArray(), claimed.Select(c => c.Envelope.MessageId).ToArray());
     }
 
+    [Fact]
+    public async Task EnqueueBatchMultiRow_And_Single_LateOceAfterLastChunkExecutes_KeepTransactionUsableAndPreserveBusinessWrites()
+    {
+        await using var db = await fixture.CreateDatabaseAsync(initializeDapperSchema: true);
+        await db.EnsureBusinessTablesAsync();
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddAsterMessaging(m =>
+        {
+            m.AddTransport<InMemoryTransport>("mem");
+            m.AddMessageContract<DapperPgOrderCreated>();
+        });
+        services.AddAsterDapperPostgreSql(db.ConnectionString, o =>
+        {
+            o.DefaultTransport = "mem";
+            o.BulkInsertThreshold = 100;
+        });
+        await using var sp = services.BuildServiceProvider();
+
+        var publisher = sp.GetRequiredService<IDapperOutboxPublisher>();
+        var batchPublisher = sp.GetRequiredService<IDapperOutboxBatchPublisher>();
+
+        // 1. Multi-chunk batch: throw OCE *after* the last chunk (OutboxDeliveries INSERT) executes on the server.
+        // Without separate RELEASE SAVEPOINT (CancellationToken.None), catch-all would run ROLLBACK TO SAVEPOINT
+        // on an already-released savepoint -> 3B001 -> 25P02 aborted transaction -> silent COMMIT rollback / business-write loss.
+        var batch = Enumerable.Range(0, 3)
+            .Select(i => new DapperPgOrderCreated(Guid.NewGuid(), $"PG-LATE-MR-{i:D2}", 10m + i))
+            .ToArray();
+
+        await using (var conn = new NpgsqlConnection(db.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var tx = await conn.BeginTransactionAsync();
+
+            await conn.ExecuteAsync(
+                "INSERT INTO \"orders\".\"OrderRecords\" (\"Id\", \"OrderNumber\", \"Amount\") VALUES (@Id, @OrderNumber, @Amount);",
+                new { Id = Guid.NewGuid(), OrderNumber = "PG-BIZ-LATE-MR", Amount = 77m },
+                tx);
+
+            await using var hookConn = new PassThroughDbConnection(
+                conn,
+                ownsInner: false,
+                afterNonQuery: sql =>
+                {
+                    if (sql.Contains("\"OutboxDeliveries\"", StringComparison.Ordinal))
+                    {
+                        throw new OperationCanceledException("Simulated late OCE after last chunk execution.");
+                    }
+                });
+            await using var hookTx = hookConn.WrapExistingTransaction(tx);
+
+            await Assert.ThrowsAsync<OperationCanceledException>(() =>
+                batchPublisher.EnqueueBatchAsync(
+                    hookConn,
+                    hookTx,
+                    batch,
+                    e => new DapperOutboxPublishOptions { MessageId = e.OrderNumber }));
+
+            await tx.CommitAsync();
+        }
+
+        Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM \"orders\".\"OrderRecords\" WHERE \"OrderNumber\" = 'PG-BIZ-LATE-MR';"));
+        Assert.Equal(0, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM \"messaging\".\"OutboxMessages\" WHERE \"MessageId\" LIKE 'PG-LATE-MR-%';"));
+        Assert.Equal(0, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM \"messaging\".\"OutboxDeliveries\";"));
+
+        // 2. Single-command enqueue: throw OCE *after* atomic SAVEPOINT+INSERT+RELEASE command executes on server.
+        // SELECT 1 probe succeeds (not 25P02), so ROLLBACK TO is NOT attempted and business write survives commit.
+        await using (var conn = new NpgsqlConnection(db.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var tx = await conn.BeginTransactionAsync();
+
+            await conn.ExecuteAsync(
+                "INSERT INTO \"orders\".\"OrderRecords\" (\"Id\", \"OrderNumber\", \"Amount\") VALUES (@Id, @OrderNumber, @Amount);",
+                new { Id = Guid.NewGuid(), OrderNumber = "PG-BIZ-LATE-1", Amount = 88m },
+                tx);
+
+            await using var hookConn = new PassThroughDbConnection(
+                conn,
+                ownsInner: false,
+                afterNonQuery: sql =>
+                {
+                    if (sql.Contains("\"OutboxDeliveries\"", StringComparison.Ordinal))
+                    {
+                        throw new OperationCanceledException("Simulated late OCE after single atomic command execution.");
+                    }
+                });
+            await using var hookTx = hookConn.WrapExistingTransaction(tx);
+
+            await Assert.ThrowsAsync<OperationCanceledException>(() =>
+                publisher.EnqueueAsync(
+                    hookConn,
+                    hookTx,
+                    new DapperPgOrderCreated(Guid.NewGuid(), "PG-LATE-1", 88m),
+                    new DapperOutboxPublishOptions { MessageId = "pg-late-1" }));
+
+            await tx.CommitAsync();
+        }
+
+        Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM \"orders\".\"OrderRecords\" WHERE \"OrderNumber\" = 'PG-BIZ-LATE-1';"));
+        Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM \"messaging\".\"OutboxMessages\" WHERE \"MessageId\" = 'pg-late-1';"));
+
+        // 3. Multi-chunk batch late OCE right after Chunk 0 ("OutboxMessages") executes on the server:
+        // Probe detects inserted message row and rolls back savepoint, preventing orphaned OutboxMessages on commit.
+        var deliveriesBeforeCase3 = await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM \"messaging\".\"OutboxDeliveries\";");
+        var chunk0Batch = Enumerable.Range(0, 3)
+            .Select(i => new DapperPgOrderCreated(Guid.NewGuid(), $"PG-LATE-C0-{i:D2}", 30m + i))
+            .ToArray();
+
+        await using (var conn = new NpgsqlConnection(db.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var tx = await conn.BeginTransactionAsync();
+
+            await conn.ExecuteAsync(
+                "INSERT INTO \"orders\".\"OrderRecords\" (\"Id\", \"OrderNumber\", \"Amount\") VALUES (@Id, @OrderNumber, @Amount);",
+                new { Id = Guid.NewGuid(), OrderNumber = "PG-BIZ-LATE-MR-C0", Amount = 99m },
+                tx);
+
+            await using var hookConn = new PassThroughDbConnection(
+                conn,
+                ownsInner: false,
+                afterNonQuery: sql =>
+                {
+                    if (sql.Contains("\"OutboxMessages\"", StringComparison.Ordinal))
+                    {
+                        throw new OperationCanceledException("Simulated late OCE right after chunk-0 OutboxMessages execution.");
+                    }
+                });
+            await using var hookTx = hookConn.WrapExistingTransaction(tx);
+
+            await Assert.ThrowsAsync<OperationCanceledException>(() =>
+                batchPublisher.EnqueueBatchAsync(
+                    hookConn,
+                    hookTx,
+                    chunk0Batch,
+                    e => new DapperOutboxPublishOptions { MessageId = e.OrderNumber }));
+
+            await tx.CommitAsync();
+        }
+
+        Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM \"orders\".\"OrderRecords\" WHERE \"OrderNumber\" = 'PG-BIZ-LATE-MR-C0';"));
+        Assert.Equal(0, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM \"messaging\".\"OutboxMessages\" WHERE \"MessageId\" LIKE 'PG-LATE-C0-%';"));
+        Assert.Equal(deliveriesBeforeCase3, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM \"messaging\".\"OutboxDeliveries\";"));
+
+        // 4. >500 deliveries single enqueue late OCE right after Chunk 0 ("OutboxMessages") executes on the server:
+        // Probe detects inserted message row and rolls back savepoint, preventing orphaned OutboxMessages on commit.
+        var pgProvider = new Aster.Messaging.Persistence.Dapper.PostgreSql.PostgreSqlDapperPersistenceProvider(
+            Microsoft.Extensions.Options.Options.Create(new AsterDapperMessagingOptions { ConnectionString = db.ConnectionString }),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<Aster.Messaging.Persistence.Dapper.PostgreSql.PostgreSqlDapperPersistenceProvider>.Instance);
+        var largeMsgId = Guid.NewGuid();
+        var largeMsg = new OutboxMessageRecord(largeMsgId, "pg-late-lg-c0", "evt", 1, "application/json", DateTime.UtcNow, null, null, null, null, null, "{}", "{}");
+        var largeDels = Enumerable.Range(0, 505)
+            .Select(i => new OutboxDeliveryRecord(Guid.NewGuid(), largeMsgId, "mem", $"publish:evt/v1:{i}", null, 0, 0, null))
+            .ToArray();
+
+        await using (var conn = new NpgsqlConnection(db.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var tx = await conn.BeginTransactionAsync();
+
+            await conn.ExecuteAsync(
+                "INSERT INTO \"orders\".\"OrderRecords\" (\"Id\", \"OrderNumber\", \"Amount\") VALUES (@Id, @OrderNumber, @Amount);",
+                new { Id = Guid.NewGuid(), OrderNumber = "PG-BIZ-LATE-LG-C0", Amount = 111m },
+                tx);
+
+            await using var hookConn = new PassThroughDbConnection(
+                conn,
+                ownsInner: false,
+                afterNonQuery: sql =>
+                {
+                    if (sql.Contains("\"OutboxMessages\"", StringComparison.Ordinal))
+                    {
+                        throw new OperationCanceledException("Simulated late OCE right after chunk-0 OutboxMessages execution (>500 deliveries).");
+                    }
+                });
+            await using var hookTx = hookConn.WrapExistingTransaction(tx);
+
+            await Assert.ThrowsAsync<OperationCanceledException>(() =>
+                pgProvider.EnqueueSingleAsync(
+                    hookConn,
+                    hookTx,
+                    "messaging",
+                    largeMsg,
+                    largeDels,
+                    TimeSpan.FromSeconds(10),
+                    CancellationToken.None));
+
+            await tx.CommitAsync();
+        }
+
+        Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM \"orders\".\"OrderRecords\" WHERE \"OrderNumber\" = 'PG-BIZ-LATE-LG-C0';"));
+        Assert.Equal(0, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM \"messaging\".\"OutboxMessages\" WHERE \"MessageId\" = 'pg-late-lg-c0';"));
+        Assert.Equal(deliveriesBeforeCase3, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM \"messaging\".\"OutboxDeliveries\";"));
+
+        // 5. >500 deliveries single enqueue late OCE after the LAST OutboxDeliveries chunk executes on the server:
+        // Separate RELEASE SAVEPOINT (CancellationToken.None) keeps the savepoint active during chunk execution so rollback succeeds cleanly.
+        var lastChunkMsgId = Guid.NewGuid();
+        var lastChunkMsg = new OutboxMessageRecord(lastChunkMsgId, "pg-late-lg-last", "evt", 1, "application/json", DateTime.UtcNow, null, null, null, null, null, "{}", "{}");
+        var lastChunkDels = Enumerable.Range(0, 505)
+            .Select(i => new OutboxDeliveryRecord(Guid.NewGuid(), lastChunkMsgId, "mem", $"publish:evt/v1:{i}", null, 0, 0, null))
+            .ToArray();
+        var deliveriesSeen = 0;
+
+        await using (var conn = new NpgsqlConnection(db.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var tx = await conn.BeginTransactionAsync();
+
+            await conn.ExecuteAsync(
+                "INSERT INTO \"orders\".\"OrderRecords\" (\"Id\", \"OrderNumber\", \"Amount\") VALUES (@Id, @OrderNumber, @Amount);",
+                new { Id = Guid.NewGuid(), OrderNumber = "PG-BIZ-LATE-LG-LAST", Amount = 122m },
+                tx);
+
+            await using var hookConn = new PassThroughDbConnection(
+                conn,
+                ownsInner: false,
+                afterNonQuery: sql =>
+                {
+                    if (sql.Contains("\"OutboxDeliveries\"", StringComparison.Ordinal) && Interlocked.Increment(ref deliveriesSeen) >= 2)
+                    {
+                        throw new OperationCanceledException("Simulated late OCE after last deliveries chunk (>500 deliveries).");
+                    }
+                });
+            await using var hookTx = hookConn.WrapExistingTransaction(tx);
+
+            await Assert.ThrowsAsync<OperationCanceledException>(() =>
+                pgProvider.EnqueueSingleAsync(
+                    hookConn,
+                    hookTx,
+                    "messaging",
+                    lastChunkMsg,
+                    lastChunkDels,
+                    TimeSpan.FromSeconds(10),
+                    CancellationToken.None));
+
+            await tx.CommitAsync();
+        }
+
+        Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM \"orders\".\"OrderRecords\" WHERE \"OrderNumber\" = 'PG-BIZ-LATE-LG-LAST';"));
+        Assert.Equal(0, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM \"messaging\".\"OutboxMessages\" WHERE \"MessageId\" = 'pg-late-lg-last';"));
+        Assert.Equal(deliveriesBeforeCase3, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM \"messaging\".\"OutboxDeliveries\";"));
+
+        // 6. Multi-chunk batch pre-send cancellation before Chunk 0 executes:
+        // OutboxMessages existence probe returns null so ROLLBACK TO SAVEPOINT is NOT attempted (avoids 3B001 -> 25P02).
+        var preCancelBatch = Enumerable.Range(0, 3)
+            .Select(i => new DapperPgOrderCreated(Guid.NewGuid(), $"PG-PRESEND-MR-{i:D2}", 50m + i))
+            .ToArray();
+
+        await using (var conn = new NpgsqlConnection(db.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var tx = await conn.BeginTransactionAsync();
+
+            await conn.ExecuteAsync(
+                "INSERT INTO \"orders\".\"OrderRecords\" (\"Id\", \"OrderNumber\", \"Amount\") VALUES (@Id, @OrderNumber, @Amount);",
+                new { Id = Guid.NewGuid(), OrderNumber = "PG-BIZ-PRESEND-MR", Amount = 133m },
+                tx);
+
+            using var cts = new CancellationTokenSource();
+            await using var hookConn = new PassThroughDbConnection(conn, ownsInner: false, beforeNonQuery: () => cts.Cancel());
+            await using var hookTx = hookConn.WrapExistingTransaction(tx);
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                batchPublisher.EnqueueBatchAsync(
+                    hookConn,
+                    hookTx,
+                    preCancelBatch,
+                    e => new DapperOutboxPublishOptions { MessageId = e.OrderNumber },
+                    cts.Token));
+
+            await tx.CommitAsync();
+        }
+
+        Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM \"orders\".\"OrderRecords\" WHERE \"OrderNumber\" = 'PG-BIZ-PRESEND-MR';"));
+        Assert.Equal(0, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM \"messaging\".\"OutboxMessages\" WHERE \"MessageId\" LIKE 'PG-PRESEND-MR-%';"));
+        Assert.Equal(deliveriesBeforeCase3, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM \"messaging\".\"OutboxDeliveries\";"));
+
+        // 7. >500 deliveries single enqueue pre-send cancellation before Chunk 0 executes:
+        // OutboxMessages existence probe returns null so ROLLBACK TO SAVEPOINT is NOT attempted (avoids 3B001 -> 25P02).
+        var preCancelLargeMsgId = Guid.NewGuid();
+        var preCancelLargeMsg = new OutboxMessageRecord(preCancelLargeMsgId, "pg-presend-lg", "evt", 1, "application/json", DateTime.UtcNow, null, null, null, null, null, "{}", "{}");
+        var preCancelLargeDels = Enumerable.Range(0, 505)
+            .Select(i => new OutboxDeliveryRecord(Guid.NewGuid(), preCancelLargeMsgId, "mem", $"publish:evt/v1:{i}", null, 0, 0, null))
+            .ToArray();
+
+        await using (var conn = new NpgsqlConnection(db.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var tx = await conn.BeginTransactionAsync();
+
+            await conn.ExecuteAsync(
+                "INSERT INTO \"orders\".\"OrderRecords\" (\"Id\", \"OrderNumber\", \"Amount\") VALUES (@Id, @OrderNumber, @Amount);",
+                new { Id = Guid.NewGuid(), OrderNumber = "PG-BIZ-PRESEND-LG", Amount = 144m },
+                tx);
+
+            using var cts = new CancellationTokenSource();
+            await using var hookConn = new PassThroughDbConnection(conn, ownsInner: false, beforeNonQuery: () => cts.Cancel());
+            await using var hookTx = hookConn.WrapExistingTransaction(tx);
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                pgProvider.EnqueueSingleAsync(
+                    hookConn,
+                    hookTx,
+                    "messaging",
+                    preCancelLargeMsg,
+                    preCancelLargeDels,
+                    TimeSpan.FromSeconds(10),
+                    cts.Token));
+
+            await tx.CommitAsync();
+        }
+
+        Assert.Equal(1, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM \"orders\".\"OrderRecords\" WHERE \"OrderNumber\" = 'PG-BIZ-PRESEND-LG';"));
+        Assert.Equal(0, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM \"messaging\".\"OutboxMessages\" WHERE \"MessageId\" = 'pg-presend-lg';"));
+        Assert.Equal(deliveriesBeforeCase3, await db.QueryScalarAsync<int>("SELECT COUNT(*) FROM \"messaging\".\"OutboxDeliveries\";"));
+    }
+
     private sealed class CapturingLoggerProvider : ILoggerProvider
     {
         public List<(int EventId, LogLevel Level, string Message)> Logs { get; } = [];
@@ -913,7 +1232,11 @@ public sealed class DapperPostgreSqlProviderIntegrationTests(DapperPostgreSqlCon
         }
     }
 
-    private sealed class PassThroughDbConnection(DbConnection inner, bool ownsInner = true, Action? beforeNonQuery = null) : DbConnection
+    private sealed class PassThroughDbConnection(
+        DbConnection inner,
+        bool ownsInner = true,
+        Action? beforeNonQuery = null,
+        Action<string>? afterNonQuery = null) : DbConnection
     {
         [AllowNull]
         public override string ConnectionString { get => inner.ConnectionString; set => inner.ConnectionString = value ?? string.Empty; }
@@ -930,7 +1253,7 @@ public sealed class DapperPostgreSqlProviderIntegrationTests(DapperPostgreSqlCon
         protected override DbTransaction BeginDbTransaction(IsolationLevel isolationLevel) =>
             new PassThroughDbTransaction(this, inner.BeginTransaction(isolationLevel), ownsInner: true);
         protected override DbCommand CreateDbCommand() =>
-            new PassThroughDbCommand(this, inner.CreateCommand(), beforeNonQuery);
+            new PassThroughDbCommand(this, inner.CreateCommand(), beforeNonQuery, afterNonQuery);
         protected override void Dispose(bool disposing)
         {
             if (disposing && ownsInner) inner.Dispose();
@@ -964,7 +1287,11 @@ public sealed class DapperPostgreSqlProviderIntegrationTests(DapperPostgreSqlCon
         }
     }
 
-    private sealed class PassThroughDbCommand(PassThroughDbConnection conn, DbCommand inner, Action? beforeNonQuery = null) : DbCommand
+    private sealed class PassThroughDbCommand(
+        PassThroughDbConnection conn,
+        DbCommand inner,
+        Action? beforeNonQuery = null,
+        Action<string>? afterNonQuery = null) : DbCommand
     {
         private DbConnection? _conn = conn;
         private DbTransaction? _tx;
@@ -989,8 +1316,21 @@ public sealed class DapperPostgreSqlProviderIntegrationTests(DapperPostgreSqlCon
         }
         public override void Cancel() => inner.Cancel();
         public override void Prepare() => inner.Prepare();
-        public override int ExecuteNonQuery() { beforeNonQuery?.Invoke(); return inner.ExecuteNonQuery(); }
-        public override Task<int> ExecuteNonQueryAsync(CancellationToken cancellationToken) { beforeNonQuery?.Invoke(); return inner.ExecuteNonQueryAsync(cancellationToken); }
+        public override int ExecuteNonQuery()
+        {
+            beforeNonQuery?.Invoke();
+            var result = inner.ExecuteNonQuery();
+            afterNonQuery?.Invoke(inner.CommandText);
+            return result;
+        }
+
+        public override async Task<int> ExecuteNonQueryAsync(CancellationToken cancellationToken)
+        {
+            beforeNonQuery?.Invoke();
+            var result = await inner.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            afterNonQuery?.Invoke(inner.CommandText);
+            return result;
+        }
         public override object? ExecuteScalar() => inner.ExecuteScalar();
         public override Task<object?> ExecuteScalarAsync(CancellationToken cancellationToken) => inner.ExecuteScalarAsync(cancellationToken);
         protected override DbDataReader ExecuteDbDataReader(CommandBehavior behavior) => inner.ExecuteReader(behavior);
