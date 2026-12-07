@@ -6,6 +6,16 @@ using Microsoft.Extensions.Options;
 namespace Aster.Messaging.Persistence.EntityFrameworkCore;
 
 /// <summary>
+/// Internal test/harness-only DI marker allowing retention windows shorter than 1 hour (must still be positive).
+/// Kept separate from <see cref="MessagingCleanupOptions"/> so configuration binding with
+/// <c>BindNonPublicProperties = true</c> cannot bypass the 1-hour production safety floor.
+/// </summary>
+internal sealed class MessagingCleanupShortRetentionOverride
+{
+    public bool AllowShortRetention { get; init; }
+}
+
+/// <summary>
 /// Background hosted service that periodically deletes expired published outbox messages,
 /// processed inbox records, and optionally completed saga state rows in bounded batches
 /// (tech-design-p6-p9 §2.6, §R1.10, §R1.11).
@@ -28,6 +38,7 @@ internal sealed class MessagingCleanupService : BackgroundService
     private readonly TimeProvider _timeProvider;
     private readonly PersistenceTelemetry _telemetry;
     private readonly bool _ownsTelemetry;
+    private readonly bool _allowShortRetention;
 
     public MessagingCleanupService(
         IOptions<MessagingCleanupOptions> options,
@@ -36,7 +47,8 @@ internal sealed class MessagingCleanupService : BackgroundService
         IMessagingTopology? topology = null,
         ILogger<MessagingCleanupService>? logger = null,
         TimeProvider? timeProvider = null,
-        PersistenceTelemetry? telemetry = null)
+        PersistenceTelemetry? telemetry = null,
+        MessagingCleanupShortRetentionOverride? shortRetentionOverride = null)
     {
         ArgumentNullException.ThrowIfNull(options);
 
@@ -46,6 +58,7 @@ internal sealed class MessagingCleanupService : BackgroundService
         _topology = topology;
         _logger = logger ?? NullLogger<MessagingCleanupService>.Instance;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _allowShortRetention = shortRetentionOverride?.AllowShortRetention == true;
         if (telemetry is not null)
         {
             _telemetry = telemetry;
@@ -214,14 +227,29 @@ internal sealed class MessagingCleanupService : BackgroundService
             errors.Add($"MessagingCleanupOptions.Interval must be between 10 seconds and 1 day (actual: {_options.Interval}).");
         }
 
-        if (_options.PublishedOutboxRetention < MinRetention)
+        if (_allowShortRetention)
         {
-            errors.Add($"MessagingCleanupOptions.PublishedOutboxRetention must be at least 1 hour (actual: {_options.PublishedOutboxRetention}).");
-        }
+            if (_options.PublishedOutboxRetention <= TimeSpan.Zero)
+            {
+                errors.Add($"MessagingCleanupOptions.PublishedOutboxRetention must be positive (actual: {_options.PublishedOutboxRetention}).");
+            }
 
-        if (_options.ProcessedInboxRetention < MinRetention)
+            if (_options.ProcessedInboxRetention <= TimeSpan.Zero)
+            {
+                errors.Add($"MessagingCleanupOptions.ProcessedInboxRetention must be positive (actual: {_options.ProcessedInboxRetention}).");
+            }
+        }
+        else
         {
-            errors.Add($"MessagingCleanupOptions.ProcessedInboxRetention must be at least 1 hour (actual: {_options.ProcessedInboxRetention}).");
+            if (_options.PublishedOutboxRetention < MinRetention)
+            {
+                errors.Add($"MessagingCleanupOptions.PublishedOutboxRetention must be at least 1 hour (actual: {_options.PublishedOutboxRetention}).");
+            }
+
+            if (_options.ProcessedInboxRetention < MinRetention)
+            {
+                errors.Add($"MessagingCleanupOptions.ProcessedInboxRetention must be at least 1 hour (actual: {_options.ProcessedInboxRetention}).");
+            }
         }
 
         if (_options.CompletedSagaRetention is { } sagaRetention && sagaRetention <= TimeSpan.Zero)

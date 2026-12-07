@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+using System.Data.SqlTypes;
 using System.Diagnostics;
 using System.Text.Json;
 using Aster.LoadHarness.Reporting;
@@ -466,6 +468,320 @@ public sealed class SoakAndChaosHarnessTests
 
             var chaosMd = await File.ReadAllTextAsync(Path.Combine(tempDir, "summary.md"));
             Assert.Contains("Chaos Fault & Recovery", chaosMd, StringComparison.Ordinal);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void SqlMemoryAndContainerMemoryCliOptions_ParseAndValidateBounds()
+    {
+        var defaults = ParseResult.Parse(["--scenario", "soak.outbox.sqlserver.rabbitmq"]);
+        Assert.Equal(ParseOutcome.Ok, defaults.Outcome);
+        Assert.Null(defaults.Options!.SqlMemoryMb);
+        Assert.Null(defaults.Options.ContainerMemoryMb);
+        Assert.Equal(2048, defaults.Options.ResolveContainerMemoryMb());
+        Assert.Equal(1536, defaults.Options.ResolveSqlMemoryMb());
+
+        var customContainer = ParseResult.Parse([
+            "--scenario", "soak.outbox.sqlserver.rabbitmq",
+            "--container-memory-mb", "4096",
+        ]);
+        Assert.Equal(ParseOutcome.Ok, customContainer.Outcome);
+        Assert.Equal(4096, customContainer.Options!.ResolveContainerMemoryMb());
+        Assert.Equal(3072, customContainer.Options.ResolveSqlMemoryMb());
+
+        var explicitBoth = ParseResult.Parse([
+            "--scenario", "soak.outbox.sqlserver.rabbitmq",
+            "--container-memory-mb", "4096",
+            "--sql-memory-mb", "2560",
+        ]);
+        Assert.Equal(ParseOutcome.Ok, explicitBoth.Outcome);
+        Assert.Equal(4096, explicitBoth.Options!.ResolveContainerMemoryMb());
+        Assert.Equal(2560, explicitBoth.Options.ResolveSqlMemoryMb());
+
+        var explicitSqlOnly = ParseResult.Parse([
+            "--scenario", "outbox.sqlserver.rabbitmq",
+            "--sql-memory-mb", "1024",
+        ]);
+        Assert.Equal(ParseOutcome.Ok, explicitSqlOnly.Outcome);
+        Assert.Equal(2048, explicitSqlOnly.Options!.ResolveContainerMemoryMb());
+        Assert.Equal(1024, explicitSqlOnly.Options.ResolveSqlMemoryMb());
+
+        string[][] invalid =
+        [
+            ["--scenario", "soak.outbox.sqlserver.rabbitmq", "--sql-memory-mb", "0"],
+            ["--scenario", "soak.outbox.sqlserver.rabbitmq", "--sql-memory-mb", "255"],
+            ["--scenario", "soak.outbox.sqlserver.rabbitmq", "--sql-memory-mb", "3072"],
+            ["--scenario", "soak.outbox.sqlserver.rabbitmq", "--container-memory-mb", "256"],
+            ["--scenario", "soak.outbox.sqlserver.rabbitmq", "--container-memory-mb", "1024", "--sql-memory-mb", "1536"],
+        ];
+
+        foreach (var args in invalid)
+        {
+            var res = ParseResult.Parse(args);
+            Assert.Equal(ParseOutcome.InvalidArgs, res.Outcome);
+        }
+    }
+
+    [Fact]
+    public void SoakInFlightCliOptions_ParseAndValidateBounds()
+    {
+        var defaults = ParseResult.Parse(["--scenario", "soak.rabbitmq.e2e"]);
+        Assert.Equal(ParseOutcome.Ok, defaults.Outcome);
+        Assert.Null(defaults.Options!.SoakInFlight);
+        Assert.Equal(32, defaults.Options.ResolveSoakInFlight(32));
+
+        var explicitVal = ParseResult.Parse(["--scenario", "soak.rabbitmq.e2e", "--soak-in-flight", "16"]);
+        Assert.Equal(ParseOutcome.Ok, explicitVal.Outcome);
+        Assert.Equal(16, explicitVal.Options!.SoakInFlight);
+        Assert.Equal(16, explicitVal.Options.ResolveSoakInFlight(32));
+
+        string[][] invalid =
+        [
+            ["--scenario", "soak.rabbitmq.e2e", "--soak-in-flight", "0"],
+            ["--scenario", "soak.rabbitmq.e2e", "--soak-in-flight", "257"],
+            ["--scenario", "soak.rabbitmq.e2e", "--soak-in-flight", "abc"],
+        ];
+
+        foreach (var args in invalid)
+        {
+            var res = ParseResult.Parse(args);
+            Assert.Equal(ParseOutcome.InvalidArgs, res.Outcome);
+        }
+    }
+
+    [Fact]
+    public async Task SoakRatePacer_PipelinedInFlight_ExecutesConcurrentlyAndEmitsContiguousSequences()
+    {
+        var published = new System.Collections.Concurrent.ConcurrentBag<long>();
+        var currentActive = 0;
+        var maxObservedActive = 0;
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        var totalTask = SoakRatePacer.RunAsync(
+            targetRatePerSecond: 10_000,
+            workerCount: 2,
+            maxBatchPerTick: 1,
+            publishBatchAsync: async (startSeq, count, ct) =>
+            {
+                var active = Interlocked.Increment(ref currentActive);
+                while (true)
+                {
+                    var prev = Volatile.Read(ref maxObservedActive);
+                    if (active <= prev || Interlocked.CompareExchange(ref maxObservedActive, active, prev) == prev)
+                    {
+                        break;
+                    }
+                }
+
+                if (active >= 4)
+                {
+                    gate.TrySetResult();
+                }
+
+                await gate.Task.WaitAsync(TimeSpan.FromSeconds(2), ct);
+                for (var i = 0; i < count; i++)
+                {
+                    published.Add(startSeq + i);
+                }
+
+                Interlocked.Decrement(ref currentActive);
+            },
+            duration: TimeSpan.FromMilliseconds(350),
+            cancellationToken: cts.Token,
+            maxInFlightPerWorker: 4);
+
+        var total = await totalTask;
+        Assert.True(maxObservedActive > 2, $"Expected pipelined concurrency > workerCount (2), observed {maxObservedActive}.");
+        Assert.Equal(total, published.Count);
+        var distinct = published.OrderBy(static x => x).ToArray();
+        Assert.Equal(Enumerable.Range(0, (int)total).Select(static x => (long)x), distinct);
+    }
+
+    [Fact]
+    public async Task LoadReporter_ReportsEffectiveOutboxConcurrencyAndBatch_AndSqlMemoryLimit()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"aster-load-effective-knobs-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var options = ParseResult.Parse(["--scenario", "soak.outbox.sqlserver.rabbitmq"]).Options!;
+            var run = new LoadRunResult
+            {
+                Scenario = "soak.outbox.sqlserver.rabbitmq",
+                RunIndex = 1,
+                Passed = true,
+                ExpectedMessages = 1_000,
+                UniqueReceivedMessages = 1_000,
+                DuplicateMessages = 0,
+                ElapsedSeconds = 1.0,
+                MessagesPerSecond = 1_000.0,
+            };
+
+            await LoadReporter.WriteReportsAsync(tempDir, "abc1234", options, [run], "repro");
+
+            var summaryMd = await File.ReadAllTextAsync(Path.Combine(tempDir, "summary.md"));
+            Assert.Contains("outbox-concurrency=4", summaryMd, StringComparison.Ordinal);
+            Assert.Contains("outbox-batch=100", summaryMd, StringComparison.Ordinal);
+            Assert.Contains("MSSQL_MEMORY_LIMIT_MB=1536", summaryMd, StringComparison.Ordinal);
+
+            var jsonl = await File.ReadAllLinesAsync(Path.Combine(tempDir, "soak.outbox.sqlserver.rabbitmq.jsonl"));
+            using var doc = JsonDocument.Parse(jsonl[0]);
+            var knobs = doc.RootElement.GetProperty("knobs");
+            Assert.Equal(4, knobs.GetProperty("outboxConcurrency").GetInt32());
+            Assert.Equal(100, knobs.GetProperty("outboxBatch").GetInt32());
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void SoakSharedRunner_ResolvePacing_KeepsSequentialDefaultForKafka_AndRestoresBatchPerTickWhenInFlightIs1()
+    {
+        var kafkaDefaults = ParseResult.Parse(["--scenario", "soak.kafka.e2e"]).Options!;
+        var kafkaPacing = Aster.LoadHarness.Scenarios.Soak.SoakSharedRunner.ResolvePacing(
+            kafkaDefaults, targetRate: 20_000.0, workerCount: 16, defaultInFlightPerWorker: 1);
+        Assert.Equal(1, kafkaPacing.MaxInFlightPerWorker);
+        Assert.Equal(50, kafkaPacing.MaxBatchPerTick);
+
+        var kafkaOptIn = ParseResult.Parse(["--scenario", "soak.kafka.e2e", "--soak-in-flight", "16"]).Options!;
+        var kafkaOptInPacing = Aster.LoadHarness.Scenarios.Soak.SoakSharedRunner.ResolvePacing(
+            kafkaOptIn, targetRate: 20_000.0, workerCount: 16, defaultInFlightPerWorker: 1);
+        Assert.Equal(16, kafkaOptInPacing.MaxInFlightPerWorker);
+        Assert.Equal(1, kafkaOptInPacing.MaxBatchPerTick);
+
+        var rmqDefaults = ParseResult.Parse(["--scenario", "soak.rabbitmq.e2e"]).Options!;
+        var rmqPacing = Aster.LoadHarness.Scenarios.Soak.SoakSharedRunner.ResolvePacing(
+            rmqDefaults, targetRate: 8_000.0, workerCount: 16, defaultInFlightPerWorker: 32);
+        Assert.Equal(32, rmqPacing.MaxInFlightPerWorker);
+        Assert.Equal(1, rmqPacing.MaxBatchPerTick);
+
+        var rmqLegacySingle = ParseResult.Parse(["--scenario", "soak.rabbitmq.e2e", "--soak-in-flight", "1"]).Options!;
+        var rmqLegacyPacing = Aster.LoadHarness.Scenarios.Soak.SoakSharedRunner.ResolvePacing(
+            rmqLegacySingle, targetRate: 8_000.0, workerCount: 16, defaultInFlightPerWorker: 32);
+        Assert.Equal(1, rmqLegacyPacing.MaxInFlightPerWorker);
+        Assert.Equal(25, rmqLegacyPacing.MaxBatchPerTick);
+
+        var batchOpts = ParseResult.Parse(["--scenario", "soak.rabbitmq.e2e", "--publish-mode", "batch", "--batch-size", "75"]).Options!;
+        var batchPacing = Aster.LoadHarness.Scenarios.Soak.SoakSharedRunner.ResolvePacing(
+            batchOpts, targetRate: 8_000.0, workerCount: 16, defaultInFlightPerWorker: 4);
+        Assert.Equal(4, batchPacing.MaxInFlightPerWorker);
+        Assert.Equal(75, batchPacing.MaxBatchPerTick);
+    }
+
+    [Fact]
+    public void SoakOutboxSqlServerRabbitMqScenario_CreateSqlSequentialLowerBound_OrdersBelowFutureAndMatchesSqlGuidTimestampLayout()
+    {
+        var t0 = new DateTimeOffset(2026, 12, 7, 15, 0, 0, TimeSpan.Zero);
+        var olderCutoff = Aster.LoadHarness.Scenarios.Soak.SoakOutboxSqlServerRabbitMqScenario.CreateSqlSequentialLowerBound(t0.AddSeconds(-5));
+        var cutoff = Aster.LoadHarness.Scenarios.Soak.SoakOutboxSqlServerRabbitMqScenario.CreateSqlSequentialLowerBound(t0);
+        var newerCutoff = Aster.LoadHarness.Scenarios.Soak.SoakOutboxSqlServerRabbitMqScenario.CreateSqlSequentialLowerBound(t0.AddSeconds(5));
+
+        Assert.True(new SqlGuid(olderCutoff).CompareTo(new SqlGuid(cutoff)) < 0);
+        Assert.True(new SqlGuid(cutoff).CompareTo(new SqlGuid(newerCutoff)) < 0);
+
+        var bytes = cutoff.ToByteArray();
+        Span<byte> paddedMs = stackalloc byte[8];
+        bytes.AsSpan(10, 6).CopyTo(paddedMs[2..]);
+        Assert.Equal(t0.ToUnixTimeMilliseconds(), BinaryPrimitives.ReadInt64BigEndian(paddedMs));
+        Assert.Equal(0x80, bytes[8]);
+        Assert.Equal(0, bytes[9]);
+        for (var i = 0; i < 8; i++)
+        {
+            Assert.Equal(0, bytes[i]);
+        }
+    }
+
+    [Fact]
+    public async Task LoadReporter_WritesOutboxSoakIdModeIndexStatsAndDeadlockCount_ToJsonlAndSummary()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"aster-outbox-soak-diag-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var run = new LoadRunResult
+            {
+                Scenario = "soak.outbox.sqlserver.rabbitmq",
+                RunIndex = 1,
+                Passed = true,
+                ExpectedMessages = 10_000,
+                UniqueReceivedMessages = 10_000,
+                DuplicateMessages = 0,
+                ElapsedSeconds = 60.0,
+                MessagesPerSecond = 166.7,
+                Soak = new SoakSummary
+                {
+                    DurationSeconds = 60.0,
+                    WarmupSeconds = 10.0,
+                    TargetRateMsgPerSec = 1_200.0,
+                    SampleCount = 2,
+                    BaselineRssBytes = 150_000_000L,
+                    PeakRssBytes = 155_000_000L,
+                    FinalRssBytes = 152_000_000L,
+                    RssNetGrowthPercent = 1.33,
+                    RssGrowthPercentPerHour = 2.0,
+                    Gen2Delta = 1,
+                    BaselineHandles = 500,
+                    FinalHandles = 510,
+                    PeakHandles = 520,
+                    BaselineTcpConnections = 10,
+                    FinalTcpConnections = 10,
+                    PeakTcpConnections = 12,
+                    OutboxIdMode = "sqlserver-monotonic",
+                    CleanupDeadlockCount = 3,
+                    BatchMarkFailedCount = 0,
+                    MarkPublishedFailedCount = 0,
+                    LeaseLostCount = 0,
+                    TotalWarningCount = 3,
+                    OutboxIndexStats =
+                    [
+                        new SoakOutboxIndexStats("OutboxMessages", "PK_OutboxMessages", 42.5, 68.4, 512, 512, 10_000),
+                        new SoakOutboxIndexStats("OutboxDeliveries", "PK_OutboxDeliveries", 31.0, 72.1, 128, 128, 10_000),
+                    ],
+                },
+            };
+
+            var opts = new LoadOptions
+            {
+                Scenario = "soak.outbox.sqlserver.rabbitmq",
+                SoakDuration = TimeSpan.FromMinutes(1),
+                SoakWarmup = TimeSpan.FromSeconds(10),
+                Repeat = 1,
+            };
+
+            await LoadReporter.WriteReportsAsync(tempDir, "abc1234", opts, [run], "repro");
+
+            var jsonl = await File.ReadAllLinesAsync(Path.Combine(tempDir, "soak.outbox.sqlserver.rabbitmq.jsonl"));
+            Assert.Single(jsonl);
+            using (var doc = JsonDocument.Parse(jsonl[0]))
+            {
+                var soakEl = doc.RootElement.GetProperty("soak");
+                Assert.Equal("sqlserver-monotonic", soakEl.GetProperty("outboxIdMode").GetString());
+                Assert.Equal(3, soakEl.GetProperty("cleanupDeadlockCount").GetInt32());
+                var idxArr = soakEl.GetProperty("outboxIndexStats");
+                Assert.Equal(2, idxArr.GetArrayLength());
+                Assert.Equal("PK_OutboxMessages", idxArr[0].GetProperty("indexName").GetString());
+                Assert.Equal(512, idxArr[0].GetProperty("leafAllocationCount").GetInt64());
+            }
+
+            var md = await File.ReadAllTextAsync(Path.Combine(tempDir, "summary.md"));
+            Assert.Contains("Outbox Soak Diagnostics", md, StringComparison.Ordinal);
+            Assert.Contains("sqlserver-monotonic", md, StringComparison.Ordinal);
+            Assert.Contains("Cleanup Deadlocks (3202)", md, StringComparison.Ordinal);
+            Assert.Contains("`OutboxMessages.PK_OutboxMessages`", md, StringComparison.Ordinal);
+            Assert.Contains("Leaf Allocations", md, StringComparison.Ordinal);
         }
         finally
         {

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.Json.Serialization;
 using DotNet.Testcontainers.Builders;
 using DotNet.Testcontainers.Configurations;
 using DotNet.Testcontainers.Containers;
@@ -67,7 +68,30 @@ public sealed record SoakSummary
     public int? FinalBrokerChannels { get; init; }
     public int? PeakBrokerChannels { get; init; }
     public string? SamplesFile { get; init; }
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? OutboxIdMode { get; init; }
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? CleanupDeadlockCount { get; init; }
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? BatchMarkFailedCount { get; init; }
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? MarkPublishedFailedCount { get; init; }
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LeaseLostCount { get; init; }
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? TotalWarningCount { get; init; }
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<SoakOutboxIndexStats>? OutboxIndexStats { get; init; }
 }
+
+public sealed record SoakOutboxIndexStats(
+    string TableName,
+    string IndexName,
+    double AvgFragmentationPercent,
+    double AvgPageSpaceUsedPercent,
+    long PageCount,
+    long LeafAllocationCount,
+    long LeafInsertCount);
 
 public sealed record ChaosSummary
 {
@@ -175,18 +199,21 @@ public sealed class LoadRunContext : IAsyncDisposable
         }
     }
 
-    public static TBuilder ApplyContainerLimits<TBuilder, TContainer, TConfiguration>(TBuilder builder)
+    public static TBuilder ApplyContainerLimits<TBuilder, TContainer, TConfiguration>(
+        TBuilder builder,
+        long? memoryBytes = null)
         where TBuilder : ContainerBuilder<TBuilder, TContainer, TConfiguration>
         where TContainer : IContainer
         where TConfiguration : IContainerConfiguration
     {
+        var effectiveMemoryBytes = memoryBytes ?? ContainerMemoryBytes;
         return builder
             .WithCleanUp(true)
             .WithCreateParameterModifier(p =>
             {
                 p.HostConfig ??= new();
                 p.HostConfig.NanoCPUs = ContainerCpuNanoCores;
-                p.HostConfig.Memory = ContainerMemoryBytes;
+                p.HostConfig.Memory = effectiveMemoryBytes;
             });
     }
 

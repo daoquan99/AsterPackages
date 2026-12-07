@@ -1,6 +1,7 @@
 using System.Data;
 using System.Data.Common;
 using Aster.Messaging.Transport;
+using Aster.Messaging.Persistence;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -12,13 +13,37 @@ internal sealed class DapperOutboxPublisher(
     IMessageEnvelopeFactory envelopeFactory,
     TimeProvider timeProvider,
     ILogger<DapperOutboxPublisher> logger,
-    IMessagingTopology? topology = null)
+    IMessagingTopology? topology = null,
+    IOutboxIdGenerator? idGenerator = null)
     : IDapperOutboxPublisher, IDapperOutboxBatchPublisher
 {
     private const int MaxBatchMessages = 1_000;
     private const int MaxNotBeforeDays = 365;
 
     private readonly AsterDapperMessagingOptions _options = optionsAccessor.Value;
+    private readonly IOutboxIdGenerator _idGenerator = ResolveIdGenerator(provider, idGenerator);
+
+    /// <summary>
+    /// Resolves the outbox ID generator using <see cref="IDapperPersistenceProvider.ProviderName"/> as the single
+    /// source of truth (<c>"SqlServer"</c> vs <c>"PostgreSql"</c>); <paramref name="explicitGenerator"/> serves only
+    /// as a fallback for custom/unrecognized providers in unit tests.
+    /// </summary>
+    private static IOutboxIdGenerator ResolveIdGenerator(
+        IDapperPersistenceProvider provider,
+        IOutboxIdGenerator? explicitGenerator)
+    {
+        if (string.Equals(provider.ProviderName, "SqlServer", StringComparison.OrdinalIgnoreCase))
+        {
+            return SqlServerOutboxIdGenerator.Shared;
+        }
+
+        if (string.Equals(provider.ProviderName, "PostgreSql", StringComparison.OrdinalIgnoreCase))
+        {
+            return UuidV7DapperOutboxIdGenerator.Instance;
+        }
+
+        return explicitGenerator ?? UuidV7DapperOutboxIdGenerator.Instance;
+    }
 
     public Task EnqueueAsync<TMessage>(TMessage message) where TMessage : notnull =>
         EnqueueAsync(message, null, CancellationToken.None);
@@ -76,9 +101,9 @@ internal sealed class DapperOutboxPublisher(
 
         ValidateConnectionAndTransaction(connection, transaction);
 
-        var utcNow = timeProvider.GetUtcNow().UtcDateTime;
+        var nowOffset = timeProvider.GetUtcNow();
         var deliveryOrdinal = 0;
-        var built = BuildValidatedEntry(message, options, utcNow, batchTimestampMs: null, ref deliveryOrdinal);
+        var built = BuildValidatedEntry(message, options, nowOffset, isBatch: false, ref deliveryOrdinal);
 
         await provider.EnqueueSingleAsync(
             connection,
@@ -158,8 +183,6 @@ internal sealed class DapperOutboxPublisher(
         ValidateConnectionAndTransaction(connection, transaction);
 
         var nowOffset = timeProvider.GetUtcNow();
-        var utcNow = nowOffset.UtcDateTime;
-        var batchTimestampMs = nowOffset.ToUnixTimeMilliseconds();
         var deliveryOrdinal = 0;
         var builtMessages = new List<OutboxMessageRecord>(messages.Count);
         var builtDeliveries = new List<OutboxDeliveryRecord>(messages.Count);
@@ -175,7 +198,7 @@ internal sealed class DapperOutboxPublisher(
             }
 
             var itemOptions = options?.Invoke(msg);
-            var entry = BuildValidatedEntry(msg, itemOptions, utcNow, batchTimestampMs, ref deliveryOrdinal);
+            var entry = BuildValidatedEntry(msg, itemOptions, nowOffset, isBatch: true, ref deliveryOrdinal);
 
             if (!seenMessageIds.Add(entry.Message.MessageId))
             {
@@ -242,10 +265,11 @@ internal sealed class DapperOutboxPublisher(
     private (OutboxMessageRecord Message, IReadOnlyList<OutboxDeliveryRecord> Deliveries) BuildValidatedEntry<TMessage>(
         TMessage message,
         DapperOutboxPublishOptions? publishOptions,
-        DateTime utcNow,
-        long? batchTimestampMs,
+        DateTimeOffset nowOffset,
+        bool isBatch,
         ref int deliveryOrdinal) where TMessage : notnull
     {
+        var utcNow = nowOffset.UtcDateTime;
         DateTime? scheduledNextAttemptAtUtc = null;
         if (publishOptions?.NotBefore is { } notBefore)
         {
@@ -295,7 +319,7 @@ internal sealed class DapperOutboxPublisher(
         var transports = ResolveTransports(publishOptions);
         var destination = ResolveDestination(envelope, validatedSendTo, publishOptions);
 
-        var messageEntityId = DapperGuidGenerator.NewSequentialId(timeProvider);
+        var messageEntityId = _idGenerator.NewId(nowOffset);
         var messageCreatedUtc = envelope.CreatedAtUtc.UtcDateTime;
 
         var msgRecord = new OutboxMessageRecord(
@@ -316,9 +340,9 @@ internal sealed class DapperOutboxPublisher(
         var deliveries = new OutboxDeliveryRecord[transports.Count];
         for (var i = 0; i < transports.Count; i++)
         {
-            var deliveryId = batchTimestampMs.HasValue
-                ? DapperGuidGenerator.NewBatchSequentialGuid(batchTimestampMs.Value, deliveryOrdinal++)
-                : DapperGuidGenerator.NewSequentialId(timeProvider);
+            var deliveryId = isBatch
+                ? _idGenerator.NewBatchId(nowOffset, deliveryOrdinal++)
+                : _idGenerator.NewId(nowOffset);
 
             deliveries[i] = new OutboxDeliveryRecord(
                 deliveryId,

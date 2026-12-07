@@ -97,8 +97,8 @@ public static class LoadReporter
             Knobs: new JsonRunKnobs(
                 PublishMode: options.PublishMode == PublishMode.Batch ? "batch" : "single",
                 BatchSize: options.BatchSize,
-                OutboxConcurrency: options.OutboxConcurrency,
-                OutboxBatch: options.OutboxBatch,
+                OutboxConcurrency: options.ResolveOutboxConcurrency(),
+                OutboxBatch: options.ResolveOutboxBatch(),
                 KafkaLingerMs: options.KafkaLingerMs,
                 KafkaBatchBytes: options.KafkaBatchBytes,
                 KafkaCompression: options.KafkaCompression.ToString().ToLowerInvariant(),
@@ -200,7 +200,11 @@ public static class LoadReporter
         sb.AppendLine(CultureInfo.InvariantCulture, $"- **Hybrid CPU:** {hybridText}");
         sb.AppendLine(CultureInfo.InvariantCulture, $"- **Process affinity:** {affinityText}");
         sb.AppendLine(CultureInfo.InvariantCulture, $"- **Power source:** {power.DisplayText}");
-        sb.AppendLine("- **Container limits:** 2 CPU (`NanoCPUs=2000000000`), 2 GiB RAM (`MSSQL_MEMORY_LIMIT_MB=2048` for SQL Server)");
+        var containerMb = options.ResolveContainerMemoryMb();
+        var ramDisplay = containerMb % 1024 == 0
+            ? $"{containerMb / 1024} GiB RAM"
+            : $"{containerMb} MiB RAM";
+        sb.AppendLine(CultureInfo.InvariantCulture, $"- **Container limits:** 2 CPU (`NanoCPUs=2000000000`), {ramDisplay} (`MSSQL_MEMORY_LIMIT_MB={options.ResolveSqlMemoryMb()}` for SQL Server)");
         var prefetchDisplay = options.FormatEffectivePrefetch();
         var budgetDisplay = options.RabbitPrefetchBudgetBytes switch
         {
@@ -208,7 +212,7 @@ public static class LoadReporter
             0 => "unlimited",
             { } bytes => bytes.ToString(CultureInfo.InvariantCulture),
         };
-        sb.AppendLine(CultureInfo.InvariantCulture, $"- **Knobs:** `publish-mode={(options.PublishMode == PublishMode.Batch ? "batch" : "single")}`, `batch-size={options.BatchSize}`, `outbox-concurrency={options.OutboxConcurrency}`, `outbox-batch={options.OutboxBatch}`, `kafka-linger-ms={options.KafkaLingerMs?.ToString(CultureInfo.InvariantCulture) ?? "default"}`, `kafka-batch-bytes={options.KafkaBatchBytes?.ToString(CultureInfo.InvariantCulture) ?? "default"}`, `kafka-compression={options.KafkaCompression.ToString().ToLowerInvariant()}`, `inbox-check={(options.InboxCheck == InboxCheckMode.CheckFirst ? "check-first" : "insert-first")}`, `affinity={options.Affinity}`, `prefetch={prefetchDisplay}`, `rabbit-separate-connections={(options.RabbitSeparateConnections is { } sep ? (sep ? "true" : "false") : "default")}`, `rabbit-publisher-channels={options.RabbitPublisherChannels?.ToString(CultureInfo.InvariantCulture) ?? "default"}`, `rabbit-prefetch-budget-bytes={budgetDisplay}`, `rabbit-max-message-bytes={options.RabbitMaxMessageBytes?.ToString(CultureInfo.InvariantCulture) ?? "default"}`");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"- **Knobs:** `publish-mode={(options.PublishMode == PublishMode.Batch ? "batch" : "single")}`, `batch-size={options.BatchSize}`, `outbox-concurrency={options.ResolveOutboxConcurrency()}`, `outbox-batch={options.ResolveOutboxBatch()}`, `kafka-linger-ms={options.KafkaLingerMs?.ToString(CultureInfo.InvariantCulture) ?? "default"}`, `kafka-batch-bytes={options.KafkaBatchBytes?.ToString(CultureInfo.InvariantCulture) ?? "default"}`, `kafka-compression={options.KafkaCompression.ToString().ToLowerInvariant()}`, `inbox-check={(options.InboxCheck == InboxCheckMode.CheckFirst ? "check-first" : "insert-first")}`, `affinity={options.Affinity}`, `prefetch={prefetchDisplay}`, `rabbit-separate-connections={(options.RabbitSeparateConnections is { } sep ? (sep ? "true" : "false") : "default")}`, `rabbit-publisher-channels={options.RabbitPublisherChannels?.ToString(CultureInfo.InvariantCulture) ?? "default"}`, `rabbit-prefetch-budget-bytes={budgetDisplay}`, `rabbit-max-message-bytes={options.RabbitMaxMessageBytes?.ToString(CultureInfo.InvariantCulture) ?? "default"}`");
         sb.AppendLine();
         sb.AppendLine("## Results");
         sb.AppendLine();
@@ -264,6 +268,43 @@ public static class LoadReporter
                 sb.AppendLine(string.Create(
                     CultureInfo.InvariantCulture,
                     $"| {r.RunIndex} | {s.DurationSeconds:F1} | {s.WarmupSeconds:F1} | {s.TargetRateMsgPerSec:F1} | {s.SampleCount} | {s.BaselineRssBytes / (1024.0 * 1024.0):F1} | {s.PeakRssBytes / (1024.0 * 1024.0):F1} | {s.FinalRssBytes / (1024.0 * 1024.0):F1} | {s.RssNetGrowthPercent:F2} | {s.RssGrowthPercentPerHour:F2} | {s.Gen2Delta} | {s.BaselineHandles}/{s.PeakHandles}/{s.FinalHandles} | {s.BaselineTcpConnections}/{s.PeakTcpConnections}/{s.FinalTcpConnections} | {connText} | {chText} |"));
+            }
+
+            if (runs.Any(static r => r.Soak is { } s && (s.OutboxIdMode is not null || s.CleanupDeadlockCount.HasValue || s.TotalWarningCount.HasValue || s.OutboxIndexStats is { Count: > 0 })))
+            {
+                sb.AppendLine();
+                sb.AppendLine("### Outbox Soak Diagnostics");
+                sb.AppendLine();
+                sb.AppendLine("| Run | Outbox ID Mode | Cleanup Deadlocks (3202) | BatchMarkFailed (3061) | MarkPublishedFailed (2002) | LeaseLost (2001/3062) | Total Warnings |");
+                sb.AppendLine("|---:|---|---:|---:|---:|---:|---:|");
+                foreach (var r in runs.Where(static r => r.Soak is not null))
+                {
+                    var s = r.Soak!;
+                    if (s.OutboxIdMode is null && !s.CleanupDeadlockCount.HasValue && !s.TotalWarningCount.HasValue)
+                    {
+                        continue;
+                    }
+
+                    sb.AppendLine(string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"| {r.RunIndex} | {s.OutboxIdMode ?? "n/a"} | {s.CleanupDeadlockCount ?? 0} | {s.BatchMarkFailedCount ?? 0} | {s.MarkPublishedFailedCount ?? 0} | {s.LeaseLostCount ?? 0} | {s.TotalWarningCount ?? 0} |"));
+                }
+
+                if (runs.Any(static r => r.Soak?.OutboxIndexStats is { Count: > 0 }))
+                {
+                    sb.AppendLine();
+                    sb.AppendLine("| Run | Table.Index | Frag (%) | Space Used (%) | Pages | Leaf Allocations | Leaf Inserts |");
+                    sb.AppendLine("|---:|---|---:|---:|---:|---:|---:|");
+                    foreach (var r in runs.Where(static r => r.Soak?.OutboxIndexStats is { Count: > 0 }))
+                    {
+                        foreach (var idx in r.Soak!.OutboxIndexStats!)
+                        {
+                            sb.AppendLine(string.Create(
+                                CultureInfo.InvariantCulture,
+                                $"| {r.RunIndex} | `{idx.TableName}.{idx.IndexName}` | {idx.AvgFragmentationPercent:F2} | {idx.AvgPageSpaceUsedPercent:F2} | {idx.PageCount} | {idx.LeafAllocationCount} | {idx.LeafInsertCount} |"));
+                        }
+                    }
+                }
             }
         }
 

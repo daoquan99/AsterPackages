@@ -16,7 +16,9 @@ public sealed class SqlServerOutboxEnqueueBatchScenario : ILoadScenario
 {
     public async Task<LoadRunResult> RunAsync(LoadOptions options, LoadRunContext context, CancellationToken cancellationToken)
     {
-        var container = LoadContainerHelpers.BuildSqlServerContainer();
+        var container = LoadContainerHelpers.BuildSqlServerContainer(
+            sqlMemoryMb: options.ResolveSqlMemoryMb(),
+            containerMemoryMb: options.ResolveContainerMemoryMb());
         context.RegisterForDisposal(container);
 
         SqlServerLoadDatabase? db = null;

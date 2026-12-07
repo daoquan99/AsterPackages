@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
+using Aster.Messaging.Persistence;
 
 namespace Aster.Messaging.Persistence.EntityFrameworkCore;
 
@@ -26,11 +27,15 @@ internal static partial class PersistenceSchemaValidation
         return schema;
     }
 
-    public static Guid NewSequentialGuid()
+    public static Guid NewSequentialGuid() =>
+        NewSequentialGuid(DateTimeOffset.UtcNow);
+
+    internal static Guid NewSequentialGuid(DateTimeOffset utcNow)
     {
 #if NET9_0_OR_GREATER
-        return Guid.CreateVersion7();
+        return Guid.CreateVersion7(utcNow);
 #else
+        _ = utcNow;
         return Guid.NewGuid();
 #endif
     }
@@ -61,4 +66,15 @@ internal static partial class PersistenceSchemaValidation
 
         return new Guid(bytes, bigEndian: true);
     }
+}
+
+internal sealed class UuidV7EfOutboxIdGenerator : IOutboxIdGenerator
+{
+    public static UuidV7EfOutboxIdGenerator Instance { get; } = new();
+
+    public Guid NewId(DateTimeOffset utcNow) =>
+        PersistenceSchemaValidation.NewSequentialGuid(utcNow);
+
+    public Guid NewBatchId(DateTimeOffset batchTimestamp, int ordinal) =>
+        PersistenceSchemaValidation.NewBatchSequentialGuid(batchTimestamp.ToUnixTimeMilliseconds(), ordinal);
 }

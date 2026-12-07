@@ -213,7 +213,8 @@ public static class AsterDapperPersistenceServiceCollectionExtensions
             sp.GetRequiredService<IMessageEnvelopeFactory>(),
             sp.GetService<TimeProvider>() ?? TimeProvider.System,
             sp.GetService<ILogger<DapperOutboxPublisher>>() ?? NullLogger<DapperOutboxPublisher>.Instance,
-            sp.GetService<IMessagingTopology>()));
+            sp.GetService<IMessagingTopology>(),
+            sp.GetService<IOutboxIdGenerator>()));
 
         services.TryAddSingleton<IDapperOutboxPublisher>(static sp => sp.GetRequiredService<DapperOutboxPublisher>());
         services.TryAddSingleton<IDapperOutboxBatchPublisher>(static sp => sp.GetRequiredService<DapperOutboxPublisher>());

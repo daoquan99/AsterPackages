@@ -26,7 +26,9 @@ public sealed class SqlServerDapperOutboxRabbitMqScenario : ILoadScenario
             options.PublishMode,
             requireNativeRabbitMqBatch: options.PublishMode == PublishMode.Batch);
 
-        var sqlContainer = LoadContainerHelpers.BuildSqlServerContainer();
+        var sqlContainer = LoadContainerHelpers.BuildSqlServerContainer(
+            sqlMemoryMb: options.ResolveSqlMemoryMb(),
+            containerMemoryMb: options.ResolveContainerMemoryMb());
         var rabbitContainer = LoadContainerHelpers.BuildRabbitMqContainer();
         context.RegisterForDisposal(sqlContainer);
         context.RegisterForDisposal(rabbitContainer);

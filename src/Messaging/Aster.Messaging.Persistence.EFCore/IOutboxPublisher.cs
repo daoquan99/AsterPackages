@@ -1,6 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Text;
 using System.Text.Json;
+using Aster.Messaging.Persistence;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -137,6 +138,7 @@ internal sealed class OutboxPublisher<TDbContext> : IOutboxPublisher<TDbContext>
     private readonly IMessagingTopology _topology;
     private readonly AsterOutboxOptions _options;
     private readonly TimeProvider _timeProvider;
+    private readonly IOutboxIdGenerator? _explicitIdGenerator;
     private readonly Dictionary<string, string> _canonicalTransports;
 
     public OutboxPublisher(
@@ -144,13 +146,15 @@ internal sealed class OutboxPublisher<TDbContext> : IOutboxPublisher<TDbContext>
         IMessageEnvelopeFactory envelopeFactory,
         IMessagingTopology topology,
         OutboxOptionsHolder<TDbContext> optionsHolder,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        IOutboxIdGenerator? idGenerator = null)
     {
         _serviceProvider = serviceProvider;
         _envelopeFactory = envelopeFactory;
         _topology = topology;
         _options = optionsHolder.Options;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _explicitIdGenerator = idGenerator ?? serviceProvider.GetService<IOutboxIdGenerator>();
         _canonicalTransports = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var transport in topology.Transports)
         {
@@ -185,8 +189,9 @@ internal sealed class OutboxPublisher<TDbContext> : IOutboxPublisher<TDbContext>
         EnsureOutboxMapped(dbContext);
 
         var nowUtc = _timeProvider.GetUtcNow();
+        var idGenerator = ResolveIdGenerator(dbContext);
         var ordinal = 0;
-        var outboxMessage = BuildOutboxMessage(message, options, nowUtc, batchTimestampMs: null, ref ordinal);
+        var outboxMessage = BuildOutboxMessage(message, options, nowUtc, isBatch: false, idGenerator, ref ordinal);
         dbContext.Add(outboxMessage);
         return Task.CompletedTask;
     }
@@ -235,7 +240,7 @@ internal sealed class OutboxPublisher<TDbContext> : IOutboxPublisher<TDbContext>
         var count = messages.Count;
         var outboxMessages = new List<OutboxMessage>(count);
         var nowUtc = _timeProvider.GetUtcNow();
-        var batchTimestampMs = nowUtc.ToUnixTimeMilliseconds();
+        var idGenerator = ResolveIdGenerator(dbContext);
         var deliveryOrdinal = 0;
         HashSet<string>? seenMessageIds = null;
 
@@ -249,7 +254,7 @@ internal sealed class OutboxPublisher<TDbContext> : IOutboxPublisher<TDbContext>
             }
 
             var itemOptions = options?.Invoke(message);
-            var outboxMessage = BuildOutboxMessage(message, itemOptions, nowUtc, batchTimestampMs, ref deliveryOrdinal);
+            var outboxMessage = BuildOutboxMessage(message, itemOptions, nowUtc, isBatch: true, idGenerator, ref deliveryOrdinal);
 
             if (seenMessageIds is null && itemOptions?.MessageId is not null)
             {
@@ -283,11 +288,52 @@ internal sealed class OutboxPublisher<TDbContext> : IOutboxPublisher<TDbContext>
         }
     }
 
+    /// <summary>
+    /// Resolves the outbox ID generator: checks <see cref="AsterOutboxOptions.IdGeneratorOverride"/> first (test/harness
+    /// override), then resolves via model dialect / EF provider name as the single source of truth (falling back to
+    /// <c>_explicitIdGenerator</c> only when the provider cannot be identified).
+    /// </summary>
+    private IOutboxIdGenerator ResolveIdGenerator(TDbContext dbContext)
+    {
+        if (_options.IdGeneratorOverride is { } overrideGenerator)
+        {
+            return overrideGenerator;
+        }
+
+        var dialectValue = dbContext.Model
+            .FindEntityType(typeof(OutboxMessage))
+            ?.FindAnnotation(AsterMessagingModelBuilderExtensions.StoreDialectAnnotationName)
+            ?.Value;
+        if (dialectValue is int dialectInt)
+        {
+            return dialectInt == (int)AsterStoreDialect.SqlServer
+                ? SqlServerOutboxIdGenerator.Shared
+                : UuidV7EfOutboxIdGenerator.Instance;
+        }
+
+        var providerName = dbContext.Database.ProviderName;
+        if (!string.IsNullOrEmpty(providerName))
+        {
+            if (providerName.Contains("SqlServer", StringComparison.OrdinalIgnoreCase))
+            {
+                return SqlServerOutboxIdGenerator.Shared;
+            }
+
+            if (providerName.Contains("Npgsql", StringComparison.OrdinalIgnoreCase))
+            {
+                return UuidV7EfOutboxIdGenerator.Instance;
+            }
+        }
+
+        return _explicitIdGenerator ?? UuidV7EfOutboxIdGenerator.Instance;
+    }
+
     private OutboxMessage BuildOutboxMessage<TMessage>(
         TMessage message,
         OutboxPublishOptions? options,
         DateTimeOffset nowUtc,
-        long? batchTimestampMs,
+        bool isBatch,
+        IOutboxIdGenerator idGenerator,
         ref int deliveryOrdinal)
         where TMessage : notnull
     {
@@ -334,7 +380,7 @@ internal sealed class OutboxPublisher<TDbContext> : IOutboxPublisher<TDbContext>
             ? "{}"
             : JsonSerializer.Serialize(envelope.Headers);
 
-        var outboxMessageId = PersistenceSchemaValidation.NewSequentialGuid();
+        var outboxMessageId = idGenerator.NewId(nowUtc);
         var outboxMessage = new OutboxMessage
         {
             Id = outboxMessageId,
@@ -354,9 +400,9 @@ internal sealed class OutboxPublisher<TDbContext> : IOutboxPublisher<TDbContext>
 
         foreach (var transportName in targetTransports)
         {
-            var deliveryId = batchTimestampMs.HasValue
-                ? PersistenceSchemaValidation.NewBatchSequentialGuid(batchTimestampMs.Value, deliveryOrdinal++)
-                : PersistenceSchemaValidation.NewSequentialGuid();
+            var deliveryId = isBatch
+                ? idGenerator.NewBatchId(nowUtc, deliveryOrdinal++)
+                : idGenerator.NewId(nowUtc);
 
             outboxMessage.Deliveries.Add(new OutboxDelivery
             {

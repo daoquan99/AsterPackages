@@ -71,9 +71,35 @@ public sealed record LoadOptions
     public TimeSpan ChaosRecoveryTimeout { get; init; } = TimeSpan.FromSeconds(120);
     public ChaosTarget ChaosTarget { get; init; } = ChaosTarget.Auto;
     public double ChaosMaxDuplicateRatio { get; init; } = 0.50;
+    public int? SqlMemoryMb { get; init; }
+    public int? ContainerMemoryMb { get; init; }
+    public int? SoakInFlight { get; init; }
     internal bool PrefetchSpecified { get; init; }
     internal bool OutboxConcurrencySpecified { get; init; }
     internal bool OutboxBatchSpecified { get; init; }
+
+    internal int ResolveContainerMemoryMb() => ContainerMemoryMb ?? 2048;
+
+    internal int ResolveSqlMemoryMb() => SqlMemoryMb ?? (int)(ResolveContainerMemoryMb() * 3L / 4L);
+
+    internal int ResolveSoakInFlight(int scenarioDefault) => SoakInFlight ?? scenarioDefault;
+
+    internal int ResolveOutboxConcurrency() => OutboxConcurrencySpecified
+        ? OutboxConcurrency
+        : Scenario switch
+        {
+            "soak.outbox.sqlserver.rabbitmq" or "chaos.outbox.sqlserver.rabbitmq" or "chaos.outbox.postgresql.rabbitmq" => 4,
+            _ => OutboxConcurrency,
+        };
+
+    internal int ResolveOutboxBatch() => OutboxBatchSpecified
+        ? OutboxBatch
+        : Scenario switch
+        {
+            "soak.outbox.sqlserver.rabbitmq" => 100,
+            "chaos.outbox.sqlserver.rabbitmq" or "chaos.outbox.postgresql.rabbitmq" => 50,
+            _ => OutboxBatch,
+        };
 
     internal int? ResolveRabbitPrefetch(int scenarioDefault) =>
         RabbitAutoPrefetch ? null : (PrefetchSpecified ? Prefetch : scenarioDefault);
@@ -236,6 +262,9 @@ public sealed record ParseResult(ParseOutcome Outcome, LoadOptions? Options, str
         var chaosRecoveryTimeout = TimeSpan.FromSeconds(120);
         var chaosTarget = ChaosTarget.Auto;
         var chaosMaxDupRatio = 0.50;
+        int? sqlMemoryMb = null;
+        int? containerMemoryMb = null;
+        int? soakInFlight = null;
         var prefetchSpecified = false;
         var outboxConcurrencySpecified = false;
         var outboxBatchSpecified = false;
@@ -473,6 +502,18 @@ public sealed record ParseResult(ParseOutcome Outcome, LoadOptions? Options, str
                         return Invalid($"Invalid --chaos-max-dup-ratio '{val}' (expected 0.0..10.0).");
                     }
                     break;
+                case "--sql-memory-mb":
+                    if (!TryParsePositiveInt(val, flag, 256, 65536, out var parsedSqlMem, out err)) return Invalid(err!);
+                    sqlMemoryMb = parsedSqlMem;
+                    break;
+                case "--container-memory-mb":
+                    if (!TryParsePositiveInt(val, flag, 512, 65536, out var parsedContainerMem, out err)) return Invalid(err!);
+                    containerMemoryMb = parsedContainerMem;
+                    break;
+                case "--soak-in-flight":
+                    if (!TryParsePositiveInt(val, flag, 1, 256, out var parsedSoakInFlight, out err)) return Invalid(err!);
+                    soakInFlight = parsedSoakInFlight;
+                    break;
                 default:
                     return Invalid($"Unknown option '{flag}'.");
             }
@@ -481,6 +522,12 @@ public sealed record ParseResult(ParseOutcome Outcome, LoadOptions? Options, str
         if (string.IsNullOrWhiteSpace(scenario))
         {
             return Invalid("--scenario <id> is required.");
+        }
+
+        var effectiveContainerMb = containerMemoryMb ?? 2048;
+        if (sqlMemoryMb is { } requestedSqlMb && requestedSqlMb > effectiveContainerMb)
+        {
+            return Invalid($"--sql-memory-mb ({requestedSqlMb}) cannot exceed container memory ({effectiveContainerMb} MiB).");
         }
 
         var isSoakScenario = scenario.StartsWith("soak.", StringComparison.Ordinal);
@@ -548,6 +595,9 @@ public sealed record ParseResult(ParseOutcome Outcome, LoadOptions? Options, str
                 ChaosRecoveryTimeout = chaosRecoveryTimeout,
                 ChaosTarget = chaosTarget,
                 ChaosMaxDuplicateRatio = chaosMaxDupRatio,
+                SqlMemoryMb = sqlMemoryMb,
+                ContainerMemoryMb = containerMemoryMb,
+                SoakInFlight = soakInFlight,
                 PrefetchSpecified = prefetchSpecified,
                 OutboxConcurrencySpecified = outboxConcurrencySpecified,
                 OutboxBatchSpecified = outboxBatchSpecified,

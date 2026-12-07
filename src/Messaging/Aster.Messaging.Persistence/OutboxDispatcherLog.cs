@@ -13,8 +13,8 @@ internal static partial class OutboxDispatcherLog
     [LoggerMessage(
         EventId = 2002,
         Level = LogLevel.Error,
-        Message = "Outbox delivery {DeliveryId} on transport '{TransportName}' was confirmed by transport but MarkPublished failed with {ExceptionType}; leaving lease to expire (at-least-once duplicate possible).")]
-    public static partial void MarkPublishedFailed(ILogger logger, Guid deliveryId, string transportName, string exceptionType);
+        Message = "Outbox delivery {DeliveryId} on transport '{TransportName}' was confirmed by transport but MarkPublished failed ({Reason}) with {ExceptionType}; leaving lease to expire (at-least-once duplicate possible).")]
+    public static partial void MarkPublishedFailed(ILogger logger, Guid deliveryId, string transportName, string reason, string exceptionType);
 
     [LoggerMessage(
         EventId = 2003,
@@ -73,8 +73,8 @@ internal static partial class OutboxDispatcherLog
     [LoggerMessage(
         EventId = 3061,
         Level = LogLevel.Warning,
-        Message = "Outbox dispatcher MarkPublishedBatch failed with {ExceptionType}; leaving buffered leases to expire (at-least-once duplicate possible).")]
-    public static partial void BatchMarkFailed(ILogger logger, string exceptionType);
+        Message = "Outbox dispatcher MarkPublishedBatch failed ({Reason}) with {ExceptionType}; leaving buffered leases to expire (at-least-once duplicate possible).")]
+    public static partial void BatchMarkFailed(ILogger logger, string reason, string exceptionType);
 
     [LoggerMessage(
         EventId = 3062,
@@ -110,6 +110,18 @@ internal static partial class OutboxDispatcherLog
         double markMs,
         double releaseMs,
         double totalMs);
+
+    [LoggerMessage(
+        EventId = 3066,
+        Level = LogLevel.Information,
+        Message = "Outbox delivery {DeliveryId} on transport '{TransportName}' returned not-found during {Operation} retry after an earlier timed-out or interrupted attempt; outcome is unknown (likely already marked published).")]
+    public static partial void MarkOutcomeUnknown(ILogger logger, Guid deliveryId, string transportName, string operation);
+
+    [LoggerMessage(
+        EventId = 3067,
+        Level = LogLevel.Information,
+        Message = "Outbox dispatcher MarkPublishedBatch returned {UnknownCount} delivery(s) not-found on retry after an earlier timed-out or interrupted attempt; outcome is unknown (likely already marked published).")]
+    public static partial void BatchMarkOutcomeUnknown(ILogger logger, int unknownCount);
 
     [LoggerMessage(
         EventId = 3204,
