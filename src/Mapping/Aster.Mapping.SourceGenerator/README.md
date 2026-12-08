@@ -5,16 +5,16 @@ Roslyn incremental source generator for `Aster.Mapping` that emits compile-time 
 ## Installation
 
 ```bash
-dotnet add package Aster.Mapping --prerelease
-dotnet add package Aster.Mapping.SourceGenerator --prerelease
+dotnet add package Aster.Mapping
+dotnet add package Aster.Mapping.SourceGenerator
 ```
 
 Mark the analyzer as a development dependency (`PrivateAssets="all"`) in your project file when packing libraries:
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="Aster.Mapping" Version="1.0.0-rc.5" />
-  <PackageReference Include="Aster.Mapping.SourceGenerator" Version="1.0.0-rc.5" PrivateAssets="all" />
+  <PackageReference Include="Aster.Mapping" Version="1.0.0" />
+  <PackageReference Include="Aster.Mapping.SourceGenerator" Version="1.0.0" PrivateAssets="all" />
 </ItemGroup>
 ```
 

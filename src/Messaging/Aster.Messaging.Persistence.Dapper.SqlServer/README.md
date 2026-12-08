@@ -5,9 +5,9 @@ SQL Server Dapper persistence store for ASTER Messaging (`IOutboxStore`, `IOutbo
 ## Installation
 
 ```bash
-dotnet add package Aster.Messaging --prerelease
-dotnet add package Aster.Messaging.Persistence --prerelease
-dotnet add package Aster.Messaging.Persistence.Dapper.SqlServer --prerelease
+dotnet add package Aster.Messaging
+dotnet add package Aster.Messaging.Persistence
+dotnet add package Aster.Messaging.Persistence.Dapper.SqlServer
 ```
 
 ## Quick Start

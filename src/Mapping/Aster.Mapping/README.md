@@ -5,7 +5,7 @@ Convention-based and explicitly configurable object mapper for .NET with eager s
 ## Installation
 
 ```bash
-dotnet add package Aster.Mapping --prerelease
+dotnet add package Aster.Mapping
 ```
 
 ## Quick Start

@@ -5,8 +5,8 @@ Provider-neutral background outbox dispatcher (configured via `OutboxDispatcherO
 ## Installation
 
 ```bash
-dotnet add package Aster.Messaging --prerelease
-dotnet add package Aster.Messaging.Persistence --prerelease
+dotnet add package Aster.Messaging
+dotnet add package Aster.Messaging.Persistence
 ```
 
 ## Quick Start

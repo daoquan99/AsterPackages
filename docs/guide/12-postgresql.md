@@ -8,10 +8,10 @@ Package `Aster.Messaging.Persistence.PostgreSql` (kết hợp cùng `Aster.Messa
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="Aster.Messaging" Version="1.0.0-rc.5" />
-  <PackageReference Include="Aster.Messaging.Persistence" Version="1.0.0-rc.5" /> <!-- Worker chạy AddAsterOutboxDispatcher -->
-  <PackageReference Include="Aster.Messaging.Persistence.EFCore" Version="1.0.0-rc.5" />
-  <PackageReference Include="Aster.Messaging.Persistence.PostgreSql" Version="1.0.0-rc.5" />
+  <PackageReference Include="Aster.Messaging" Version="1.0.0" />
+  <PackageReference Include="Aster.Messaging.Persistence" Version="1.0.0" /> <!-- Worker chạy AddAsterOutboxDispatcher -->
+  <PackageReference Include="Aster.Messaging.Persistence.EFCore" Version="1.0.0" />
+  <PackageReference Include="Aster.Messaging.Persistence.PostgreSql" Version="1.0.0" />
   <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.4" />
 </ItemGroup>
 ```

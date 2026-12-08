@@ -2,7 +2,7 @@
 
 This guide covers upgrading between ASTER versions and migrating cleanly from MediatR and AutoMapper patterns to ASTER's explicit, startup-validated design.
 
-## Upgrading from `1.0.0-rc.4` to `1.0.0-rc.5`
+## Upgrading from `1.0.0-rc.4` to `1.0.0`
 
 ### Outbox Dispatcher `completion_failed` vs `lease_lost` Metric Tag & Key-Lane Isolation (`Aster.Messaging.Persistence`)
 

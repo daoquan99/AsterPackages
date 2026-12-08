@@ -5,16 +5,16 @@ Roslyn incremental source generator for `Aster.Mediator` that emits a compile-ti
 ## Installation
 
 ```bash
-dotnet add package Aster.Mediator --prerelease
-dotnet add package Aster.Mediator.SourceGenerator --prerelease
+dotnet add package Aster.Mediator
+dotnet add package Aster.Mediator.SourceGenerator
 ```
 
 Mark the analyzer as a development dependency (`PrivateAssets="all"`) in your project file when packing libraries:
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="Aster.Mediator" Version="1.0.0-rc.5" />
-  <PackageReference Include="Aster.Mediator.SourceGenerator" Version="1.0.0-rc.5" PrivateAssets="all" />
+  <PackageReference Include="Aster.Mediator" Version="1.0.0" />
+  <PackageReference Include="Aster.Mediator.SourceGenerator" Version="1.0.0" PrivateAssets="all" />
 </ItemGroup>
 ```
 

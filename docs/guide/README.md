@@ -1,6 +1,6 @@
 # Hướng dẫn sử dụng ASTER
 
-Bộ tài liệu hướng dẫn thực hành từng bước bằng tiếng Việt cho hệ sinh thái thư viện **ASTER** (`1.0.0-rc.5`, giấy phép `Apache-2.0`): từ build mã nguồn trên máy, nhúng package vào ứng dụng thật (Minimal API & Worker Service), cấu hình tải cao, đến đóng gói và phát hành lên NuGet.
+Bộ tài liệu hướng dẫn thực hành từng bước bằng tiếng Việt cho hệ sinh thái thư viện **ASTER** (`1.0.0`, giấy phép `Apache-2.0`): từ build mã nguồn trên máy, nhúng package vào ứng dụng thật (Minimal API & Worker Service), cấu hình tải cao, đến đóng gói và phát hành lên NuGet.
 
 > **Lưu ý về ngữ nghĩa giao nhận:** ASTER chỉ cung cấp **at-least-once** trên mọi transport. Mọi consumer, saga và `IDeadLetterObserver` phải được thiết kế theo hướng idempotent (hoặc bật Transactional Inbox).
 

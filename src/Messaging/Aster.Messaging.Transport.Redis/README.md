@@ -5,8 +5,8 @@ Redis Streams transport adapter for ASTER Messaging built on `StackExchange.Redi
 ## Installation
 
 ```bash
-dotnet add package Aster.Messaging --prerelease
-dotnet add package Aster.Messaging.Transport.Redis --prerelease
+dotnet add package Aster.Messaging
+dotnet add package Aster.Messaging.Transport.Redis
 ```
 
 ## Quick Start

@@ -1,6 +1,6 @@
-# 11 — Hướng dẫn cấu hình tải cao (`1.0.0-rc.5`)
+# 11 — Hướng dẫn cấu hình tải cao (`1.0.0`)
 
-Tài liệu này hướng dẫn các cơ chế tăng thông lượng (mục tiêu dải **chục nghìn – trăm nghìn msg/s** trên hạ tầng phù hợp), quy tắc đánh đổi bộ nhớ/độ trễ/thứ tự, và cách chạy bộ đo tải `Aster.LoadHarness` trong ASTER `1.0.0-rc.5`.
+Tài liệu này hướng dẫn các cơ chế tăng thông lượng (mục tiêu dải **chục nghìn – trăm nghìn msg/s** trên hạ tầng phù hợp), quy tắc đánh đổi bộ nhớ/độ trễ/thứ tự, và cách chạy bộ đo tải `Aster.LoadHarness` trong ASTER `1.0.0`.
 
 > **Lưu ý về ngữ nghĩa giao nhận:** Mọi đường dẫn batch và song song trong ASTER đều giữ nguyên ngữ nghĩa **at-least-once**. Khi có lỗi hoặc timeout giữa lúc xác nhận và cập nhật trạng thái, hệ thống có thể phát sinh bản ghi trùng lặp (chống trùng ở consumer bằng Transactional Inbox hoặc handler idempotent), không làm mất message đã confirm.
 

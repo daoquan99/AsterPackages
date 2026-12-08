@@ -71,12 +71,12 @@ public sealed partial class PackageMetadataTests
     }
 
     [Fact]
-    public void RootProps_VersionIsRc5_AndContinuousIntegrationBuildIsConditional()
+    public void RootProps_VersionIs100_AndContinuousIntegrationBuildIsConditional()
     {
         var propsPath = Path.Combine(ProjectDependencyTests.RepoRoot(), "Directory.Build.props");
         var doc = XDocument.Load(propsPath);
 
-        Assert.Equal("1.0.0-rc.5", doc.Descendants("Version").Single().Value.Trim());
+        Assert.Equal("1.0.0", doc.Descendants("Version").Single().Value.Trim());
 
         var ciNodes = doc.Descendants("ContinuousIntegrationBuild").ToArray();
         Assert.Single(ciNodes);
@@ -124,6 +124,8 @@ public sealed partial class PackageMetadataTests
 
         var readme = File.ReadAllText(packageReadmePath);
         Assert.Contains(RepoUrl, readme, StringComparison.Ordinal);
+        Assert.DoesNotContain("--prerelease", readme, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("1.0.0-rc.5", readme, StringComparison.OrdinalIgnoreCase);
         AssertNoBrokenRelativeLinks(packageReadmePath, readme);
     }
 
@@ -163,6 +165,12 @@ public sealed partial class PackageMetadataTests
             var text = File.ReadAllText(path);
             Assert.Contains($"{RepoUrl}/blob/main/", text, StringComparison.Ordinal);
             Assert.DoesNotContain("(`docs/", text, StringComparison.Ordinal);
+            Assert.DoesNotContain("--prerelease", text, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("1.0.0-rc.5", text, StringComparison.OrdinalIgnoreCase);
+            if (path.EndsWith($"SourceGenerator{Path.DirectorySeparatorChar}README.md", StringComparison.OrdinalIgnoreCase))
+            {
+                Assert.Contains("Version=\"1.0.0\"", text, StringComparison.Ordinal);
+            }
             AssertNoBrokenRelativeLinks(path, text);
         }
     }
@@ -172,15 +180,16 @@ public sealed partial class PackageMetadataTests
     {
         var root = ProjectDependencyTests.RepoRoot();
         var readme = File.ReadAllText(Path.Combine(root, "README.md"));
-        var pendingMatch = PendingSectionRegex().Match(readme);
-        if (pendingMatch.Success)
-        {
-            Assert.DoesNotContain("Repository URLs in package metadata", pendingMatch.Value, StringComparison.OrdinalIgnoreCase);
-            Assert.DoesNotContain("trademark clearance", pendingMatch.Value, StringComparison.OrdinalIgnoreCase);
-        }
-
+        Assert.DoesNotContain("Repository URLs in package metadata", readme, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("trademark clearance", readme, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("provisional working name", readme, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("(Repository URLs in package metadata: done)", readme, StringComparison.Ordinal);
+        Assert.DoesNotContain("pre-GA release candidate", readme, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Pending before `1.0.0` GA:", readme, StringComparison.Ordinal);
+        Assert.DoesNotContain("1.0.0-rc.5", readme, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("**Status: `1.0.0` (GA / stable).**", readme, StringComparison.Ordinal);
+        Assert.Contains("2.0", readme, StringComparison.Ordinal);
+        Assert.Contains("ready for publishing via the release workflow", readme, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("AsterPackages", readme, StringComparison.Ordinal);
         Assert.Contains("release.yml", readme, StringComparison.Ordinal);
         Assert.Contains("not yet published", readme, StringComparison.OrdinalIgnoreCase);
@@ -188,11 +197,17 @@ public sealed partial class PackageMetadataTests
 
         const string nugetLoginSha = "8d196754b4036150537f80ac539e15c2f1028841";
         var changelog = File.ReadAllText(Path.Combine(root, "CHANGELOG.md"));
+        Assert.Contains("## [Unreleased]", changelog, StringComparison.Ordinal);
+        Assert.Contains("## [1.0.0] - 2026-12-08", changelog, StringComparison.Ordinal);
+        Assert.Contains("First stable release on nuget.org (organization AsterPackages). Includes all changes since 1.0.0-rc.4 below.", changelog, StringComparison.Ordinal);
+        Assert.DoesNotContain("1.0.0-rc.5", changelog, StringComparison.OrdinalIgnoreCase);
         Assert.Contains(nugetLoginSha, changelog, StringComparison.Ordinal);
         Assert.Contains("v1.2.0", changelog, StringComparison.Ordinal);
         Assert.DoesNotMatch(@"NuGet/login@v1(?![.\d])", changelog);
 
         var releaseDoc = File.ReadAllText(Path.Combine(root, "docs", "release", "release-process.md"));
+        Assert.Contains("<Version>1.0.0</Version>", releaseDoc, StringComparison.Ordinal);
+        Assert.DoesNotContain("1.0.0-rc.5", releaseDoc, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("icon.png", releaseDoc, StringComparison.Ordinal);
         Assert.Contains("RepositoryUrl", releaseDoc, StringComparison.Ordinal);
         Assert.Contains("PublishRepositoryUrl", releaseDoc, StringComparison.Ordinal);
@@ -224,6 +239,47 @@ public sealed partial class PackageMetadataTests
         Assert.DoesNotContain("https://github.com/daoquan99/AsterPackages", smokeScript, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void ActiveGuideAndSiteDocs_UseVersion100_AndDropRc5Pins()
+    {
+        var root = ProjectDependencyTests.RepoRoot();
+        var migrationGuide = File.ReadAllText(Path.Combine(root, "docs", "site", "articles", "migration-guide.md"));
+        Assert.Contains("## Upgrading from `1.0.0-rc.4` to `1.0.0`", migrationGuide, StringComparison.Ordinal);
+        Assert.DoesNotContain("1.0.0-rc.5", migrationGuide, StringComparison.OrdinalIgnoreCase);
+
+        var activeDocs = Directory.GetFiles(Path.Combine(root, "docs", "guide"), "*.md", SearchOption.AllDirectories)
+            .Concat(Directory.GetFiles(Path.Combine(root, "docs", "site", "articles"), "*.md", SearchOption.AllDirectories))
+            .Append(Path.Combine(root, "docs", "site", "index.md"));
+
+        foreach (var path in activeDocs)
+        {
+            var text = File.ReadAllText(path);
+            Assert.DoesNotContain("1.0.0-rc.5", text, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("--prerelease", text, StringComparison.OrdinalIgnoreCase);
+        }
+
+        string[] packageRefPinnedDocs =
+        [
+            Path.Combine(root, "docs", "guide", "03-mediator.md"),
+            Path.Combine(root, "docs", "guide", "04-mapping.md"),
+            Path.Combine(root, "docs", "guide", "05-messaging.md"),
+            Path.Combine(root, "docs", "guide", "06-outbox-inbox-sqlserver.md"),
+            Path.Combine(root, "docs", "guide", "08-observability-health.md"),
+            Path.Combine(root, "docs", "guide", "12-postgresql.md"),
+            Path.Combine(root, "docs", "guide", "14-mongodb.md"),
+            Path.Combine(root, "docs", "guide", "18-dapper.md"),
+            Path.Combine(root, "docs", "site", "articles", "persistence-dapper.md"),
+            Path.Combine(root, "docs", "site", "articles", "persistence-mongodb.md"),
+            Path.Combine(root, "docs", "site", "articles", "persistence-postgresql.md"),
+        ];
+
+        foreach (var path in packageRefPinnedDocs)
+        {
+            var text = File.ReadAllText(path);
+            Assert.Contains("Version=\"1.0.0\"", text, StringComparison.Ordinal);
+        }
+    }
+
     private static void AssertPngDimensions(string path, int expectedWidth, int expectedHeight)
     {
         Assert.True(File.Exists(path), $"Missing PNG asset: {path}");
@@ -242,17 +298,27 @@ public sealed partial class PackageMetadataTests
     {
         foreach (Match match in MarkdownLinkRegex().Matches(markdown))
         {
-            var url = match.Groups["url"].Value.Trim();
-            Assert.True(
-                url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
-                || url.StartsWith('#'),
-                $"{path}: non-HTTPS relative link '{url}' will break on nuget.org.");
+            AssertAllowedPackageReadmeLink(path, match.Groups["url"].Value);
         }
+
+        foreach (Match match in MarkdownReferenceLinkRegex().Matches(markdown))
+        {
+            AssertAllowedPackageReadmeLink(path, match.Groups["url"].Value);
+        }
+    }
+
+    private static void AssertAllowedPackageReadmeLink(string path, string rawUrl)
+    {
+        var url = rawUrl.Trim().Trim('<', '>');
+        Assert.True(
+            url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+            || url.StartsWith('#'),
+            $"{path}: non-HTTPS relative link '{url}' will break on nuget.org.");
     }
 
     [GeneratedRegex(@"\[[^\]]+\]\((?<url>[^)]+)\)")]
     private static partial Regex MarkdownLinkRegex();
 
-    [GeneratedRegex(@"Pending before `1\.0\.0` GA:.*?(?=\r?\n\r?\n|\z)", RegexOptions.Singleline)]
-    private static partial Regex PendingSectionRegex();
+    [GeneratedRegex(@"^\s*\[[^\]]+\]:\s*(?<url>\S+)", RegexOptions.Multiline)]
+    private static partial Regex MarkdownReferenceLinkRegex();
 }

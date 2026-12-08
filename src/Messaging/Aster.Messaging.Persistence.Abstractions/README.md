@@ -5,7 +5,7 @@ Provider-neutral persistence contracts and models for ASTER Messaging (`IOutboxS
 ## Installation
 
 ```bash
-dotnet add package Aster.Messaging.Persistence.Abstractions --prerelease
+dotnet add package Aster.Messaging.Persistence.Abstractions
 ```
 
 ## Quick Start

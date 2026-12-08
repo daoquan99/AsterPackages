@@ -5,8 +5,8 @@ ASP.NET Core / `Microsoft.Extensions.Diagnostics.HealthChecks` readiness health 
 ## Installation
 
 ```bash
-dotnet add package Aster.Messaging --prerelease
-dotnet add package Aster.Messaging.HealthChecks --prerelease
+dotnet add package Aster.Messaging
+dotnet add package Aster.Messaging.HealthChecks
 ```
 
 ## Quick Start

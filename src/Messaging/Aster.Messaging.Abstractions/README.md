@@ -5,7 +5,7 @@ Transport-neutral contracts for ASTER Messaging (`[AsterMessage]`, `MessageEnvel
 ## Installation
 
 ```bash
-dotnet add package Aster.Messaging.Abstractions --prerelease
+dotnet add package Aster.Messaging.Abstractions
 ```
 
 ## Quick Start

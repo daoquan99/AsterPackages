@@ -7,11 +7,11 @@ Shared Dapper persistence primitives for ASTER Messaging (`IDapperOutboxPublishe
 Install one database provider package (`Aster.Messaging.Persistence.Dapper.SqlServer` or `Aster.Messaging.Persistence.Dapper.PostgreSql`, which pull `Aster.Messaging.Persistence.Dapper` transitively) alongside `Aster.Messaging` and `Aster.Messaging.Persistence`:
 
 ```bash
-dotnet add package Aster.Messaging --prerelease
-dotnet add package Aster.Messaging.Persistence --prerelease
+dotnet add package Aster.Messaging
+dotnet add package Aster.Messaging.Persistence
 # Choose one database provider (pulls Aster.Messaging.Persistence.Dapper transitively):
-dotnet add package Aster.Messaging.Persistence.Dapper.SqlServer --prerelease
-# or: dotnet add package Aster.Messaging.Persistence.Dapper.PostgreSql --prerelease
+dotnet add package Aster.Messaging.Persistence.Dapper.SqlServer
+# or: dotnet add package Aster.Messaging.Persistence.Dapper.PostgreSql
 ```
 
 ## Quick Start

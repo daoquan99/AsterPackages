@@ -8,9 +8,9 @@ ASTER phát distributed trace (`ActivitySource`) và metric (`Meter`) trực ti�
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="Aster.Messaging" Version="1.0.0-rc.5" />
-  <PackageReference Include="Aster.Messaging.OpenTelemetry" Version="1.0.0-rc.5" />
-  <PackageReference Include="Aster.Messaging.HealthChecks" Version="1.0.0-rc.5" />
+  <PackageReference Include="Aster.Messaging" Version="1.0.0" />
+  <PackageReference Include="Aster.Messaging.OpenTelemetry" Version="1.0.0" />
+  <PackageReference Include="Aster.Messaging.HealthChecks" Version="1.0.0" />
 
   <!-- Exporter cụ thể do app bạn chọn (ví dụ OTLP) -->
   <!-- <PackageReference Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" Version="..." /> -->

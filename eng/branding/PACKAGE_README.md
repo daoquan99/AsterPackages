@@ -8,13 +8,13 @@ Install only the packages your application needs:
 
 ```bash
 # In-process Mediator & Mapping (plus optional Roslyn source generators)
-dotnet add package Aster.Mediator --prerelease
-dotnet add package Aster.Mapping --prerelease
+dotnet add package Aster.Mediator
+dotnet add package Aster.Mapping
 
 # Distributed Messaging runtime + transport / persistence adapters
-dotnet add package Aster.Messaging --prerelease
-dotnet add package Aster.Messaging.Transport.RabbitMQ --prerelease
-dotnet add package Aster.Messaging.Persistence.EFCore --prerelease
+dotnet add package Aster.Messaging
+dotnet add package Aster.Messaging.Transport.RabbitMQ
+dotnet add package Aster.Messaging.Persistence.EFCore
 ```
 
 Runtime libraries multi-target `net8.0`, `net10.0` (recommended LTS), and `net11.0`. Source generator packages target `netstandard2.0` (`PrivateAssets="all"`) and require .NET SDK `9.0.300+` (Roslyn `4.14`). Messaging delivery is **at-least-once** across every transport (not **exactly-once**).

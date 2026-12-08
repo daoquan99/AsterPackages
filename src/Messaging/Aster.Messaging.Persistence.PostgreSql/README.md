@@ -5,9 +5,9 @@ PostgreSQL Entity Framework Core persistence provider for ASTER Messaging (`AddA
 ## Installation
 
 ```bash
-dotnet add package Aster.Messaging --prerelease
-dotnet add package Aster.Messaging.Persistence.EFCore --prerelease
-dotnet add package Aster.Messaging.Persistence.PostgreSql --prerelease
+dotnet add package Aster.Messaging
+dotnet add package Aster.Messaging.Persistence.EFCore
+dotnet add package Aster.Messaging.Persistence.PostgreSql
 ```
 
 ## Quick Start

@@ -5,8 +5,8 @@ Deterministic, non-durable in-memory transport for ASTER Messaging tests and loc
 ## Installation
 
 ```bash
-dotnet add package Aster.Messaging --prerelease
-dotnet add package Aster.Messaging.Transport.InMemory --prerelease
+dotnet add package Aster.Messaging
+dotnet add package Aster.Messaging.Transport.InMemory
 ```
 
 ## Quick Start

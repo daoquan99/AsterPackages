@@ -4,11 +4,11 @@ This document defines the hardening, validation, SBOM, packaging, and release wo
 
 > **Hard-stop rule:** Never run `dotnet nuget push`, create release tags, or publish to any NuGet feed from local builds or without explicit maintainer approval in the `nuget-release` GitHub environment. Public NuGet.org releases under the `AsterPackages` organization occur exclusively from pushed `main` via `.github/workflows/release.yml` (OIDC Trusted Publishing).
 
-## 1. Current Repository State (`1.0.0-rc.5` Pre-GA Baseline)
+## 1. Current Repository State (`1.0.0` GA Baseline)
 
 On the current branch:
 
-- `Directory.Build.props` sets `<Version>1.0.0-rc.5</Version>`, `<Deterministic>true</Deterministic>`, and enables `<ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>` only when `GITHUB_ACTIONS=true` or `CI=true` (preserving local source paths and debugging).
+- `Directory.Build.props` sets `<Version>1.0.0</Version>`, `<Deterministic>true</Deterministic>`, and enables `<ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>` only when `GITHUB_ACTIONS=true` or `CI=true` (preserving local source paths and debugging).
 - `src/Directory.Build.props` configures shared NuGet metadata for all 23 packable `src/` projects (including the 2 source generators):
   - `RepositoryUrl` = `https://github.com/daoquan99/AsterPackages`, `RepositoryType` = `git`, `PackageProjectUrl` = `https://github.com/daoquan99/AsterPackages`.
   - `PublishRepositoryUrl` = `true` and `EmbedUntrackedSources` = `true` via the built-in .NET 8+ SDK SourceLink (without adding `Microsoft.SourceLink.GitHub`).
@@ -93,9 +93,14 @@ The release pipeline (§6.4 and §R1.14 NIT18) follows these security and reliab
 
 - **Re-running the same version aborts:** If `dotnet nuget push` publishes a subset of packages and fails mid-run (partial-push failure), re-running `release.yml` with the same `version` will abort at the `v3-flatcontainer` pre-check step because any already-published package at that version triggers a fail-closed abort before `--skip-duplicate` is reached.
 - **Selective / manual re-run is not supported:** Manually pushing only the missing packages from local artifacts or dispatching a partial package list is not supported (`release.yml` verifies and publishes all 23 packages together from pushed `main`).
-- **Recovery procedure:** Bump `<Version>` in `Directory.Build.props` (along with version-pinned docs/tests such as `PackageMetadataTests`) to the next prerelease or patch version (e.g., `1.0.0-rc.5` → `1.0.0-rc.6`, or `1.0.0` → `1.0.1`), commit and push to `main`, and dispatch `release.yml` for the new version (`dry_run=true` first, then `dry_run=false`).
+- **Recovery procedure:** Bump `<Version>` in `Directory.Build.props` (along with version-pinned docs/tests such as `PackageMetadataTests`) to the next prerelease or patch version (e.g., `1.0.0` → `1.0.1`, or `1.1.0-rc.1` → `1.1.0-rc.2`), commit and push to `main`, and dispatch `release.yml` for the new version (`dry_run=true` first, then `dry_run=false`).
 
 ## 5. Trusted Publishing & Pre-Publish Checklist
+
+Repository-side `1.0.0` GA readiness:
+
+- [x] **Version & Public API lock:** `Directory.Build.props` sets `<Version>1.0.0</Version>` and all 21 runtime libraries keep `PublicAPI.Unshipped.txt` header-only (`#nullable enable`) with all public symbols locked in `PublicAPI.Shipped.txt`.
+- [x] **NuGet metadata & branding:** `src/Directory.Build.props`, `eng/branding/`, per-package descriptions/tags, and per-package READMEs with absolute GitHub links are configured for all 23 packable packages.
 
 Before running a non-dry-run release (`dry_run=false`):
 

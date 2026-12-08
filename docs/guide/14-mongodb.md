@@ -8,9 +8,9 @@ Package `Aster.Messaging.Persistence.MongoDb` (kết hợp cùng `Aster.Messagin
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="Aster.Messaging" Version="1.0.0-rc.5" />
-  <PackageReference Include="Aster.Messaging.Persistence" Version="1.0.0-rc.5" /> <!-- Bắt buộc để chạy AddAsterOutboxDispatcher -->
-  <PackageReference Include="Aster.Messaging.Persistence.MongoDb" Version="1.0.0-rc.5" />
+  <PackageReference Include="Aster.Messaging" Version="1.0.0" />
+  <PackageReference Include="Aster.Messaging.Persistence" Version="1.0.0" /> <!-- Bắt buộc để chạy AddAsterOutboxDispatcher -->
+  <PackageReference Include="Aster.Messaging.Persistence.MongoDb" Version="1.0.0" />
   <PackageReference Include="MongoDB.Driver" Version="3.14.1" />
 </ItemGroup>
 ```

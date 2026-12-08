@@ -5,9 +5,9 @@ PostgreSQL Dapper persistence store for ASTER Messaging (`IOutboxStore`, `IOutbo
 ## Installation
 
 ```bash
-dotnet add package Aster.Messaging --prerelease
-dotnet add package Aster.Messaging.Persistence --prerelease
-dotnet add package Aster.Messaging.Persistence.Dapper.PostgreSql --prerelease
+dotnet add package Aster.Messaging
+dotnet add package Aster.Messaging.Persistence
+dotnet add package Aster.Messaging.Persistence.Dapper.PostgreSql
 ```
 
 ## Quick Start

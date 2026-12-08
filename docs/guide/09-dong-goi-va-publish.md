@@ -10,7 +10,7 @@ Tài liệu này hướng dẫn quy trình đánh version, kiểm soát Public A
 
 ### Versioning (`Directory.Build.props`)
 
-Phiên bản chung của toàn solution đặt tại `<Version>` trong [`Directory.Build.props`](../../Directory.Build.props) (hiện đang chuẩn bị phát hành `1.0.0-rc.5`). Quy trình release yêu cầu chuỗi **SemVer 2.0** chặt chẽ (không dùng `01.0.0`, không dùng `+build`, khớp regex của `release.yml`):
+Phiên bản chung của toàn solution đặt tại `<Version>` trong [`Directory.Build.props`](../../Directory.Build.props) (hiện đang chuẩn bị phát hành `1.0.0`). Quy trình release yêu cầu chuỗi **SemVer 2.0** chặt chẽ (không dùng `01.0.0`, không dùng `+build`, khớp regex của `release.yml`):
 
 ```text
 ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$
@@ -136,7 +136,7 @@ Workflow [`.github/workflows/release.yml`](../../.github/workflows/release.yml) 
 1. **Đẩy commit lên `main` trước khi chạy:** chỉ phát hành từ nhánh **`main`** đã push lên GitHub (để commit SHA trong `.nuspec`/SourceLink tồn tại trên GitHub; không publish gói pack cục bộ).
 2. **Chạy thử lần đầu (`dry_run = true`):**
    - Vào tab **Actions → `release` → Run workflow**.
-   - Nhập `version` (ví dụ `1.0.0-rc.5` hoặc `1.0.0`) và giữ nguyên **`dry_run = true`**.
+   - Nhập `version` (ví dụ `1.0.0`) và giữ nguyên **`dry_run = true`**.
    - Xác nhận toàn bộ `build-test`, `pack`, `sbom`, `sign` đều xanh; kiểm tra artifact `release-packages` (23 `.nupkg` + 21 `.snupkg` + `SHA256SUMS` + `THIRD-PARTY-LICENSES.md`) và `release-sbom`.
 3. **Chạy phát hành thật (`dry_run = false`):**
    - Chạy lại `workflow_dispatch` **trên nhánh `main`**, nhập `version` trùng khớp `<Version>` trong `Directory.Build.props`, đặt **`dry_run = false`**.
@@ -147,7 +147,7 @@ Workflow [`.github/workflows/release.yml`](../../.github/workflows/release.yml) 
 
 - **Chạy lại cùng `version` sẽ bị chặn:** Nếu `dotnet nuget push` đã đẩy thành công một phần trong số 23 package rồi gặp lỗi giữa chừng (lỗi mạng tạm thời, lỗi feed hoặc hết hạn OIDC token), việc chạy lại `release.yml` với **cùng `version`** sẽ **dừng (abort)** ngay ở bước pre-check `v3-flatcontainer` vì phát hiện đã có package ở version đó trên NuGet.org (dù bước push có `--skip-duplicate`).
 - **Không hỗ trợ đẩy bù riêng các package còn thiếu:** NuGet.org không cho ghi đè hoặc xoá version đã xuất bản, và quy trình dự án không hỗ trợ push tay từ máy cục bộ hay dispatch riêng phần còn thiếu (`release.yml` luôn kiểm chứng và đẩy đồng bộ toàn bộ 23 package từ `main`).
-- **Cách khôi phục:** Tăng `<Version>` trong `Directory.Build.props` (cùng các tài liệu/test pin version như `PackageMetadataTests`) lên phiên bản prerelease hoặc patch kế tiếp (ví dụ `1.0.0-rc.5` → `1.0.0-rc.6`, hoặc `1.0.0` → `1.0.1`), commit và push lên `main`, rồi chạy lại `release.yml` cho phiên bản mới (`dry_run = true` trước, rồi `dry_run = false`).
+- **Cách khôi phục:** Tăng `<Version>` trong `Directory.Build.props` (cùng các tài liệu/test pin version như `PackageMetadataTests`) lên phiên bản prerelease hoặc patch kế tiếp (ví dụ `1.0.0` → `1.0.1`, hoặc `1.1.0-rc.1` → `1.1.0-rc.2`), commit và push lên `main`, rồi chạy lại `release.yml` cho phiên bản mới (`dry_run = true` trước, rồi `dry_run = false`).
 
 ### Sau lần publish `1.0.0` chính thức đầu tiên
 

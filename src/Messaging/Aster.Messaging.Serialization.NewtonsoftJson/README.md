@@ -5,8 +5,8 @@ Optional `Newtonsoft.Json` (`13.0.4`) serializer adapter (`IMessageSerializer`) 
 ## Installation
 
 ```bash
-dotnet add package Aster.Messaging --prerelease
-dotnet add package Aster.Messaging.Serialization.NewtonsoftJson --prerelease
+dotnet add package Aster.Messaging
+dotnet add package Aster.Messaging.Serialization.NewtonsoftJson
 ```
 
 ## Quick Start

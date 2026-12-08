@@ -5,8 +5,8 @@ RabbitMQ transport for ASTER Messaging built on `RabbitMQ.Client` (`7.3.0`), sup
 ## Installation
 
 ```bash
-dotnet add package Aster.Messaging --prerelease
-dotnet add package Aster.Messaging.Transport.RabbitMQ --prerelease
+dotnet add package Aster.Messaging
+dotnet add package Aster.Messaging.Transport.RabbitMQ
 ```
 
 ## Quick Start

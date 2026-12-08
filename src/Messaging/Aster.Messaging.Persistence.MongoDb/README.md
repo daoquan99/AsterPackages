@@ -5,9 +5,9 @@ MongoDB persistence provider (`MongoDB.Driver` `3.14.1`, zero Entity Framework C
 ## Installation
 
 ```bash
-dotnet add package Aster.Messaging --prerelease
-dotnet add package Aster.Messaging.Persistence --prerelease
-dotnet add package Aster.Messaging.Persistence.MongoDb --prerelease
+dotnet add package Aster.Messaging
+dotnet add package Aster.Messaging.Persistence
+dotnet add package Aster.Messaging.Persistence.MongoDb
 ```
 
 ## Quick Start

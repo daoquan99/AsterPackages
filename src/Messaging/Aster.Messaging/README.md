@@ -5,9 +5,9 @@ Core ASTER Messaging runtime providing named transport orchestration, allow-list
 ## Installation
 
 ```bash
-dotnet add package Aster.Messaging --prerelease
+dotnet add package Aster.Messaging
 # Add a transport adapter (for example InMemory for quick start/tests, or RabbitMQ/Kafka/Redis):
-dotnet add package Aster.Messaging.Transport.InMemory --prerelease
+dotnet add package Aster.Messaging.Transport.InMemory
 ```
 
 ## Quick Start

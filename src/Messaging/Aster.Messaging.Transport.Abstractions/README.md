@@ -5,7 +5,7 @@ Provider abstractions and capability models for ASTER Messaging transports (`IMe
 ## Installation
 
 ```bash
-dotnet add package Aster.Messaging.Transport.Abstractions --prerelease
+dotnet add package Aster.Messaging.Transport.Abstractions
 ```
 
 ## Quick Start

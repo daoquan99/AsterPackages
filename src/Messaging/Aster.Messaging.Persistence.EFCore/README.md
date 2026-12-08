@@ -5,8 +5,8 @@ Entity Framework Core integration for ASTER Messaging providing transactional ou
 ## Installation
 
 ```bash
-dotnet add package Aster.Messaging --prerelease
-dotnet add package Aster.Messaging.Persistence.EFCore --prerelease
+dotnet add package Aster.Messaging
+dotnet add package Aster.Messaging.Persistence.EFCore
 ```
 
 ## Quick Start

@@ -11,12 +11,12 @@
 ```xml
 <ItemGroup>
   <!-- Runtime lõi (tự kéo Aster.Messaging.Abstractions và Aster.Messaging.Transport.Abstractions) -->
-  <PackageReference Include="Aster.Messaging" Version="1.0.0-rc.5" />
+  <PackageReference Include="Aster.Messaging" Version="1.0.0" />
 
   <!-- Chọn 1 hoặc nhiều transport bạn cần -->
-  <PackageReference Include="Aster.Messaging.Transport.InMemory" Version="1.0.0-rc.5" />
-  <PackageReference Include="Aster.Messaging.Transport.RabbitMQ" Version="1.0.0-rc.5" />
-  <PackageReference Include="Aster.Messaging.Transport.Kafka" Version="1.0.0-rc.5" />
+  <PackageReference Include="Aster.Messaging.Transport.InMemory" Version="1.0.0" />
+  <PackageReference Include="Aster.Messaging.Transport.RabbitMQ" Version="1.0.0" />
+  <PackageReference Include="Aster.Messaging.Transport.Kafka" Version="1.0.0" />
 </ItemGroup>
 ```
 

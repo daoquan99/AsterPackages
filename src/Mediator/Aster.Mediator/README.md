@@ -5,7 +5,7 @@ In-process request/response dispatch, sequential or parallel polymorphic notific
 ## Installation
 
 ```bash
-dotnet add package Aster.Mediator --prerelease
+dotnet add package Aster.Mediator
 ```
 
 ## Quick Start
