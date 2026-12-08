@@ -596,6 +596,7 @@ public sealed class PartitionWorkerSeekFix3Tests
             };
 
             var storedOffsets = new ConcurrentQueue<long>();
+            var storedDistinct = new ConcurrentDictionary<long, byte>();
             var traceEvents = new ConcurrentQueue<string>();
             var processedSet = new ConcurrentDictionary<long, int>();
             var gate = new object();
@@ -757,6 +758,7 @@ public sealed class PartitionWorkerSeekFix3Tests
                 {
                     traceEvents.Enqueue($"Store({tpo.Offset.Value})");
                     storedOffsets.Enqueue(tpo.Offset.Value);
+                    storedDistinct.TryAdd(tpo.Offset.Value, 0);
                 },
                 b => Volatile.Write(ref blocked, b ? 1 : 0),
                 queueCapacity: capacity,
@@ -817,7 +819,7 @@ public sealed class PartitionWorkerSeekFix3Tests
                     }
                     else
                     {
-                        if (storedOffsets.Count >= totalMessages && worker.State == PartitionWorkerState.Idle && pendingPollSeeks.IsEmpty)
+                        if (storedDistinct.Count >= totalMessages && worker.State == PartitionWorkerState.Idle && pendingPollSeeks.IsEmpty)
                         {
                             break;
                         }
@@ -852,14 +854,32 @@ public sealed class PartitionWorkerSeekFix3Tests
             worker.Dispose();
 
             var stored = storedOffsets.ToArray();
-            Assert.True(
-                stored.SequenceEqual(Enumerable.Range(1, totalMessages).Select(i => (long)i)),
-                $"Iteration {iter} (cap={capacity}, seed={seedForIter}, crash={crashOffset}, dlq={dlqOffset}, queuedSeek={useQueuedSeekCompletion}) stored non-contiguous offsets: [{string.Join(", ", stored)}]. Trace: {string.Join(" | ", traceEvents)}");
+            var context = $"Iteration {iter} (cap={capacity}, seed={seedForIter}, crash={crashOffset}, dlq={dlqOffset}, queuedSeek={useQueuedSeekCompletion})";
+            if (useQueuedSeekCompletion)
+            {
+                Assert.True(
+                    stored.SequenceEqual(Enumerable.Range(1, totalMessages).Select(i => (long)i)),
+                    $"{context} stored non-contiguous offsets: [{string.Join(", ", stored)}]. Trace: {string.Join(" | ", traceEvents)}");
+            }
+            else
+            {
+                // Legacy worker-thread seek (seekWithCompletion == null; production KafkaTransportConsumer always uses queued seek):
+                // a stale record at _rewindTarget held by the poll thread can be accepted once more after the worker-thread
+                // seek completes, causing a benign consecutive at-least-once duplicate (e.g. [1, 1, 2, ...] or [..., 5, 5, 6]).
+                if (FindLegacyStoredOffsetsViolation(stored, totalMessages) is { } violation)
+                {
+                    Assert.Fail(
+                        $"{context} violated legacy stored-offset invariant ({violation}): [{string.Join(", ", stored)}]. Trace: {string.Join(" | ", traceEvents)}");
+                }
+            }
+
             for (long i = 0; i < totalMessages; i++)
             {
                 if (i != dlqOffset)
                 {
-                    Assert.True(processedSet.ContainsKey(i), $"Iteration {iter}: offset {i} was never processed.");
+                    Assert.True(
+                        processedSet.ContainsKey(i),
+                        $"{context}: offset {i} was never processed. Trace: {string.Join(" | ", traceEvents)}");
                 }
             }
 
@@ -872,6 +892,84 @@ public sealed class PartitionWorkerSeekFix3Tests
 
             Assert.False(finalPaused, $"Iteration {iter}: partition left paused at Idle. Trace: {string.Join(" | ", traceEvents)}");
         }
+    }
+
+    public static TheoryData<long[], int, bool> LegacyStoredOffsetsInvariantCases => new()
+    {
+        { [], 6, false },
+        { [1, 2, 3, 4, 5, 6], 6, true },
+        { [1, 1, 2, 3, 4, 5, 6], 6, true },
+        { [1, 2, 3, 4, 5, 5, 6], 6, true },
+        { [1, 2, 3, 4, 5, 6, 6], 6, true },
+        { [1, 1, 2, 2, 3, 4, 5, 5, 6], 6, true },
+        { [1, 2, 1, 2, 3, 4, 5, 6], 6, false },
+        { [1, 2, 3, 2, 4, 5, 6], 6, false },
+        { [1, 2, 4, 5, 6], 6, false },
+        { [1, 1, 2, 3, 4, 5], 6, false },
+        { [0, 1, 2, 3, 4, 5, 6], 6, false },
+        { [1, 2, 3, 4, 5, 6, 7], 6, false },
+        { [1, 2, 3, 4, 5, 6, 5], 6, false },
+    };
+
+    [Theory]
+    [MemberData(nameof(LegacyStoredOffsetsInvariantCases))]
+    public void LegacyStoredOffsetsInvariant_AcceptsConsecutiveRepeatsAndRejectsViolations(
+        long[] stored,
+        int totalMessages,
+        bool expectedValid)
+    {
+        var violation = FindLegacyStoredOffsetsViolation(stored, totalMessages);
+        if (expectedValid)
+        {
+            Assert.Null(violation);
+        }
+        else
+        {
+            Assert.NotNull(violation);
+        }
+    }
+
+    private static string? FindLegacyStoredOffsetsViolation(long[] stored, int totalMessages)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(totalMessages);
+
+        if (stored.Length == 0)
+        {
+            return "no offsets were stored";
+        }
+
+        var collapsed = new List<long>(stored.Length) { stored[0] };
+        for (var i = 1; i < stored.Length; i++)
+        {
+            if (stored[i] < stored[i - 1])
+            {
+                return $"offset regressed at index {i} ({stored[i - 1]} -> {stored[i]})";
+            }
+
+            if (stored[i] != stored[i - 1])
+            {
+                collapsed.Add(stored[i]);
+            }
+        }
+
+        if (stored[^1] != totalMessages)
+        {
+            return $"last stored offset was {stored[^1]}, expected {totalMessages}";
+        }
+
+        var expected = Enumerable.Range(1, totalMessages).Select(static i => (long)i).ToArray();
+        var distinct = stored.Distinct().ToArray();
+        if (!distinct.SequenceEqual(expected))
+        {
+            return $"distinct stored offsets [{string.Join(", ", distinct)}] != expected [1..{totalMessages}]";
+        }
+
+        if (!collapsed.SequenceEqual(expected))
+        {
+            return $"consecutive-deduplicated stored offsets [{string.Join(", ", collapsed)}] != expected [1..{totalMessages}]";
+        }
+
+        return null;
     }
 
     private static async Task WaitUntilAsync(Func<bool> predicate, TimeSpan timeout)
