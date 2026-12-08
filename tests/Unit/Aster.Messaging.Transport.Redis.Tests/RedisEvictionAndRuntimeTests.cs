@@ -90,6 +90,8 @@ public sealed class RedisEvictionAndRuntimeTests
 
         await using var transport = new RedisTransport(null, time, factory)
             .EndPoints("localhost:6379");
+        // Disable periodic background trim/cleanup sweeps so StreamGroupInfoAsync counts only Send route probes.
+        transport.TrimInterval = TimeSpan.Zero;
         await transport.Start("redis");
 
         var envelope = new MessageEnvelope(
@@ -100,18 +102,21 @@ public sealed class RedisEvictionAndRuntimeTests
         var r1 = await transport.Publisher.Send(envelope, "missing-ep");
         Assert.True(r1.Confirmed);
         Assert.False(r1.Routed);
+        Assert.Equal(1, factory.MainDb.GetGroupInfoCalls("{aster}:{e:missing-ep}"));
         Assert.Equal(1, factory.MainDb.GroupInfoCalls);
 
         // Repeat within 1s uses negative cache without extra DB lookup.
         time.Advance(TimeSpan.FromMilliseconds(500));
         var r2 = await transport.Publisher.Send(envelope, "missing-ep");
         Assert.False(r2.Routed);
+        Assert.Equal(1, factory.MainDb.GetGroupInfoCalls("{aster}:{e:missing-ep}"));
         Assert.Equal(1, factory.MainDb.GroupInfoCalls);
 
         // Advance past 1s negative cache TTL: probes DB again.
         time.Advance(TimeSpan.FromMilliseconds(600));
         var r3 = await transport.Publisher.Send(envelope, "missing-ep");
         Assert.False(r3.Routed);
+        Assert.Equal(2, factory.MainDb.GetGroupInfoCalls("{aster}:{e:missing-ep}"));
         Assert.Equal(2, factory.MainDb.GroupInfoCalls);
 
         // Transient failure during lookup must NOT poison negative cache.
@@ -121,22 +126,26 @@ public sealed class RedisEvictionAndRuntimeTests
         factory.MainDb.KnownGroupsByStream["{aster}:{e:flaky-ep}"] = ["flaky-ep"];
         var flakyOk = await transport.Publisher.Send(envelope, "flaky-ep");
         Assert.True(flakyOk.Routed);
+        Assert.Equal(2, factory.MainDb.GetGroupInfoCalls("{aster}:{e:flaky-ep}"));
 
         // Known endpoint cached positively for 5 minutes.
         var callsBeforeKnown = factory.MainDb.GroupInfoCalls;
         var k1 = await transport.Publisher.Send(envelope, "known-ep");
         Assert.True(k1.Confirmed);
         Assert.True(k1.Routed);
+        Assert.Equal(1, factory.MainDb.GetGroupInfoCalls("{aster}:{e:known-ep}"));
         Assert.Equal(callsBeforeKnown + 1, factory.MainDb.GroupInfoCalls);
 
         time.Advance(TimeSpan.FromMinutes(4));
         var k2 = await transport.Publisher.Send(envelope, "known-ep");
         Assert.True(k2.Routed);
+        Assert.Equal(1, factory.MainDb.GetGroupInfoCalls("{aster}:{e:known-ep}"));
         Assert.Equal(callsBeforeKnown + 1, factory.MainDb.GroupInfoCalls);
 
         time.Advance(TimeSpan.FromMinutes(2));
         var k3 = await transport.Publisher.Send(envelope, "known-ep");
         Assert.True(k3.Routed);
+        Assert.Equal(2, factory.MainDb.GetGroupInfoCalls("{aster}:{e:known-ep}"));
         Assert.Equal(callsBeforeKnown + 2, factory.MainDb.GroupInfoCalls);
     }
 
@@ -309,12 +318,18 @@ internal sealed class FakeServerPort(
 
 internal sealed class FakeDatabasePort : IRedisDatabasePort
 {
+    private readonly ConcurrentDictionary<string, int> _groupInfoCallsByStream = new(StringComparer.Ordinal);
+    private int _groupInfoCalls;
+
     public Dictionary<string, List<string>> KnownGroupsByStream { get; } = new(StringComparer.Ordinal);
-    public int GroupInfoCalls { get; private set; }
+    public int GroupInfoCalls => Volatile.Read(ref _groupInfoCalls);
     public int GroupInfoTransientFailureCount { get; set; }
     public int BatchExecuteCalls { get; private set; }
     public int LastBatchItemCount { get; private set; }
     private long _seq;
+
+    public int GetGroupInfoCalls(string streamKey) =>
+        _groupInfoCallsByStream.TryGetValue(streamKey, out var count) ? Volatile.Read(ref count) : 0;
 
     public Task<RedisValue> StreamAddAsync(RedisKey key, NameValueEntry[] entries)
     {
@@ -368,14 +383,15 @@ internal sealed class FakeDatabasePort : IRedisDatabasePort
 
     public Task<RedisStreamGroupMetadata[]> StreamGroupInfoAsync(RedisKey key)
     {
-        GroupInfoCalls++;
+        var keyStr = key.ToString();
+        Interlocked.Increment(ref _groupInfoCalls);
+        _groupInfoCallsByStream.AddOrUpdate(keyStr, 1, static (_, current) => current + 1);
         if (GroupInfoTransientFailureCount > 0)
         {
             GroupInfoTransientFailureCount--;
             throw new TimeoutException("Simulated timeout");
         }
 
-        var keyStr = key.ToString();
         if (KnownGroupsByStream.TryGetValue(keyStr, out var groups))
         {
             return Task.FromResult(groups.Select(g => new RedisStreamGroupMetadata(g, 0, 0, "0-0")).ToArray());

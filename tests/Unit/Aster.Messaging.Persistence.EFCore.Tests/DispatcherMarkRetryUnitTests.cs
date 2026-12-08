@@ -52,6 +52,7 @@ public sealed class DispatcherMarkRetryUnitTests
         var transport = new StubTransportPublisher();
         var logger = new TestLogger<OutboxDispatcher>();
         using var telemetry = new OutboxDispatcherTelemetry(enabled: true);
+        var trackedTime = new TrackingFakeTimeProvider(fakeTime);
         using var dispatcher = new OutboxDispatcher(
             store,
             transport,
@@ -65,12 +66,12 @@ public sealed class DispatcherMarkRetryUnitTests
                 MaxPublishConcurrency = 4,
             }),
             logger,
-            fakeTime,
+            trackedTime,
             telemetry: telemetry);
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var runTask = dispatcher.RunOnceAsync(cts.Token);
-        await DriveFakeTimeUntilAsync(fakeTime, runTask, TimeSpan.FromMilliseconds(150), cts.Token);
+        await DriveFakeTimeUntilAsync(trackedTime, runTask, cts.Token);
 
         var processed = await runTask;
         Assert.Equal(4, processed);
@@ -109,6 +110,7 @@ public sealed class DispatcherMarkRetryUnitTests
         var transport = new StubTransportPublisher();
         var logger = new TestLogger<OutboxDispatcher>();
         using var telemetry = new OutboxDispatcherTelemetry(enabled: true);
+        var trackedTime = new TrackingFakeTimeProvider(fakeTime);
         using var dispatcher = new OutboxDispatcher(
             store,
             transport,
@@ -122,12 +124,12 @@ public sealed class DispatcherMarkRetryUnitTests
                 MaxPublishConcurrency = 1,
             }),
             logger,
-            fakeTime,
+            trackedTime,
             telemetry: telemetry);
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var runTask = dispatcher.RunOnceAsync(cts.Token);
-        await DriveFakeTimeUntilAsync(fakeTime, runTask, TimeSpan.FromMilliseconds(150), cts.Token);
+        await DriveFakeTimeUntilAsync(trackedTime, runTask, cts.Token);
 
         var processed = await runTask;
         Assert.Equal(1, processed);
@@ -207,6 +209,7 @@ public sealed class DispatcherMarkRetryUnitTests
         var logger = new TestLogger<OutboxDispatcher>();
         var startTs = fakeTime.GetTimestamp();
 
+        var trackedTime = new TrackingFakeTimeProvider(fakeTime);
         using var dispatcher = new OutboxDispatcher(
             store,
             transport,
@@ -220,12 +223,12 @@ public sealed class DispatcherMarkRetryUnitTests
                 MaxPublishConcurrency = concurrency,
             }),
             logger,
-            fakeTime,
+            trackedTime,
             telemetry: telemetry);
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var runTask = dispatcher.RunOnceAsync(cts.Token);
-        await DriveFakeTimeUntilAsync(fakeTime, runTask, TimeSpan.FromMilliseconds(100), cts.Token);
+        await DriveFakeTimeUntilAsync(trackedTime, runTask, cts.Token);
         await runTask;
 
         var totalElapsed = fakeTime.GetElapsedTime(startTs);
@@ -316,6 +319,7 @@ public sealed class DispatcherMarkRetryUnitTests
 
         var transport = new StubTransportPublisher();
         var logger = new TestLogger<OutboxDispatcher>();
+        var trackedTime = new TrackingFakeTimeProvider(fakeTime);
         using var dispatcher = new OutboxDispatcher(
             store,
             transport,
@@ -329,12 +333,12 @@ public sealed class DispatcherMarkRetryUnitTests
                 MaxPublishConcurrency = concurrency,
             }),
             logger,
-            fakeTime,
+            trackedTime,
             telemetry: telemetry);
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var runTask = dispatcher.RunOnceAsync(cts.Token);
-        await DriveFakeTimeUntilAsync(fakeTime, runTask, TimeSpan.FromMilliseconds(150), cts.Token);
+        await DriveFakeTimeUntilAsync(trackedTime, runTask, cts.Token);
         await runTask;
 
         Assert.Equal(2, attempts);
@@ -411,6 +415,7 @@ public sealed class DispatcherMarkRetryUnitTests
         meterListener.Start();
 
         var logger = new TestLogger<OutboxDispatcher>();
+        var trackedTime = new TrackingFakeTimeProvider(fakeTime);
         using var dispatcher = new OutboxDispatcher(
             store,
             new StubTransportPublisher(),
@@ -424,12 +429,12 @@ public sealed class DispatcherMarkRetryUnitTests
                 MaxPublishConcurrency = concurrency,
             }),
             logger,
-            fakeTime,
+            trackedTime,
             telemetry: telemetry);
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var runTask = dispatcher.RunOnceAsync(cts.Token);
-        await DriveFakeTimeUntilAsync(fakeTime, runTask, TimeSpan.FromMilliseconds(150), cts.Token);
+        await DriveFakeTimeUntilAsync(trackedTime, runTask, cts.Token);
         await runTask;
 
         Assert.Equal(2, attempts);
@@ -492,12 +497,15 @@ public sealed class DispatcherMarkRetryUnitTests
 
         var attempts = 0;
         var cancelledByTimeout = false;
+        var markStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         store.OnMarkPublished = async (id, token, ct) =>
         {
             Interlocked.Increment(ref attempts);
+            var delayTask = Task.Delay(TimeSpan.FromSeconds(2), fakeTime, ct);
+            markStarted.TrySetResult();
             try
             {
-                await Task.Delay(TimeSpan.FromSeconds(2), fakeTime, ct);
+                await delayTask;
             }
             catch (OperationCanceledException)
             {
@@ -510,9 +518,11 @@ public sealed class DispatcherMarkRetryUnitTests
         store.OnMarkPublishedBatch = async (refs, ct) =>
         {
             Interlocked.Increment(ref attempts);
+            var delayTask = Task.Delay(TimeSpan.FromSeconds(2), fakeTime, ct);
+            markStarted.TrySetResult();
             try
             {
-                await Task.Delay(TimeSpan.FromSeconds(2), fakeTime, ct);
+                await delayTask;
             }
             catch (OperationCanceledException)
             {
@@ -548,8 +558,9 @@ public sealed class DispatcherMarkRetryUnitTests
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var runTask = dispatcher.RunOnceAsync(cts.Token);
-        await DriveFakeTimeUntilAsync(fakeTime, runTask, TimeSpan.FromMilliseconds(200), cts.Token);
-        var processed = await runTask;
+        await markStarted.Task.WaitAsync(cts.Token);
+        fakeTime.Advance(TimeSpan.FromSeconds(2));
+        var processed = await runTask.WaitAsync(cts.Token);
 
         Assert.Equal(1, processed);
         Assert.Equal(1, attempts);
@@ -569,18 +580,25 @@ public sealed class DispatcherMarkRetryUnitTests
         var attempt1CancelledAt = TimeSpan.Zero;
         var markStart = DateTimeOffset.MinValue;
         var attempts = 0;
+        CancellationToken attempt1Ct = default;
+        var attempt1Started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var attempt1Cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         store.OnMarkPublishedBatch = async (refs, ct) =>
         {
             Interlocked.Increment(ref attempts);
             markStart = fakeTime.GetUtcNow();
+            attempt1Ct = ct;
+            var delayTask = Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            attempt1Started.TrySetResult();
             try
             {
-                await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+                await delayTask;
             }
             catch (OperationCanceledException)
             {
                 attempt1CancelledAt = fakeTime.GetUtcNow() - markStart;
+                attempt1Cancelled.TrySetResult();
                 throw;
             }
 
@@ -612,8 +630,18 @@ public sealed class DispatcherMarkRetryUnitTests
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var runTask = dispatcher.RunOnceAsync(cts.Token);
-        await DriveFakeTimeUntilAsync(fakeTime, runTask, TimeSpan.FromMilliseconds(250), cts.Token);
-        await runTask;
+        await attempt1Started.Task.WaitAsync(cts.Token);
+
+        // Verify attempt 1 remains uncanceled past the 2.8s remaining budget right up to 4.999s.
+        fakeTime.Advance(TimeSpan.FromMilliseconds(4_999));
+        Assert.False(attempt1Ct.IsCancellationRequested, "Hung attempt must receive full 5s CompletionTimeout.");
+        Assert.False(runTask.IsCompleted);
+
+        // Fire the exact 5s CompletionTimeout without any concurrent poller advancing fakeTime past 5s.
+        fakeTime.Advance(TimeSpan.FromMilliseconds(1));
+        Assert.True(attempt1Ct.IsCancellationRequested);
+        await attempt1Cancelled.Task.WaitAsync(cts.Token);
+        await runTask.WaitAsync(cts.Token);
 
         Assert.Equal(1, attempts);
         Assert.Equal(TimeSpan.FromSeconds(5), attempt1CancelledAt);
@@ -770,6 +798,7 @@ public sealed class DispatcherMarkRetryUnitTests
         meterListener.Start();
 
         var logger = new TestLogger<OutboxDispatcher>();
+        var trackedTime = new TrackingFakeTimeProvider(fakeTime);
         using var dispatcher = new OutboxDispatcher(
             store,
             new StubTransportPublisher(),
@@ -783,12 +812,12 @@ public sealed class DispatcherMarkRetryUnitTests
                 MaxPublishConcurrency = concurrency,
             }),
             logger,
-            fakeTime,
+            trackedTime,
             telemetry: telemetry);
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var runTask = dispatcher.RunOnceAsync(cts.Token);
-        await DriveFakeTimeUntilAsync(fakeTime, runTask, TimeSpan.FromMilliseconds(150), cts.Token);
+        await DriveFakeTimeUntilAsync(trackedTime, runTask, cts.Token);
         var processed = await runTask;
 
         Assert.Equal(1, processed);
@@ -853,6 +882,7 @@ public sealed class DispatcherMarkRetryUnitTests
         };
 
         var logger = new TestLogger<OutboxDispatcher>();
+        var trackedTime = new TrackingFakeTimeProvider(fakeTime);
         using var dispatcher = new OutboxDispatcher(
             store,
             new StubTransportPublisher(),
@@ -866,11 +896,11 @@ public sealed class DispatcherMarkRetryUnitTests
                 MaxPublishConcurrency = concurrency,
             }),
             logger,
-            fakeTime);
+            trackedTime);
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var runTask = dispatcher.RunOnceAsync(cts.Token);
-        await DriveFakeTimeUntilAsync(fakeTime, runTask, TimeSpan.FromMilliseconds(150), cts.Token);
+        await DriveFakeTimeUntilAsync(trackedTime, runTask, cts.Token);
         var processed = await runTask;
 
         Assert.Equal(1, processed);
@@ -901,6 +931,7 @@ public sealed class DispatcherMarkRetryUnitTests
         };
 
         var logger = new TestLogger<OutboxDispatcher>();
+        var trackedTime = new TrackingFakeTimeProvider(fakeTime);
         using var dispatcher = new OutboxDispatcher(
             store,
             new StubTransportPublisher(),
@@ -914,11 +945,11 @@ public sealed class DispatcherMarkRetryUnitTests
                 MaxPublishConcurrency = concurrency,
             }),
             logger,
-            fakeTime);
+            trackedTime);
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var runTask = dispatcher.RunOnceAsync(cts.Token);
-        await DriveFakeTimeUntilAsync(fakeTime, runTask, TimeSpan.FromMilliseconds(150), cts.Token);
+        await DriveFakeTimeUntilAsync(trackedTime, runTask, cts.Token);
         var processed = await runTask;
 
         Assert.Equal(1, processed);
@@ -1022,6 +1053,7 @@ public sealed class DispatcherMarkRetryUnitTests
             return Task.FromResult<IReadOnlyList<Guid>>(store.CommitBatchPublished(refs));
         };
 
+        var trackedTime = new TrackingFakeTimeProvider(fakeTime);
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         using (var dispatcher = new OutboxDispatcher(
             store,
@@ -1036,10 +1068,10 @@ public sealed class DispatcherMarkRetryUnitTests
                 MaxPublishConcurrency = concurrency,
             }),
             new TestLogger<OutboxDispatcher>(),
-            fakeTime))
+            trackedTime))
         {
             var t = dispatcher.RunOnceAsync(cts.Token);
-            await DriveFakeTimeUntilAsync(fakeTime, t, TimeSpan.FromMilliseconds(150), cts.Token);
+            await DriveFakeTimeUntilAsync(trackedTime, t, cts.Token);
             Assert.Equal(2, await t);
         }
 
@@ -1080,10 +1112,10 @@ public sealed class DispatcherMarkRetryUnitTests
                 MaxPublishConcurrency = concurrency,
             }),
             deepLogger,
-            fakeTime))
+            trackedTime))
         {
             var t2 = deepDispatcher.RunOnceAsync(cts.Token);
-            await DriveFakeTimeUntilAsync(fakeTime, t2, TimeSpan.FromMilliseconds(150), cts.Token);
+            await DriveFakeTimeUntilAsync(trackedTime, t2, cts.Token);
             Assert.Equal(1, await t2);
         }
 
@@ -1124,6 +1156,7 @@ public sealed class DispatcherMarkRetryUnitTests
         };
 
         var logger1 = new TestLogger<OutboxDispatcher>();
+        var trackedTime = new TrackingFakeTimeProvider(fakeTime);
         using (var dispatcher1 = new OutboxDispatcher(
             store1,
             new StubTransportPublisher(),
@@ -1137,11 +1170,11 @@ public sealed class DispatcherMarkRetryUnitTests
                 MaxPublishConcurrency = concurrency,
             }),
             logger1,
-            fakeTime))
+            trackedTime))
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             var t1 = dispatcher1.RunOnceAsync(cts.Token);
-            await DriveFakeTimeUntilAsync(fakeTime, t1, TimeSpan.FromMilliseconds(150), cts.Token);
+            await DriveFakeTimeUntilAsync(trackedTime, t1, cts.Token);
             Assert.Equal(1, await t1);
         }
 
@@ -1187,11 +1220,11 @@ public sealed class DispatcherMarkRetryUnitTests
                 MaxPublishConcurrency = concurrency,
             }),
             logger2,
-            fakeTime))
+            trackedTime))
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             var t2 = dispatcher2.RunOnceAsync(cts.Token);
-            await DriveFakeTimeUntilAsync(fakeTime, t2, TimeSpan.FromMilliseconds(150), cts.Token);
+            await DriveFakeTimeUntilAsync(trackedTime, t2, cts.Token);
             Assert.Equal(1, await t2);
         }
 
@@ -1288,6 +1321,7 @@ public sealed class DispatcherMarkRetryUnitTests
         long retryCount = 0;
         using var meterListener = StartMarkAndOutcomeListener(telemetry, outcomes, count => Interlocked.Add(ref retryCount, count));
 
+        var trackedTime = new TrackingFakeTimeProvider(fakeTime);
         using var dispatcher = new OutboxDispatcher(
             store,
             new StubTransportPublisher(),
@@ -1301,12 +1335,12 @@ public sealed class DispatcherMarkRetryUnitTests
                 MaxPublishConcurrency = concurrency,
             }),
             logger,
-            fakeTime,
+            trackedTime,
             telemetry: telemetry);
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var runTask = dispatcher.RunOnceAsync(cts.Token);
-        await DriveFakeTimeUntilAsync(fakeTime, runTask, TimeSpan.FromMilliseconds(150), cts.Token);
+        await DriveFakeTimeUntilAsync(trackedTime, runTask, cts.Token);
         Assert.Equal(1, await runTask);
 
         Assert.Equal(2, attempts);
@@ -1411,6 +1445,7 @@ public sealed class DispatcherMarkRetryUnitTests
         long retryCount = 0;
         using var meterListener = StartMarkAndOutcomeListener(telemetry, outcomes, count => Interlocked.Add(ref retryCount, count));
 
+        var trackedTime = new TrackingFakeTimeProvider(fakeTime);
         using var dispatcher = new OutboxDispatcher(
             store,
             new StubTransportPublisher(),
@@ -1424,12 +1459,12 @@ public sealed class DispatcherMarkRetryUnitTests
                 MaxPublishConcurrency = concurrency,
             }),
             logger,
-            fakeTime,
+            trackedTime,
             telemetry: telemetry);
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var runTask = dispatcher.RunOnceAsync(cts.Token);
-        await DriveFakeTimeUntilAsync(fakeTime, runTask, TimeSpan.FromMilliseconds(150), cts.Token);
+        await DriveFakeTimeUntilAsync(trackedTime, runTask, cts.Token);
         Assert.Equal(1, await runTask);
 
         Assert.Equal(2, attempts);
@@ -1488,6 +1523,7 @@ public sealed class DispatcherMarkRetryUnitTests
         long retryCount = 0;
         using var meterListener = StartMarkAndOutcomeListener(telemetry, outcomes, count => Interlocked.Add(ref retryCount, count));
 
+        var trackedTime = new TrackingFakeTimeProvider(fakeTime);
         using var dispatcher = new OutboxDispatcher(
             store,
             new StubTransportPublisher(),
@@ -1501,7 +1537,7 @@ public sealed class DispatcherMarkRetryUnitTests
                 MaxPublishConcurrency = 4,
             }),
             logger,
-            fakeTime,
+            trackedTime,
             testHooks: new OutboxDispatcherTestHooks
             {
                 BatchMarkFlushThreshold = totalCount,
@@ -1510,7 +1546,7 @@ public sealed class DispatcherMarkRetryUnitTests
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var runTask = dispatcher.RunOnceAsync(cts.Token);
-        await DriveFakeTimeUntilAsync(fakeTime, runTask, TimeSpan.FromMilliseconds(150), cts.Token);
+        await DriveFakeTimeUntilAsync(trackedTime, runTask, cts.Token);
         var processed = await runTask;
 
         Assert.Equal(totalCount, processed);
@@ -1564,6 +1600,7 @@ public sealed class DispatcherMarkRetryUnitTests
         long retryCount = 0;
         using var meterListener = StartMarkAndOutcomeListener(telemetry, outcomes, count => Interlocked.Add(ref retryCount, count));
 
+        var trackedTime = new TrackingFakeTimeProvider(fakeTime);
         using var dispatcher = new OutboxDispatcher(
             store,
             new StubTransportPublisher(),
@@ -1577,12 +1614,12 @@ public sealed class DispatcherMarkRetryUnitTests
                 MaxPublishConcurrency = 4,
             }),
             logger,
-            fakeTime,
+            trackedTime,
             telemetry: telemetry);
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var runTask = dispatcher.RunOnceAsync(cts.Token);
-        await DriveFakeTimeUntilAsync(fakeTime, runTask, TimeSpan.FromMilliseconds(150), cts.Token);
+        await DriveFakeTimeUntilAsync(trackedTime, runTask, cts.Token);
         var processed = await runTask;
 
         Assert.Equal(totalCount, processed);
@@ -1947,17 +1984,208 @@ public sealed class DispatcherMarkRetryUnitTests
         }
     }
 
-    private static async Task DriveFakeTimeUntilAsync(
-        FakeTimeProvider fakeTime,
+    private static Task DriveFakeTimeUntilAsync(
+        TrackingFakeTimeProvider trackedTime,
         Task targetTask,
-        TimeSpan step,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken) =>
+        trackedTime.DriveUntilAsync(targetTask, cancellationToken);
+
+    private sealed class TrackingFakeTimeProvider(FakeTimeProvider inner) : TimeProvider
     {
-        while (!targetTask.IsCompleted)
+        private static readonly TimeSpan MaxAutoAdvanceDueTime = TimeSpan.FromSeconds(2);
+        private readonly object _gate = new();
+        private readonly HashSet<TrackedTimer> _activeTimers = [];
+        private TaskCompletionSource _timerArmed = CreateSignal();
+
+        public override DateTimeOffset GetUtcNow() => inner.GetUtcNow();
+        public override long GetTimestamp() => inner.GetTimestamp();
+        public override long TimestampFrequency => inner.TimestampFrequency;
+        public override TimeZoneInfo LocalTimeZone => inner.LocalTimeZone;
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            fakeTime.Advance(step);
-            await Task.Delay(5, cancellationToken).ConfigureAwait(false);
+            var tracked = new TrackedTimer(this, dueTime, period);
+            var innerTimer = inner.CreateTimer(s =>
+            {
+                tracked.OnFired();
+                callback(s);
+            }, state, dueTime, period);
+
+            bool shouldSignal;
+            lock (_gate)
+            {
+                tracked.AttachLocked(innerTimer);
+                if (!tracked.IsFiredOrDisposed && dueTime != Timeout.InfiniteTimeSpan)
+                {
+                    _activeTimers.Add(tracked);
+                    shouldSignal = dueTime > TimeSpan.Zero && dueTime <= MaxAutoAdvanceDueTime;
+                }
+                else
+                {
+                    shouldSignal = false;
+                }
+            }
+
+            if (shouldSignal)
+            {
+                SignalArmed();
+            }
+
+            return tracked;
+        }
+
+        public async Task DriveUntilAsync(Task targetTask, CancellationToken cancellationToken)
+        {
+            while (!targetTask.IsCompleted)
+            {
+                Task waitSignal;
+                TimeSpan? nextDue = null;
+                lock (_gate)
+                {
+                    foreach (var timer in _activeTimers)
+                    {
+                        if (timer.DueTime > TimeSpan.Zero && timer.DueTime <= MaxAutoAdvanceDueTime)
+                        {
+                            nextDue = nextDue is null || timer.DueTime < nextDue ? timer.DueTime : nextDue;
+                        }
+                    }
+
+                    waitSignal = nextDue is null ? _timerArmed.Task : Task.CompletedTask;
+                }
+
+                if (nextDue is { } delta)
+                {
+                    inner.Advance(delta);
+                    continue;
+                }
+
+                await Task.WhenAny(targetTask, waitSignal).WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        private static TaskCompletionSource CreateSignal() =>
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        private void SignalArmed()
+        {
+            TaskCompletionSource? toSignal = null;
+            lock (_gate)
+            {
+                if (_activeTimers.Any(static t => t.DueTime > TimeSpan.Zero && t.DueTime <= MaxAutoAdvanceDueTime))
+                {
+                    toSignal = _timerArmed;
+                    _timerArmed = CreateSignal();
+                }
+            }
+
+            toSignal?.TrySetResult();
+        }
+
+        private sealed class TrackedTimer(TrackingFakeTimeProvider owner, TimeSpan dueTime, TimeSpan period) : ITimer
+        {
+            private ITimer? _innerTimer;
+            private bool _disposed;
+            private bool _fired;
+
+            public TimeSpan DueTime { get; private set; } = dueTime;
+            public TimeSpan Period { get; private set; } = period;
+            public bool IsFiredOrDisposed => _fired || _disposed;
+
+            public void AttachLocked(ITimer innerTimer)
+            {
+                _innerTimer = innerTimer;
+                if (_disposed)
+                {
+                    innerTimer.Dispose();
+                }
+            }
+
+            public void OnFired()
+            {
+                lock (owner._gate)
+                {
+                    if (Period == Timeout.InfiniteTimeSpan || Period <= TimeSpan.Zero)
+                    {
+                        _fired = true;
+                        owner._activeTimers.Remove(this);
+                        DueTime = Timeout.InfiniteTimeSpan;
+                    }
+                    else
+                    {
+                        DueTime = Period;
+                    }
+                }
+            }
+
+            public bool Change(TimeSpan newDueTime, TimeSpan newPeriod)
+            {
+                ITimer? innerTimer;
+                lock (owner._gate)
+                {
+                    if (_disposed)
+                    {
+                        return false;
+                    }
+
+                    _fired = false;
+                    DueTime = newDueTime;
+                    Period = newPeriod;
+                    if (newDueTime == Timeout.InfiniteTimeSpan)
+                    {
+                        owner._activeTimers.Remove(this);
+                    }
+                    else
+                    {
+                        owner._activeTimers.Add(this);
+                    }
+
+                    innerTimer = _innerTimer;
+                }
+
+                var changed = innerTimer?.Change(newDueTime, newPeriod) ?? false;
+                if (newDueTime > TimeSpan.Zero && newDueTime <= MaxAutoAdvanceDueTime)
+                {
+                    owner.SignalArmed();
+                }
+
+                return changed;
+            }
+
+            public void Dispose()
+            {
+                ITimer? innerTimer;
+                lock (owner._gate)
+                {
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
+                    _disposed = true;
+                    owner._activeTimers.Remove(this);
+                    innerTimer = _innerTimer;
+                }
+
+                innerTimer?.Dispose();
+            }
+
+            public ValueTask DisposeAsync()
+            {
+                ITimer? innerTimer;
+                lock (owner._gate)
+                {
+                    if (_disposed)
+                    {
+                        return ValueTask.CompletedTask;
+                    }
+
+                    _disposed = true;
+                    owner._activeTimers.Remove(this);
+                    innerTimer = _innerTimer;
+                }
+
+                return innerTimer is not null ? innerTimer.DisposeAsync() : ValueTask.CompletedTask;
+            }
         }
     }
 

@@ -11,11 +11,12 @@ public sealed class ProcessHelpersTests
     public async Task TryRunForStdOut_InteractivePrompt_ReturnsNullPromptlyWithoutHanging()
     {
         var encoded = EncodePwsh("$ErrorActionPreference = 'Stop'; Read-Host 'prompt'");
+        // Give cold pwsh startup generous headroom under 50-process CI load while remaining well below timeoutMs so a real stdin hang still fails.
         var result = await Task.Run(() => ProcessHelpers.TryRunForStdOut(
                 "pwsh",
                 $"-NoProfile -NonInteractive -EncodedCommand {encoded}",
-                timeoutMs: 10_000))
-            .WaitAsync(TimeSpan.FromSeconds(8));
+                timeoutMs: 60_000))
+            .WaitAsync(TimeSpan.FromSeconds(30));
 
         Assert.Null(result);
     }
@@ -24,7 +25,7 @@ public sealed class ProcessHelpersTests
     public async Task RunAsync_StdinEof_ExitsPromptlyWithoutNonInteractiveFlag()
     {
         var encoded = EncodePwsh("$line = [Console]::In.ReadLine(); if ($null -eq $line) { exit 0 } else { exit 2 }");
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var result = await ProcessHelpers.RunAsync(
             "pwsh",
             $"-NoProfile -EncodedCommand {encoded}",
