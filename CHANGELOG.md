@@ -30,7 +30,7 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
 - **Packaging:**
   - Configured NuGet package metadata across all 23 packable `src/` projects (`src/Directory.Build.props`, `eng/branding/`, and per-package `.csproj`/`README.md`): `RepositoryUrl` and `PackageProjectUrl` (`https://github.com/daoquan99/AsterPackages`), built-in .NET SDK SourceLink (`PublishRepositoryUrl`, `EmbedUntrackedSources`, deterministic `/_/` paths when `CI`/`GITHUB_ACTIONS`), package icon (`eng/branding/icon.png`), per-package `README.md` with absolute GitHub links (`PACKAGE_README.md` fallback), descriptions, and family `PackageTags`, enforced by `PackageMetadataTests` and `eng/scripts/package-smoke.ps1` (reading expected URLs from `src/Directory.Build.props`).
 - **Release:**
-  - Switched `.github/workflows/release.yml` `publish` job to keyless NuGet Trusted Publishing (OIDC via `NuGet/login@v1` with `id-token: write` scoped strictly to `publish` and `vars.NUGET_USER`, removing `secrets.NUGET_API_KEY`), added a `Directory.Build.props` `<Version>` match guard before pushing `.nupkg` and adjacent `.snupkg` artifacts, and updated release and publishing documentation.
+  - Switched `.github/workflows/release.yml` `publish` job to keyless NuGet Trusted Publishing (OIDC via `NuGet/login@8d196754b4036150537f80ac539e15c2f1028841` `v1.2.0` with `id-token: write` scoped strictly to `publish` and `vars.NUGET_USER`, removing `secrets.NUGET_API_KEY`), added a `Directory.Build.props` `<Version>` match guard with `persist-credentials: false` sparse checkout before verifying `.nupkg`/`.snupkg` artifacts against `SHA256SUMS` and `manifest.spdx.json` and pushing to NuGet.org, and updated release and publishing documentation.
 
 ## [1.0.0-rc.4] - 2026-12-07
 

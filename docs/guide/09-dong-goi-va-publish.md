@@ -79,8 +79,9 @@ pwsh eng/scripts/package-smoke.ps1 -SkipPack
 ### A. NuGet.org (`AsterPackages`) — Chỉ publish qua CI từ `main`
 
 **Không** tạo API key dài hạn để push gói pack cục bộ lên NuGet.org:
-1. Metadata SourceLink và `<repository commit="..." />` bên trong `.nuspec`/`.snupkg` phải trỏ tới commit đã thực sự tồn tại trên `daoquan99/AsterPackages` (nhánh `main` trên GitHub).
-2. Toàn bộ quá trình build, test, package-smoke, `SHA256SUMS`, SBOM và đẩy gói lên NuGet.org đều chạy qua [`.github/workflows/release.yml`](../../.github/workflows/release.yml) bằng **OIDC Trusted Publishing** (xem Mục 4). Nếu cần thử nghiệm trên máy, chỉ pack ra thư mục cục bộ (như `D:\LocalNuGet` ở bài [02](02-dung-trong-project.md)).
+
+- Metadata SourceLink và `<repository commit="..." />` bên trong `.nuspec`/`.snupkg` phải trỏ tới commit đã thực sự tồn tại trên `daoquan99/AsterPackages` (nhánh `main` trên GitHub).
+- Toàn bộ quá trình build, test, package-smoke, `SHA256SUMS`, SBOM và đẩy gói lên NuGet.org đều chạy qua [`.github/workflows/release.yml`](../../.github/workflows/release.yml) bằng **OIDC Trusted Publishing** (xem Mục 4). Nếu cần thử nghiệm trên máy, chỉ pack ra thư mục cục bộ (như `D:\LocalNuGet` ở bài [02](02-dung-trong-project.md)).
 
 ### B. Đẩy lên GitHub Packages (Feed riêng tư của tổ chức / cá nhân)
 
@@ -114,7 +115,7 @@ dotnet nuget add source "https://nuget.pkg.github.com/<OWNER>/index.json" `
 
 ## 4. Publish tự động qua `.github/workflows/release.yml` (Trusted Publishing OIDC)
 
-Workflow [`.github/workflows/release.yml`](../../.github/workflows/release.yml) chỉ kích hoạt thủ công qua `workflow_dispatch` (không tự chạy khi push/tag) và chia 5 job nối tiếp nhau: `build-test` → `pack` → `sbom` → `sign` → `publish`. Job `publish` sử dụng **NuGet Trusted Publishing (OIDC)** qua `NuGet/login` (cấp `id-token: write` riêng cho job `publish`), hoàn toàn không cần API key dài hạn.
+Workflow [`.github/workflows/release.yml`](../../.github/workflows/release.yml) chỉ kích hoạt thủ công qua `workflow_dispatch` (không tự chạy khi push/tag) và chia 5 job nối tiếp nhau: `build-test` → `pack` → `sbom` → `sign` → `publish`. Job `publish` sử dụng **NuGet Trusted Publishing (OIDC)** qua `NuGet/login@8d196754b4036150537f80ac539e15c2f1028841` (`v1.2.0`, cấp `id-token: write` riêng cho job `publish`), hoàn toàn không cần API key dài hạn.
 
 ### Thiết lập NuGet.org Trusted Publishing & GitHub Environment (làm một lần)
 
@@ -140,7 +141,13 @@ Workflow [`.github/workflows/release.yml`](../../.github/workflows/release.yml) 
 3. **Chạy phát hành thật (`dry_run = false`):**
    - Chạy lại `workflow_dispatch` **trên nhánh `main`**, nhập `version` trùng khớp `<Version>` trong `Directory.Build.props`, đặt **`dry_run = false`**.
    - Khi job `publish` dừng chờ duyệt trên environment `nuget-release`, reviewer kiểm tra lại version và bấm **Approve and deploy**.
-   - Job `publish` kiểm tra `inputs.version` khớp `<Version>` trong `Directory.Build.props`, đối chiếu SHA-256 của từng `.nupkg` và `.snupkg` với `SHA256SUMS` và `manifest.spdx.json`, kiểm tra `v3-flatcontainer` trên NuGet.org để fail sớm nếu version đã tồn tại, kiểm tra `vars.NUGET_USER` không rỗng, đổi OIDC token lấy API key tạm thời qua `NuGet/login`, rồi mới chạy `dotnet nuget push "artifacts/*.nupkg" --skip-duplicate` (tự động đẩy kèm các file `.snupkg`).
+   - Job `publish` sparse-checkout `Directory.Build.props` với `persist-credentials: false`, kiểm tra `inputs.version` khớp `<Version>` trong `Directory.Build.props`, đối chiếu SHA-256 của từng `.nupkg` và `.snupkg` với `SHA256SUMS` và `manifest.spdx.json`, kiểm tra `v3-flatcontainer` trên NuGet.org để fail sớm nếu version đã tồn tại, kiểm tra `vars.NUGET_USER` không rỗng, đổi OIDC token lấy API key tạm thời qua `NuGet/login@8d196754b4036150537f80ac539e15c2f1028841` (`v1.2.0`), rồi mới chạy `dotnet nuget push "artifacts/*.nupkg" --skip-duplicate` (tự động đẩy kèm các file `.snupkg`).
+
+### Xử lý sự cố khi push dở dang (Partial-Push Failure)
+
+- **Chạy lại cùng `version` sẽ bị chặn:** Nếu `dotnet nuget push` đã đẩy thành công một phần trong số 23 package rồi gặp lỗi giữa chừng (lỗi mạng tạm thời, lỗi feed hoặc hết hạn OIDC token), việc chạy lại `release.yml` với **cùng `version`** sẽ **dừng (abort)** ngay ở bước pre-check `v3-flatcontainer` vì phát hiện đã có package ở version đó trên NuGet.org (dù bước push có `--skip-duplicate`).
+- **Không hỗ trợ đẩy bù riêng các package còn thiếu:** NuGet.org không cho ghi đè hoặc xoá version đã xuất bản, và quy trình dự án không hỗ trợ push tay từ máy cục bộ hay dispatch riêng phần còn thiếu (`release.yml` luôn kiểm chứng và đẩy đồng bộ toàn bộ 23 package từ `main`).
+- **Cách khôi phục:** Tăng `<Version>` trong `Directory.Build.props` (cùng các tài liệu/test pin version như `PackageMetadataTests`) lên phiên bản prerelease hoặc patch kế tiếp (ví dụ `1.0.0-rc.5` → `1.0.0-rc.6`, hoặc `1.0.0` → `1.0.1`), commit và push lên `main`, rồi chạy lại `release.yml` cho phiên bản mới (`dry_run = true` trước, rồi `dry_run = false`).
 
 ### Sau lần publish `1.0.0` chính thức đầu tiên
 

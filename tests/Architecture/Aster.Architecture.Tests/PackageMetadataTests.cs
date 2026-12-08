@@ -183,6 +183,14 @@ public sealed partial class PackageMetadataTests
         Assert.DoesNotContain("(Repository URLs in package metadata: done)", readme, StringComparison.Ordinal);
         Assert.Contains("AsterPackages", readme, StringComparison.Ordinal);
         Assert.Contains("release.yml", readme, StringComparison.Ordinal);
+        Assert.Contains("not yet published", readme, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("after maintainer approval", readme, StringComparison.Ordinal);
+
+        const string nugetLoginSha = "8d196754b4036150537f80ac539e15c2f1028841";
+        var changelog = File.ReadAllText(Path.Combine(root, "CHANGELOG.md"));
+        Assert.Contains(nugetLoginSha, changelog, StringComparison.Ordinal);
+        Assert.Contains("v1.2.0", changelog, StringComparison.Ordinal);
+        Assert.DoesNotMatch(@"NuGet/login@v1(?![.\d])", changelog);
 
         var releaseDoc = File.ReadAllText(Path.Combine(root, "docs", "release", "release-process.md"));
         Assert.Contains("icon.png", releaseDoc, StringComparison.Ordinal);
@@ -194,6 +202,10 @@ public sealed partial class PackageMetadataTests
         Assert.Contains("AsterPackages", releaseDoc, StringComparison.Ordinal);
         Assert.Contains("NUGET_USER", releaseDoc, StringComparison.Ordinal);
         Assert.DoesNotContain("NUGET_API_KEY", releaseDoc, StringComparison.Ordinal);
+        Assert.Contains(nugetLoginSha, releaseDoc, StringComparison.Ordinal);
+        Assert.Contains("v1.2.0", releaseDoc, StringComparison.Ordinal);
+        Assert.DoesNotMatch(@"NuGet/login@v1(?![.\d])", releaseDoc);
+        Assert.Contains("partial-push", releaseDoc, StringComparison.OrdinalIgnoreCase);
 
         var publishGuide = File.ReadAllText(Path.Combine(root, "docs", "guide", "09-dong-goi-va-publish.md"));
         Assert.Contains("Trusted Publishing", publishGuide, StringComparison.Ordinal);
@@ -201,6 +213,11 @@ public sealed partial class PackageMetadataTests
         Assert.Contains("NUGET_USER", publishGuide, StringComparison.Ordinal);
         Assert.DoesNotContain("-p:RepositoryUrl=", publishGuide, StringComparison.Ordinal);
         Assert.DoesNotContain("secrets.NUGET_API_KEY", publishGuide, StringComparison.Ordinal);
+        Assert.Contains(nugetLoginSha, publishGuide, StringComparison.Ordinal);
+        Assert.Contains("v1.2.0", publishGuide, StringComparison.Ordinal);
+        Assert.DoesNotMatch(@"NuGet/login@v1(?![.\d])", publishGuide);
+        Assert.Contains("partial-push", publishGuide, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotMatch(@"(?ms)### A\.[^\r\n]*\r?\n.*?^\d+\.\s.*?^### B\.", publishGuide);
 
         var smokeScript = File.ReadAllText(Path.Combine(root, "eng", "scripts", "package-smoke.ps1"));
         Assert.Contains("Directory.Build.props", smokeScript, StringComparison.Ordinal);

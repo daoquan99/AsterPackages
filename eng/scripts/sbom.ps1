@@ -9,7 +9,7 @@
     - Verifies every .nupkg in artifacts/ belongs to a packable project under src/
       and that no test, sample, or benchmark package was emitted.
     - Generates artifacts/SHA256SUMS over all .nupkg and .snupkg artifacts.
-    - Runs `dotnet tool run sbom-tool -- generate` against the validated src/ .nupkg files
+    - Runs `dotnet tool run sbom-tool -- generate` against the validated src/ .nupkg and .snupkg files
       to produce artifacts/_manifest/spdx_2.2/manifest.spdx.json and validates the manifest.
 .PARAMETER Configuration
     Build configuration ('Release' or 'Debug'). Defaults to 'Release'.
@@ -244,8 +244,11 @@ try {
         }
     }
 
-    # Verify any .snupkg files present also belong strictly to expected src/** PackageIds.
+    # Verify .snupkg symbol packages exist and belong strictly to expected src/** PackageIds.
     $snupkgs = @(Get-ChildItem -Path $artifactsDir -Filter '*.snupkg' -File | Sort-Object Name)
+    if ($snupkgs.Count -eq 0) {
+        throw "No .snupkg symbol packages found in ./artifacts."
+    }
     foreach ($spkg in $snupkgs) {
         $expectedStem = "$($spkg.Name)" -replace ('\.' + [regex]::Escape($resolvedVersion) + '\.snupkg$'), ''
         if (-not $expectedPackages.ContainsKey($expectedStem)) {
@@ -288,18 +291,18 @@ try {
         Write-Host "Wrote ./artifacts/SHA256SUMS ($($actualHashes.Count) files)."
     }
 
-    # Regenerate clean SBOM covering strictly the validated src/ .nupkg files.
+    # Regenerate clean SBOM covering strictly the validated src/ .nupkg and .snupkg files.
     $manifestDir = Join-Path $artifactsDir '_manifest'
     if (Test-Path $manifestDir) {
         Remove-Item -Path $manifestDir -Recurse -Force
     }
 
     $buildListFile = Join-Path $artifactsDir '.sbom-build-list.tmp'
-    $nupkgPaths = @($nupkgs | ForEach-Object { $_.FullName })
+    $artifactPaths = @($nupkgs + $snupkgs | ForEach-Object { $_.FullName })
     $nl = [Environment]::NewLine
-    [System.IO.File]::WriteAllText($buildListFile, (($nupkgPaths -join $nl) + $nl), [System.Text.UTF8Encoding]::new($false))
+    [System.IO.File]::WriteAllText($buildListFile, (($artifactPaths -join $nl) + $nl), [System.Text.UTF8Encoding]::new($false))
 
-    Write-Host "Generating SPDX 2.2 SBOM via local sbom-tool ($($nupkgs.Count) src packages) ..."
+    Write-Host "Generating SPDX 2.2 SBOM via local sbom-tool ($($nupkgs.Count) .nupkg + $($snupkgs.Count) .snupkg) ..."
     $srcPath = Join-Path $repoRoot 'src'
     $sbomArgs = @(
         'tool', 'run', 'sbom-tool', '--', 'generate',
@@ -350,11 +353,21 @@ try {
         }
     }
 
-    if ($manifestFileHashes.Count -ne $nupkgs.Count) {
-        throw "SBOM manifest contains unexpected non-src files (expected $($nupkgs.Count), found $($manifestFileHashes.Count))."
+    foreach ($spkg in $snupkgs) {
+        if (-not $manifestFileHashes.ContainsKey($spkg.Name)) {
+            throw "SBOM manifest is missing packed .snupkg '$($spkg.Name)'."
+        }
+        if ($manifestFileHashes[$spkg.Name] -ne $actualHashes[$spkg.Name]) {
+            throw "SBOM SHA256 checksum mismatch for '$($spkg.Name)'."
+        }
     }
 
-    Write-Host "SBOM verified: ./artifacts/_manifest/spdx_2.2/manifest.spdx.json ($($nupkgs.Count) packages, SPDX-2.2)."
+    $expectedManifestCount = $nupkgs.Count + $snupkgs.Count
+    if ($manifestFileHashes.Count -ne $expectedManifestCount) {
+        throw "SBOM manifest contains unexpected non-src files (expected $expectedManifestCount, found $($manifestFileHashes.Count))."
+    }
+
+    Write-Host "SBOM verified: ./artifacts/_manifest/spdx_2.2/manifest.spdx.json ($($nupkgs.Count) .nupkg + $($snupkgs.Count) .snupkg, SPDX-2.2)."
 }
 finally {
     if ($buildListFile -and (Test-Path $buildListFile)) {

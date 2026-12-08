@@ -38,7 +38,7 @@ Installing a package only pulls in what it needs. For example, `Aster.Mediator` 
 - Phase 13 Dapper raw ADO.NET hot-path optimization and allocation reduction ([`report-p13.md`](docs/benchmarks/report-p13.md)), plus observability and reliability refinements with no public API changes (see the [CHANGELOG](CHANGELOG.md)).
 - Integration tests pass on all three target frameworks.
 - NuGet package metadata (repository and project URLs, SourceLink commit metadata, package icon, family tags, and per-package NuGet README links) is configured.
-- Packages are published to `nuget.org` under the **`AsterPackages`** organization only via [`.github/workflows/release.yml`](.github/workflows/release.yml) using OIDC Trusted Publishing with maintainer approval.
+- Packages are published to `nuget.org` under the **`AsterPackages`** organization only through [`.github/workflows/release.yml`](.github/workflows/release.yml) using OIDC Trusted Publishing after maintainer approval (`1.0.0-rc.5` is not yet published to `nuget.org`).
 
 Pending before `1.0.0` GA:
 - `PackageValidationBaselineVersion` activation after the initial feed publish.

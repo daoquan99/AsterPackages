@@ -252,9 +252,52 @@ public sealed partial class ReleaseWorkflowAndApiBaselineTests
     }
 
     [Fact]
+    public void Workflow_ForbidsWriteAllPermissions()
+    {
+        var root = ProjectDependencyTests.RepoRoot();
+        var files = GetWorkflowFiles();
+
+        Assert.NotEmpty(files);
+        var failures = new List<string>();
+        foreach (var file in files)
+        {
+            var rel = Path.GetRelativePath(root, file).Replace('\\', '/');
+            var lines = File.ReadAllLines(file);
+            for (var i = 0; i < lines.Length; i++)
+            {
+                if (lines[i].Contains("write-all", StringComparison.OrdinalIgnoreCase))
+                {
+                    failures.Add($"{rel}:{i + 1}: forbidden 'write-all' permission/token");
+                }
+            }
+        }
+
+        Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
+    }
+
+    [Theory]
+    [InlineData("permissions:\n  id-token: write", true)]
+    [InlineData("permissions:\n  'id-token': write", true)]
+    [InlineData("permissions:\n  \"id-token\": \"write\"", true)]
+    [InlineData("permissions:\n  id-token: 'write'", true)]
+    [InlineData("permissions:\n  \"id-token\": 'write'", true)]
+    [InlineData("permissions: { contents: read, id-token: write }", true)]
+    [InlineData("permissions: {contents: read, 'id-token': \"write\"}", true)]
+    [InlineData("permissions:\n  id-token: read", false)]
+    [InlineData("permissions:\n  'id-token': 'none'", false)]
+    [InlineData("permissions:\n  id-token: write-all", false)]
+    [InlineData("# permissions:\n#   id-token: write\npermissions:\n  contents: read", false)]
+    public void IdTokenWriteDetection_ToleratesQuotesAndFlowMappings_IgnoresCommentsAndRead(string sampleYaml, bool shouldMatch)
+    {
+        var matches = FindIdTokenWriteLines(sampleYaml);
+        Assert.Equal(shouldMatch, matches.Count > 0);
+    }
+
+    [Fact]
     public void Workflow_SinglePackJob_PublishVerifiesSha256AndSbom()
     {
-        var path = Path.Combine(ProjectDependencyTests.RepoRoot(), ".github", "workflows", "release.yml");
+        var root = ProjectDependencyTests.RepoRoot();
+        var path = Path.Combine(root, ".github", "workflows", "release.yml");
         Assert.True(File.Exists(path), "Missing .github/workflows/release.yml");
 
         var yaml = File.ReadAllText(path);
@@ -264,35 +307,65 @@ public sealed partial class ReleaseWorkflowAndApiBaselineTests
         Assert.Contains("SHA256SUMS", yaml, StringComparison.Ordinal);
         Assert.Contains("manifest.spdx.json", yaml, StringComparison.Ordinal);
         Assert.Contains("environment: nuget-release", yaml, StringComparison.Ordinal);
-        Assert.Contains("refs/heads/main", yaml, StringComparison.Ordinal);
-        Assert.Contains("!inputs.dry_run", yaml, StringComparison.Ordinal);
         Assert.Contains("v3-flatcontainer", yaml, StringComparison.Ordinal);
         Assert.DoesNotContain("dotnet package search", yaml, StringComparison.Ordinal);
         Assert.Contains("--skip-duplicate", yaml, StringComparison.Ordinal);
+
+        var sbomScriptPath = Path.Combine(root, "eng", "scripts", "sbom.ps1");
+        Assert.True(File.Exists(sbomScriptPath), "Missing eng/scripts/sbom.ps1");
+        var sbomScript = File.ReadAllText(sbomScriptPath);
+        Assert.Contains("$snupkgs", sbomScript, StringComparison.Ordinal);
+        Assert.Contains("$manifestFileHashes[$spkg.Name]", sbomScript, StringComparison.Ordinal);
+        Assert.Contains("$nupkgs.Count + $snupkgs.Count", sbomScript, StringComparison.Ordinal);
     }
 
     [Fact]
     public void Workflow_Publish_UsesOidcTrustedPublishing_AndGuardsPropsVersion()
     {
+        var root = ProjectDependencyTests.RepoRoot();
         var files = GetWorkflowFiles();
+        Assert.NotEmpty(files);
+
         foreach (var file in files)
         {
+            var rel = Path.GetRelativePath(root, file).Replace('\\', '/');
             var text = File.ReadAllText(file);
             Assert.DoesNotContain("secrets.NUGET_API_KEY", text, StringComparison.Ordinal);
+
+            if (!string.Equals(rel, ".github/workflows/release.yml", StringComparison.OrdinalIgnoreCase))
+            {
+                var otherIdTokenLines = FindIdTokenWriteLines(text);
+                Assert.True(
+                    otherIdTokenLines.Count == 0,
+                    $"{rel}: id-token: write is forbidden outside .github/workflows/release.yml publish job (lines: {string.Join(", ", otherIdTokenLines.Select(m => m.LineNumber))}).");
+            }
         }
 
-        var path = Path.Combine(ProjectDependencyTests.RepoRoot(), ".github", "workflows", "release.yml");
+        var path = Path.Combine(root, ".github", "workflows", "release.yml");
         var yaml = File.ReadAllText(path);
 
-        var idTokenMatches = IdTokenWritePattern().Matches(yaml);
-        Assert.Single(idTokenMatches);
-        var publishIndex = yaml.IndexOf("\n  publish:", StringComparison.Ordinal);
-        Assert.True(publishIndex >= 0, "Missing publish job in release.yml");
-        Assert.True(idTokenMatches[0].Index > publishIndex, "id-token: write must be scoped exclusively to the publish job.");
+        var (publishStartLine, publishEndLine, publishSection) = ExtractJobSection(yaml, "publish");
+        var idTokenLines = FindIdTokenWriteLines(yaml);
+        Assert.Single(idTokenLines);
+        Assert.True(
+            idTokenLines[0].LineNumber > publishStartLine && idTokenLines[0].LineNumber < publishEndLine,
+            $"id-token: write (line {idTokenLines[0].LineNumber}) must be scoped exclusively inside release.yml publish job (lines {publishStartLine + 1}..{publishEndLine - 1}).");
 
-        var nextJobMatch = NextJobHeaderPattern().Match(yaml, publishIndex + "\n  publish:".Length);
-        var publishSection = nextJobMatch.Success ? yaml[publishIndex..nextJobMatch.Index] : yaml[publishIndex..];
-        Assert.Contains("id-token: write", publishSection, StringComparison.Ordinal);
+        Assert.Single(FindIdTokenWriteLines(publishSection));
+
+        var publishIfExpr = ExtractJobIfExpression(publishSection);
+        Assert.False(string.IsNullOrWhiteSpace(publishIfExpr), "publish job must declare an 'if:' guard.");
+        Assert.Contains("refs/heads/main", publishIfExpr, StringComparison.Ordinal);
+        Assert.Contains("!inputs.dry_run", publishIfExpr, StringComparison.Ordinal);
+        Assert.Matches(@"github\.ref\s*==\s*['""]refs/heads/main['""]", publishIfExpr);
+        Assert.Contains("&&", publishIfExpr, StringComparison.Ordinal);
+
+        var checkoutStep = ExtractPublishCheckoutStep(publishSection);
+        Assert.False(string.IsNullOrWhiteSpace(checkoutStep), "publish job must include an actions/checkout step.");
+        Assert.Matches(@"(?m)^\s+persist-credentials:\s*false\b", checkoutStep);
+        Assert.Matches(@"(?m)^\s+sparse-checkout:\s*Directory\.Build\.props\b", checkoutStep);
+        Assert.Matches(@"(?m)^\s+sparse-checkout-cone-mode:\s*false\b", checkoutStep);
+
         Assert.Contains("NuGet/login@8d196754b4036150537f80ac539e15c2f1028841", publishSection, StringComparison.Ordinal);
         Assert.Contains("id: nuget-login", publishSection, StringComparison.Ordinal);
         Assert.Contains("vars.NUGET_USER", publishSection, StringComparison.Ordinal);
@@ -300,6 +373,7 @@ public sealed partial class ReleaseWorkflowAndApiBaselineTests
         Assert.Contains("https://api.nuget.org/v3/index.json", publishSection, StringComparison.Ordinal);
         Assert.Contains("--skip-duplicate", publishSection, StringComparison.Ordinal);
         Assert.Contains("Directory.Build.props", publishSection, StringComparison.Ordinal);
+        Assert.Contains("$sbomSums[$spkg.Name]", publishSection, StringComparison.Ordinal);
         Assert.Contains("artifacts/*.snupkg", yaml, StringComparison.Ordinal);
     }
 
@@ -699,11 +773,105 @@ public sealed partial class ReleaseWorkflowAndApiBaselineTests
     [GeneratedRegex(@"^\s*[|>][+\-0-9]*\s*$")]
     private static partial Regex BlockScalarHeaderPattern();
 
-    [GeneratedRegex(@"(?m)^\s*id-token:\s*write\b")]
+    private static List<(int LineNumber, string RawLine)> FindIdTokenWriteLines(string yaml)
+    {
+        var matches = new List<(int LineNumber, string RawLine)>();
+        var lines = yaml.Split('\n');
+        for (var i = 0; i < lines.Length; i++)
+        {
+            var rawLine = lines[i].TrimEnd('\r');
+            var stripped = StripYamlComment(rawLine);
+            if (!string.IsNullOrWhiteSpace(stripped) && IdTokenWritePattern().IsMatch(stripped))
+            {
+                matches.Add((i + 1, rawLine));
+            }
+        }
+
+        return matches;
+    }
+
+    private static (int StartLine, int EndLine, string Section) ExtractJobSection(string yaml, string jobName)
+    {
+        var lines = yaml.Split('\n').Select(l => l.TrimEnd('\r')).ToArray();
+        var startIdx = -1;
+        for (var i = 0; i < lines.Length; i++)
+        {
+            if (string.Equals(StripYamlComment(lines[i]).TrimEnd(), $"  {jobName}:", StringComparison.Ordinal))
+            {
+                startIdx = i;
+                break;
+            }
+        }
+
+        Assert.True(startIdx >= 0, $"Missing '{jobName}' job in workflow.");
+
+        var endIdx = lines.Length;
+        for (var i = startIdx + 1; i < lines.Length; i++)
+        {
+            if (NextJobHeaderPattern().IsMatch(StripYamlComment(lines[i])))
+            {
+                endIdx = i;
+                break;
+            }
+        }
+
+        var section = string.Join('\n', lines[startIdx..endIdx]);
+        return (startIdx + 1, endIdx + 1, section);
+    }
+
+    private static string ExtractJobIfExpression(string jobSection)
+    {
+        var lines = jobSection.Split('\n');
+        for (var i = 0; i < lines.Length; i++)
+        {
+            var stripped = StripYamlComment(lines[i].TrimEnd('\r'));
+            var match = JobIfPattern().Match(stripped);
+            if (match.Success)
+            {
+                return match.Groups["expr"].Value.Trim();
+            }
+        }
+
+        return string.Empty;
+    }
+
+    private static string ExtractPublishCheckoutStep(string publishSection)
+    {
+        var lines = publishSection.Split('\n').Select(l => l.TrimEnd('\r')).ToArray();
+        var stepStarts = new List<int>();
+        for (var i = 0; i < lines.Length; i++)
+        {
+            if (StepItemStartPattern().IsMatch(StripYamlComment(lines[i])))
+            {
+                stepStarts.Add(i);
+            }
+        }
+
+        for (var s = 0; s < stepStarts.Count; s++)
+        {
+            var start = stepStarts[s];
+            var end = s + 1 < stepStarts.Count ? stepStarts[s + 1] : lines.Length;
+            var block = string.Join('\n', lines[start..end].Select(StripYamlComment));
+            if (block.Contains("actions/checkout@", StringComparison.Ordinal))
+            {
+                return block;
+            }
+        }
+
+        return string.Empty;
+    }
+
+    [GeneratedRegex(@"(?:^|[{,\s])(?:id-token|'id-token'|""id-token"")\s*:\s*(?:write|'write'|""write"")(?=$|[\s,}#])")]
     private static partial Regex IdTokenWritePattern();
 
-    [GeneratedRegex(@"(?m)^  [A-Za-z0-9_-]+:\s*$")]
+    [GeneratedRegex(@"^  [A-Za-z0-9_-]+:\s*$")]
     private static partial Regex NextJobHeaderPattern();
+
+    [GeneratedRegex(@"^    ['""]?if['""]?\s*:\s*(?<expr>.+)$")]
+    private static partial Regex JobIfPattern();
+
+    [GeneratedRegex(@"^      -\s+")]
+    private static partial Regex StepItemStartPattern();
 }
 
 public sealed class PublicApiShippedBaselineTests

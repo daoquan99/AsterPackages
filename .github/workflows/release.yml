@@ -245,6 +245,10 @@ jobs:
           fi
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout: Directory.Build.props
+          sparse-checkout-cone-mode: false
 
       - name: Verify inputs.version matches Directory.Build.props <Version>
         shell: pwsh
@@ -299,8 +303,14 @@ jobs:
           $sbomSums = @{}
           foreach ($f in $manifest.files) {
             $leaf = Split-Path $f.fileName -Leaf
+            if ($sbomSums.ContainsKey($leaf)) {
+              throw "Duplicate file entry '$leaf' in manifest.spdx.json."
+            }
             $sha = @($f.checksums | Where-Object { $_.algorithm -eq 'SHA256' }) | Select-Object -First 1
-            if ($sha) { $sbomSums[$leaf] = $sha.checksumValue.ToLowerInvariant() }
+            if (-not $sha -or [string]::IsNullOrWhiteSpace($sha.checksumValue)) {
+              throw "manifest.spdx.json entry '$leaf' is missing a SHA256 checksum."
+            }
+            $sbomSums[$leaf] = $sha.checksumValue.ToLowerInvariant()
           }
 
           $nupkgs = @(Get-ChildItem $artifactsDir -Filter '*.nupkg' -File)
@@ -326,11 +336,20 @@ jobs:
             if ($recordedSums[$spkg.Name] -ne $actual) {
               throw "SHA256SUMS mismatch for $($spkg.Name)"
             }
+            if ($sbomSums[$spkg.Name] -ne $actual) {
+              throw "manifest.spdx.json SHA256 mismatch or missing entry for $($spkg.Name)"
+            }
           }
 
           foreach ($recordedKey in $recordedSums.Keys) {
             if (-not $actualSums.ContainsKey($recordedKey)) {
               throw "SHA256SUMS references missing package artifact '$recordedKey'."
+            }
+          }
+
+          foreach ($sbomKey in $sbomSums.Keys) {
+            if (-not $actualSums.ContainsKey($sbomKey)) {
+              throw "manifest.spdx.json references missing or unexpected package artifact '$sbomKey'."
             }
           }
           Write-Host "Verified $($nupkgs.Count) .nupkg and $($snupkgs.Count) .snupkg checksums against SHA256SUMS and manifest.spdx.json."
