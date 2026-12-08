@@ -17,6 +17,20 @@ public sealed class RedisHardeningAndFixTests
 {
     private static readonly TimeSpan SafetyTimeout = TimeSpan.FromSeconds(5);
 
+    private static async Task WaitUntilAsync(Func<bool> condition, string description)
+    {
+        var deadline = DateTime.UtcNow + SafetyTimeout;
+        while (!condition())
+        {
+            if (DateTime.UtcNow >= deadline)
+            {
+                throw new TimeoutException($"Timed out waiting for condition: {description}");
+            }
+
+            await Task.Delay(10).ConfigureAwait(false);
+        }
+    }
+
     private static RedisServerException ServerException(RedisErrorKind kind, string message) =>
         new(kind, CommandFlags.None, message);
 
@@ -107,35 +121,38 @@ public sealed class RedisHardeningAndFixTests
 
         var loadingFailuresLeft = 2;
         var contractHeartbeats = 0;
-        var heartbeatSignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         db.OnStreamClaimIdsOnly = (key, groupName, consumerName, _, ids) =>
         {
-            if (key.ToString() == epStream && loadingFailuresLeft > 0)
+            if (key.ToString() == epStream && Volatile.Read(ref loadingFailuresLeft) > 0)
             {
-                loadingFailuresLeft--;
+                Interlocked.Decrement(ref loadingFailuresLeft);
                 throw ServerException(RedisErrorKind.Loading, "LOADING Redis is loading the dataset in memory");
             }
 
             if (key.ToString() == contractStream)
             {
                 Interlocked.Increment(ref contractHeartbeats);
-                heartbeatSignal.TrySetResult();
             }
 
             return Task.FromResult(ids);
         };
 
-        // Trigger two heartbeat cycles via FakeTimeProvider (ClaimIdleTime / 3 = 1.66s).
+        // Trigger two heartbeat cycles via FakeTimeProvider (ClaimIdleTime / 3 = 1.66s) and wait for cycle completion.
         time.Advance(TimeSpan.FromSeconds(2));
-        await heartbeatSignal.Task.WaitAsync(SafetyTimeout);
-        await Task.Delay(50);
+        await WaitUntilAsync(
+            () => Volatile.Read(ref contractHeartbeats) >= 1
+                && Volatile.Read(ref loadingFailuresLeft) == 1
+                && logger.Entries.Any(e => e.Level == LogLevel.Warning && e.EventId.Id is >= 2800 and <= 2999),
+            "first heartbeat cycle completed with LOADING warning");
 
-        heartbeatSignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         time.Advance(TimeSpan.FromSeconds(2));
-        await heartbeatSignal.Task.WaitAsync(SafetyTimeout);
-        await Task.Delay(50);
+        await WaitUntilAsync(
+            () => Volatile.Read(ref contractHeartbeats) >= 2
+                && Volatile.Read(ref loadingFailuresLeft) == 0
+                && transport.GetHealth().Status == TransportHealthStatus.Degraded,
+            "second heartbeat cycle completed and degraded transport health");
 
-        Assert.True(contractHeartbeats >= 2, $"Expected >= 2 heartbeats on healthy stream, got {contractHeartbeats}.");
+        Assert.True(Volatile.Read(ref contractHeartbeats) >= 2, $"Expected >= 2 heartbeats on healthy stream, got {contractHeartbeats}.");
         Assert.Equal(TransportHealthStatus.Degraded, transport.GetHealth().Status);
 
         // Warning logged with exception type name only (never host or raw LOADING message).
@@ -147,10 +164,11 @@ public sealed class RedisHardeningAndFixTests
             && !e.Message.Contains("loading the dataset", StringComparison.OrdinalIgnoreCase));
 
         // Subsequent heartbeat succeeds and health recovers.
-        heartbeatSignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         time.Advance(TimeSpan.FromSeconds(2));
-        await heartbeatSignal.Task.WaitAsync(SafetyTimeout);
-        await Task.Delay(50);
+        await WaitUntilAsync(
+            () => Volatile.Read(ref contractHeartbeats) >= 3
+                && transport.GetHealth().Status == TransportHealthStatus.Healthy,
+            "third heartbeat cycle completed and recovered transport health");
         Assert.Equal(TransportHealthStatus.Healthy, transport.GetHealth().Status);
 
         // 2. Claim throws LOADING on StreamAutoClaimAsync for epStream, and on LookupDeliveryCountsAsync for contractStream.
@@ -868,7 +886,8 @@ public sealed class RedisHardeningAndFixTests
         // Release msg-1 and enqueue sentinel msg-3 to drain dispatch loop; msg-2 MUST NOT be processed or ACKed!
         db.EnqueueRead(streamKey, CreateStreamEntry("100-3", "msg-3"));
         releaseFirst.TrySetResult();
-        for (var i = 0; i < 20 && !sentinelHandled.Task.IsCompleted; i++)
+        var sentinelDeadline = DateTime.UtcNow + SafetyTimeout;
+        while (!sentinelHandled.Task.IsCompleted && DateTime.UtcNow < sentinelDeadline)
         {
             time.Advance(TimeSpan.FromMilliseconds(150));
             await Task.Delay(15);
@@ -1018,7 +1037,9 @@ public sealed class RedisHardeningAndFixTests
         Assert.Contains(logger.Entries, e => e.Level == LogLevel.Warning && e.EventId.Id == 2812);
 
         // Once StreamReadGroupAsync succeeds again, health recovers to Healthy.
-        await Task.Delay(50);
+        await WaitUntilAsync(
+            () => transport.GetHealth().Status == TransportHealthStatus.Healthy,
+            "health recovered to Healthy after StreamReadGroupAsync succeeded");
         Assert.Equal(TransportHealthStatus.Healthy, transport.GetHealth().Status);
 
         await transport.Stop().WaitAsync(SafetyTimeout);
@@ -1100,7 +1121,9 @@ public sealed class RedisHardeningAndFixTests
         }
 
         await healthyPollSeen.Task.WaitAsync(SafetyTimeout);
-        await Task.Delay(25);
+        await WaitUntilAsync(
+            () => transport.GetHealth().Status == TransportHealthStatus.Healthy,
+            "consumer group missing state cleared after healthy poll");
         Volatile.Write(ref mode, 0);
 
         var pollsBeforeSecondOutage = Volatile.Read(ref noGroupPolls);
@@ -1128,19 +1151,43 @@ public sealed class RedisHardeningAndFixTests
         // Fail initial non-admin ConnectAsync once so Background loop must reconnect (attempt #2) + run Admin probe.
         var nonAdminAttempts = 0;
         var reconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var adminProbed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observedConnects = new ConcurrentQueue<(bool AllowAdmin, string? Password)>();
         factory.OnConnect = options =>
         {
+            observedConnects.Enqueue((options.AllowAdmin, options.Password));
             if (!options.AllowAdmin)
             {
                 if (Interlocked.Increment(ref nonAdminAttempts) == 1)
                 {
+                    Assert.Equal(sentinel, options.Password);
                     throw ConnectionException("transient startup outage");
                 }
 
-                reconnected.TrySetResult();
+                try
+                {
+                    Assert.Equal(sentinel, options.Password);
+                    reconnected.TrySetResult();
+                }
+                catch (Exception ex)
+                {
+                    reconnected.TrySetException(ex);
+                    throw;
+                }
             }
-
-            Assert.Equal(sentinel, options.Password);
+            else if (Volatile.Read(ref nonAdminAttempts) >= 2)
+            {
+                try
+                {
+                    Assert.Equal(sentinel, options.Password);
+                    adminProbed.TrySetResult();
+                }
+                catch (Exception ex)
+                {
+                    adminProbed.TrySetException(ex);
+                    throw;
+                }
+            }
         };
 
         await using var transport = new RedisTransport(logger, time, factory)
@@ -1157,15 +1204,21 @@ public sealed class RedisHardeningAndFixTests
         transport.StartupConnectMode = RedisStartupConnectMode.Background;
 
         await transport.Start("redis");
-        for (var i = 0; i < 10 && !reconnected.Task.IsCompleted; i++)
+        var reconnectDeadline = DateTime.UtcNow + SafetyTimeout;
+        while (!reconnected.Task.IsCompleted && DateTime.UtcNow < reconnectDeadline)
         {
             time.Advance(TimeSpan.FromMilliseconds(500));
             await Task.Delay(20);
         }
 
         await reconnected.Task.WaitAsync(SafetyTimeout);
-        await Task.Delay(50);
+        await adminProbed.Task.WaitAsync(SafetyTimeout);
 
+        var connects = observedConnects.ToArray();
+        Assert.Equal(3, connects.Length);
+        Assert.All(connects, c => Assert.Equal(sentinel, c.Password));
+        Assert.Contains(connects, c => !c.AllowAdmin);
+        Assert.Contains(connects, c => c.AllowAdmin);
         Assert.Equal(1, Volatile.Read(ref passwordCalls));
         Assert.DoesNotContain(logger.Entries, e => e.Message.Contains(sentinel, StringComparison.Ordinal));
 

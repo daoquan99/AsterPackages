@@ -1144,7 +1144,9 @@ public sealed class RabbitMqAckBatchingUnitTests
         var ch = new FakeRabbitMqChannel(1, new CreateChannelOptions(false, false, consumerDispatchConcurrency: 1), broker);
         ch.SeedUnackedTagForTest(1, "m-1");
         var blockAckTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var basicAckEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         ch.AckWaitTask = blockAckTcs.Task;
+        ch.OnBasicAckEntered = () => basicAckEntered.TrySetResult();
 
         using var gate = new SemaphoreSlim(1, 1);
         var logger = new TestCapturingLogger<RabbitMqTransport>();
@@ -1164,8 +1166,8 @@ public sealed class RabbitMqAckBatchingUnitTests
             var g1 = batcher.BeginDelivery(1);
             batcher.RecordAck(1, g1, "m-1");
 
-            // Give flusher a brief moment to enter blocked BasicAckAsync, then time out FlushAndDisposeAsync.
-            await Task.Delay(25);
+            // Wait deterministically until flusher enters blocked BasicAckAsync, then time out FlushAndDisposeAsync.
+            await basicAckEntered.Task.WaitAsync(SafetyTimeout);
             await batcher.FlushAndDisposeAsync(TimeSpan.FromMilliseconds(20));
 
             Assert.True(batcher.IsWakeSignalDisposed);

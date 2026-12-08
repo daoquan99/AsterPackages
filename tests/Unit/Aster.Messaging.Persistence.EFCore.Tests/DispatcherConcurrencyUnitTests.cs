@@ -1316,6 +1316,8 @@ public sealed class DispatcherConcurrencyUnitTests
         var d1Started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var beforeMarkThrowing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var allowD1Finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var haltCancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        CancellationTokenRegistration haltReg = default;
         var publishedIds = new ConcurrentQueue<string>();
 
         var pub = new FakePublisher
@@ -1340,7 +1342,21 @@ public sealed class DispatcherConcurrencyUnitTests
             new SimpleBusState(),
             Options.Create(new OutboxDispatcherOptions { MaxPublishConcurrency = 2 }),
             new CapturingLogger<OutboxDispatcher>(),
-            new FakeTimeProvider())
+            new FakeTimeProvider(),
+            testHooks: new OutboxDispatcherTestHooks
+            {
+                BeforePermitAcquire = (delivery, haltCt) =>
+                {
+                    if (delivery.DeliveryId == d0.DeliveryId)
+                    {
+                        haltReg = haltCt.Register(
+                            static state => ((TaskCompletionSource)state!).TrySetResult(),
+                            haltCancelled);
+                    }
+
+                    return Task.CompletedTask;
+                },
+            })
         {
             BeforeMarkPublished = async (delivery, _) =>
             {
@@ -1353,19 +1369,27 @@ public sealed class DispatcherConcurrencyUnitTests
             },
         };
 
-        var runTask = dispatcher.RunOnceAsync(CancellationToken.None);
-        await beforeMarkThrowing.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        // Allow worker fault catch to cancel HaltCts before d1 returns its permit, verifying other lanes halt cleanly.
-        await Task.Delay(25);
-        allowD1Finish.SetResult();
+        try
+        {
+            var runTask = dispatcher.RunOnceAsync(CancellationToken.None);
+            await beforeMarkThrowing.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            // Wait deterministically until worker fault catch cancels HaltCts before d1 returns its permit.
+            await haltCancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            allowD1Finish.SetResult();
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() => runTask.WaitAsync(TimeSpan.FromSeconds(5)));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => runTask.WaitAsync(TimeSpan.FromSeconds(5)));
 
-        Assert.DoesNotContain("wf-2", publishedIds);
-        Assert.DoesNotContain("wf-3", publishedIds);
-        Assert.Equal(
-            new[] { d2.DeliveryId, d3.DeliveryId }.OrderBy(g => g),
-            store.Releases.Select(r => r.Id).OrderBy(g => g));
+            Assert.DoesNotContain("wf-2", publishedIds);
+            Assert.DoesNotContain("wf-3", publishedIds);
+            Assert.Equal(
+                new[] { d2.DeliveryId, d3.DeliveryId }.OrderBy(g => g),
+                store.Releases.Select(r => r.Id).OrderBy(g => g));
+        }
+        finally
+        {
+            allowD1Finish.TrySetResult();
+            haltReg.Dispose();
+        }
     }
 
     [Fact]

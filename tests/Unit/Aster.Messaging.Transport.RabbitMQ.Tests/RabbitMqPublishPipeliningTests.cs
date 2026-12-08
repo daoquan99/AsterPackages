@@ -1157,7 +1157,7 @@ public sealed class RabbitMqPublishPipeliningTests
             PublisherChannelCount = 1,
             MaxInFlightPublishesPerChannel = limit,
             SeparateConsumerConnection = false,
-            PublishTimeout = TimeSpan.FromMilliseconds(350),
+            PublishTimeout = TimeSpan.FromMilliseconds(900),
             TestHooks = hooks,
         }.ConnectionString("amqp://guest:guest@localhost:5672/");
 
@@ -1168,7 +1168,7 @@ public sealed class RabbitMqPublishPipeliningTests
         {
             var p0 = transport.Publisher.Publish(CreateEnvelope("to-0"));
             await p0Entered.Task.WaitAsync(SafetyTimeout);
-            await Task.Delay(150);
+            await Task.Delay(350);
 
             var others = Enumerable.Range(1, limit - 1)
                 .Select(i => transport.Publisher.Publish(CreateEnvelope($"pending-{i}")))
@@ -1337,20 +1337,19 @@ public sealed class RabbitMqPublishPipeliningTests
         var chunk1Entered = 0;
         var chunk1AllEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseChunk1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        RabbitMqTransport? transportRef = null;
 
         broker.BeforeExchangeDeclareAsync = async (exchange, ct) =>
         {
             if (string.Equals(exchange, chunk2Exchange, StringComparison.Ordinal)
                 && Interlocked.Increment(ref chunk2Declares) == 2)
             {
-                var deadline = DateTime.UtcNow + SafetyTimeout;
-                while (broker.Published.Count(p => p.Properties.MessageId?.StartsWith("c1-", StringComparison.Ordinal) == true) < maxInFlight
-                    && DateTime.UtcNow < deadline)
-                {
-                    await Task.Delay(5, ct).ConfigureAwait(false);
-                }
-
-                await Task.Delay(15, ct).ConfigureAwait(false);
+                await WaitForChunk1ConfirmsSettledAsync(
+                    broker,
+                    "c1-",
+                    maxInFlight,
+                    () => Volatile.Read(ref transportRef),
+                    ct).ConfigureAwait(false);
                 throw new OperationInterruptedException(
                     new ShutdownEventArgs(ShutdownInitiator.Peer, Constants.NotFound, "NOT_FOUND - chunk2 declare refusal"));
             }
@@ -1377,6 +1376,7 @@ public sealed class RabbitMqPublishPipeliningTests
             PublishTimeout = TimeSpan.FromSeconds(5),
             TestHooks = hooks,
         }.ConnectionString("amqp://guest:guest@localhost:5672/");
+        Volatile.Write(ref transportRef, transport);
 
         var declaredExchangesField = typeof(RabbitMqTransport).GetField(
             "_declaredExchanges",
@@ -1441,20 +1441,19 @@ public sealed class RabbitMqPublishPipeliningTests
         var chunk1Entered = 0;
         var chunk1AllEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseChunk1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        RabbitMqTransport? transportRef = null;
 
         broker.BeforeExchangeDeclareAsync = async (exchange, ct) =>
         {
             if (string.Equals(exchange, chunk2Exchange, StringComparison.Ordinal)
                 && Interlocked.Increment(ref declareCount) >= 2)
             {
-                var deadline = DateTime.UtcNow + SafetyTimeout;
-                while (broker.Published.Count(p => p.Properties.MessageId?.StartsWith("u1-", StringComparison.Ordinal) == true) < maxInFlight
-                    && DateTime.UtcNow < deadline)
-                {
-                    await Task.Delay(5, ct).ConfigureAwait(false);
-                }
-
-                await Task.Delay(15, ct).ConfigureAwait(false);
+                await WaitForChunk1ConfirmsSettledAsync(
+                    broker,
+                    "u1-",
+                    maxInFlight,
+                    () => Volatile.Read(ref transportRef),
+                    ct).ConfigureAwait(false);
                 await created[0].Connection.SimulatePeerShutdownAsync().ConfigureAwait(false);
                 throw new AlreadyClosedException(new ShutdownEventArgs(ShutdownInitiator.Peer, 320, "chunk2 connection lost"));
             }
@@ -1481,6 +1480,7 @@ public sealed class RabbitMqPublishPipeliningTests
             PublishTimeout = TimeSpan.FromSeconds(5),
             TestHooks = hooks,
         }.ConnectionString("amqp://guest:guest@localhost:5672/");
+        Volatile.Write(ref transportRef, transport);
 
         var declaredExchangesField = typeof(RabbitMqTransport).GetField(
             "_declaredExchanges",
@@ -2903,7 +2903,7 @@ public sealed class RabbitMqPublishPipeliningTests
             PublisherChannelCount = 1,
             MaxInFlightPublishesPerChannel = maxInFlight,
             SeparateConsumerConnection = false,
-            PublishTimeout = TimeSpan.FromMilliseconds(350),
+            PublishTimeout = TimeSpan.FromMilliseconds(900),
             TestHooks = hooks,
         }.ConnectionString("amqp://guest:guest@localhost:5672/");
 
@@ -3047,7 +3047,7 @@ public sealed class RabbitMqPublishPipeliningTests
             PublisherChannelCount = 1,
             MaxInFlightPublishesPerChannel = maxInFlight,
             SeparateConsumerConnection = false,
-            PublishTimeout = TimeSpan.FromMilliseconds(450),
+            PublishTimeout = TimeSpan.FromMilliseconds(900),
             TestHooks = hooks,
         }.ConnectionString("amqp://guest:guest@localhost:5672/");
 
@@ -3268,7 +3268,7 @@ public sealed class RabbitMqPublishPipeliningTests
             PublisherChannelCount = 1,
             MaxInFlightPublishesPerChannel = 4,
             SeparateConsumerConnection = false,
-            PublishTimeout = TimeSpan.FromMilliseconds(180),
+            PublishTimeout = TimeSpan.FromMilliseconds(700),
             TestHooks = hooks,
         }.ConnectionString("amqp://guest:guest@localhost:5672/");
 
@@ -3280,11 +3280,11 @@ public sealed class RabbitMqPublishPipeliningTests
         Assert.True((await transport.Publisher.Publish(CreateEnvelope("warm-precreate", "orders.precreate"))).Confirmed);
         var ch1 = pubConn.Channels[^1];
         await ch1.SimulateChannelShutdownAsync(504, "closed before batch");
-        ch1.BeforeDisposeAsync = () => releaseDispose.Task.WaitAsync(TimeSpan.FromMilliseconds(350));
+        ch1.BeforeDisposeAsync = () => releaseDispose.Task.WaitAsync(TimeSpan.FromMilliseconds(1500));
 
         try
         {
-            // Local disposal of dead ch1 outlasts PublishTimeout (180ms), so ct expires BEFORE CreateChannelAsync or ExchangeDeclareAsync waits on broker!
+            // Local disposal of dead ch1 outlasts PublishTimeout (700ms), so ct expires BEFORE CreateChannelAsync or ExchangeDeclareAsync waits on broker!
             var results = await batchPublisher.PublishBatch(
             [
                 new TransportBatchItem(CreateEnvelope("precreate-0", "orders.precreate"), Destination: null),
@@ -3302,5 +3302,29 @@ public sealed class RabbitMqPublishPipeliningTests
         }
 
         await transport.Stop();
+    }
+
+    private static async Task WaitForChunk1ConfirmsSettledAsync(
+        FakeRabbitMqBroker broker,
+        string messageIdPrefix,
+        int maxInFlight,
+        Func<RabbitMqTransport?> getTransport,
+        CancellationToken ct)
+    {
+        var deadline = DateTime.UtcNow + SafetyTimeout;
+        while ((broker.Published.Count(p => p.Properties.MessageId?.StartsWith(messageIdPrefix, StringComparison.Ordinal) == true) < maxInFlight
+                || getTransport()?.AvailablePublisherInFlightPermitsForTesting != maxInFlight - 1)
+            && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(5, ct).ConfigureAwait(false);
+        }
+
+        var publishedCount = broker.Published.Count(p => p.Properties.MessageId?.StartsWith(messageIdPrefix, StringComparison.Ordinal) == true);
+        var available = getTransport()?.AvailablePublisherInFlightPermitsForTesting;
+        if (publishedCount < maxInFlight || available != maxInFlight - 1)
+        {
+            throw new TimeoutException(
+                $"Timed out waiting for chunk-1 confirms ('{messageIdPrefix}*') to settle; published={publishedCount}/{maxInFlight}, availablePermits={available} (expected {maxInFlight - 1}).");
+        }
     }
 }

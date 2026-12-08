@@ -2720,7 +2720,7 @@ public sealed class RabbitMqSeparateConnectionTests
             ClientProvidedName = "svc",
             SeparateConsumerConnection = true,
             PublisherChannelCount = 1,
-            PublishTimeout = TimeSpan.FromMilliseconds(500),
+            PublishTimeout = TimeSpan.FromMilliseconds(900),
             ConsumerAckBatchSize = 1,
             ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(5),
             TimeProvider = fakeTime,
@@ -2750,12 +2750,12 @@ public sealed class RabbitMqSeparateConnectionTests
 
         try
         {
-            // callA enters BeforeBasicPublish (holding slot.Gate) with deadline ~t+500ms.
+            // callA enters BeforeBasicPublish (holding slot.Gate) with deadline ~t+900ms.
             var callA = transport.Publisher.Publish(CreateEnvelope("call-a"));
             await callAEntered.Task.WaitAsync(SafetyTimeout);
 
-            // Delay half the timeout so callB (queued synchronously on slot.Gate) has ~250ms more deadline than callA.
-            await Task.Delay(250);
+            // Delay so callB (queued synchronously on slot.Gate) has ~350ms more deadline than callA.
+            await Task.Delay(350);
             var callB = transport.Publisher.Publish(CreateEnvelope("call-b"));
 
             // callA fails attempt 0 with AlreadyClosedException, releases slot.Gate so callB acquires it, then callA times out on slot.Gate.WaitAsync in attempt 1.
@@ -3060,7 +3060,7 @@ public sealed class RabbitMqSeparateConnectionTests
             ClientProvidedName = "svc",
             SeparateConsumerConnection = true,
             PublisherChannelCount = 1,
-            PublishTimeout = TimeSpan.FromMilliseconds(500),
+            PublishTimeout = TimeSpan.FromMilliseconds(900),
             ConsumerAckBatchSize = 1,
             ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(5),
             TimeProvider = fakeTime,
@@ -3093,7 +3093,7 @@ public sealed class RabbitMqSeparateConnectionTests
             var callA = transport.Publisher.Send(CreateEnvelope("send-a"), "orders");
             await callAEntered.Task.WaitAsync(SafetyTimeout);
 
-            await Task.Delay(250);
+            await Task.Delay(350);
             var callB = transport.Publisher.Send(CreateEnvelope("send-b"), "orders");
 
             releaseCallA.TrySetResult();

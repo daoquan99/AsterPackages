@@ -34,7 +34,7 @@ public sealed class RabbitMqBatchRefusalUnitTests
         await using var transport = new RabbitMqTransport
         {
             PublisherChannelCount = 1,
-            PublishTimeout = TimeSpan.FromMilliseconds(120),
+            PublishTimeout = TimeSpan.FromSeconds(1),
             SeparateConsumerConnection = false,
             TestHooks = new RabbitMqTestHooks
             {
@@ -47,7 +47,8 @@ public sealed class RabbitMqBatchRefusalUnitTests
 
         // Seed exchange declaration cache.
         var seedResults = await batchPublisher.PublishBatch([new TransportBatchItem(CreateEnvelope("seed-0"), Destination: null)]);
-        Assert.True(Assert.Single(seedResults).Result is { Confirmed: true, Routed: true });
+        var seedSingle = Assert.Single(seedResults);
+        Assert.True(seedSingle.Result is { Confirmed: true, Routed: true }, $"Seed publish failed: {seedSingle.Error}");
         Assert.Equal(1, channel.ExchangeDeclareCount);
 
         // Next batch: item 0 fails immediately with 404 channel refusal (deferredIsRefusal[0] = true),

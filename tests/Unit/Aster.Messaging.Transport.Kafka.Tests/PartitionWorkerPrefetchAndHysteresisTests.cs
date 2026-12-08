@@ -20,6 +20,20 @@ public sealed class PartitionWorkerPrefetchAndHysteresisTests
 
     private static TaskCompletionSource NewTcs() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+    private static async Task WaitUntilAsync(Func<bool> predicate, TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (!predicate())
+        {
+            if (DateTime.UtcNow >= deadline)
+            {
+                throw new TimeoutException("Condition was not satisfied within timeout.");
+            }
+
+            await Task.Delay(10).ConfigureAwait(false);
+        }
+    }
+
     private static ConsumeResult<byte[]?, byte[]> Record(TopicPartition tp, long offset, string messageId)
     {
         var env = new MessageEnvelope(
@@ -508,23 +522,30 @@ public sealed class PartitionWorkerPrefetchAndHysteresisTests
             ports.DefaultConsumer.Enqueue(Record(i, $"m-{i}"));
         }
 
-        await entered[0].Task.WaitAsync(SafetyTimeout);
-        await ports.DefaultConsumer.WaitForPausedAsync(Tp0, SafetyTimeout);
-        Assert.Empty(ports.DefaultConsumer.SeekedOffsets);
-        ports.DefaultConsumer.ResumedPartitions.Clear();
-
-        // Release #0 and #1 -> queue drops from 4 -> 3 -> 2 (lowWater) -> resumes.
-        gates[0].TrySetResult();
-        await entered[1].Task.WaitAsync(SafetyTimeout);
-        Assert.Empty(ports.DefaultConsumer.ResumedPartitions);
-
-        gates[1].TrySetResult();
-        await entered[2].Task.WaitAsync(SafetyTimeout);
-        Assert.Single(ports.DefaultConsumer.ResumedPartitions);
-
-        for (var i = 2; i < 5; i++)
+        try
         {
-            gates[i].TrySetResult();
+            await entered[0].Task.WaitAsync(SafetyTimeout);
+            await ports.DefaultConsumer.WaitForPausedAsync(Tp0, SafetyTimeout);
+            Assert.Empty(ports.DefaultConsumer.SeekedOffsets);
+            ports.DefaultConsumer.ResumedPartitions.Clear();
+
+            // Release #0 and #1 -> queue drops from 4 -> 3 -> 2 (lowWater) -> resumes.
+            gates[0].TrySetResult();
+            await entered[1].Task.WaitAsync(SafetyTimeout);
+            Assert.Empty(ports.DefaultConsumer.ResumedPartitions);
+
+            gates[1].TrySetResult();
+            await entered[2].Task.WaitAsync(SafetyTimeout);
+            // Wait for ExecutePollThreadPause's finally block to converge _appliedPaused/ReconcilePause if the poll thread paused right after Pause().
+            await WaitUntilAsync(() => !ports.DefaultConsumer.ResumedPartitions.IsEmpty, SafetyTimeout);
+            Assert.Single(ports.DefaultConsumer.ResumedPartitions);
+        }
+        finally
+        {
+            for (var i = 0; i < gates.Length; i++)
+            {
+                gates[i].TrySetResult();
+            }
         }
 
         await transport.Stop();
