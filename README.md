@@ -32,16 +32,15 @@ ASTER is a modular .NET ecosystem made of independent NuGet packages. It is free
 
 Installing a package only pulls in what it needs. For example, `Aster.Mediator` does not bring in RabbitMQ, Kafka, Redis, EF Core, Dapper, MongoDB, OpenTelemetry, or Mapping. Architecture tests enforce this dependency graph. Source generator packages are analyzer-only development dependencies (`analyzers/dotnet/cs`) with no `lib/` output.
 
-> **Status: `1.0.0-rc.4` (pre-GA release candidate).** All core features for `1.0.0-rc.4` are merged and public APIs are locked in `PublicAPI.Shipped.txt` across all 21 runtime libraries (`PublicAPI.Unshipped.txt` header-only): `Aster.Mediator` and `Aster.Mapping` (with Roslyn source generators), `Aster.Messaging` runtime (batch publish, retries, delayed redelivery, DLQ admin, request/reply, sagas), four transports (`InMemory`, `RabbitMQ` with separate publish/consume connections, publisher confirm pipelining `MaxInFlightPublishesPerChannel`, ack batching, `ConsumerPrefetchMemoryBudgetBytes`, and connection-block consumer pausing; `Kafka` with bounded `PartitionQueueCapacity`; and `Redis` Streams), provider-neutral `Aster.Messaging.Persistence` (background outbox dispatcher configured via `OutboxDispatcherOptions`, SQL Server-ordered outbox IDs, and bounded mark-published retry), EF Core persistence (`SqlServer` & `PostgreSql` with `OutboxDelivery.Sequence`, `OUTPUT 1`/`RETURNING 1` inbox, and `READ COMMITTED` SQL cleanup fix), EF Core-free Dapper persistence (`Dapper`, `Dapper.SqlServer`, `Dapper.PostgreSql`), EF Core-free MongoDB persistence (`ix_claim_v2`, TTL mismatch validation, `IMongoConsumeSession`), optional `Newtonsoft.Json` serializer, OpenTelemetry, HealthChecks, and SBOM/license/package-smoke/perf-regression scripts and workflows. Verification for `1.0.0-rc.4` is complete:
+> **Status: `1.0.0-rc.5` (pre-GA release candidate).** All core features for `1.0.0-rc.5` are merged and public APIs remain locked in `PublicAPI.Shipped.txt` across all 21 runtime libraries (`PublicAPI.Unshipped.txt` header-only): `Aster.Mediator` and `Aster.Mapping` (with Roslyn source generators), `Aster.Messaging` runtime (batch publish, retries, delayed redelivery, DLQ admin, request/reply, sagas), four transports (`InMemory`, `RabbitMQ` with separate publish/consume connections, publisher confirm pipelining `MaxInFlightPublishesPerChannel`, ack batching, `ConsumerPrefetchMemoryBudgetBytes`, and connection-block consumer pausing; `Kafka` with bounded `PartitionQueueCapacity`; and `Redis` Streams), provider-neutral `Aster.Messaging.Persistence` (background outbox dispatcher configured via `OutboxDispatcherOptions`, SQL Server-ordered outbox IDs, and bounded mark-published retry), EF Core persistence (`SqlServer` & `PostgreSql` with `OutboxDelivery.Sequence`, `OUTPUT 1`/`RETURNING 1` inbox, and `READ COMMITTED` SQL cleanup fix), EF Core-free Dapper persistence (`Dapper`, `Dapper.SqlServer`, `Dapper.PostgreSql`), EF Core-free MongoDB persistence (`ix_claim_v2`, TTL mismatch validation, `IMongoConsumeSession`), optional `Newtonsoft.Json` serializer, OpenTelemetry, HealthChecks, and SBOM/license/package-smoke/perf-regression scripts and workflows. Verification for `1.0.0-rc.5` is complete:
 - Phase 12 benchmark and soak report: [`docs/benchmarks/report-p12.md`](docs/benchmarks/report-p12.md).
 - 1-hour SQL Server outbox soak with 0 lost / 0 duplicate messages and no memory growth: appendix of the same report.
+- Phase 13 Dapper raw ADO.NET hot-path optimization and allocation reduction ([`report-p13.md`](docs/benchmarks/report-p13.md)), plus observability and reliability refinements with no public API changes (see the [CHANGELOG](CHANGELOG.md)).
 - Integration tests pass on all three target frameworks.
-- NuGet package metadata (repository URLs, SourceLink commit metadata, package icon, family tags, and NuGet README links) is configured (`Repository URLs in package metadata`: done).
-
-Post-rc.4 changes are listed under `[Unreleased]` in the [CHANGELOG](CHANGELOG.md): Dapper hot paths moved to raw ADO.NET with lower allocation ([`report-p13.md`](docs/benchmarks/report-p13.md)), plus observability and reliability fixes. None of them change the public API.
+- NuGet package metadata (repository and project URLs, SourceLink commit metadata, package icon, family tags, and per-package NuGet README links) is configured.
+- Packages are published to `nuget.org` under the **`AsterPackages`** organization only via [`.github/workflows/release.yml`](.github/workflows/release.yml) using OIDC Trusted Publishing with maintainer approval.
 
 Pending before `1.0.0` GA:
-- NuGet package ID / trademark clearance.
 - `PackageValidationBaselineVersion` activation after the initial feed publish.
 - Signed release publishing.
 
@@ -139,7 +138,7 @@ All numbers come from a single workstation (i7-13700H, pinned P-cores). They des
 
 Reports by phase:
 
-- **Phase 13 (post-rc.4, unreleased):** [docs/benchmarks/report-p13.md](docs/benchmarks/report-p13.md) — Dapper hot paths on raw ADO.NET, A/B against `1.0.0-rc.4` (BenchmarkDotNet and real SQL Server/PostgreSQL), root cause and fix of a SQL Server claim allocation regression, and a cross-library summary.
+- **Phase 13 (`1.0.0-rc.5`):** [docs/benchmarks/report-p13.md](docs/benchmarks/report-p13.md) — Dapper hot paths on raw ADO.NET, A/B against `1.0.0-rc.4` (BenchmarkDotNet and real SQL Server/PostgreSQL), root cause and fix of a SQL Server claim allocation regression, and a cross-library summary.
 - **Phase 12 (`1.0.0-rc.4`):** [docs/benchmarks/report-p12.md](docs/benchmarks/report-p12.md) — RabbitMQ default prefetch, publisher pipelining C1/C2 against MassTransit and Wolverine, Dapper vs EF Core on real databases, outbox ID A/B, and the 1-hour SQL Server soak.
 - **Phase 11 (`1.0.0-rc.3`):** [docs/benchmarks/report-p11.md](docs/benchmarks/report-p11.md) — Load Harness with P-core affinity (`rabbitmq.e2e` prefetch sweep `64..1024`, `outbox.*.enqueue-batch`, `inbox.sqlserver`, `kafka.e2e`), Messaging BDN (5 runs), `Newtonsoft.Json` `A4`, C1/C2 RabbitMQ comparisons (`MassTransit` / `Wolverine`), and Cold Start / Mediator micro-optimizations.
 - **Phase 10 (`1.0.0-rc.2`):** [docs/benchmarks/report-p10.md](docs/benchmarks/report-p10.md) — Load Harness (`RabbitMQ`, `Kafka`, `Redis`, `SQL Server`, `PostgreSQL`, `MongoDB`), Messaging BDN (`A1`–`A4`, `B1`–`B2`, 5 runs), Mediator (`ResolveOnce`, `ScopePerRequest`, `Foundatio`, `Wolverine`), Mapping (7 scenarios), and Cold Start (index at [docs/benchmarks/README.md](docs/benchmarks/README.md)).
@@ -172,7 +171,7 @@ dotnet pack  Aster.slnx -c Release -o artifacts
 dotnet tool run docfx docs/site/docfx.json --warningsAsErrors
 ```
 
-The package version comes from `<Version>` in [`Directory.Build.props`](Directory.Build.props), currently `1.0.0-rc.4`. Packages left in `artifacts/` from an earlier pack keep their old version until you pack again.
+The package version comes from `<Version>` in [`Directory.Build.props`](Directory.Build.props), currently `1.0.0-rc.5`. Packages left in `artifacts/` from an earlier pack keep their old version until you pack again.
 
 To produce a package with another version without editing the source, pass the version explicitly:
 
@@ -194,4 +193,4 @@ What Apache-2.0 means in practice:
 - The software is provided "as is", without warranty.
 
 Third-party dependencies keep their own licenses.
-"ASTER" is a provisional working name and has not been cleared as a trademark or NuGet package ID.
+ASTER is the project name for the `Aster.*` NuGet packages published under the `AsterPackages` NuGet organization.

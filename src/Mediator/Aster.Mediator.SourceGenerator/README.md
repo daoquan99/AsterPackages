@@ -13,8 +13,8 @@ Mark the analyzer as a development dependency (`PrivateAssets="all"`) in your pr
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="Aster.Mediator" Version="1.0.0-rc.4" />
-  <PackageReference Include="Aster.Mediator.SourceGenerator" Version="1.0.0-rc.4" PrivateAssets="all" />
+  <PackageReference Include="Aster.Mediator" Version="1.0.0-rc.5" />
+  <PackageReference Include="Aster.Mediator.SourceGenerator" Version="1.0.0-rc.5" PrivateAssets="all" />
 </ItemGroup>
 ```
 

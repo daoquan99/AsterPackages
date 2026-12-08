@@ -24,7 +24,7 @@ dotnet pack Aster.slnx -c Release -o D:\LocalNuGet
 ```
 
 > **Cạm bẫy cache cùng version (rất hay gặp):**
-> Khi bạn giữ nguyên `<Version>1.0.0-rc.4</Version>` và `dotnet pack` lại sau khi sửa code, NuGet sẽ đọc bản cũ đang nằm trong cache toàn cục (`%USERPROFILE%\.nuget\packages` trên Windows hoặc `~/.nuget/packages` trên Linux/macOS) thay vì nạp `.nupkg` mới từ `D:\LocalNuGet`!
+> Khi bạn giữ nguyên `<Version>1.0.0-rc.5</Version>` và `dotnet pack` lại sau khi sửa code, NuGet sẽ đọc bản cũ đang nằm trong cache toàn cục (`%USERPROFILE%\.nuget\packages` trên Windows hoặc `~/.nuget/packages` trên Linux/macOS) thay vì nạp `.nupkg` mới từ `D:\LocalNuGet`!
 >
 > Có **2 cách tránh**:
 > 1. **Tăng suffix local mỗi lần pack (khuyến nghị):**

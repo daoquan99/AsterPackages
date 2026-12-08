@@ -6,9 +6,9 @@
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="Aster.Messaging" Version="1.0.0-rc.4" />
-  <PackageReference Include="Aster.Messaging.Persistence" Version="1.0.0-rc.4" />
-  <PackageReference Include="Aster.Messaging.Persistence.MongoDb" Version="1.0.0-rc.4" />
+  <PackageReference Include="Aster.Messaging" Version="1.0.0-rc.5" />
+  <PackageReference Include="Aster.Messaging.Persistence" Version="1.0.0-rc.5" />
+  <PackageReference Include="Aster.Messaging.Persistence.MongoDb" Version="1.0.0-rc.5" />
   <PackageReference Include="MongoDB.Driver" Version="3.14.1" />
 </ItemGroup>
 ```

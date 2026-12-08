@@ -2,13 +2,13 @@
 
 This document defines the hardening, validation, SBOM, packaging, and release workflow steps for ASTER (see `docs/specs/aster/tech-design-p6-p9.md` §6.1–§6.4, §R1.14, and ADR-023).
 
-> **Hard-stop rule:** Never run `dotnet nuget push`, create release tags, or publish to any NuGet feed without explicit user/maintainer sign-off and cleared NuGet package IDs/trademarks (the working name `"ASTER"` is provisional per blueprint §15).
+> **Hard-stop rule:** Never run `dotnet nuget push`, create release tags, or publish to any NuGet feed from local builds or without explicit maintainer approval in the `nuget-release` GitHub environment. Public NuGet.org releases under the `AsterPackages` organization occur exclusively from pushed `main` via `.github/workflows/release.yml` (OIDC Trusted Publishing).
 
-## 1. Current Repository State (`1.0.0-rc.4` Pre-GA Baseline)
+## 1. Current Repository State (`1.0.0-rc.5` Pre-GA Baseline)
 
 On the current branch:
 
-- `Directory.Build.props` sets `<Version>1.0.0-rc.4</Version>`, `<Deterministic>true</Deterministic>`, and enables `<ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>` only when `GITHUB_ACTIONS=true` or `CI=true` (preserving local source paths and debugging).
+- `Directory.Build.props` sets `<Version>1.0.0-rc.5</Version>`, `<Deterministic>true</Deterministic>`, and enables `<ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>` only when `GITHUB_ACTIONS=true` or `CI=true` (preserving local source paths and debugging).
 - `src/Directory.Build.props` configures shared NuGet metadata for all 23 packable `src/` projects (including the 2 source generators):
   - `RepositoryUrl` = `https://github.com/daoquan99/AsterPackages`, `RepositoryType` = `git`, `PackageProjectUrl` = `https://github.com/daoquan99/AsterPackages`.
   - `PublishRepositoryUrl` = `true` and `EmbedUntrackedSources` = `true` via the built-in .NET 8+ SDK SourceLink (without adding `Microsoft.SourceLink.GitHub`).
@@ -80,20 +80,26 @@ The release pipeline (§6.4 and §R1.14 NIT18) follows these security and reliab
 
 - **Trigger:** `workflow_dispatch` only (never automatic push/tag triggers), with inputs `version` and `dry_run` (default `true`).
 - **Input safety:** Pass `inputs.version` strictly through `env: ASTER_VERSION: ${{ inputs.version }}` (never inline `${{ inputs.version }}` inside `run:` scripts) and validate against strict SemVer 2.0 (`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$`).
-- **Least privilege & no `secrets: inherit`:** Minimal `permissions`, third-party actions pinned by verified 40-char commit SHA, and secrets referenced explicitly by name (`${{ secrets.NUGET_API_KEY }}`).
+- **Least privilege & no `secrets: inherit`:** Minimal `permissions` (`id-token: write` is scoped strictly to the `publish` job; all other jobs remain `contents: read`), third-party actions pinned by verified 40-char commit SHA (including `NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0`), and zero long-lived NuGet API key secrets.
 - **Single-pack integrity chain:**
   1. `build-test` restores and builds with `-p:AsterReleaseBuild=true -p:Version="$ASTER_VERSION"` and runs unit, contract, and architecture tests across `net8.0`/`net10.0`/`net11.0`.
   2. `pack` runs a single `dotnet pack` into `artifacts/`, verifies only `src/**` packages and exact `.nuspec` versions, emits `SHA256SUMS` and `THIRD-PARTY-LICENSES.md`, and runs `eng/scripts/package-smoke.ps1 -SkipPack`.
   3. `sbom` downloads `release-packages` and runs `eng/scripts/sbom.ps1 -SkipPack` to emit and verify `manifest.spdx.json` exclusively over the packed `src/` `.nupkg` artifacts.
   4. `sign` invokes `.github/workflows/sign.yml` (placeholder; see [Package Signing](signing.md)). *Limitation:* when `sign.yml` is invoked standalone via `workflow_dispatch`, `actions/download-artifact` defaults to the current workflow run and will not find `release-packages` unless extended to accept and pass a prior `release.yml` `run-id` (with `actions: read`).
-  5. `publish` runs only when `github.ref == 'refs/heads/main' && !inputs.dry_run`, requires GitHub environment `nuget-release`, verifies every `.nupkg` SHA-256 against both `SHA256SUMS` and `manifest.spdx.json`, queries NuGet `v3-flatcontainer` so an already-published version aborts fast before `--skip-duplicate`, and pushes via `dotnet nuget push --skip-duplicate`.
+  5. `publish` runs only when `github.ref == 'refs/heads/main' && !inputs.dry_run`, requires GitHub environment `nuget-release`, checks out `main` and enforces that `inputs.version` matches `<Version>` in `Directory.Build.props`, verifies every `.nupkg` and `.snupkg` SHA-256 against `SHA256SUMS` and `manifest.spdx.json`, queries NuGet `v3-flatcontainer` so an already-published version aborts fast before `--skip-duplicate`, verifies `vars.NUGET_USER` is non-empty, obtains a short-lived token via `NuGet/login@v1` (OIDC Trusted Publishing), and pushes `artifacts/*.nupkg` (which automatically pushes adjacent `artifacts/*.snupkg` symbol packages) via `dotnet nuget push --skip-duplicate`.
 - Lint workflow YAML locally with `actionlint` (when installed) and parse-validate with `YamlDotNet`.
 
-## 5. GitHub Environment & Pre-Publish Checklist
+## 5. Trusted Publishing & Pre-Publish Checklist
 
 Before running a non-dry-run release (`dry_run=false`):
 
-- [ ] **Configure GitHub environment `nuget-release`:** enable **Required reviewers** (at least one maintainer sign-off before `publish` executes) and restrict **Deployment branches and tags** strictly to branch `main` only.
-- [ ] **Provision environment secrets:** configure `NUGET_API_KEY` inside the `nuget-release` environment (never as a repository-wide plain variable), and provision `ASTER_SIGNING_CERT_BASE64` / `ASTER_SIGNING_CERT_PASSWORD` before enabling real signing in `sign.yml`.
-- [ ] **Package ID & trademark clearance:** verify NuGet package IDs and trademark clearance for `"ASTER"` (blueprint §15) and replace the `https://aster.invalid/sbom` SBOM namespace placeholder with an owned domain.
-- [ ] **Baseline validation reminder (`src/Directory.Build.props` / per-project):** `<PackageValidationBaselineVersion>1.0.0-rc.3</PackageValidationBaselineVersion>` is commented out in `src/Directory.Build.props` because `1.0.0-rc.3` packages are not published to `nuget.org` or present in local offline feeds. Once a baseline version is live on a configured NuGet feed, prefer setting `<PackageValidationBaselineVersion>` **per-project** on existing runtime packages (never opt new packages out with `EnablePackageValidation=false`, which disables all cross-TFM validation—leave `PackageValidationBaselineVersion` unset on brand-new packages such as the 3 Dapper packages until their first release). For offline validation against local `.nupkg` files before publishing, delete `obj/**/Microsoft.NET.ApiCompat.ValidatePackage.semaphore` first and pass `-p:PackageValidationBaselinePath=<prev nupkg>`.
+- [ ] **Configure NuGet.org Trusted Publishing policy:** on `nuget.org` under organization **`AsterPackages`**, configure the Trusted Publishing policy (`aster-github-release`) with:
+  - **Owner (NuGet):** `AsterPackages`
+  - **Repository:** `daoquan99/AsterPackages` (GitHub owner `daoquan99`, repository `AsterPackages`)
+  - **Workflow filename:** `release.yml`
+  - **Environment:** `nuget-release`
+  - **Package scope / glob:** `Aster.*` (push new packages and package versions)
+- [ ] **Configure GitHub environment `nuget-release`:** enable **Required reviewers** (at least one maintainer sign-off before `publish` executes), restrict **Deployment branches and tags** strictly to branch **`main`**, and set variable **`NUGET_USER`** to the `nuget.org` username (`vars.NUGET_USER`, plain variable — **not** a secret; no long-lived API key secret is used).
+- [ ] **Publish only from pushed `main` in CI (never publish local packs):** commit and push changes to `main` on GitHub before dispatching `release.yml` so the 40-char `<repository commit="..." />` and SourceLink metadata inside `.nuspec`/`.snupkg` resolve to a real commit on GitHub. Always execute a **`dry_run=true`** run first to verify `build-test`, `pack`, `sbom`, and `sign` before running **`dry_run=false`** for maintainer approval.
+- [ ] **Optional signing & SBOM namespace:** provision `ASTER_SIGNING_CERT_BASE64` / `ASTER_SIGNING_CERT_PASSWORD` in `nuget-release` before enabling real signing in `sign.yml`, and replace `https://aster.invalid/sbom` once an owned domain is assigned.
+- [ ] **Baseline validation reminder (`src/Directory.Build.props` / per-project):** `<PackageValidationBaselineVersion>1.0.0-rc.4</PackageValidationBaselineVersion>` is commented out in `src/Directory.Build.props` because `1.0.0-rc.4` packages are not published to `nuget.org` or present in local offline feeds. Once a baseline version is live on a configured NuGet feed, prefer setting `<PackageValidationBaselineVersion>` **per-project** on existing runtime packages (never opt new packages out with `EnablePackageValidation=false`, which disables all cross-TFM validation—leave `PackageValidationBaselineVersion` unset on brand-new packages until their first release). For offline validation against local `.nupkg` files before publishing, delete `obj/**/Microsoft.NET.ApiCompat.ValidatePackage.semaphore` first and pass `-p:PackageValidationBaselinePath=<prev nupkg>`.

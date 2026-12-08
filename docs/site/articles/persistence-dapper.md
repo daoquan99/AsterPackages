@@ -9,16 +9,16 @@ Install only the provider package matching your database engine alongside `Aster
 ```xml
 <!-- SQL Server (zero EF Core, zero Npgsql) -->
 <ItemGroup>
-  <PackageReference Include="Aster.Messaging" Version="1.0.0-rc.4" />
-  <PackageReference Include="Aster.Messaging.Persistence" Version="1.0.0-rc.4" />
-  <PackageReference Include="Aster.Messaging.Persistence.Dapper.SqlServer" Version="1.0.0-rc.4" />
+  <PackageReference Include="Aster.Messaging" Version="1.0.0-rc.5" />
+  <PackageReference Include="Aster.Messaging.Persistence" Version="1.0.0-rc.5" />
+  <PackageReference Include="Aster.Messaging.Persistence.Dapper.SqlServer" Version="1.0.0-rc.5" />
 </ItemGroup>
 
 <!-- PostgreSQL (zero EF Core, zero SqlClient) -->
 <ItemGroup>
-  <PackageReference Include="Aster.Messaging" Version="1.0.0-rc.4" />
-  <PackageReference Include="Aster.Messaging.Persistence" Version="1.0.0-rc.4" />
-  <PackageReference Include="Aster.Messaging.Persistence.Dapper.PostgreSql" Version="1.0.0-rc.4" />
+  <PackageReference Include="Aster.Messaging" Version="1.0.0-rc.5" />
+  <PackageReference Include="Aster.Messaging.Persistence" Version="1.0.0-rc.5" />
+  <PackageReference Include="Aster.Messaging.Persistence.Dapper.PostgreSql" Version="1.0.0-rc.5" />
 </ItemGroup>
 ```
 

@@ -93,6 +93,8 @@ public sealed partial class ReleaseWorkflowAndApiBaselineTests
     [InlineData("actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9", true)]
     [InlineData("actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02", true)]
     [InlineData("actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093", true)]
+    [InlineData("NuGet/login@8d196754b4036150537f80ac539e15c2f1028841", true)]
+    [InlineData("NuGet/login@v1.2.0", false)]
     [InlineData("./.github/workflows/ci.yml", true)]
     [InlineData("./.github/workflows/does-not-exist.yml", false)]
     [InlineData("./.github/workflows/../README.md", false)]
@@ -270,6 +272,38 @@ public sealed partial class ReleaseWorkflowAndApiBaselineTests
     }
 
     [Fact]
+    public void Workflow_Publish_UsesOidcTrustedPublishing_AndGuardsPropsVersion()
+    {
+        var files = GetWorkflowFiles();
+        foreach (var file in files)
+        {
+            var text = File.ReadAllText(file);
+            Assert.DoesNotContain("secrets.NUGET_API_KEY", text, StringComparison.Ordinal);
+        }
+
+        var path = Path.Combine(ProjectDependencyTests.RepoRoot(), ".github", "workflows", "release.yml");
+        var yaml = File.ReadAllText(path);
+
+        var idTokenMatches = IdTokenWritePattern().Matches(yaml);
+        Assert.Single(idTokenMatches);
+        var publishIndex = yaml.IndexOf("\n  publish:", StringComparison.Ordinal);
+        Assert.True(publishIndex >= 0, "Missing publish job in release.yml");
+        Assert.True(idTokenMatches[0].Index > publishIndex, "id-token: write must be scoped exclusively to the publish job.");
+
+        var nextJobMatch = NextJobHeaderPattern().Match(yaml, publishIndex + "\n  publish:".Length);
+        var publishSection = nextJobMatch.Success ? yaml[publishIndex..nextJobMatch.Index] : yaml[publishIndex..];
+        Assert.Contains("id-token: write", publishSection, StringComparison.Ordinal);
+        Assert.Contains("NuGet/login@8d196754b4036150537f80ac539e15c2f1028841", publishSection, StringComparison.Ordinal);
+        Assert.Contains("id: nuget-login", publishSection, StringComparison.Ordinal);
+        Assert.Contains("vars.NUGET_USER", publishSection, StringComparison.Ordinal);
+        Assert.Contains("steps.nuget-login.outputs.NUGET_API_KEY", publishSection, StringComparison.Ordinal);
+        Assert.Contains("https://api.nuget.org/v3/index.json", publishSection, StringComparison.Ordinal);
+        Assert.Contains("--skip-duplicate", publishSection, StringComparison.Ordinal);
+        Assert.Contains("Directory.Build.props", publishSection, StringComparison.Ordinal);
+        Assert.Contains("artifacts/*.snupkg", yaml, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Workflow_Sign_IsPlaceholderWithIfFalse_NoLiteralSecrets()
     {
         var path = Path.Combine(ProjectDependencyTests.RepoRoot(), ".github", "workflows", "sign.yml");
@@ -345,6 +379,7 @@ public sealed partial class ReleaseWorkflowAndApiBaselineTests
         ["actions/setup-dotnet"] = "67a3573c9a986a3f9c594539f4ab511d57bb3ce9",
         ["actions/upload-artifact"] = "ea165f8d65b6e75b540449e92b4886f43607fa02",
         ["actions/download-artifact"] = "d3f86a106a0bac45b974a628896c90dbdf5c8093",
+        ["NuGet/login"] = "8d196754b4036150537f80ac539e15c2f1028841",
     };
 
     private static List<string> FindDangerousTriggers(string yaml)
@@ -663,6 +698,12 @@ public sealed partial class ReleaseWorkflowAndApiBaselineTests
 
     [GeneratedRegex(@"^\s*[|>][+\-0-9]*\s*$")]
     private static partial Regex BlockScalarHeaderPattern();
+
+    [GeneratedRegex(@"(?m)^\s*id-token:\s*write\b")]
+    private static partial Regex IdTokenWritePattern();
+
+    [GeneratedRegex(@"(?m)^  [A-Za-z0-9_-]+:\s*$")]
+    private static partial Regex NextJobHeaderPattern();
 }
 
 public sealed class PublicApiShippedBaselineTests

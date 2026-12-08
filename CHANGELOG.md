@@ -4,6 +4,8 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
 
 ## [Unreleased]
 
+## [1.0.0-rc.5] - 2026-12-08
+
 ### Performance
 - **`Aster.Messaging.Persistence.Dapper`, `.Dapper.SqlServer`, `.Dapper.PostgreSql` (single-enqueue & hot-path raw ADO.NET optimization):**
   - Eliminated per-call schema regex/list validation, dynamic SQL string building, `SqlParameterList`/`NpgsqlParameterList` allocations, `CreateSavepointName` heap allocations, Dapper `SqlMapper` cache/IL dispatch, redundant publisher transport/destination/array allocations, and async state-machine allocations on single-message `EnqueueAsync` hot paths (`0`, `1` immediate, `1` scheduled, and small multi-delivery batches), keeping cold paths (DDL, cleanup, admin queries, sagas) on Dapper with zero public API or dependency changes.
@@ -24,7 +26,11 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
   - Changed `rabbitmq.e2e` so omitting `--prefetch` / `-Prefetch` uses the library default (`null` / `auto`) while preserving explicit numeric overrides (`--prefetch <n>`); ensured `-Smoke` default `-Prefetch '16'` applies only to non-soak/chaos scenarios unless `-Prefetch` is explicitly passed by the user.
 - **Documentation & Architecture Tests:**
   - Added `EventIdUniquenessTests` (with multi-line, positional `[LoggerMessage(2001, ...)]`, named `eventId:`, and comment/string-aware scanning) enforcing zero duplicate EventIds per package and verifying cross-package logger-category scoping (`2001`–`2003` across `Aster.Messaging` vs `Aster.Messaging.Persistence`, `3201` across `Aster.Messaging.Persistence.EFCore` vs `Aster.Messaging.Persistence.MongoDb`) documented in `docs/site/articles/observability.md`.
-  - Added Vietnamese `1.0.0-rc.3` → `1.0.0-rc.4` upgrade guide (`docs/guide/19-nang-cap-rc3-rc4.md`), `1.0.0-rc.4` → Next migration notes (`docs/site/articles/migration-guide.md`), offline `ApiCompat` semaphore/baseline guidance (`docs/release/release-process.md`), corrected `EventId 3060`–`3068` range (`docs/site/articles/outbox-inbox.md`), per-store `MarkPublishedBatch` chunked-commit notes (`outbox-inbox.md`, `persistence-postgresql.md`, `persistence-dapper.md`, `persistence-mongodb.md`), updated `tech-design-p10.md` outcome notes, and ordered benchmark report index newest-first (`docs/benchmarks/README.md`).
+  - Added Vietnamese `1.0.0-rc.3` → `1.0.0-rc.4` upgrade guide (`docs/guide/19-nang-cap-rc3-rc4.md`), `1.0.0-rc.4` → `1.0.0-rc.5` migration notes (`docs/site/articles/migration-guide.md`), offline `ApiCompat` semaphore/baseline guidance (`docs/release/release-process.md`), corrected `EventId 3060`–`3068` range (`docs/site/articles/outbox-inbox.md`), per-store `MarkPublishedBatch` chunked-commit notes (`outbox-inbox.md`, `persistence-postgresql.md`, `persistence-dapper.md`, `persistence-mongodb.md`), updated `tech-design-p10.md` outcome notes, and ordered benchmark report index newest-first (`docs/benchmarks/README.md`).
+- **Packaging:**
+  - Configured NuGet package metadata across all 23 packable `src/` projects (`src/Directory.Build.props`, `eng/branding/`, and per-package `.csproj`/`README.md`): `RepositoryUrl` and `PackageProjectUrl` (`https://github.com/daoquan99/AsterPackages`), built-in .NET SDK SourceLink (`PublishRepositoryUrl`, `EmbedUntrackedSources`, deterministic `/_/` paths when `CI`/`GITHUB_ACTIONS`), package icon (`eng/branding/icon.png`), per-package `README.md` with absolute GitHub links (`PACKAGE_README.md` fallback), descriptions, and family `PackageTags`, enforced by `PackageMetadataTests` and `eng/scripts/package-smoke.ps1` (reading expected URLs from `src/Directory.Build.props`).
+- **Release:**
+  - Switched `.github/workflows/release.yml` `publish` job to keyless NuGet Trusted Publishing (OIDC via `NuGet/login@v1` with `id-token: write` scoped strictly to `publish` and `vars.NUGET_USER`, removing `secrets.NUGET_API_KEY`), added a `Directory.Build.props` `<Version>` match guard before pushing `.nupkg` and adjacent `.snupkg` artifacts, and updated release and publishing documentation.
 
 ## [1.0.0-rc.4] - 2026-12-07
 

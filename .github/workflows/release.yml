@@ -230,6 +230,7 @@ jobs:
     environment: nuget-release
     permissions:
       contents: read
+      id-token: write
     env:
       ASTER_VERSION: ${{ inputs.version }}
     steps:
@@ -242,6 +243,21 @@ jobs:
             echo "::error::Invalid SemVer 2.0 version input."
             exit 1
           fi
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Verify inputs.version matches Directory.Build.props <Version>
+        shell: pwsh
+        run: |
+          [xml]$props = Get-Content -Path 'Directory.Build.props' -Raw
+          $propsVersionNode = $props.SelectSingleNode('/Project/PropertyGroup/Version')
+          if (-not $propsVersionNode -or [string]::IsNullOrWhiteSpace($propsVersionNode.InnerText)) {
+            throw 'Unable to read <Version> from Directory.Build.props.'
+          }
+          $propsVersion = $propsVersionNode.InnerText.Trim()
+          if ($propsVersion -cne $env:ASTER_VERSION) {
+            throw "Refusing to publish: inputs.version '$($env:ASTER_VERSION)' does not match Directory.Build.props <Version> '$propsVersion'."
+          }
 
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
@@ -289,8 +305,13 @@ jobs:
 
           $nupkgs = @(Get-ChildItem $artifactsDir -Filter '*.nupkg' -File)
           if ($nupkgs.Count -eq 0) { throw 'No .nupkg files to publish.' }
+          $snupkgs = @(Get-ChildItem $artifactsDir -Filter '*.snupkg' -File)
+          if ($snupkgs.Count -eq 0) { throw 'No .snupkg symbol packages found in release-packages artifact.' }
+
+          $actualSums = @{}
           foreach ($pkg in $nupkgs) {
             $actual = (Get-FileHash $pkg.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $actualSums[$pkg.Name] = $actual
             if ($recordedSums[$pkg.Name] -ne $actual) {
               throw "SHA256SUMS mismatch for $($pkg.Name)"
             }
@@ -299,13 +320,20 @@ jobs:
             }
           }
 
-          foreach ($spkg in (Get-ChildItem $artifactsDir -Filter '*.snupkg' -File)) {
+          foreach ($spkg in $snupkgs) {
             $actual = (Get-FileHash $spkg.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $actualSums[$spkg.Name] = $actual
             if ($recordedSums[$spkg.Name] -ne $actual) {
               throw "SHA256SUMS mismatch for $($spkg.Name)"
             }
           }
-          Write-Host "Verified $($nupkgs.Count) .nupkg checksums against both SHA256SUMS and manifest.spdx.json."
+
+          foreach ($recordedKey in $recordedSums.Keys) {
+            if (-not $actualSums.ContainsKey($recordedKey)) {
+              throw "SHA256SUMS references missing package artifact '$recordedKey'."
+            }
+          }
+          Write-Host "Verified $($nupkgs.Count) .nupkg and $($snupkgs.Count) .snupkg checksums against SHA256SUMS and manifest.spdx.json."
 
       - name: Verify nuspec versions and fail if target version already exists on NuGet.org
         shell: pwsh
@@ -358,16 +386,34 @@ jobs:
           }
           finally { $http.Dispose() }
 
+      - name: Validate NuGet Trusted Publishing user configuration
+        shell: bash
+        env:
+          NUGET_USER: ${{ vars.NUGET_USER }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${NUGET_USER//[[:space:]]/}" ]]; then
+            echo "::error::Variable NUGET_USER is not configured (set the nuget.org username variable on environment nuget-release or repository variables)."
+            exit 1
+          fi
+
+      - name: NuGet login (OIDC)
+        id: nuget-login
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+        with:
+          user: ${{ vars.NUGET_USER }}
+
       - name: Push packages to NuGet.org
         shell: bash
         env:
-          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+          NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
         run: |
           set -euo pipefail
           if [[ -z "${NUGET_API_KEY:-}" ]]; then
-            echo "::error::NUGET_API_KEY secret is not configured in environment nuget-release."
+            echo "::error::NuGet OIDC login did not produce a short-lived API key."
             exit 1
           fi
+          # Pushing *.nupkg automatically pushes adjacent *.snupkg symbol packages in artifacts/.
           dotnet nuget push "artifacts/*.nupkg" \
             --api-key "$NUGET_API_KEY" \
             --source https://api.nuget.org/v3/index.json \

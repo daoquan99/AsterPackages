@@ -1,6 +1,6 @@
 # Hướng dẫn sử dụng ASTER
 
-Bộ tài liệu hướng dẫn thực hành từng bước bằng tiếng Việt cho hệ sinh thái thư viện **ASTER** (`1.0.0-rc.4`, giấy phép `Apache-2.0`): từ build mã nguồn trên máy, nhúng package vào ứng dụng thật (Minimal API & Worker Service), cấu hình tải cao, đến đóng gói và phát hành lên NuGet.
+Bộ tài liệu hướng dẫn thực hành từng bước bằng tiếng Việt cho hệ sinh thái thư viện **ASTER** (`1.0.0-rc.5`, giấy phép `Apache-2.0`): từ build mã nguồn trên máy, nhúng package vào ứng dụng thật (Minimal API & Worker Service), cấu hình tải cao, đến đóng gói và phát hành lên NuGet.
 
 > **Lưu ý về ngữ nghĩa giao nhận:** ASTER chỉ cung cấp **at-least-once** trên mọi transport. Mọi consumer, saga và `IDeadLetterObserver` phải được thiết kế theo hướng idempotent (hoặc bật Transactional Inbox).
 
@@ -18,7 +18,7 @@ Bộ tài liệu hướng dẫn thực hành từng bước bằng tiếng Việ
 | 06 | [Outbox, Inbox & SQL Server](06-outbox-inbox-sqlserver.md) | EF Core + SQL Server shared `messaging` schema, migration `AddSagaStates`, `IOutboxAdmin`, `NotBefore`, Cleanup service |
 | 07 | [Request / Reply & Stateful Sagas](07-request-reply-saga.md) | `IRequestClient<,>`, `ConsumeContext.Respond`, `ISagaHandler<,>`, `InMemorySagaStore` & `AddAsterSagaStore<TDbContext>` |
 | 08 | [Observability & Health Checks](08-observability-health.md) | OpenTelemetry tracing/metrics (`Aster.Messaging.OpenTelemetry`), readiness probes (`Aster.Messaging.HealthChecks`) |
-| 09 | [Đóng gói và Publish lên NuGet](09-dong-goi-va-publish.md) | SemVer, `PublicAPI.Shipped`/`Unshipped`, `AsterReleaseBuild`, SBOM/Licenses/Smoke, push thủ công (NuGet.org & GitHub Packages) & `release.yml` |
+| 09 | [Đóng gói và Publish lên NuGet](09-dong-goi-va-publish.md) | SemVer, `PublicAPI.Shipped`/`Unshipped`, `AsterReleaseBuild`, SBOM/Licenses/Smoke, GitHub Packages & `release.yml` (OIDC Trusted Publishing) |
 | 10 | [Hiệu năng, Benchmark & Giới hạn](10-hieu-nang-va-gioi-han.md) | Kết quả benchmark thực tế ([`report-p11.md`](../benchmarks/report-p11.md), [`report-p10.md`](../benchmarks/report-p10.md) & [`report-p6.md`](../benchmarks/report-p6.md)), giới hạn v1 và cấu hình tối ưu cho tải cao |
 | 11 | [Hướng dẫn cấu hình tải cao](11-tai-cao.md) | `PublishBatch`, Kafka producer/consumer tuning (`PartitionQueueCapacity`), Outbox `MaxPublishConcurrency`, Inbox `CheckFirst`, Mongo `ix_claim_v2`, Redis `MaxMessageBytes` và LoadHarness |
 | 12 | [Outbox, Inbox & Saga với PostgreSQL](12-postgresql.md) | `Aster.Messaging.Persistence.PostgreSql`, `AsterStoreDialect.PostgreSql`, `FOR UPDATE SKIP LOCKED`, `unnest` batch mark, `bytea` saga version, EventId `3501`–`3504` |

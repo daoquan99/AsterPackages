@@ -2,8 +2,7 @@
 
 Tài liệu này hướng dẫn quy trình đánh version, kiểm soát Public API, đóng gói `.nupkg`/`.snupkg`, sinh SBOM/giấy phép, kiểm tra smoke và cách phát hành lên NuGet.org hoặc GitHub Packages (thủ công hoặc qua GitHub Actions). Chi tiết cổng kiểm duyệt kỹ thuật xem thêm tại [Release Process](../release/release-process.md) và [API Review Checklist](../api/api-review-checklist.md).
 
-> **Nguyên tắc dừng cứng (Hard-stop):** Agent tự động **không bao giờ** chạy `dotnet nuget push`, gắn tag hay publish thật. Khi muốn phát hành, **bạn (người duy trì repo)** tự kiểm tra và thực hiện bước push hoặc bấm chạy workflow trên GitHub.
-> Lưu ý tên `"ASTER"` hiện là tên làm việc tạm thời và chưa qua đăng ký bảo hộ nhãn hiệu / package ID trên NuGet.org.
+> **Nguyên tắc dừng cứng (Hard-stop):** Agent tự động **không bao giờ** chạy `dotnet nuget push`, gắn tag hay publish thật. Việc phát hành lên NuGet.org (tổ chức **`AsterPackages`**, bộ package `Aster.*`) **chỉ** thực hiện từ nhánh `main` đã push lên GitHub thông qua workflow `.github/workflows/release.yml` (OIDC Trusted Publishing) sau khi maintainer phê duyệt. **Không bao giờ** publish gói pack cục bộ lên NuGet.org.
 
 ---
 
@@ -11,7 +10,7 @@ Tài liệu này hướng dẫn quy trình đánh version, kiểm soát Public A
 
 ### Versioning (`Directory.Build.props`)
 
-Phiên bản chung của toàn solution đặt tại `<Version>` trong [`Directory.Build.props`](../../Directory.Build.props) (hiện đang chuẩn bị phát hành `1.0.0-rc.4`). Quy trình release yêu cầu chuỗi **SemVer 2.0** chặt chẽ (không dùng `01.0.0`, không dùng `+build`, khớp regex của `release.yml`):
+Phiên bản chung của toàn solution đặt tại `<Version>` trong [`Directory.Build.props`](../../Directory.Build.props) (hiện đang chuẩn bị phát hành `1.0.0-rc.5`). Quy trình release yêu cầu chuỗi **SemVer 2.0** chặt chẽ (không dùng `01.0.0`, không dùng `+build`, khớp regex của `release.yml`):
 
 ```text
 ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$
@@ -73,35 +72,22 @@ pwsh eng/scripts/package-smoke.ps1 -SkipPack
 
 ---
 
-## 3. Publish thủ công (Người dùng tự chạy khi sẵn sàng)
+## 3. Lưu ý Publish lên Feed ngoài CI (NuGet.org vs GitHub Packages)
 
-> **Lưu ý an toàn:** Không hardcode API key hoặc PAT vào script/command file. Luôn đọc từ biến môi trường của phiên shell hiện tại.
+> **Lưu ý an toàn:** Không hardcode API key hoặc PAT vào script/command file. Tuyệt đối không publish gói pack cục bộ lên NuGet.org.
 
-### A. Đẩy lên NuGet.org (Public Feed)
+### A. NuGet.org (`AsterPackages`) — Chỉ publish qua CI từ `main`
 
-1. Tạo API key trên nuget.org (giới hạn scope **Push new packages and package versions** và chọn đúng các pattern `Aster.*`).
-2. Nạp key vào biến môi trường tạm thời và đẩy gói:
-
-```powershell
-$env:NUGET_API_KEY = "<your-nuget-api-key>"
-
-dotnet nuget push "artifacts/*.nupkg" `
-  --api-key $env:NUGET_API_KEY `
-  --source https://api.nuget.org/v3/index.json `
-  --skip-duplicate
-
-# Xóa biến môi trường sau khi push xong
-Remove-Item Env:NUGET_API_KEY
-```
-
-*(Khi `.snupkg` nằm cùng thư mục `artifacts/` với `.nupkg`, `dotnet nuget push` tới `nuget.org` sẽ tự động đẩy kèm file symbol lên NuGet symbol server.)*
+**Không** tạo API key dài hạn để push gói pack cục bộ lên NuGet.org:
+1. Metadata SourceLink và `<repository commit="..." />` bên trong `.nuspec`/`.snupkg` phải trỏ tới commit đã thực sự tồn tại trên `daoquan99/AsterPackages` (nhánh `main` trên GitHub).
+2. Toàn bộ quá trình build, test, package-smoke, `SHA256SUMS`, SBOM và đẩy gói lên NuGet.org đều chạy qua [`.github/workflows/release.yml`](../../.github/workflows/release.yml) bằng **OIDC Trusted Publishing** (xem Mục 4). Nếu cần thử nghiệm trên máy, chỉ pack ra thư mục cục bộ (như `D:\LocalNuGet` ở bài [02](02-dung-trong-project.md)).
 
 ### B. Đẩy lên GitHub Packages (Feed riêng tư của tổ chức / cá nhân)
 
 GitHub NuGet registry hỗ trợ đẩy package nội bộ theo URL `https://nuget.pkg.github.com/<OWNER>/index.json` (thay `<OWNER>` bằng tên user hoặc organization GitHub của bạn).
 
 1. Tạo Personal Access Token (PAT classic) có scope `write:packages` (và `read:packages` cho phía tiêu thụ).
-2. `src/Directory.Build.props` đã cấu hình sẵn `<RepositoryUrl>https://github.com/daoquan99/AsterPackages</RepositoryUrl>`, `<PackageProjectUrl>https://github.com/daoquan99/AsterPackages</PackageProjectUrl>` và `<PublishRepositoryUrl>true</PublishRepositoryUrl>`; nếu đẩy lên fork/repo GitHub khác, hãy cập nhật hoặc truyền `-p:RepositoryUrl=https://github.com/<OWNER>/<REPO>` lúc pack.
+2. `src/Directory.Build.props` đã cấu hình sẵn `<RepositoryUrl>https://github.com/daoquan99/AsterPackages</RepositoryUrl>`, `<PackageProjectUrl>https://github.com/daoquan99/AsterPackages</PackageProjectUrl>` và `<PublishRepositoryUrl>true</PublishRepositoryUrl>`. Nếu xuất bản từ một fork/repo GitHub khác, hãy cập nhật cả `<RepositoryUrl>` và `<PackageProjectUrl>` trong `src/Directory.Build.props` (cùng `PackageMetadataTests` và các liên kết README theo package nếu muốn đồng bộ) — script `eng/scripts/package-smoke.ps1` sẽ tự đọc URL kỳ vọng từ `src/Directory.Build.props`.
 3. Đẩy gói lên GitHub Packages:
 
 ```powershell
@@ -126,28 +112,35 @@ dotnet nuget add source "https://nuget.pkg.github.com/<OWNER>/index.json" `
 
 ---
 
-## 4. Publish tự động qua `.github/workflows/release.yml`
+## 4. Publish tự động qua `.github/workflows/release.yml` (Trusted Publishing OIDC)
 
-Workflow [`.github/workflows/release.yml`](../../.github/workflows/release.yml) chỉ kích hoạt thủ công qua `workflow_dispatch` (không tự chạy khi push/tag) và chia 5 job nối tiếp nhau: `build-test` → `pack` → `sbom` → `sign` → `publish`.
+Workflow [`.github/workflows/release.yml`](../../.github/workflows/release.yml) chỉ kích hoạt thủ công qua `workflow_dispatch` (không tự chạy khi push/tag) và chia 5 job nối tiếp nhau: `build-test` → `pack` → `sbom` → `sign` → `publish`. Job `publish` sử dụng **NuGet Trusted Publishing (OIDC)** qua `NuGet/login` (cấp `id-token: write` riêng cho job `publish`), hoàn toàn không cần API key dài hạn.
 
-### Thiết lập GitHub Environment & Secrets (làm một lần)
+### Thiết lập NuGet.org Trusted Publishing & GitHub Environment (làm một lần)
 
-1. Vào **Settings → Environments** trên GitHub repository, tạo environment tên **`nuget-release`**:
-   - Bật **Required reviewers** (ít nhất 1 người duyệt tay trước khi job `publish` chạy).
+1. Trên **nuget.org** (tổ chức **`AsterPackages`**), cấu hình chính sách Trusted Publishing (`aster-github-release`) với đúng các thông số:
+   - **Owner:** `AsterPackages`
+   - **Repository:** `daoquan99/AsterPackages`
+   - **Workflow:** `release.yml` (chỉ tên file workflow)
+   - **Environment:** `nuget-release`
+   - **Glob / phạm vi package:** `Aster.*` (push new packages and package versions)
+2. Vào **Settings → Environments** trên GitHub repository, tạo environment tên **`nuget-release`**:
+   - Bật **Required reviewers** (ít nhất 1 maintainer duyệt tay trước khi job `publish` chạy).
    - Đặt **Deployment branches and tags** chỉ cho phép nhánh **`main`**.
-2. Trong environment `nuget-release`, thêm secret **`NUGET_API_KEY`**.
+   - Trong environment `nuget-release` (hoặc Repository Variables), thêm biến **`NUGET_USER`** chứa username tài khoản `nuget.org` (`vars.NUGET_USER`, **không** phải secret; không cấu hình secret API key dài hạn).
 3. *(Nếu bật ký package)* Thêm `ASTER_SIGNING_CERT_BASE64` và `ASTER_SIGNING_CERT_PASSWORD`, đồng thời cấu hình lại [`.github/workflows/sign.yml`](../../.github/workflows/sign.yml) (xem chi tiết tại [`docs/release/signing.md`](../release/signing.md)). Hiện `sign.yml` đang là placeholder với `if: false`; lưu ý nếu bật ký thật thì bắt buộc upload artifact đã ký và tính lại `SHA256SUMS` + SBOM sau khi ký.
 
 ### Thứ tự chạy release qua GitHub Actions
 
-1. **Chạy thử (`dry_run = true`):**
+1. **Đẩy commit lên `main` trước khi chạy:** chỉ phát hành từ nhánh **`main`** đã push lên GitHub (để commit SHA trong `.nuspec`/SourceLink tồn tại trên GitHub; không publish gói pack cục bộ).
+2. **Chạy thử lần đầu (`dry_run = true`):**
    - Vào tab **Actions → `release` → Run workflow**.
-   - Nhập `version` (ví dụ `1.0.0-rc.4` hoặc `1.0.0`) và giữ nguyên **`dry_run = true`**.
-   - Xác nhận toàn bộ `build-test`, `pack`, `sbom`, `sign` đều xanh; kiểm tra artifact `release-packages` và `release-sbom`.
-2. **Chạy phát hành thật (`dry_run = false`):**
-   - Chạy lại `workflow_dispatch` **trên nhánh `main`**, nhập `version`, đặt **`dry_run = false`**.
+   - Nhập `version` (ví dụ `1.0.0-rc.5` hoặc `1.0.0`) và giữ nguyên **`dry_run = true`**.
+   - Xác nhận toàn bộ `build-test`, `pack`, `sbom`, `sign` đều xanh; kiểm tra artifact `release-packages` (23 `.nupkg` + 21 `.snupkg` + `SHA256SUMS` + `THIRD-PARTY-LICENSES.md`) và `release-sbom`.
+3. **Chạy phát hành thật (`dry_run = false`):**
+   - Chạy lại `workflow_dispatch` **trên nhánh `main`**, nhập `version` trùng khớp `<Version>` trong `Directory.Build.props`, đặt **`dry_run = false`**.
    - Khi job `publish` dừng chờ duyệt trên environment `nuget-release`, reviewer kiểm tra lại version và bấm **Approve and deploy**.
-   - Job `publish` sẽ đối chiếu SHA-256 của từng `.nupkg` với cả `SHA256SUMS` lẫn `manifest.spdx.json`, kiểm tra `v3-flatcontainer` trên NuGet.org để fail sớm nếu version đã tồn tại, rồi mới chạy `dotnet nuget push --skip-duplicate`.
+   - Job `publish` kiểm tra `inputs.version` khớp `<Version>` trong `Directory.Build.props`, đối chiếu SHA-256 của từng `.nupkg` và `.snupkg` với `SHA256SUMS` và `manifest.spdx.json`, kiểm tra `v3-flatcontainer` trên NuGet.org để fail sớm nếu version đã tồn tại, kiểm tra `vars.NUGET_USER` không rỗng, đổi OIDC token lấy API key tạm thời qua `NuGet/login`, rồi mới chạy `dotnet nuget push "artifacts/*.nupkg" --skip-duplicate` (tự động đẩy kèm các file `.snupkg`).
 
 ### Sau lần publish `1.0.0` chính thức đầu tiên
 

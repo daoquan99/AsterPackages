@@ -71,18 +71,21 @@ public sealed partial class PackageMetadataTests
     }
 
     [Fact]
-    public void RootProps_VersionStaysRc4_AndContinuousIntegrationBuildIsConditional()
+    public void RootProps_VersionIsRc5_AndContinuousIntegrationBuildIsConditional()
     {
         var propsPath = Path.Combine(ProjectDependencyTests.RepoRoot(), "Directory.Build.props");
         var doc = XDocument.Load(propsPath);
 
-        Assert.Equal("1.0.0-rc.4", doc.Descendants("Version").Single().Value.Trim());
+        Assert.Equal("1.0.0-rc.5", doc.Descendants("Version").Single().Value.Trim());
 
         var ciNodes = doc.Descendants("ContinuousIntegrationBuild").ToArray();
         Assert.Single(ciNodes);
         var groupCondition = ciNodes[0].Parent?.Attribute("Condition")?.Value ?? string.Empty;
         Assert.Contains("GITHUB_ACTIONS", groupCondition, StringComparison.Ordinal);
         Assert.Contains("CI", groupCondition, StringComparison.Ordinal);
+
+        var srcPropsText = File.ReadAllText(Path.Combine(ProjectDependencyTests.RepoRoot(), "src", "Directory.Build.props"));
+        Assert.Contains("<PackageValidationBaselineVersion>1.0.0-rc.4</PackageValidationBaselineVersion>", srcPropsText, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -173,7 +176,13 @@ public sealed partial class PackageMetadataTests
         if (pendingMatch.Success)
         {
             Assert.DoesNotContain("Repository URLs in package metadata", pendingMatch.Value, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("trademark clearance", pendingMatch.Value, StringComparison.OrdinalIgnoreCase);
         }
+
+        Assert.DoesNotContain("provisional working name", readme, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("(Repository URLs in package metadata: done)", readme, StringComparison.Ordinal);
+        Assert.Contains("AsterPackages", readme, StringComparison.Ordinal);
+        Assert.Contains("release.yml", readme, StringComparison.Ordinal);
 
         var releaseDoc = File.ReadAllText(Path.Combine(root, "docs", "release", "release-process.md"));
         Assert.Contains("icon.png", releaseDoc, StringComparison.Ordinal);
@@ -181,6 +190,21 @@ public sealed partial class PackageMetadataTests
         Assert.Contains("PublishRepositoryUrl", releaseDoc, StringComparison.Ordinal);
         Assert.Contains("PackageProjectUrl", releaseDoc, StringComparison.Ordinal);
         Assert.Contains(RepoUrl, releaseDoc, StringComparison.Ordinal);
+        Assert.Contains("Trusted Publishing", releaseDoc, StringComparison.Ordinal);
+        Assert.Contains("AsterPackages", releaseDoc, StringComparison.Ordinal);
+        Assert.Contains("NUGET_USER", releaseDoc, StringComparison.Ordinal);
+        Assert.DoesNotContain("NUGET_API_KEY", releaseDoc, StringComparison.Ordinal);
+
+        var publishGuide = File.ReadAllText(Path.Combine(root, "docs", "guide", "09-dong-goi-va-publish.md"));
+        Assert.Contains("Trusted Publishing", publishGuide, StringComparison.Ordinal);
+        Assert.Contains("AsterPackages", publishGuide, StringComparison.Ordinal);
+        Assert.Contains("NUGET_USER", publishGuide, StringComparison.Ordinal);
+        Assert.DoesNotContain("-p:RepositoryUrl=", publishGuide, StringComparison.Ordinal);
+        Assert.DoesNotContain("secrets.NUGET_API_KEY", publishGuide, StringComparison.Ordinal);
+
+        var smokeScript = File.ReadAllText(Path.Combine(root, "eng", "scripts", "package-smoke.ps1"));
+        Assert.Contains("Directory.Build.props", smokeScript, StringComparison.Ordinal);
+        Assert.DoesNotContain("https://github.com/daoquan99/AsterPackages", smokeScript, StringComparison.Ordinal);
     }
 
     private static void AssertPngDimensions(string path, int expectedWidth, int expectedHeight)

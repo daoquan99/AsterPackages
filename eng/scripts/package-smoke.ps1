@@ -73,11 +73,32 @@ function Get-RepoDefaultVersion {
     return $verNode.InnerText.Trim()
 }
 
+function Get-ExpectedPackageUrls {
+    param([string] $SrcPropsPath)
+    if (-not (Test-Path $SrcPropsPath)) {
+        throw "Unable to find ./src/Directory.Build.props"
+    }
+    [xml]$xml = Get-Content -Path $SrcPropsPath -Raw
+    $projectUrlNode = $xml.SelectSingleNode('/Project/PropertyGroup/PackageProjectUrl')
+    $repoUrlNode = $xml.SelectSingleNode('/Project/PropertyGroup/RepositoryUrl')
+    if (-not $projectUrlNode -or [string]::IsNullOrWhiteSpace($projectUrlNode.InnerText)) {
+        throw "Unable to read <PackageProjectUrl> from ./src/Directory.Build.props"
+    }
+    if (-not $repoUrlNode -or [string]::IsNullOrWhiteSpace($repoUrlNode.InnerText)) {
+        throw "Unable to read <RepositoryUrl> from ./src/Directory.Build.props"
+    }
+    return [pscustomobject]@{
+        PackageProjectUrl = $projectUrlNode.InnerText.Trim()
+        RepositoryUrl     = $repoUrlNode.InnerText.Trim()
+    }
+}
+
 function Assert-PackageMetadataAndBranding {
     param(
         [System.IO.Compression.ZipArchive] $Zip,
         [string] $PackageName,
-        [string[]] $Entries
+        [string[]] $Entries,
+        [pscustomobject] $ExpectedUrls
     )
 
     foreach ($reqFile in @('icon.png', 'README.md', 'LICENSE', 'NOTICE')) {
@@ -135,8 +156,8 @@ function Assert-PackageMetadataAndBranding {
     }
 
     $projectUrlNode = $nuspec.SelectSingleNode('//*[local-name()="metadata"]/*[local-name()="projectUrl"]')
-    if (-not $projectUrlNode -or $projectUrlNode.InnerText.Trim() -ne 'https://github.com/daoquan99/AsterPackages') {
-        throw "Package '$PackageName' .nuspec must declare <projectUrl>https://github.com/daoquan99/AsterPackages</projectUrl>."
+    if (-not $projectUrlNode -or $projectUrlNode.InnerText.Trim() -ne $ExpectedUrls.PackageProjectUrl) {
+        throw "Package '$PackageName' .nuspec must declare <projectUrl>$($ExpectedUrls.PackageProjectUrl)</projectUrl>."
     }
 
     $repoNode = $nuspec.SelectSingleNode('//*[local-name()="metadata"]/*[local-name()="repository"]')
@@ -146,8 +167,8 @@ function Assert-PackageMetadataAndBranding {
     $repoType = $repoNode.GetAttribute('type')
     $repoUrl = $repoNode.GetAttribute('url')
     $repoCommit = $repoNode.GetAttribute('commit')
-    if ($repoType -ne 'git' -or $repoUrl -ne 'https://github.com/daoquan99/AsterPackages' -or $repoCommit -notmatch '^[0-9a-f]{40}$') {
-        throw "Package '$PackageName' .nuspec <repository> must declare type='git', url='https://github.com/daoquan99/AsterPackages', and 40-char hex commit (got type='$repoType', url='$repoUrl', commit='$repoCommit')."
+    if ($repoType -ne 'git' -or $repoUrl -ne $ExpectedUrls.RepositoryUrl -or $repoCommit -notmatch '^[0-9a-f]{40}$') {
+        throw "Package '$PackageName' .nuspec <repository> must declare type='git', url='$($ExpectedUrls.RepositoryUrl)', and 40-char hex commit (got type='$repoType', url='$repoUrl', commit='$repoCommit')."
     }
 
     $descNode = $nuspec.SelectSingleNode('//*[local-name()="metadata"]/*[local-name()="description"]')
@@ -165,7 +186,10 @@ function Assert-PackageMetadataAndBranding {
 }
 
 function Assert-GeneratorPackageLayout {
-    param([string] $PackagePath)
+    param(
+        [string] $PackagePath,
+        [pscustomobject] $ExpectedUrls
+    )
     $pkgName = Split-Path $PackagePath -Leaf
     $zip = [System.IO.Compression.ZipFile]::OpenRead($PackagePath)
     try {
@@ -178,7 +202,7 @@ function Assert-GeneratorPackageLayout {
         if (-not $hasAnalyzer) {
             throw "Generator package '$pkgName' is missing analyzers/dotnet/cs/*.dll."
         }
-        $null = Assert-PackageMetadataAndBranding -Zip $zip -PackageName $pkgName -Entries $entries
+        $null = Assert-PackageMetadataAndBranding -Zip $zip -PackageName $pkgName -Entries $entries -ExpectedUrls $ExpectedUrls
     }
     finally {
         $zip.Dispose()
@@ -189,6 +213,7 @@ function Assert-StandardPackageLayout {
     param(
         [string] $PackagePath,
         [string] $AssemblyName,
+        [pscustomobject] $ExpectedUrls,
         [string[]] $RequiredDependencies = @(),
         [string[]] $ForbiddenDependencyPrefixes = @()
     )
@@ -204,7 +229,7 @@ function Assert-StandardPackageLayout {
                 throw "Package '$pkgName' is missing lib/$tfm/$AssemblyName.xml."
             }
         }
-        $nuspec = Assert-PackageMetadataAndBranding -Zip $zip -PackageName $pkgName -Entries $entries
+        $nuspec = Assert-PackageMetadataAndBranding -Zip $zip -PackageName $pkgName -Entries $entries -ExpectedUrls $ExpectedUrls
 
         $depIds = @($nuspec.SelectNodes('//*[local-name()="dependencies"]//*[local-name()="dependency"]') | ForEach-Object { $_.GetAttribute('id') })
         foreach ($forbidden in $depIds) {
@@ -226,10 +251,14 @@ function Assert-StandardPackageLayout {
 }
 
 function Assert-PersistencePackageLayout {
-    param([string] $PackagePath)
+    param(
+        [string] $PackagePath,
+        [pscustomobject] $ExpectedUrls
+    )
     Assert-StandardPackageLayout `
         -PackagePath $PackagePath `
         -AssemblyName 'Aster.Messaging.Persistence' `
+        -ExpectedUrls $ExpectedUrls `
         -RequiredDependencies @('Aster.Messaging', 'Aster.Messaging.Persistence.Abstractions') `
         -ForbiddenDependencyPrefixes @('Microsoft.EntityFrameworkCore', 'Aster.Messaging.Persistence.EFCore')
 }
@@ -299,6 +328,7 @@ try {
         }
     }
 
+    $expectedUrls = Get-ExpectedPackageUrls -SrcPropsPath (Join-Path (Join-Path $repoRoot 'src') 'Directory.Build.props')
     $validatedPaths = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($pkgId in @(
             'Aster.Mediator',
@@ -316,25 +346,25 @@ try {
         }
         $null = $validatedPaths.Add($pkgPath)
         if ($pkgId -like '*.SourceGenerator') {
-            Assert-GeneratorPackageLayout -PackagePath $pkgPath
+            Assert-GeneratorPackageLayout -PackagePath $pkgPath -ExpectedUrls $expectedUrls
         }
         elseif ($pkgId -in @('Aster.Mediator', 'Aster.Mapping')) {
-            Assert-StandardPackageLayout -PackagePath $pkgPath -AssemblyName $pkgId
+            Assert-StandardPackageLayout -PackagePath $pkgPath -AssemblyName $pkgId -ExpectedUrls $expectedUrls
         }
         elseif ($pkgId -eq 'Aster.Messaging.Persistence') {
-            Assert-PersistencePackageLayout -PackagePath $pkgPath
+            Assert-PersistencePackageLayout -PackagePath $pkgPath -ExpectedUrls $expectedUrls
         }
         elseif ($pkgId -eq 'Aster.Messaging.Persistence.PostgreSql') {
-            Assert-StandardPackageLayout -PackagePath $pkgPath -AssemblyName $pkgId -RequiredDependencies @('Aster.Messaging.Persistence.EFCore', 'Npgsql.EntityFrameworkCore.PostgreSQL')
+            Assert-StandardPackageLayout -PackagePath $pkgPath -AssemblyName $pkgId -ExpectedUrls $expectedUrls -RequiredDependencies @('Aster.Messaging.Persistence.EFCore', 'Npgsql.EntityFrameworkCore.PostgreSQL')
         }
         elseif ($pkgId -eq 'Aster.Messaging.Persistence.MongoDb') {
-            Assert-StandardPackageLayout -PackagePath $pkgPath -AssemblyName $pkgId -RequiredDependencies @('Aster.Messaging.Persistence', 'MongoDB.Driver') -ForbiddenDependencyPrefixes @('Microsoft.EntityFrameworkCore', 'Aster.Messaging.Persistence.EFCore')
+            Assert-StandardPackageLayout -PackagePath $pkgPath -AssemblyName $pkgId -ExpectedUrls $expectedUrls -RequiredDependencies @('Aster.Messaging.Persistence', 'MongoDB.Driver') -ForbiddenDependencyPrefixes @('Microsoft.EntityFrameworkCore', 'Aster.Messaging.Persistence.EFCore')
         }
         elseif ($pkgId -eq 'Aster.Messaging.Transport.Redis') {
-            Assert-StandardPackageLayout -PackagePath $pkgPath -AssemblyName $pkgId -RequiredDependencies @('Aster.Messaging.Transport.Abstractions', 'StackExchange.Redis')
+            Assert-StandardPackageLayout -PackagePath $pkgPath -AssemblyName $pkgId -ExpectedUrls $expectedUrls -RequiredDependencies @('Aster.Messaging.Transport.Abstractions', 'StackExchange.Redis')
         }
         elseif ($pkgId -eq 'Aster.Messaging.Serialization.NewtonsoftJson') {
-            Assert-StandardPackageLayout -PackagePath $pkgPath -AssemblyName $pkgId -RequiredDependencies @('Aster.Messaging', 'Newtonsoft.Json')
+            Assert-StandardPackageLayout -PackagePath $pkgPath -AssemblyName $pkgId -ExpectedUrls $expectedUrls -RequiredDependencies @('Aster.Messaging', 'Newtonsoft.Json')
         }
     }
 
@@ -345,10 +375,10 @@ try {
         }
         $stem = $nupkg.Name -replace ('\.' + [regex]::Escape($resolvedVersion) + '\.nupkg$'), ''
         if ($stem -like '*.SourceGenerator') {
-            Assert-GeneratorPackageLayout -PackagePath $nupkg.FullName
+            Assert-GeneratorPackageLayout -PackagePath $nupkg.FullName -ExpectedUrls $expectedUrls
         }
         else {
-            Assert-StandardPackageLayout -PackagePath $nupkg.FullName -AssemblyName $stem
+            Assert-StandardPackageLayout -PackagePath $nupkg.FullName -AssemblyName $stem -ExpectedUrls $expectedUrls
         }
     }
 
