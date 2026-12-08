@@ -96,3 +96,112 @@
   - Gọi `GetString` đồng bộ trên cột PLP khi dùng `SequentialAccess` sẽ chặn I/O, giống rc.4. Cần đo thử `GetFieldValueAsync<string>`.
   - Dùng `NpgsqlBatch` để lấy lại khoảng 1,6 KB ở enqueue đơn trên PG.
   - Nới biên của IT chặn cấp phát (hiện chỉ dư 10–23%) khi nâng cấp SqlClient.
+
+---
+
+## 7. Tổng hợp: so với thư viện khác và với các bản trước
+
+> Phần này tổng hợp lại số đo đã công bố trong [`report-p10.md`](report-p10.md), [`report-p11.md`](report-p11.md), [`report-p12.md`](report-p12.md) và các mục §3–§5 ở trên.
+>
+> - Mỗi phép so sánh lấy từ **cùng một phiên đo**, và chỉ kết luận khi min–max không chồng nhau.
+> - Các phiên khác nhau có thể trôi ~5–30%, nên **không trừ thẳng số của hai phase khác nhau**.
+> - Mediator và Mapping đo ở rc.2–rc.3. Code của hai phần này không đổi về hành vi kể từ rc.3, nhưng chưa đo lại cùng phiên với bản hiện tại.
+
+### 7.1 Mediator (BDN in-process, `ResolveOnce`, nguồn `report-p11.md` §9.2)
+
+| Kịch bản | **ASTER** | MediatR 12.5.0 | Mediator 3.0.2 (martinothamar) | MassTransit 8.5.12 |
+|---|---|---|---|---|
+| Publish, 2 handler | **33,6 ns / 48 B** | 94,5 ns / 440 B | 57,8 ns / 88 B | 3,09 µs / 5.976 B |
+| Send, không behavior | **32,0 ns** / 168 B | 51,8 ns / 200 B | 37,6 ns / 88 B | 25,0 µs / 12.413 B |
+| Send, 2 behavior | 86,4 ns / 392 B | 122,2 ns / 584 B | **71,2 ns / 368 B** | 26,1 µs / 13.021 B |
+
+- **ASTER nhanh hơn và cấp phát ít hơn MediatR và MassTransit ở mọi kịch bản.**
+- So với martinothamar Mediator (dùng `ValueTask`): ASTER hơn ở Publish, kém hơn ở Send có behavior.
+- Foundatio.Mediator 1.3.3 (`report-p10.md` §6.1, dùng interceptor + `ValueTask`):
+  - Hơn ASTER ở Send không behavior: 22 ns / 24 B.
+  - Kém ASTER ở Publish.
+- WolverineFx 6.67.0 được xếp riêng vào nhóm Framework Reference vì nó chạy qua `IHost` và dùng codegen. Wolverine chậm hơn ASTER khoảng 4,7–11,9 lần khi dispatch in-process.
+
+**Cold start** (process mới, thời gian đến kết quả đầu tiên, `report-p11.md` §9.1):
+
+| Thư viện | Median | Cấp phát |
+|---|---:|---:|
+| ASTER (generated) | 42,7 ms | 33,4 KB |
+| Mediator 3.0.2 | 35,1 ms | 34,0 KB |
+| MediatR | 40,0 ms | 266 KB |
+| Foundatio | 58,0 ms | 248 KB |
+| MassTransit | 245 ms | 708 KB |
+| Wolverine (IHost + Roslyn) | 1.451 ms | 15,3 MB |
+
+### 7.2 Mapping (BDN, nguồn `report-p10.md` §7.2; `HandWritten` = 1,00)
+
+| Kịch bản | **ASTER Generated** | ASTER GeneratedDirect | Mapperly 4.3 | Mapster.Tool | Mapster 10 | AutoMapper 14 | Viết tay |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Flat 10 field | 18,4 ns | **9,8 ns** | 16,4 | 15,9 | 35,8 | 37,3 | 19,9 |
+| Lồng 3 cấp + list 10 | 233 ns | 253 | **203** | 221 | 290 | 396 | 163 |
+| Collection 1000 | **7,9 µs** | 8,0 | 10,0 | 9,9 | 7,7 | 10,8 | 7,2 |
+| Wide 50 field | 81 ns | **63** | 69 | 72 | 92 | 121 | 84 |
+| Record ctor | 26,9 ns | **12,0** | 12,3 | 14,0 | 29,9 | 74,3 | 17,5 |
+| Into existing | 23,6 ns | **9,1** | 13,0 | 11,6 | 25,8 | 59,9 | 12,3 |
+| Nullable / enum | 32,6 ns | **19,7** | 20,2 | 301 | 320 | 189 | 22,3 |
+
+- ASTER ngang nhóm source-gen (Mapperly, Mapster.Tool). `GeneratedDirect` ngang hoặc nhỉnh hơn Mapperly ở hầu hết kịch bản.
+- So với AutoMapper, ASTER nhanh hơn 2–8 lần. Ở kịch bản nullable/enum, ASTER nhanh hơn Mapster hơn 10 lần.
+- Mapperly còn hơn ở object lồng nhau.
+- Cold start (`report-p11.md` §9.1):
+
+| Thư viện | Thời gian | Cấp phát |
+|---|---:|---:|
+| ASTER generated | 16,9 ms | 32 KB |
+| Mapperly / Mapster.Tool (hàm tĩnh, không qua `IMapper`) | ~9 ms | ~0,6 KB |
+| AutoMapper / Mapster runtime | ~90 ms | 414–827 KB |
+
+### 7.3 Messaging
+
+**RabbitMQ thật** (`report-p12.md` §3.2; 100k message, 512 B, 16 producer, lặp 5 lần):
+
+| Kịch bản | **ASTER rc.4** | MassTransit 8.5.12 | Wolverine 6.67.0 |
+|---|---|---|---|
+| C1 publish → consume (msg/s) | **4.400** (4.244–4.429) | 3.911 | 4.339 (chồng với ASTER) |
+| C2 hai chặng + Mediator (msg/s) | **3.928** (3.838–3.952) | 2.999 | 3.495 |
+| C2 p50 | **59 ms** | 2,1 s | 163 ms |
+| C2 message trùng | **0** | 0 | 48 |
+
+**In-process** (`report-p11.md` §9.3, rc.3):
+
+| Kịch bản | ASTER | MassTransit | Wolverine |
+|---|---|---|---|
+| Publish → consume 1 message | 32,8 µs / 1,6 KB | 142 µs / 16,4 KB | 13,5 µs / 1,4 KB |
+| Workflow 3 bước | 63,7 µs / 3,4 KB | 271 µs / 45 KB | 53,1 µs / 3,4 KB |
+
+Wolverine nhanh hơn ở in-process vì nó chuyển thẳng object CLR. ASTER serialize message cả khi chạy in-process.
+
+### 7.4 So với các bản trước
+
+| Hạng mục | Trước | Hiện tại |
+|---|---|---|
+| RabbitMQ e2e, cấu hình mặc định | rc.3: 4.749 msg/s (prefetch thực tế bị kẹt ở 16) | **28.654 msg/s** (×6, từ rc.4) |
+| C2 RabbitMQ + Mediator | rc.3: 2.031 msg/s | **3.928 msg/s** (+93%, từ rc.4) |
+| Inbox SQL Server (20% trùng) | rc.2: 1.218 (EF) → rc.3: 1.598 (EF, `OUTPUT 1`) | Dapper **2.346 msg/s**; cấp phát −11,7% so với rc.4 |
+| Outbox drain PostgreSQL | rc.3: 2.412 (EF) | Dapper **6.121 msg/s** (×2,2 so với EF cùng phiên) |
+| Outbox drain SQL Server | rc.3: 2.641 | **3.408 msg/s**; cấp phát −6,5% so với rc.4 |
+| Enqueue Dapper 1 message (client) | rc.4: 1.784 ns / 8.344 B | **677 ns / 2.176 B** (EF: 7,7 µs) |
+| Claim / mark / inbox / reschedule (client) | rc.4 | **−46% đến −77%** thời gian |
+| Enqueue batch outbox | rc.2: SQL Server lỗi | PG 8.946, Mongo 22.714, SQL Server 4.848 msg/s (rc.3) |
+| Kafka e2e | — | 44.413 msg/s (rc.3) |
+| Mapping cold start (generated) | rc.2: 26,7 ms / 54,7 KB | **16,9 ms / 32,4 KB** (từ rc.3) |
+| Mediator Publish | rc.2 | −10,8% (rc.3) |
+| Độ ổn định | — | Soak SQL Server 1 giờ: 0 mất, 0 trùng, RSS không rò rỉ. Soak RabbitMQ 1 giờ phẳng. Chaos 15/15 phục hồi |
+
+### 7.5 Đánh giá
+
+- **Mediator:** thuộc nhóm nhanh nhất. Hơn MediatR, MassTransit và Wolverine. Kém martinothamar Mediator ở Send có behavior.
+- **Mapping:** ngang nhóm source-gen tốt nhất, vượt xa AutoMapper và Mapster runtime. Mapperly nhỉnh hơn ở object lồng nhau và cold start.
+- **Messaging trên broker thật:**
+  - C2 cao hơn MassTransit 31% và Wolverine 12%.
+  - Latency thấp hơn nhiều và không có message trùng.
+  - C1 ngang Wolverine.
+- **Persistence:**
+  - Dapper nhanh hơn EF rõ rệt trên PostgreSQL và ở inbox. Ở drain SQL Server thì hai bên ngang nhau.
+  - Phase 13 giảm mạnh chi phí phía client nhưng không tăng throughput end-to-end, vì DB là nút cổ chai.
+- **Giới hạn:** toàn bộ số liệu đo trên một máy trạm, không dùng để suy ra capacity production.
