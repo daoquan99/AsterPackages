@@ -199,6 +199,7 @@ internal static class Program
         var psi = new ProcessStartInfo("dotnet")
         {
             UseShellExecute = false,
+            RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
         };
@@ -211,6 +212,7 @@ internal static class Program
         psi.ArgumentList.Add("-p:PublishReadyToRun=false");
 
         using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start dotnet publish.");
+        proc.StandardInput.Close();
         var stdoutTask = proc.StandardOutput.ReadToEndAsync();
         var stderrTask = proc.StandardError.ReadToEndAsync();
         await proc.WaitForExitAsync().ConfigureAwait(false);
@@ -231,6 +233,7 @@ internal static class Program
         var psi = new ProcessStartInfo("dotnet")
         {
             UseShellExecute = false,
+            RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
         };
@@ -245,6 +248,8 @@ internal static class Program
         {
             return null;
         }
+
+        proc.StandardInput.Close();
 
         var stdoutTask = proc.StandardOutput.ReadToEndAsync();
         var stderrTask = proc.StandardError.ReadToEndAsync();

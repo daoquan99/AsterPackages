@@ -1200,11 +1200,19 @@ public sealed class PerfCompareScriptTests
     [InlineData("-MicroThresholdPct", "5,5")]
     [InlineData("-MicroThresholdPct", "-1")]
     [InlineData("-MicroThresholdPct", "")]
+    [InlineData("-MicroThresholdPct", "   ")]
     [InlineData("-LoadThresholdPct", "abc")]
     [InlineData("-LoadThresholdPct", "5000")]
     [InlineData("-LoadThresholdPct", "5,5")]
+    [InlineData("-LoadThresholdPct", "-1")]
+    [InlineData("-LoadThresholdPct", "")]
+    [InlineData("-LoadThresholdPct", "   ")]
+    [InlineData("-ControlThresholdPct", "abc")]
     [InlineData("-ControlThresholdPct", "5000")]
     [InlineData("-ControlThresholdPct", "5,5")]
+    [InlineData("-ControlThresholdPct", "-1")]
+    [InlineData("-ControlThresholdPct", "")]
+    [InlineData("-ControlThresholdPct", "   ")]
     public async Task Compare_InvalidThresholdParameter_Exits3ToolingError(string paramName, string badValue)
     {
         using var temp = new TempDir();
@@ -1643,28 +1651,100 @@ public sealed class PerfCompareScriptTests
         Assert.Contains("2 -> 5", md, StringComparison.Ordinal);
     }
 
-    private static async Task<(int ExitCode, string StdOut, string StdErr)> RunPerfCompareAsync(params string[] args)
+    [Fact]
+    public async Task RunPwshAsync_InteractivePrompt_FailsPromptlyWithoutHanging()
+    {
+        var result = await RunPwshAsync(
+            TimeSpan.FromSeconds(10),
+            "-Command",
+            "$ErrorActionPreference = 'Stop'; Read-Host 'prompt'");
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.False(string.IsNullOrWhiteSpace(result.StdErr));
+    }
+
+    [Fact]
+    public async Task RunPwshAsync_OnTimeout_KillsProcessTreeAndIncludesCapturedOutput()
+    {
+        var ex = await Assert.ThrowsAsync<TimeoutException>(() => RunPwshAsync(
+            TimeSpan.FromSeconds(4),
+            "-Command",
+            "[Console]::Out.WriteLine('before-sleep-stdout'); [Console]::Out.Flush(); [Console]::Error.WriteLine('before-sleep-stderr'); [Console]::Error.Flush(); Start-Sleep -Seconds 30"));
+
+        Assert.Contains("before-sleep-stdout", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("before-sleep-stderr", ex.Message, StringComparison.Ordinal);
+    }
+
+    private static Task<(int ExitCode, string StdOut, string StdErr)> RunPerfCompareAsync(params string[] args)
+    {
+        var pwshArgs = new string[args.Length + 2];
+        pwshArgs[0] = "-File";
+        pwshArgs[1] = ScriptPath;
+        args.CopyTo(pwshArgs, 2);
+        return RunPwshAsync(TimeSpan.FromSeconds(60), pwshArgs);
+    }
+
+    private static async Task<(int ExitCode, string StdOut, string StdErr)> RunPwshAsync(
+        TimeSpan timeout,
+        params string[] pwshArgs)
     {
         var psi = new ProcessStartInfo("pwsh")
         {
             WorkingDirectory = RepoRoot,
             UseShellExecute = false,
+            RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
         };
         psi.ArgumentList.Add("-NoProfile");
-        psi.ArgumentList.Add("-File");
-        psi.ArgumentList.Add(ScriptPath);
-        foreach (var arg in args)
+        psi.ArgumentList.Add("-NonInteractive");
+        foreach (var arg in pwshArgs)
         {
             psi.ArgumentList.Add(arg);
         }
 
         using var process = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start pwsh.");
+        process.StandardInput.Close();
         var stdoutTask = process.StandardOutput.ReadToEndAsync();
         var stderrTask = process.StandardError.ReadToEndAsync();
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        await process.WaitForExitAsync(cts.Token);
+        using var cts = new CancellationTokenSource(timeout);
+
+        try
+        {
+            await process.WaitForExitAsync(cts.Token);
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested)
+        {
+            try
+            {
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+            }
+            catch
+            {
+                // Best-effort cleanup of the child process tree on timeout.
+            }
+
+            try
+            {
+                await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            catch
+            {
+                // Ignore stream drain failures/timeouts after killing the process tree.
+            }
+
+            var capturedOut = stdoutTask.IsCompletedSuccessfully ? stdoutTask.Result : string.Empty;
+            var capturedErr = stderrTask.IsCompletedSuccessfully ? stderrTask.Result : string.Empty;
+            var argsSummary = string.Join(" ", psi.ArgumentList.Select(a => $"\"{a}\""));
+            throw new TimeoutException(
+                $"pwsh timed out after {timeout.TotalSeconds:F1}s (args: {argsSummary}).{Environment.NewLine}" +
+                $"StdOut:{Environment.NewLine}{capturedOut}{Environment.NewLine}" +
+                $"StdErr:{Environment.NewLine}{capturedErr}");
+        }
+
         return (process.ExitCode, await stdoutTask, await stderrTask);
     }
 

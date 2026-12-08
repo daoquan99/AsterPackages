@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
@@ -181,22 +180,16 @@ public static class LoadContainerHelpers
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
 
-            var psi = new ProcessStartInfo("docker", $"image inspect --format \"{{{{index .RepoDigests 0}}}}\" {imageTag}")
-            {
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            };
+            var (exitCode, stdout, _) = await ProcessHelpers
+                .RunAsync(
+                    "docker",
+                    $"image inspect --format \"{{{{index .RepoDigests 0}}}}\" {imageTag}",
+                    timeoutCts.Token)
+                .ConfigureAwait(false);
 
-            using var process = Process.Start(psi);
-            if (process is not null)
+            if (exitCode == 0 && !string.IsNullOrWhiteSpace(stdout))
             {
-                var stdout = (await process.StandardOutput.ReadToEndAsync(timeoutCts.Token).ConfigureAwait(false)).Trim();
-                await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
-                if (process.ExitCode == 0 && !string.IsNullOrWhiteSpace(stdout))
-                {
-                    return $"{imageTag} ({stdout})";
-                }
+                return $"{imageTag} ({stdout})";
             }
         }
         catch

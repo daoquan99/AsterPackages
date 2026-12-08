@@ -32,6 +32,7 @@
 #>
 [CmdletBinding()]
 param(
+    [AllowEmptyString()]
     [string] $Action = 'Compare',
 
     [string[]] $InputPath = @(),
@@ -49,10 +50,13 @@ param(
 
     [string] $BaselineDir,
 
+    [AllowEmptyString()]
     [string] $MicroThresholdPct = '5.0',
 
+    [AllowEmptyString()]
     [string] $LoadThresholdPct = '10.0',
 
+    [AllowEmptyString()]
     [string] $ControlThresholdPct = '20.0',
 
     [string] $ControlBenchmark = 'Baseline_StjDirect',
@@ -65,6 +69,7 @@ param(
     [string] $MarkdownPath,
     [string] $JsonPath,
 
+    [AllowEmptyString()]
     [string] $OutputFormat = 'Both'
 )
 
@@ -77,10 +82,11 @@ $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..' '..')).Path
 function Resolve-ThresholdPercent {
     param(
         [string] $Name,
+        [AllowEmptyString()]
         [string] $RawValue
     )
 
-    if ([string]::IsNullOrEmpty($RawValue)) {
+    if ([string]::IsNullOrWhiteSpace($RawValue)) {
         throw "Parameter -$Name is invalid (empty). Expected a non-negative decimal number matching '^\d+(\.\d+)?$' between 0 and 1000."
     }
     if ($RawValue -notmatch '^\d+(\.\d+)?$' -or $RawValue -notmatch '\A\d+(\.\d+)?\z') {

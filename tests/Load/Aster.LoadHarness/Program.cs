@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Text.RegularExpressions;
 using Aster.BenchTools;
+using Aster.LoadHarness.Reporting;
 
 namespace Aster.LoadHarness;
 
@@ -260,35 +261,9 @@ internal static class Program
         output.WriteLine($"Catalog scenario IDs: {string.Join(", ", ParseResult.KnownScenarioIds.OrderBy(k => k, StringComparer.Ordinal))}");
     }
 
-    private static string ResolveCommitShortSha()
-    {
-        try
-        {
-            var psi = new ProcessStartInfo("git", "rev-parse --short=7 HEAD")
-            {
-                WorkingDirectory = FindRepoRoot(),
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            };
-            using var p = Process.Start(psi);
-            if (p is not null)
-            {
-                var sha = p.StandardOutput.ReadToEnd().Trim();
-                p.WaitForExit(3000);
-                if (p.ExitCode == 0 && !string.IsNullOrWhiteSpace(sha))
-                {
-                    return sha;
-                }
-            }
-        }
-        catch
-        {
-            // Fallback when git is unavailable.
-        }
-
-        return "unknown";
-    }
+    private static string ResolveCommitShortSha() =>
+        ProcessHelpers.TryRunForStdOut("git", "rev-parse --short=7 HEAD", timeoutMs: 3000, workingDirectory: FindRepoRoot())
+        ?? "unknown";
 
     private static string FindRepoRoot()
     {
