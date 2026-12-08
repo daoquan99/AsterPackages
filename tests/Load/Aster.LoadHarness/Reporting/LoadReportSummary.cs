@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -40,10 +39,10 @@ public sealed record LoadEnvironmentSnapshot
         {
             cpu = RunQuickCommand(
                 "powershell",
-                "-NoProfile -Command \"(Get-CimInstance Win32_Processor | Select-Object -First 1).Name.Trim()\"") ?? "unknown";
+                "-NoProfile -NonInteractive -Command \"(Get-CimInstance Win32_Processor | Select-Object -First 1).Name.Trim()\"") ?? "unknown";
             var ramBytesText = RunQuickCommand(
                 "powershell",
-                "-NoProfile -Command \"(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory\"");
+                "-NoProfile -NonInteractive -Command \"(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory\"");
             if (long.TryParse(ramBytesText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var ramBytes) && ramBytes > 0)
             {
                 ram = string.Create(CultureInfo.InvariantCulture, $"{ramBytes / (1024.0 * 1024.0 * 1024.0):F1} GiB");
@@ -77,31 +76,8 @@ public sealed record LoadEnvironmentSnapshot
         };
     }
 
-    private static string? RunQuickCommand(string fileName, string arguments)
-    {
-        try
-        {
-            var psi = new ProcessStartInfo(fileName, arguments)
-            {
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            };
-            using var p = Process.Start(psi);
-            if (p is null)
-            {
-                return null;
-            }
-
-            var output = p.StandardOutput.ReadToEnd().Trim();
-            p.WaitForExit(4000);
-            return p.ExitCode == 0 && !string.IsNullOrWhiteSpace(output) ? output : null;
-        }
-        catch
-        {
-            return null;
-        }
-    }
+    private static string? RunQuickCommand(string fileName, string arguments) =>
+        ProcessHelpers.TryRunForStdOut(fileName, arguments, timeoutMs: 4000);
 }
 
 /// <summary>

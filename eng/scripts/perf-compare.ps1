@@ -32,6 +32,7 @@
 #>
 [CmdletBinding()]
 param(
+    [AllowEmptyString()]
     [string] $Action = 'Compare',
 
     [string[]] $InputPath = @(),
@@ -49,12 +50,16 @@ param(
 
     [string] $BaselineDir,
 
+    [AllowEmptyString()]
     [string] $MicroThresholdPct = '5.0',
 
+    [AllowEmptyString()]
     [string] $LoadThresholdPct = '10.0',
 
+    [AllowEmptyString()]
     [string] $ControlThresholdPct = '20.0',
 
+    [AllowEmptyString()]
     [string] $ControlBenchmark = 'Baseline_StjDirect',
 
     [switch] $RequireControl,
@@ -65,6 +70,7 @@ param(
     [string] $MarkdownPath,
     [string] $JsonPath,
 
+    [AllowEmptyString()]
     [string] $OutputFormat = 'Both'
 )
 
@@ -77,10 +83,11 @@ $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..' '..')).Path
 function Resolve-ThresholdPercent {
     param(
         [string] $Name,
+        [AllowEmptyString()]
         [string] $RawValue
     )
 
-    if ([string]::IsNullOrEmpty($RawValue)) {
+    if ([string]::IsNullOrWhiteSpace($RawValue)) {
         throw "Parameter -$Name is invalid (empty). Expected a non-negative decimal number matching '^\d+(\.\d+)?$' between 0 and 1000."
     }
     if ($RawValue -notmatch '^\d+(\.\d+)?$' -or $RawValue -notmatch '\A\d+(\.\d+)?\z') {
@@ -1544,6 +1551,10 @@ try {
     if ($OutputFormat -notin @('Both', 'Markdown', 'Json', 'None')) {
         throw "Invalid -OutputFormat '$OutputFormat'. Expected 'Both', 'Markdown', 'Json', or 'None'."
     }
+    if ([string]::IsNullOrWhiteSpace($ControlBenchmark)) {
+        throw "Parameter -ControlBenchmark is invalid (empty). Expected a non-empty benchmark name."
+    }
+    $ControlBenchmark = $ControlBenchmark.Trim()
 
     $script:MicroThresholdPctValue = Resolve-ThresholdPercent -Name 'MicroThresholdPct' -RawValue $MicroThresholdPct
     $script:LoadThresholdPctValue = Resolve-ThresholdPercent -Name 'LoadThresholdPct' -RawValue $LoadThresholdPct

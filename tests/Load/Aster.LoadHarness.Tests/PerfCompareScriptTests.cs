@@ -1200,11 +1200,19 @@ public sealed class PerfCompareScriptTests
     [InlineData("-MicroThresholdPct", "5,5")]
     [InlineData("-MicroThresholdPct", "-1")]
     [InlineData("-MicroThresholdPct", "")]
+    [InlineData("-MicroThresholdPct", "   ")]
     [InlineData("-LoadThresholdPct", "abc")]
     [InlineData("-LoadThresholdPct", "5000")]
     [InlineData("-LoadThresholdPct", "5,5")]
+    [InlineData("-LoadThresholdPct", "-1")]
+    [InlineData("-LoadThresholdPct", "")]
+    [InlineData("-LoadThresholdPct", "   ")]
+    [InlineData("-ControlThresholdPct", "abc")]
     [InlineData("-ControlThresholdPct", "5000")]
     [InlineData("-ControlThresholdPct", "5,5")]
+    [InlineData("-ControlThresholdPct", "-1")]
+    [InlineData("-ControlThresholdPct", "")]
+    [InlineData("-ControlThresholdPct", "   ")]
     public async Task Compare_InvalidThresholdParameter_Exits3ToolingError(string paramName, string badValue)
     {
         using var temp = new TempDir();
@@ -1234,8 +1242,10 @@ public sealed class PerfCompareScriptTests
     [Theory]
     [InlineData("-Action", "Foo")]
     [InlineData("-Action", "")]
+    [InlineData("-Action", "   ")]
     [InlineData("-OutputFormat", "Xml")]
     [InlineData("-OutputFormat", "")]
+    [InlineData("-OutputFormat", "   ")]
     public async Task Compare_InvalidActionOrOutputFormat_Exits3ToolingError(string paramName, string badValue)
     {
         using var temp = new TempDir();
@@ -1257,6 +1267,35 @@ public sealed class PerfCompareScriptTests
 
         Assert.Equal(3, result.ExitCode);
         Assert.False(string.IsNullOrWhiteSpace(result.StdErr));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    public async Task Compare_InvalidControlBenchmark_Exits3ToolingError(string badValue)
+    {
+        using var temp = new TempDir();
+        var basePath = Path.Combine(temp.Path, "base.json");
+        var candPath = Path.Combine(temp.Path, "cand.json");
+        var outDir = Path.Combine(temp.Path, "out");
+
+        WriteMicroSummary(
+            basePath,
+            [("A4.Baseline_StjDirect", "A4", "Baseline_StjDirect", 220.0, 215.0, 225.0, 232.0)]);
+        WriteMicroSummary(
+            candPath,
+            [("A4.Baseline_StjDirect", "A4", "Baseline_StjDirect", 221.0, 216.0, 226.0, 232.0)]);
+
+        var result = await RunPerfCompareAsync(
+            "-Baseline", basePath,
+            "-Candidate", candPath,
+            "-ControlBenchmark", badValue,
+            "-OutDir", outDir,
+            "-OutputFormat", "None");
+
+        Assert.Equal(3, result.ExitCode);
+        Assert.False(string.IsNullOrWhiteSpace(result.StdErr));
+        Assert.False(File.Exists(Path.Combine(outDir, "perf-compare.json")));
     }
 
     [Fact]
@@ -1643,29 +1682,205 @@ public sealed class PerfCompareScriptTests
         Assert.Contains("2 -> 5", md, StringComparison.Ordinal);
     }
 
-    private static async Task<(int ExitCode, string StdOut, string StdErr)> RunPerfCompareAsync(params string[] args)
+    [Fact]
+    public async Task RunPwshAsync_InteractivePrompt_FailsPromptlyWithoutHanging()
+    {
+        var result = await RunPwshAsync(
+            TimeSpan.FromSeconds(10),
+            "-Command",
+            "$ErrorActionPreference = 'Stop'; Read-Host 'prompt'");
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.False(string.IsNullOrWhiteSpace(result.StdErr));
+    }
+
+    [Fact]
+    public async Task RunPwshAsync_OnTimeout_KillsProcessTreeAndIncludesCapturedOutput()
+    {
+        var ex = await Assert.ThrowsAsync<TimeoutException>(() => RunPwshAsync(
+            TimeSpan.FromSeconds(8),
+            "-Command",
+            "[Console]::Out.WriteLine('before-sleep-stdout'); [Console]::Out.Flush(); [Console]::Error.WriteLine('before-sleep-stderr'); [Console]::Error.Flush(); Start-Sleep -Seconds 30"));
+
+        Assert.Contains("before-sleep-stdout", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("before-sleep-stderr", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RunPwshAsync_OrphanedGrandchildHoldingPipe_ThrowsTimeoutExceptionAndKillsTree()
+    {
+        using var temp = new TempDir();
+        var pidFile = Path.Combine(temp.Path, "grandchild.pid");
+        var grandchildEncoded = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes("Start-Sleep -Seconds 25"));
+        var parentScript = $"""
+            $psi = [System.Diagnostics.ProcessStartInfo]::new('pwsh', '-NoProfile -NonInteractive -EncodedCommand {grandchildEncoded}')
+            $psi.UseShellExecute = $false
+            $child = [System.Diagnostics.Process]::Start($psi)
+            [System.IO.File]::WriteAllText('{pidFile.Replace("'", "''", StringComparison.Ordinal)}', $child.Id.ToString([System.Globalization.CultureInfo]::InvariantCulture))
+            [Console]::Out.WriteLine('child-stdout')
+            [Console]::Out.Flush()
+            """;
+        var parentEncoded = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(parentScript));
+
+        try
+        {
+            var ex = await Assert.ThrowsAsync<TimeoutException>(() => RunPwshAsync(
+                TimeSpan.FromSeconds(8),
+                "-EncodedCommand",
+                parentEncoded).WaitAsync(TimeSpan.FromSeconds(18)));
+
+            Assert.Contains("pwsh timed out", ex.Message, StringComparison.Ordinal);
+            Assert.Contains("child-stdout", ex.Message, StringComparison.Ordinal);
+
+            if (OperatingSystem.IsWindows())
+            {
+                Assert.True(File.Exists(pidFile));
+                var pid = int.Parse(File.ReadAllText(pidFile).Trim(), CultureInfo.InvariantCulture);
+                try
+                {
+                    using var proc = Process.GetProcessById(pid);
+                    Assert.True(proc.HasExited || proc.WaitForExit(1000));
+                }
+                catch (ArgumentException)
+                {
+                    // Already exited.
+                }
+            }
+        }
+        finally
+        {
+            if (File.Exists(pidFile) &&
+                int.TryParse(File.ReadAllText(pidFile).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var pid))
+            {
+                try
+                {
+                    using var proc = Process.GetProcessById(pid);
+                    if (!proc.HasExited)
+                    {
+                        proc.Kill(entireProcessTree: true);
+                    }
+                }
+                catch
+                {
+                    // Best-effort cleanup.
+                }
+            }
+        }
+    }
+
+    private static Task<(int ExitCode, string StdOut, string StdErr)> RunPerfCompareAsync(params string[] args)
+    {
+        var pwshArgs = new string[args.Length + 2];
+        pwshArgs[0] = "-File";
+        pwshArgs[1] = ScriptPath;
+        args.CopyTo(pwshArgs, 2);
+        return RunPwshAsync(TimeSpan.FromSeconds(60), pwshArgs);
+    }
+
+    private static async Task<(int ExitCode, string StdOut, string StdErr)> RunPwshAsync(
+        TimeSpan timeout,
+        params string[] pwshArgs)
     {
         var psi = new ProcessStartInfo("pwsh")
         {
             WorkingDirectory = RepoRoot,
             UseShellExecute = false,
+            RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
         };
         psi.ArgumentList.Add("-NoProfile");
-        psi.ArgumentList.Add("-File");
-        psi.ArgumentList.Add(ScriptPath);
-        foreach (var arg in args)
+        psi.ArgumentList.Add("-NonInteractive");
+        foreach (var arg in pwshArgs)
         {
             psi.ArgumentList.Add(arg);
         }
 
         using var process = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start pwsh.");
-        var stdoutTask = process.StandardOutput.ReadToEndAsync();
-        var stderrTask = process.StandardError.ReadToEndAsync();
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        await process.WaitForExitAsync(cts.Token);
-        return (process.ExitCode, await stdoutTask, await stderrTask);
+        process.StandardInput.Close();
+        var stdoutBuffer = new System.Text.StringBuilder();
+        var stderrBuffer = new System.Text.StringBuilder();
+        var streamGate = new object();
+        var stdoutTask = DrainReaderAsync(process.StandardOutput, stdoutBuffer, streamGate);
+        var stderrTask = DrainReaderAsync(process.StandardError, stderrBuffer, streamGate);
+        using var cts = new CancellationTokenSource(timeout);
+
+        try
+        {
+            await process.WaitForExitAsync(cts.Token);
+            await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(cts.Token);
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested)
+        {
+            try
+            {
+                // Do not guard on HasExited: descendants can outlive pwsh while holding stdout/stderr open.
+                process.Kill(entireProcessTree: true);
+            }
+            catch
+            {
+                // Best-effort cleanup of the child process tree on timeout.
+            }
+
+            try
+            {
+                using var drainCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                await Task.WhenAll(process.WaitForExitAsync(drainCts.Token), stdoutTask, stderrTask)
+                    .WaitAsync(drainCts.Token);
+            }
+            catch
+            {
+                // Ignore stream drain failures/timeouts after killing the process tree; observe any residual faults.
+                ObserveTaskFault(stdoutTask);
+                ObserveTaskFault(stderrTask);
+            }
+
+            string capturedOut;
+            string capturedErr;
+            lock (streamGate)
+            {
+                capturedOut = stdoutBuffer.ToString();
+                capturedErr = stderrBuffer.ToString();
+            }
+
+            var argsSummary = string.Join(" ", psi.ArgumentList.Select(a => $"\"{a}\""));
+            throw new TimeoutException(
+                $"pwsh timed out after {timeout.TotalSeconds:F1}s (args: {argsSummary}).{Environment.NewLine}" +
+                $"StdOut:{Environment.NewLine}{capturedOut}{Environment.NewLine}" +
+                $"StdErr:{Environment.NewLine}{capturedErr}");
+        }
+
+        lock (streamGate)
+        {
+            return (process.ExitCode, stdoutBuffer.ToString(), stderrBuffer.ToString());
+        }
+    }
+
+    private static async Task DrainReaderAsync(StreamReader reader, System.Text.StringBuilder buffer, object gate)
+    {
+        var chunk = new char[4096];
+        while (true)
+        {
+            var read = await reader.ReadAsync(chunk.AsMemory());
+            if (read == 0)
+            {
+                break;
+            }
+
+            lock (gate)
+            {
+                buffer.Append(chunk, 0, read);
+            }
+        }
+    }
+
+    private static void ObserveTaskFault(Task task)
+    {
+        _ = task.ContinueWith(
+            static t => _ = t.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
     }
 
     private static void WriteMicroSummary(

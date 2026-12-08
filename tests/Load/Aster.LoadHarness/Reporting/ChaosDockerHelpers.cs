@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Globalization;
 using DotNet.Testcontainers.Containers;
 using Microsoft.Data.SqlClient;
@@ -157,27 +156,14 @@ internal static class ChaosDockerHelpers
         using var timeoutCts = new CancellationTokenSource(timeout);
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
 
-        var psi = new ProcessStartInfo("docker", arguments)
-        {
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        };
+        var (exitCode, stdout, stderr) = await ProcessHelpers
+            .RunAsync("docker", arguments, linkedCts.Token)
+            .ConfigureAwait(false);
 
-        using var process = Process.Start(psi)
-            ?? throw new InvalidOperationException($"Failed to start docker CLI for '{arguments}'.");
-
-        var stdoutTask = process.StandardOutput.ReadToEndAsync(linkedCts.Token);
-        var stderrTask = process.StandardError.ReadToEndAsync(linkedCts.Token);
-        await process.WaitForExitAsync(linkedCts.Token).ConfigureAwait(false);
-
-        var stdout = (await stdoutTask.ConfigureAwait(false)).Trim();
-        var stderr = (await stderrTask.ConfigureAwait(false)).Trim();
-
-        if (process.ExitCode != 0)
+        if (exitCode != 0)
         {
             throw new InvalidOperationException(
-                $"docker {arguments} failed (exit={process.ExitCode}): {stderr}");
+                $"docker {arguments} failed (exit={exitCode}): {stderr}");
         }
 
         return stdout;
