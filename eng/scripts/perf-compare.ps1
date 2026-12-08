@@ -59,6 +59,7 @@ param(
     [AllowEmptyString()]
     [string] $ControlThresholdPct = '20.0',
 
+    [AllowEmptyString()]
     [string] $ControlBenchmark = 'Baseline_StjDirect',
 
     [switch] $RequireControl,
@@ -1550,6 +1551,10 @@ try {
     if ($OutputFormat -notin @('Both', 'Markdown', 'Json', 'None')) {
         throw "Invalid -OutputFormat '$OutputFormat'. Expected 'Both', 'Markdown', 'Json', or 'None'."
     }
+    if ([string]::IsNullOrWhiteSpace($ControlBenchmark)) {
+        throw "Parameter -ControlBenchmark is invalid (empty). Expected a non-empty benchmark name."
+    }
+    $ControlBenchmark = $ControlBenchmark.Trim()
 
     $script:MicroThresholdPctValue = Resolve-ThresholdPercent -Name 'MicroThresholdPct' -RawValue $MicroThresholdPct
     $script:LoadThresholdPctValue = Resolve-ThresholdPercent -Name 'LoadThresholdPct' -RawValue $LoadThresholdPct
