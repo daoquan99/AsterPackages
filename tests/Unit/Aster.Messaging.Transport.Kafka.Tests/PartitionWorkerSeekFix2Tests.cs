@@ -520,6 +520,8 @@ public sealed class PartitionWorkerSeekFix2Tests
 
         public override long GetTimestamp() => inner.GetTimestamp();
 
+        public override long TimestampFrequency => inner.TimestampFrequency;
+
         public Task<TimeSpan> WaitForTimerAsync(TimeSpan targetDueTime)
         {
             var tcs = new TaskCompletionSource<TimeSpan>(TaskCreationOptions.RunContinuationsAsynchronously);

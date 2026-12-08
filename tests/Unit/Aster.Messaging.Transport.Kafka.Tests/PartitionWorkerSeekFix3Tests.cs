@@ -576,7 +576,13 @@ public sealed class PartitionWorkerSeekFix3Tests
 
             void ApplyPause(TopicPartition _)
             {
-                if (pollRng.Next(3) == 0)
+                bool shouldYield;
+                lock (gate)
+                {
+                    shouldYield = pollRng.Next(3) == 0;
+                }
+
+                if (shouldYield)
                 {
                     Thread.Yield();
                 }
@@ -593,7 +599,13 @@ public sealed class PartitionWorkerSeekFix3Tests
 
             void ApplyResume(TopicPartition _)
             {
-                if (pollRng.Next(3) == 0)
+                bool shouldYield;
+                lock (gate)
+                {
+                    shouldYield = pollRng.Next(3) == 0;
+                }
+
+                if (shouldYield)
                 {
                     Thread.Yield();
                 }
@@ -752,7 +764,13 @@ public sealed class PartitionWorkerSeekFix3Tests
                     {
                         var acc = worker.TryAccept(next);
                         traceEvents.Enqueue($"TryAccept({next.Offset.Value})={acc}");
-                        if (pollRng.Next(3) == 0)
+                        bool shouldYield;
+                        lock (gate)
+                        {
+                            shouldYield = pollRng.Next(3) == 0;
+                        }
+
+                        if (shouldYield)
                         {
                             Thread.Yield();
                         }
@@ -771,6 +789,26 @@ public sealed class PartitionWorkerSeekFix3Tests
 
             await pollTask.WaitAsync(SafetyTimeout);
             await worker.WaitForInFlightAsync(SafetyTimeout);
+            // An earlier worker loop may release _gate after setting _state = Idle just before a new task overwrites
+            // _inFlightTask, leaving its trailing ReconcilePause/ApplyResume still unwinding on loaded CI.
+            // Wait boundedly for paused to settle while still failing loudly with trace details if stuck past SafetyTimeout.
+            try
+            {
+                await WaitUntilAsync(
+                    () =>
+                    {
+                        lock (gate)
+                        {
+                            return !paused;
+                        }
+                    },
+                    SafetyTimeout);
+            }
+            catch (TimeoutException)
+            {
+                // Fall through so Assert.False reports the exact iteration and trace details.
+            }
+
             worker.Dispose();
 
             var stored = storedOffsets.ToArray();
@@ -792,7 +830,7 @@ public sealed class PartitionWorkerSeekFix3Tests
                 finalPaused = paused;
             }
 
-            Assert.False(finalPaused, $"Iteration {iter}: partition left paused at Idle.");
+            Assert.False(finalPaused, $"Iteration {iter}: partition left paused at Idle. Trace: {string.Join(" | ", traceEvents)}");
         }
     }
 
@@ -1049,6 +1087,8 @@ public sealed class PartitionWorkerSeekFix3Tests
         public override DateTimeOffset GetUtcNow() => inner.GetUtcNow();
 
         public override long GetTimestamp() => inner.GetTimestamp();
+
+        public override long TimestampFrequency => inner.TimestampFrequency;
 
         public Task<TimeSpan> WaitForTimerAsync(TimeSpan targetDueTime)
         {

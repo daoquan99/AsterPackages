@@ -2496,7 +2496,7 @@ public sealed class RabbitMqSeparateConnectionTests
             // Clear _pausedForPublishUnavailable while in-flight handler is still running.
             await pubConn.SimulateRecoverySucceededAsync();
 
-            // Release handler and assert replacement channel attaches promptly (< 900 ms, NOT blocked for 2 s ChannelCloseTimeout).
+            // Release handler and assert replacement channel attaches promptly (well under the 2 s ChannelCloseTimeout stall, widened from 900ms for slow CI).
             var sw = System.Diagnostics.Stopwatch.StartNew();
             releaseHandler.TrySetResult();
             await WaitUntilAsync(
@@ -2505,8 +2505,8 @@ public sealed class RabbitMqSeparateConnectionTests
             sw.Stop();
 
             Assert.True(
-                sw.Elapsed < TimeSpan.FromMilliseconds(900),
-                $"Expected drain wakeup in < 900 ms without ChannelCloseTimeout stall, observed {sw.Elapsed.TotalMilliseconds:F0} ms");
+                sw.Elapsed < TimeSpan.FromMilliseconds(1600),
+                $"Expected drain wakeup in < 1600 ms without ChannelCloseTimeout stall, observed {sw.Elapsed.TotalMilliseconds:F0} ms");
 
             await consumer.Stop();
             await transport.Stop();

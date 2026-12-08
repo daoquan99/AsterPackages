@@ -52,7 +52,7 @@ public sealed class PartitionWorkerAndPortTests
         };
     }
 
-    private sealed class TimerObservingTimeProvider(FakeTimeProvider inner) : TimeProvider
+    private sealed class TimerObservingTimeProvider(TimeProvider inner) : TimeProvider
     {
         private readonly ConcurrentQueue<TaskCompletionSource<TimeSpan>> _waiters = new();
         public List<TimeSpan> ArmedDueTimes { get; } = [];
@@ -60,6 +60,8 @@ public sealed class PartitionWorkerAndPortTests
         public override DateTimeOffset GetUtcNow() => inner.GetUtcNow();
 
         public override long GetTimestamp() => inner.GetTimestamp();
+
+        public override long TimestampFrequency => inner.TimestampFrequency;
 
         public override TimeZoneInfo LocalTimeZone => inner.LocalTimeZone;
 
@@ -832,5 +834,40 @@ public sealed class PartitionWorkerAndPortTests
         Assert.DoesNotContain(Sentinel, dlqInfo.ToString(), StringComparison.Ordinal);
 
         await transport.Stop();
+    }
+
+    [Theory]
+    [InlineData(10_000_000L)]
+    [InlineData(1_000_000_000L)]
+    [InlineData(2_500_000_000L)]
+    public void TimerObservingTimeProvider_DelegatesTimestampFrequency_FromInnerProvider(long frequencyHz)
+    {
+        var inner = new HighFrequencyTimeProvider(frequencyHz);
+        var wrapper = new TimerObservingTimeProvider(inner);
+
+        Assert.Equal(inner.TimestampFrequency, wrapper.TimestampFrequency);
+        var start = wrapper.GetTimestamp();
+        inner.Advance(TimeSpan.FromMilliseconds(25));
+        var end = wrapper.GetTimestamp();
+        Assert.Equal(TimeSpan.FromMilliseconds(25), wrapper.GetElapsedTime(start, end));
+    }
+
+    private sealed class HighFrequencyTimeProvider(long frequencyHz) : TimeProvider
+    {
+        private readonly long _frequencyHz = frequencyHz;
+        private long _timestamp = frequencyHz;
+        private DateTimeOffset _utcNow = new(2026, 12, 8, 12, 0, 0, TimeSpan.Zero);
+
+        public override long TimestampFrequency => _frequencyHz;
+
+        public override long GetTimestamp() => _timestamp;
+
+        public override DateTimeOffset GetUtcNow() => _utcNow;
+
+        public void Advance(TimeSpan delta)
+        {
+            _utcNow += delta;
+            _timestamp += checked((long)((Int128)delta.Ticks * _frequencyHz / TimeSpan.TicksPerSecond));
+        }
     }
 }

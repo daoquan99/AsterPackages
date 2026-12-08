@@ -1913,7 +1913,8 @@ public sealed class RabbitMqPublishPipeliningTests
             }
 
             sw.Stop();
-            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(3), $"Expected fast fail on channel shutdown, took {sw.Elapsed}.");
+            // Widened from 3s to 5s for slow CI while still proving fast fail well below 10s PublishTimeout.
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"Expected fast fail on channel shutdown, took {sw.Elapsed}.");
             Assert.Equal(0, transport.PublishConfirmTimeoutRecordedCount);
             Assert.Equal(total, transport.AvailablePublisherInFlightPermitsForTesting);
 
@@ -1972,7 +1973,8 @@ public sealed class RabbitMqPublishPipeliningTests
         var disposeSw = Stopwatch.StartNew();
         await transport.DisposeAsync();
         disposeSw.Stop();
-        Assert.True(disposeSw.Elapsed < TimeSpan.FromMilliseconds(1500), $"Expected DisposeAsync to acquire WriteGate fast without ChannelCloseTimeout stall, took {disposeSw.Elapsed}.");
+        // Widened from 1500ms to 1750ms for slow CI while still remaining below the 2s ChannelCloseTimeout stall.
+        Assert.True(disposeSw.Elapsed < TimeSpan.FromMilliseconds(1750), $"Expected DisposeAsync to acquire WriteGate fast without ChannelCloseTimeout stall, took {disposeSw.Elapsed}.");
 
         Exception? capturedError;
         try

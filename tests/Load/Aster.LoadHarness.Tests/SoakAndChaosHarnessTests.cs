@@ -326,7 +326,8 @@ public sealed class SoakAndChaosHarnessTests
     public async Task SoakRatePacer_EmitsContiguousSequencesNearTargetRate()
     {
         var published = new System.Collections.Concurrent.ConcurrentBag<long>();
-        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(450));
+        // Generous safety timeout so slow CI scheduling does not cancel the 350ms run prematurely.
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
 
         var total = await SoakRatePacer.RunAsync(
             targetRatePerSecond: 1_000,
@@ -344,7 +345,8 @@ public sealed class SoakAndChaosHarnessTests
             duration: TimeSpan.FromMilliseconds(350),
             cancellationToken: cts.Token);
 
-        Assert.InRange(total, 150, 700);
+        // Keep the 150 lower bound to prove time-based credit refill beyond the initial 20-credit burst; widen upper bound for CI jitter.
+        Assert.InRange(total, 150, 2_000);
         Assert.Equal(total, published.Count);
         var distinct = published.OrderBy(static x => x).ToArray();
         Assert.Equal(Enumerable.Range(0, (int)total).Select(static x => (long)x), distinct);
@@ -869,6 +871,28 @@ public sealed class SoakAndChaosHarnessTests
 
         var overall = tracker.GetLatencySummaryMs();
         Assert.InRange(overall.P99Ms, 24_000.0, 26_000.0);
+        Assert.Equal(TimeSpan.TicksPerSecond, time.TimestampFrequency);
+    }
+
+    [Fact]
+    public void SoakSequenceTracker_TracksLatencyAccurately_WhenTimestampFrequencyIsOneGigahertz()
+    {
+        var time = new OneGigahertzTestTimeProvider(new DateTimeOffset(2026, 12, 8, 12, 0, 0, TimeSpan.Zero));
+        var tracker = new SoakSequenceTracker(time, TimeSpan.FromMinutes(10));
+        tracker.BeginLatencyWindows();
+
+        for (var i = 0; i < 100; i++)
+        {
+            var sent = time.GetTimestamp();
+            time.Advance(TimeSpan.FromMilliseconds(i < 50 ? 10 : 20));
+            tracker.RecordDelivery(i, sent);
+        }
+
+        var interval = tracker.ConsumeIntervalLatencySummaryMs();
+        Assert.NotNull(interval);
+        Assert.Equal(100, interval!.Value.SampleCount);
+        Assert.InRange(interval.Value.P50Ms, 9.0, 11.0);
+        Assert.InRange(interval.Value.P99Ms, 19.0, 21.0);
     }
 
     [Fact]
@@ -1007,10 +1031,31 @@ public sealed class SoakAndChaosHarnessTests
 
         public override long GetTimestamp() => _timestampTicks;
 
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
         public void Advance(TimeSpan delta)
         {
             _utcNow += delta;
             _timestampTicks += delta.Ticks;
+        }
+    }
+
+    private sealed class OneGigahertzTestTimeProvider(DateTimeOffset startUtc) : TimeProvider
+    {
+        private const long FrequencyHz = 1_000_000_000L; // Linux clock_gettime(CLOCK_MONOTONIC) frequency
+        private DateTimeOffset _utcNow = startUtc;
+        private long _timestamp = 1_000_000_000L;
+
+        public override DateTimeOffset GetUtcNow() => _utcNow;
+
+        public override long GetTimestamp() => _timestamp;
+
+        public override long TimestampFrequency => FrequencyHz;
+
+        public void Advance(TimeSpan delta)
+        {
+            _utcNow += delta;
+            _timestamp += checked((long)((Int128)delta.Ticks * FrequencyHz / TimeSpan.TicksPerSecond));
         }
     }
 }

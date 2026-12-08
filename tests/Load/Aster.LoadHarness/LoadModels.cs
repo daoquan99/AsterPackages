@@ -229,17 +229,27 @@ public sealed class LoadRunContext : IAsyncDisposable
             });
     }
 
-    public static MeasurementSnapshot BeginMeasurement() => new(
-        Stopwatch.GetTimestamp(),
-        Process.GetCurrentProcess().TotalProcessorTime,
-        GC.GetTotalAllocatedBytes(precise: true),
-        GC.CollectionCount(0),
-        GC.CollectionCount(1),
-        GC.CollectionCount(2));
+    public static MeasurementSnapshot BeginMeasurement() => BeginMeasurement(TimeProvider.System);
 
-    public static MeasurementDelta EndMeasurement(MeasurementSnapshot start, long messageCount)
+    internal static MeasurementSnapshot BeginMeasurement(TimeProvider timeProvider)
     {
-        var wall = Stopwatch.GetElapsedTime(start.Timestamp);
+        ArgumentNullException.ThrowIfNull(timeProvider);
+        return new(
+            timeProvider.GetTimestamp(),
+            Process.GetCurrentProcess().TotalProcessorTime,
+            GC.GetTotalAllocatedBytes(precise: true),
+            GC.CollectionCount(0),
+            GC.CollectionCount(1),
+            GC.CollectionCount(2));
+    }
+
+    public static MeasurementDelta EndMeasurement(MeasurementSnapshot start, long messageCount) =>
+        EndMeasurement(start, messageCount, TimeProvider.System);
+
+    internal static MeasurementDelta EndMeasurement(MeasurementSnapshot start, long messageCount, TimeProvider timeProvider)
+    {
+        ArgumentNullException.ThrowIfNull(timeProvider);
+        var wall = timeProvider.GetElapsedTime(start.Timestamp);
         var cpuEnd = Process.GetCurrentProcess().TotalProcessorTime;
         var allocEnd = GC.GetTotalAllocatedBytes(precise: true);
         var wallSec = Math.Max(wall.TotalSeconds, 1e-6);
@@ -267,17 +277,24 @@ public sealed class LoadRunContext : IAsyncDisposable
         return messageCount / wallSec;
     }
 
+    internal static Task<(MeasurementDelta Delta, double DrainMessagesPerSecond)> MeasureDrainPhaseAsync(
+        long messageCount,
+        Func<Task> drainAction) =>
+        MeasureDrainPhaseAsync(messageCount, drainAction, TimeProvider.System);
+
     internal static async Task<(MeasurementDelta Delta, double DrainMessagesPerSecond)> MeasureDrainPhaseAsync(
         long messageCount,
-        Func<Task> drainAction)
+        Func<Task> drainAction,
+        TimeProvider timeProvider)
     {
         ArgumentNullException.ThrowIfNull(drainAction);
-        var snapshot = BeginMeasurement();
-        var drainSw = Stopwatch.StartNew();
+        ArgumentNullException.ThrowIfNull(timeProvider);
+        var snapshot = BeginMeasurement(timeProvider);
+        var drainStartTimestamp = timeProvider.GetTimestamp();
         await drainAction().ConfigureAwait(false);
-        drainSw.Stop();
-        var delta = EndMeasurement(snapshot, messageCount);
-        var drainMessagesPerSecond = CalculateMessagesPerSecond(messageCount, drainSw.Elapsed);
+        var drainElapsed = timeProvider.GetElapsedTime(drainStartTimestamp);
+        var delta = EndMeasurement(snapshot, messageCount, timeProvider);
+        var drainMessagesPerSecond = CalculateMessagesPerSecond(messageCount, drainElapsed);
         return (delta, drainMessagesPerSecond);
     }
 

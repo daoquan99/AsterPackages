@@ -577,6 +577,41 @@ public sealed class Phase6PersistenceUnitTests
         Assert.Equal("ok", await okTask.WaitAsync(TimeSpan.FromSeconds(5)));
     }
 
+    [Theory]
+    [InlineData(10_000_000L)]
+    [InlineData(1_000_000_000L)]
+    [InlineData(2_500_000_000L)]
+    public void TimerTrackingTimeProvider_DelegatesTimestampFrequency_FromInnerProvider(long frequencyHz)
+    {
+        var inner = new HighFrequencyTimeProvider(frequencyHz);
+        var wrapper = new TimerTrackingTimeProvider(inner, static _ => { });
+
+        Assert.Equal(inner.TimestampFrequency, wrapper.TimestampFrequency);
+        var start = wrapper.GetTimestamp();
+        inner.Advance(TimeSpan.FromMilliseconds(25));
+        var end = wrapper.GetTimestamp();
+        Assert.Equal(TimeSpan.FromMilliseconds(25), wrapper.GetElapsedTime(start, end));
+    }
+
+    private sealed class HighFrequencyTimeProvider(long frequencyHz) : TimeProvider
+    {
+        private readonly long _frequencyHz = frequencyHz;
+        private long _timestamp = frequencyHz;
+        private DateTimeOffset _utcNow = new(2026, 12, 8, 12, 0, 0, TimeSpan.Zero);
+
+        public override long TimestampFrequency => _frequencyHz;
+
+        public override long GetTimestamp() => _timestamp;
+
+        public override DateTimeOffset GetUtcNow() => _utcNow;
+
+        public void Advance(TimeSpan delta)
+        {
+            _utcNow += delta;
+            _timestamp += checked((long)((Int128)delta.Ticks * _frequencyHz / TimeSpan.TicksPerSecond));
+        }
+    }
+
     [Fact]
     public async Task Dispatcher_KeyedSnapshotProvider_RespectsTelemetryAndStatisticsInterval()
     {
@@ -968,6 +1003,7 @@ public sealed class Phase6PersistenceUnitTests
     {
         public override DateTimeOffset GetUtcNow() => inner.GetUtcNow();
         public override long GetTimestamp() => inner.GetTimestamp();
+        public override long TimestampFrequency => inner.TimestampFrequency;
         public override TimeZoneInfo LocalTimeZone => inner.LocalTimeZone;
 
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)

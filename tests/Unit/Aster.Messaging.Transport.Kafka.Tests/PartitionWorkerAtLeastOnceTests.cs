@@ -66,6 +66,8 @@ public sealed class PartitionWorkerAtLeastOnceTests
 
         public override long GetTimestamp() => inner.GetTimestamp();
 
+        public override long TimestampFrequency => inner.TimestampFrequency;
+
         public Task<TimeSpan> WaitForNextTimerAsync()
         {
             var tcs = new TaskCompletionSource<TimeSpan>(TaskCreationOptions.RunContinuationsAsynchronously);

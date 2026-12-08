@@ -156,6 +156,16 @@ public sealed class PartitionWorkerTruncatedLogTests
         Assert.Single(seeks);
         Assert.Equal(expectedTarget, seeks[0].Offset.Value);
 
+        await WaitUntilAsync(
+            () =>
+            {
+                var values = scriptPort.StoredOffsets.Select(o => o.Offset.Value).ToHashSet();
+                return values.Contains(truncatedStart + 1)
+                    && values.Contains(truncatedStart + 2)
+                    && values.Contains(truncatedStart + 3);
+            },
+            SafetyTimeout);
+
         var stored = scriptPort.StoredOffsets.Select(o => o.Offset.Value).ToArray();
         Assert.Contains(truncatedStart + 1, stored);
         Assert.Contains(truncatedStart + 2, stored);
@@ -279,6 +289,7 @@ public sealed class PartitionWorkerTruncatedLogTests
 
         scriptPort.EnqueueNext(Record(5, "trunc-5"));
         await deliveredTruncated.Task.WaitAsync(SafetyTimeout);
+        await WaitUntilAsync(() => scriptPort.StoredOffsets.Any(o => o.Offset.Value == 6L), SafetyTimeout);
 
         Assert.Contains(6L, scriptPort.StoredOffsets.Select(o => o.Offset.Value));
 
@@ -374,6 +385,7 @@ public sealed class PartitionWorkerTruncatedLogTests
             releaseFirst.TrySetResult();
         }
 
+        await WaitUntilAsync(() => scriptPort.StoredOffsets.Any(o => o.Offset.Value == 6L), SafetyTimeout);
         Assert.Contains("accepted-5", processedIds);
         Assert.Contains(6L, scriptPort.StoredOffsets.Select(o => o.Offset.Value));
 

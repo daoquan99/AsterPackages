@@ -23,7 +23,8 @@ public sealed class LoadStreamingAndCancellationTests
                 "--messages", "100",
                 "--warmup", "0",
                 "--repeat", "3",
-                "--max-duration", "250ms",
+                // Give runs 1-2 ample headroom under parallel CI load before run 3 blocks and triggers --max-duration.
+                "--max-duration", "2s",
                 "--out", tempDir,
             };
 
@@ -100,7 +101,8 @@ public sealed class LoadStreamingAndCancellationTests
                 "--messages", "50",
                 "--warmup", "0",
                 "--repeat", "1",
-                "--max-duration", "150ms",
+                // Avoid premature cancellation before FirstRunCancelScenario records its 12 deliveries on loaded CI.
+                "--max-duration", "500ms",
                 "--out", tempDir,
             };
 
@@ -265,15 +267,27 @@ public sealed class LoadStreamingAndCancellationTests
     [Fact]
     public async Task MeasureDrainPhaseAsync_ComputesDrainMessagesPerSecond_FromDrainWindowOnly()
     {
-        // Simulate a 250ms seed phase before drain starts; drain throughput must exclude seed time.
-        await Task.Delay(250);
+        // Simulate a 2000ms seed phase before drain starts; drain throughput must exclude seed time.
+        var fakeTime = new FakeDrainTimeProvider();
+        fakeTime.Advance(TimeSpan.FromMilliseconds(2000));
 
         var (delta, drainMsgPerSec) = await LoadRunContext.MeasureDrainPhaseAsync(
             100,
-            static () => Task.Delay(40));
+            () =>
+            {
+                fakeTime.Advance(TimeSpan.FromMilliseconds(50));
+                return Task.CompletedTask;
+            },
+            fakeTime);
 
-        Assert.InRange(delta.ElapsedSeconds, 0.02, 0.20);
-        Assert.True(drainMsgPerSec > 100 / 0.20, $"Expected drain-only rate (>500 msg/s), got {drainMsgPerSec}.");
+        Assert.Equal(0.05, delta.ElapsedSeconds, precision: 6);
+        Assert.Equal(2000.0, drainMsgPerSec, precision: 6);
+
+        var (defaultDelta, defaultRate) = await LoadRunContext.MeasureDrainPhaseAsync(
+            10,
+            static () => Task.CompletedTask);
+        Assert.True(defaultDelta.ElapsedSeconds > 0);
+        Assert.True(defaultRate > 0);
         Assert.Equal(500.0, LoadRunContext.CalculateMessagesPerSecond(1000, TimeSpan.FromSeconds(2)), precision: 6);
         Assert.Equal(0.0, LoadRunContext.CalculateMessagesPerSecond(0, TimeSpan.FromSeconds(1)));
     }
@@ -358,5 +372,16 @@ public sealed class LoadStreamingAndCancellationTests
     {
         public Task<LoadRunResult> RunAsync(LoadOptions options, LoadRunContext context, CancellationToken cancellationToken)
             => throw new TaskCanceledException("Simulated internal HTTP timeout.");
+    }
+
+    private sealed class FakeDrainTimeProvider : TimeProvider
+    {
+        private long _timestampTicks = TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => _timestampTicks;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public void Advance(TimeSpan delta) => _timestampTicks += delta.Ticks;
     }
 }

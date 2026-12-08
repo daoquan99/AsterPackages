@@ -831,6 +831,8 @@ public sealed class PartitionWorkerConcurrencyFixTests
 
         public override long GetTimestamp() => inner.GetTimestamp();
 
+        public override long TimestampFrequency => inner.TimestampFrequency;
+
         public Task<TimeSpan> WaitForNextTimerAsync()
         {
             var tcs = NewTcs<TimeSpan>();
