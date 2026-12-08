@@ -3,6 +3,7 @@
     <PackageId>Aster.Messaging.Persistence.Dapper</PackageId>
     <RootNamespace>Aster.Messaging.Persistence.Dapper</RootNamespace>
     <Description>Lightweight Dapper persistence core for ASTER Messaging: shared outbox publisher, inbox idempotency middleware, saga store, cleanup service and schema initializer contracts.</Description>
+    <PackageTags>$(PackageTags);messaging;message-bus;outbox;inbox;saga;dapper</PackageTags>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Aster.Messaging.Abstractions\Aster.Messaging.Abstractions.csproj" />

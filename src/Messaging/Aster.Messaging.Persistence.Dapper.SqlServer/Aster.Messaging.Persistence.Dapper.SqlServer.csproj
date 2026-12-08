@@ -5,6 +5,7 @@
     <!-- Pin transitive System.Security.Cryptography.Pkcs to 10.0.13 (mitigates NU1902/NU1903 on 9.0.11/9.0.18 from Microsoft.Data.SqlClient). -->
     <CentralPackageTransitivePinningEnabled>true</CentralPackageTransitivePinningEnabled>
     <Description>SQL Server Dapper store for the ASTER outbox, inbox and sagas: atomic enqueue, SqlBulkCopy batching, lease-based claim, cleanup and opt-in schema initialization.</Description>
+    <PackageTags>$(PackageTags);messaging;message-bus;outbox;inbox;saga;dapper;sqlserver</PackageTags>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Aster.Messaging.Abstractions\Aster.Messaging.Abstractions.csproj" />

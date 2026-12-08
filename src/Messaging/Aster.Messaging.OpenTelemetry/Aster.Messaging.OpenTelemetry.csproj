@@ -3,6 +3,7 @@
     <PackageId>Aster.Messaging.OpenTelemetry</PackageId>
     <RootNamespace>Aster.Messaging.OpenTelemetry</RootNamespace>
     <Description>OpenTelemetry TracerProviderBuilder and MeterProviderBuilder extensions for ASTER Messaging and Persistence telemetry sources.</Description>
+    <PackageTags>$(PackageTags);messaging;message-bus;outbox;inbox;saga;opentelemetry;observability</PackageTags>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Aster.Messaging\Aster.Messaging.csproj" />

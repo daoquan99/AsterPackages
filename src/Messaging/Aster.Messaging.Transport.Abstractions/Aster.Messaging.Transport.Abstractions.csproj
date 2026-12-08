@@ -3,6 +3,7 @@
     <PackageId>Aster.Messaging.Transport.Abstractions</PackageId>
     <RootNamespace>Aster.Messaging.Transport</RootNamespace>
     <Description>Transport provider contracts and capability model for ASTER Messaging.</Description>
+    <PackageTags>$(PackageTags);messaging;message-bus;outbox;inbox;saga</PackageTags>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Aster.Messaging.Abstractions\Aster.Messaging.Abstractions.csproj" />

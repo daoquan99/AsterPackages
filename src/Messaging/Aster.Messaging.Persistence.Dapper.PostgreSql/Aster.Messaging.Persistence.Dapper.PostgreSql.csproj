@@ -3,6 +3,7 @@
     <PackageId>Aster.Messaging.Persistence.Dapper.PostgreSql</PackageId>
     <RootNamespace>Aster.Messaging.Persistence.Dapper.PostgreSql</RootNamespace>
     <Description>PostgreSQL Dapper store for the ASTER outbox, inbox and sagas: atomic enqueue, COPY BINARY batching, SKIP LOCKED claim, cleanup and opt-in schema initialization.</Description>
+    <PackageTags>$(PackageTags);messaging;message-bus;outbox;inbox;saga;dapper;postgresql</PackageTags>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Aster.Messaging.Abstractions\Aster.Messaging.Abstractions.csproj" />

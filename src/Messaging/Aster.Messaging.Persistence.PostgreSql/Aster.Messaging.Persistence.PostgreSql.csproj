@@ -3,6 +3,7 @@
     <PackageId>Aster.Messaging.Persistence.PostgreSql</PackageId>
     <RootNamespace>Aster.Messaging.Persistence.PostgreSql</RootNamespace>
     <Description>PostgreSQL store for the ASTER outbox/inbox/sagas: messaging schema migrations, SKIP LOCKED atomic claim and cleanup.</Description>
+    <PackageTags>$(PackageTags);messaging;message-bus;outbox;inbox;saga;efcore;postgresql</PackageTags>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Aster.Messaging.Abstractions\Aster.Messaging.Abstractions.csproj" />

@@ -8,7 +8,12 @@ This document defines the hardening, validation, SBOM, packaging, and release wo
 
 On the current branch:
 
-- `Directory.Build.props` sets `<Version>1.0.0-rc.4</Version>`.
+- `Directory.Build.props` sets `<Version>1.0.0-rc.4</Version>`, `<Deterministic>true</Deterministic>`, and enables `<ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>` only when `GITHUB_ACTIONS=true` or `CI=true` (preserving local source paths and debugging).
+- `src/Directory.Build.props` configures shared NuGet metadata for all 23 packable `src/` projects (including the 2 source generators):
+  - `RepositoryUrl` = `https://github.com/daoquan99/AsterPackages`, `RepositoryType` = `git`, `PackageProjectUrl` = `https://github.com/daoquan99/AsterPackages`.
+  - `PublishRepositoryUrl` = `true` and `EmbedUntrackedSources` = `true` via the built-in .NET 8+ SDK SourceLink (without adding `Microsoft.SourceLink.GitHub`).
+  - `PackageLicenseExpression` = `Apache-2.0`, `PackageIcon` = `icon.png` (from `eng/branding/icon.png`, 128×128; source `eng/branding/icon-512.png`), `PackageReadmeFile` = `README.md` (per-package `src/**/README.md` with absolute GitHub links, falling back to `eng/branding/PACKAGE_README.md`).
+  - `PackageTags` inherits common `aster;dotnet` and appends family tags in each `.csproj` (`mediator;cqrs;pipeline`, `mapping;object-mapper;source-generator`, `messaging;message-bus;outbox;inbox;saga`, plus transport/persistence/Roslyn tags), alongside per-package `Description`.
 - All 21 packable runtime libraries have moved their declared symbols from `PublicAPI.Unshipped.txt` into `PublicAPI.Shipped.txt`, leaving only `#nullable enable` in `PublicAPI.Unshipped.txt` (alongside 2 source-generator analyzer packages under `src/`, `23` packable packages total).
 - `.config/dotnet-tools.json` pins `microsoft.sbom.dotnettool` (`4.1.13`) and `docfx` (`2.81.0`).
 - `eng/scripts/*.ps1` and `.github/workflows/{ci,release,sign,perf}.yml` are applied and validated.
@@ -53,7 +58,7 @@ Execute the full 7-level verification locally before cutting a release:
    ```bash
    dotnet pack Aster.slnx -c Release -p:AsterReleaseBuild=true -o artifacts
    ```
-   Verify package smoke against both the floor SDK (`9.0.300`, Roslyn 4.14 minimum) and ceiling SDK (`11.0.100`) using `eng/scripts/package-smoke.ps1`. Confirm source generator packages pack strictly into `analyzers/dotnet/cs` with no `lib/` folder, and runtime packages include `net8.0`, `net10.0`, `net11.0` assemblies, XML docs, `README.md`, `LICENSE`, and `NOTICE`.
+   Verify package smoke against both the floor SDK (`9.0.300`, Roslyn 4.14 minimum) and ceiling SDK (`11.0.100`) using `eng/scripts/package-smoke.ps1`. Confirm source generator packages pack strictly into `analyzers/dotnet/cs` with no `lib/` folder, runtime packages include `net8.0`, `net10.0`, `net11.0` assemblies and XML docs, and every `.nupkg` includes `icon.png`, `README.md`, `LICENSE`, `NOTICE`, `<license type="expression">Apache-2.0</license>`, `<projectUrl>`, `<tags>`, and `<repository type="git" url="..." commit="..." />`.
 4. **SBOM (SPDX 2.2) and Third-Party Licenses:**
    Using `eng/scripts/sbom.ps1` and `eng/scripts/licenses.ps1`:
    - Pack only `src/**` `IsPackable=true` packages into `artifacts/`.

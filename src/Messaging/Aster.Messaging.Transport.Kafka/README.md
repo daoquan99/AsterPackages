@@ -35,5 +35,6 @@ services.AddAsterMessaging(messaging =>
 
 ## Documentation
 
-- See the *Kafka Transport Guide* article in the ASTER documentation (`docs/site/articles/transports-kafka.md`).
-- See the *Delivery Semantics* article in the ASTER documentation (`docs/site/articles/delivery-semantics.md`).
+- [Kafka Transport Guide](https://github.com/daoquan99/AsterPackages/blob/main/docs/site/articles/transports-kafka.md)
+- [Delivery Semantics](https://github.com/daoquan99/AsterPackages/blob/main/docs/site/articles/delivery-semantics.md)
+- [Repository Overview](https://github.com/daoquan99/AsterPackages/blob/main/README.md) · [Benchmarks](https://github.com/daoquan99/AsterPackages/blob/main/docs/benchmarks/README.md) · [Apache-2.0 License](https://github.com/daoquan99/AsterPackages/blob/main/LICENSE)

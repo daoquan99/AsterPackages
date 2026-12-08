@@ -3,6 +3,7 @@
     <PackageId>Aster.Messaging.Persistence.EFCore</PackageId>
     <RootNamespace>Aster.Messaging.Persistence.EntityFrameworkCore</RootNamespace>
     <Description>EF Core integration for the ASTER transactional outbox and inbox: shared entity mapping for multiple module DbContexts, typed IOutboxPublisher and inbox consume middleware.</Description>
+    <PackageTags>$(PackageTags);messaging;message-bus;outbox;inbox;saga;efcore</PackageTags>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Aster.Messaging.Abstractions\Aster.Messaging.Abstractions.csproj" />

@@ -38,5 +38,6 @@ var reply = await sender.Send(new Ping("hello"), CancellationToken.None);
 
 ## Documentation
 
-- See the *Mediator Guide* article in the ASTER documentation (`docs/site/articles/mediator.md`).
-- See the *Source Generators Guide* article in the ASTER documentation (`docs/site/articles/source-generators.md`).
+- [Mediator Guide](https://github.com/daoquan99/AsterPackages/blob/main/docs/site/articles/mediator.md)
+- [Source Generators Guide](https://github.com/daoquan99/AsterPackages/blob/main/docs/site/articles/source-generators.md)
+- [Repository Overview](https://github.com/daoquan99/AsterPackages/blob/main/README.md) · [Benchmarks](https://github.com/daoquan99/AsterPackages/blob/main/docs/benchmarks/README.md) · [Apache-2.0 License](https://github.com/daoquan99/AsterPackages/blob/main/LICENSE)

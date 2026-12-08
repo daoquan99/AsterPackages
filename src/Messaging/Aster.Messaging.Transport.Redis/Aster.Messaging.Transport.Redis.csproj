@@ -3,6 +3,7 @@
     <PackageId>Aster.Messaging.Transport.Redis</PackageId>
     <RootNamespace>Aster.Messaging.Transport.Redis</RootNamespace>
     <Description>Redis Streams transport for ASTER Messaging (StackExchange.Redis): consumer groups, PEL claim/heartbeat, safe MINID trimming, explicit DLQ, and health probe.</Description>
+    <PackageTags>$(PackageTags);messaging;message-bus;outbox;inbox;saga;redis</PackageTags>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Aster.Messaging.Abstractions\Aster.Messaging.Abstractions.csproj" />

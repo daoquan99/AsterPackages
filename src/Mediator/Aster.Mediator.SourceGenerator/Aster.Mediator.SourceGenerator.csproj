@@ -13,6 +13,7 @@
     <PackageId>Aster.Mediator.SourceGenerator</PackageId>
     <RootNamespace>Aster.Mediator.SourceGenerator</RootNamespace>
     <Description>Roslyn incremental source generator for ASTER Mediator handler discovery and dispatcher registration.</Description>
+    <PackageTags>$(PackageTags);mediator;cqrs;pipeline;source-generator;roslyn</PackageTags>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Remove="Microsoft.CodeAnalysis.PublicApiAnalyzers" />

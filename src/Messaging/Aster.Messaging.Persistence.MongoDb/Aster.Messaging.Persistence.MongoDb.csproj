@@ -3,6 +3,7 @@
     <PackageId>Aster.Messaging.Persistence.MongoDb</PackageId>
     <RootNamespace>Aster.Messaging.Persistence.MongoDb</RootNamespace>
     <Description>MongoDB persistence provider for the ASTER transactional outbox, inbox, and saga store using multi-document replica-set transactions without EF Core.</Description>
+    <PackageTags>$(PackageTags);messaging;message-bus;outbox;inbox;saga;mongodb</PackageTags>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Aster.Messaging.Abstractions\Aster.Messaging.Abstractions.csproj" />

@@ -3,6 +3,7 @@
     <PackageId>Aster.Messaging.Transport.InMemory</PackageId>
     <RootNamespace>Aster.Messaging.Transport.InMemory</RootNamespace>
     <Description>Deterministic, non-durable in-memory transport for ASTER Messaging tests and local development. Not a production broker replacement.</Description>
+    <PackageTags>$(PackageTags);messaging;message-bus;outbox;inbox;saga;in-memory</PackageTags>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Aster.Messaging.Abstractions\Aster.Messaging.Abstractions.csproj" />

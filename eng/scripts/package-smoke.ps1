@@ -73,19 +73,112 @@ function Get-RepoDefaultVersion {
     return $verNode.InnerText.Trim()
 }
 
+function Assert-PackageMetadataAndBranding {
+    param(
+        [System.IO.Compression.ZipArchive] $Zip,
+        [string] $PackageName,
+        [string[]] $Entries
+    )
+
+    foreach ($reqFile in @('icon.png', 'README.md', 'LICENSE', 'NOTICE')) {
+        if ($Entries -cnotcontains $reqFile) {
+            throw "Package '$PackageName' is missing $reqFile."
+        }
+    }
+
+    $readmeEntry = $Zip.Entries | Where-Object { $_.FullName.Replace('\', '/') -eq 'README.md' } | Select-Object -First 1
+    if (-not $readmeEntry) {
+        throw "Package '$PackageName' is missing README.md entry."
+    }
+    $readmeReader = [System.IO.StreamReader]::new($readmeEntry.Open())
+    try {
+        $readmeText = $readmeReader.ReadToEnd()
+    }
+    finally {
+        $readmeReader.Dispose()
+    }
+    if ([string]::IsNullOrWhiteSpace($readmeText)) {
+        throw "Package '$PackageName' has an empty README.md."
+    }
+    foreach ($linkMatch in [regex]::Matches($readmeText, '\[[^\]]+\]\((?<url>[^)]+)\)')) {
+        $url = $linkMatch.Groups['url'].Value.Trim()
+        if (-not ($url.StartsWith('https://', [StringComparison]::OrdinalIgnoreCase) -or $url.StartsWith('#'))) {
+            throw "Package '$PackageName' README.md contains relative/non-HTTPS link '$url' that will break on nuget.org."
+        }
+    }
+
+    $nuspecEntry = $Zip.Entries | Where-Object { $_.FullName -notlike '*/*' -and $_.FullName.EndsWith('.nuspec', [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
+    if (-not $nuspecEntry) {
+        throw "Package '$PackageName' is missing root .nuspec."
+    }
+    $reader = [System.IO.StreamReader]::new($nuspecEntry.Open())
+    try {
+        [xml]$nuspec = $reader.ReadToEnd()
+    }
+    finally {
+        $reader.Dispose()
+    }
+
+    $licenseNode = $nuspec.SelectSingleNode('//*[local-name()="metadata"]/*[local-name()="license"]')
+    if (-not $licenseNode -or $licenseNode.GetAttribute('type') -ne 'expression' -or $licenseNode.InnerText.Trim() -ne 'Apache-2.0') {
+        throw "Package '$PackageName' .nuspec must declare <license type=""expression"">Apache-2.0</license>."
+    }
+
+    $iconNode = $nuspec.SelectSingleNode('//*[local-name()="metadata"]/*[local-name()="icon"]')
+    if (-not $iconNode -or $iconNode.InnerText.Trim() -ne 'icon.png') {
+        throw "Package '$PackageName' .nuspec must declare <icon>icon.png</icon>."
+    }
+
+    $readmeNode = $nuspec.SelectSingleNode('//*[local-name()="metadata"]/*[local-name()="readme"]')
+    if (-not $readmeNode -or $readmeNode.InnerText.Trim() -ne 'README.md') {
+        throw "Package '$PackageName' .nuspec must declare <readme>README.md</readme>."
+    }
+
+    $projectUrlNode = $nuspec.SelectSingleNode('//*[local-name()="metadata"]/*[local-name()="projectUrl"]')
+    if (-not $projectUrlNode -or $projectUrlNode.InnerText.Trim() -ne 'https://github.com/daoquan99/AsterPackages') {
+        throw "Package '$PackageName' .nuspec must declare <projectUrl>https://github.com/daoquan99/AsterPackages</projectUrl>."
+    }
+
+    $repoNode = $nuspec.SelectSingleNode('//*[local-name()="metadata"]/*[local-name()="repository"]')
+    if (-not $repoNode) {
+        throw "Package '$PackageName' .nuspec is missing <repository>."
+    }
+    $repoType = $repoNode.GetAttribute('type')
+    $repoUrl = $repoNode.GetAttribute('url')
+    $repoCommit = $repoNode.GetAttribute('commit')
+    if ($repoType -ne 'git' -or $repoUrl -ne 'https://github.com/daoquan99/AsterPackages' -or $repoCommit -notmatch '^[0-9a-f]{40}$') {
+        throw "Package '$PackageName' .nuspec <repository> must declare type='git', url='https://github.com/daoquan99/AsterPackages', and 40-char hex commit (got type='$repoType', url='$repoUrl', commit='$repoCommit')."
+    }
+
+    $descNode = $nuspec.SelectSingleNode('//*[local-name()="metadata"]/*[local-name()="description"]')
+    if (-not $descNode -or [string]::IsNullOrWhiteSpace($descNode.InnerText)) {
+        throw "Package '$PackageName' .nuspec is missing <description>."
+    }
+
+    $tagsNode = $nuspec.SelectSingleNode('//*[local-name()="metadata"]/*[local-name()="tags"]')
+    $tags = if ($tagsNode) { @($tagsNode.InnerText.Trim() -split '\s+' | Where-Object { $_ }) } else { @() }
+    if ($tags -notcontains 'aster' -or $tags -notcontains 'dotnet') {
+        throw "Package '$PackageName' .nuspec <tags> must include common tags 'aster' and 'dotnet'."
+    }
+
+    return $nuspec
+}
+
 function Assert-GeneratorPackageLayout {
     param([string] $PackagePath)
+    $pkgName = Split-Path $PackagePath -Leaf
     $zip = [System.IO.Compression.ZipFile]::OpenRead($PackagePath)
     try {
         $entries = @($zip.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
         $hasLib = @($entries | Where-Object { $_.StartsWith('lib/', [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0
         $hasAnalyzer = @($entries | Where-Object { $_ -like 'analyzers/dotnet/cs/*.dll' }).Count -gt 0
         if ($hasLib) {
-            throw "Generator package '$(Split-Path $PackagePath -Leaf)' unexpectedly contains a lib/ folder."
+            throw "Generator package '$pkgName' unexpectedly contains a lib/ folder."
         }
         if (-not $hasAnalyzer) {
-            throw "Generator package '$(Split-Path $PackagePath -Leaf)' is missing analyzers/dotnet/cs/*.dll."
+            throw "Generator package '$pkgName' is missing analyzers/dotnet/cs/*.dll."
         }
+        $null = Assert-PackageMetadataAndBranding -Zip $zip -PackageName $pkgName -Entries $entries
     }
     finally {
         $zip.Dispose()
@@ -111,23 +204,7 @@ function Assert-StandardPackageLayout {
                 throw "Package '$pkgName' is missing lib/$tfm/$AssemblyName.xml."
             }
         }
-        foreach ($reqFile in @('README.md', 'LICENSE', 'NOTICE')) {
-            if ($entries -notcontains $reqFile) {
-                throw "Package '$pkgName' is missing $reqFile."
-            }
-        }
-
-        $nuspecEntry = $zip.Entries | Where-Object { $_.FullName -notlike '*/*' -and $_.FullName.EndsWith('.nuspec', [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
-        if (-not $nuspecEntry) {
-            throw "Package '$pkgName' is missing root .nuspec."
-        }
-        $reader = [System.IO.StreamReader]::new($nuspecEntry.Open())
-        try {
-            [xml]$nuspec = $reader.ReadToEnd()
-        }
-        finally {
-            $reader.Dispose()
-        }
+        $nuspec = Assert-PackageMetadataAndBranding -Zip $zip -PackageName $pkgName -Entries $entries
 
         $depIds = @($nuspec.SelectNodes('//*[local-name()="dependencies"]//*[local-name()="dependency"]') | ForEach-Object { $_.GetAttribute('id') })
         foreach ($forbidden in $depIds) {
@@ -222,6 +299,7 @@ try {
         }
     }
 
+    $validatedPaths = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($pkgId in @(
             'Aster.Mediator',
             'Aster.Mediator.SourceGenerator',
@@ -236,8 +314,12 @@ try {
         if (-not (Test-Path $pkgPath)) {
             throw "Required package '$pkgId.$resolvedVersion.nupkg' not found in feed."
         }
+        $null = $validatedPaths.Add($pkgPath)
         if ($pkgId -like '*.SourceGenerator') {
             Assert-GeneratorPackageLayout -PackagePath $pkgPath
+        }
+        elseif ($pkgId -in @('Aster.Mediator', 'Aster.Mapping')) {
+            Assert-StandardPackageLayout -PackagePath $pkgPath -AssemblyName $pkgId
         }
         elseif ($pkgId -eq 'Aster.Messaging.Persistence') {
             Assert-PersistencePackageLayout -PackagePath $pkgPath
@@ -253,6 +335,20 @@ try {
         }
         elseif ($pkgId -eq 'Aster.Messaging.Serialization.NewtonsoftJson') {
             Assert-StandardPackageLayout -PackagePath $pkgPath -AssemblyName $pkgId -RequiredDependencies @('Aster.Messaging', 'Newtonsoft.Json')
+        }
+    }
+
+    # Validate metadata, icon, license, readme, and layout on every remaining packed Aster.* package in the feed.
+    foreach ($nupkg in (Get-ChildItem -Path $feedDir -Filter "Aster.*.$resolvedVersion.nupkg" -File | Sort-Object Name)) {
+        if ($validatedPaths.Contains($nupkg.FullName)) {
+            continue
+        }
+        $stem = $nupkg.Name -replace ('\.' + [regex]::Escape($resolvedVersion) + '\.nupkg$'), ''
+        if ($stem -like '*.SourceGenerator') {
+            Assert-GeneratorPackageLayout -PackagePath $nupkg.FullName
+        }
+        else {
+            Assert-StandardPackageLayout -PackagePath $nupkg.FullName -AssemblyName $stem
         }
     }
 

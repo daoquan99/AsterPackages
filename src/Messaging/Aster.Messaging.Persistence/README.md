@@ -26,6 +26,7 @@ services.AddAsterOutboxDispatcher(options =>
 
 ## Documentation
 
-- See the *Outbox, Inbox & Scheduling Guide* article in the ASTER documentation (`docs/site/articles/outbox-inbox.md`).
-- See the *Dapper Persistence Guide* article in the ASTER documentation (`docs/site/articles/persistence-dapper.md`).
-- See the *MongoDB Persistence Guide* article in the ASTER documentation (`docs/site/articles/persistence-mongodb.md`).
+- [Outbox, Inbox & Scheduling Guide](https://github.com/daoquan99/AsterPackages/blob/main/docs/site/articles/outbox-inbox.md)
+- [Dapper Persistence Guide](https://github.com/daoquan99/AsterPackages/blob/main/docs/site/articles/persistence-dapper.md)
+- [MongoDB Persistence Guide](https://github.com/daoquan99/AsterPackages/blob/main/docs/site/articles/persistence-mongodb.md)
+- [Repository Overview](https://github.com/daoquan99/AsterPackages/blob/main/README.md) · [Benchmarks](https://github.com/daoquan99/AsterPackages/blob/main/docs/benchmarks/README.md) · [Apache-2.0 License](https://github.com/daoquan99/AsterPackages/blob/main/LICENSE)

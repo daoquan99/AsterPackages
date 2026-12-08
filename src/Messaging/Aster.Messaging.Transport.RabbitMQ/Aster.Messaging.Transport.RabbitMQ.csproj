@@ -3,6 +3,7 @@
     <PackageId>Aster.Messaging.Transport.RabbitMQ</PackageId>
     <RootNamespace>Aster.Messaging.Transport.RabbitMQ</RootNamespace>
     <Description>RabbitMQ transport for ASTER Messaging (RabbitMQ.Client 7): publisher confirms, mandatory routing, quorum queues, explicit dead-lettering, connection and channel recovery.</Description>
+    <PackageTags>$(PackageTags);messaging;message-bus;outbox;inbox;saga;rabbitmq</PackageTags>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Aster.Messaging.Abstractions\Aster.Messaging.Abstractions.csproj" />

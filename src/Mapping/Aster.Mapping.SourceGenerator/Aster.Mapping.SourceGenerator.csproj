@@ -13,6 +13,7 @@
     <PackageId>Aster.Mapping.SourceGenerator</PackageId>
     <RootNamespace>Aster.Mapping.SourceGenerator</RootNamespace>
     <Description>Roslyn incremental source generator for ASTER Mapping compile-time partial mapping implementations.</Description>
+    <PackageTags>$(PackageTags);mapping;object-mapper;source-generator;roslyn</PackageTags>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Remove="Microsoft.CodeAnalysis.PublicApiAnalyzers" />

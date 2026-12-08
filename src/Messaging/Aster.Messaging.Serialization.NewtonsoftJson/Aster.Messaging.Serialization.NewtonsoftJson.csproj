@@ -3,6 +3,7 @@
     <PackageId>Aster.Messaging.Serialization.NewtonsoftJson</PackageId>
     <RootNamespace>Aster.Messaging.Serialization.NewtonsoftJson</RootNamespace>
     <Description>Optional Newtonsoft.Json message serializer adapter for ASTER Messaging: preserves legacy PascalCase/JsonProperty contracts and custom converters with explicit SerializationBinder and depth guards.</Description>
+    <PackageTags>$(PackageTags);messaging;message-bus;outbox;inbox;saga;newtonsoft-json;serialization</PackageTags>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Aster.Messaging\Aster.Messaging.csproj" />

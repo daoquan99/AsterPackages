@@ -3,6 +3,7 @@
     <PackageId>Aster.Messaging.Transport.Kafka</PackageId>
     <RootNamespace>Aster.Messaging.Transport.Kafka</RootNamespace>
     <Description>Apache Kafka transport for ASTER Messaging (Confluent.Kafka): at-least-once delivery, per-partition ordering, explicit dead-letter topic, health probe and DLQ admin.</Description>
+    <PackageTags>$(PackageTags);messaging;message-bus;outbox;inbox;saga;kafka</PackageTags>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Aster.Messaging.Abstractions\Aster.Messaging.Abstractions.csproj" />

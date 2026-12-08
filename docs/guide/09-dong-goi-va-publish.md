@@ -46,9 +46,9 @@ Kiểm tra nhanh danh sách đầu ra trong `artifacts/`:
 - Phải có đúng **23 file `.nupkg`** (chỉ từ `src/**`; không có test/sample/benchmark nhờ `<IsPackable>false</IsPackable>` ở root).
 - Phải có **21 file `.snupkg`** (portable PDB symbols cho 21 runtime library; 2 gói `*.SourceGenerator` tắt `IncludeSymbols`).
 - Dùng công cụ giải nén ZIP (hoặc PowerShell `[System.IO.Compression.ZipFile]`) kiểm tra file `.nuspec` bên trong `.nupkg`:
-  - Đúng `<id>`, `<version>`, `<license type="expression">Apache-2.0</license>`.
-  - Gói runtime có `lib/net8.0/`, `lib/net10.0/`, `lib/net11.0/` kèm `.xml` doc, `README.md`, `LICENSE`, `NOTICE`.
-  - Hai gói `Aster.Mediator.SourceGenerator` và `Aster.Mapping.SourceGenerator` **chỉ** có `analyzers/dotnet/cs/*.dll` và **không** có thư mục `lib/`.
+  - Đúng `<id>`, `<version>`, `<license type="expression">Apache-2.0</license>`, `<icon>icon.png</icon>`, `<readme>README.md</readme>`, `<projectUrl>`, `<tags>`, và `<repository type="git" url="https://github.com/daoquan99/AsterPackages" commit="..." />`.
+  - Gói runtime có `lib/net8.0/`, `lib/net10.0/`, `lib/net11.0/` kèm `.xml` doc, `icon.png`, `README.md`, `LICENSE`, `NOTICE`.
+  - Hai gói `Aster.Mediator.SourceGenerator` và `Aster.Mapping.SourceGenerator` **chỉ** có `analyzers/dotnet/cs/*.dll` kèm `icon.png`, `README.md`, `LICENSE`, `NOTICE` và **không** có thư mục `lib/`.
 
 ### Bước 2 — Tạo báo cáo giấy phép, SBOM SPDX 2.2 và kiểm tra Package Smoke
 
@@ -101,7 +101,7 @@ Remove-Item Env:NUGET_API_KEY
 GitHub NuGet registry hỗ trợ đẩy package nội bộ theo URL `https://nuget.pkg.github.com/<OWNER>/index.json` (thay `<OWNER>` bằng tên user hoặc organization GitHub của bạn).
 
 1. Tạo Personal Access Token (PAT classic) có scope `write:packages` (và `read:packages` cho phía tiêu thụ).
-2. Đảm bảo trong `.csproj` hoặc lúc pack có `<RepositoryUrl>https://github.com/<OWNER>/<REPO></RepositoryUrl>` nếu muốn liên kết package với repository GitHub tương ứng.
+2. `src/Directory.Build.props` đã cấu hình sẵn `<RepositoryUrl>https://github.com/daoquan99/AsterPackages</RepositoryUrl>`, `<PackageProjectUrl>https://github.com/daoquan99/AsterPackages</PackageProjectUrl>` và `<PublishRepositoryUrl>true</PublishRepositoryUrl>`; nếu đẩy lên fork/repo GitHub khác, hãy cập nhật hoặc truyền `-p:RepositoryUrl=https://github.com/<OWNER>/<REPO>` lúc pack.
 3. Đẩy gói lên GitHub Packages:
 
 ```powershell

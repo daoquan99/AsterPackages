@@ -3,6 +3,7 @@
     <PackageId>Aster.Messaging.Persistence.SqlServer</PackageId>
     <RootNamespace>Aster.Messaging.Persistence.SqlServer</RootNamespace>
     <Description>SQL Server store for the ASTER outbox/inbox: messaging schema migrations, atomic lease-based claim and cleanup.</Description>
+    <PackageTags>$(PackageTags);messaging;message-bus;outbox;inbox;saga;efcore;sqlserver</PackageTags>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Aster.Messaging.Abstractions\Aster.Messaging.Abstractions.csproj" />

@@ -36,12 +36,12 @@ Installing a package only pulls in what it needs. For example, `Aster.Mediator` 
 - Phase 12 benchmark and soak report: [`docs/benchmarks/report-p12.md`](docs/benchmarks/report-p12.md).
 - 1-hour SQL Server outbox soak with 0 lost / 0 duplicate messages and no memory growth: appendix of the same report.
 - Integration tests pass on all three target frameworks.
+- NuGet package metadata (repository URLs, SourceLink commit metadata, package icon, family tags, and NuGet README links) is configured (`Repository URLs in package metadata`: done).
 
 Post-rc.4 changes are listed under `[Unreleased]` in the [CHANGELOG](CHANGELOG.md): Dapper hot paths moved to raw ADO.NET with lower allocation ([`report-p13.md`](docs/benchmarks/report-p13.md)), plus observability and reliability fixes. None of them change the public API.
 
 Pending before `1.0.0` GA:
 - NuGet package ID / trademark clearance.
-- Repository URLs in package metadata.
 - `PackageValidationBaselineVersion` activation after the initial feed publish.
 - Signed release publishing.
 

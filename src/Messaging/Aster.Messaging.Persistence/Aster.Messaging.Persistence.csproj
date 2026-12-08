@@ -3,6 +3,7 @@
     <PackageId>Aster.Messaging.Persistence</PackageId>
     <RootNamespace>Aster.Messaging.Persistence</RootNamespace>
     <Description>Provider-neutral outbox dispatcher for ASTER Messaging: lease-based claim, backoff, circuit breaker, telemetry and DI extensions.</Description>
+    <PackageTags>$(PackageTags);messaging;message-bus;outbox;inbox;saga</PackageTags>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Aster.Messaging.Abstractions\Aster.Messaging.Abstractions.csproj" />
