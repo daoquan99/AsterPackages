@@ -1043,7 +1043,7 @@ public sealed class RabbitMqPublishPipeliningTests
             PublisherChannelCount = 1,
             MaxInFlightPublishesPerChannel = 2,
             SeparateConsumerConnection = true,
-            PublishTimeout = TimeSpan.FromMilliseconds(450),
+            PublishTimeout = TimeSpan.FromMilliseconds(900),
             ConsumerAckBatchSize = 1,
             ConsumerAckFlushInterval = TimeSpan.FromMilliseconds(5),
             TestHooks = hooks,
@@ -1061,43 +1061,42 @@ public sealed class RabbitMqPublishPipeliningTests
         // Warm up exchange cache first.
         Assert.True((await transport.Publisher.Publish(CreateEnvelope("warm"))).Confirmed);
 
+        var waiterFailOnce = 1;
+        var waiterEnteredHook = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseWaiterHook = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        hooks.BeforeBasicPublish = async _ =>
+        {
+            if (Interlocked.Exchange(ref waiterFailOnce, 0) == 1)
+            {
+                waiterEnteredHook.TrySetResult();
+                await releaseWaiterHook.Task.ConfigureAwait(false);
+                throw new AlreadyClosedException(new ShutdownEventArgs(ShutdownInitiator.Peer, 200, "retry-waiter"));
+            }
+        };
+
         try
         {
-            // waiter starts at t=0 (timeout ~450 ms); wait 200 ms after holders enter... Wait: holders need to acquire the 2 permits FIRST at t=0,
-            // Wait: if holders start at t=0 with deadline 450 ms, they would time out at t=450 ms too!
-            // Give holders PublishTimeout margin by using BeforeBasicPublish delay? No: holders finish at t=350ms? Wait: then waiter gets permit at 350ms!
-            // Use attempt 0 failure on waiter? Wait: simpler - have 2 holders start at t=0 (deadline 450ms), waiter starts at t=200ms? No, waiter times out AFTER holders!
-            // Reverse: waiter fails attempt 0 at t=0 with BeforeBasicPublish retry delay 200ms while holders enter at t=50ms!
-            // Let's keep it crystal clear:
-            var waiterFailOnce = 1;
-            var waiterEnteredHook = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var releaseWaiterHook = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            hooks.BeforeBasicPublish = async _ =>
-            {
-                if (Interlocked.Exchange(ref waiterFailOnce, 0) == 1)
-                {
-                    waiterEnteredHook.TrySetResult();
-                    await releaseWaiterHook.Task.ConfigureAwait(false);
-                    throw new AlreadyClosedException(new ShutdownEventArgs(ShutdownInitiator.Peer, 200, "retry-waiter"));
-                }
-            };
-
-            // 1. waiter enters at t=0 (deadline t+450ms), fails attempt 0 before dispatch, and yields.
+            // 1. waiter enters at t=0 (deadline t+900ms) and blocks inside BeforeBasicPublish (holding WriteGate and permit 1).
             var waiterTask = transport.Publisher.Publish(CreateEnvelope("waiter"));
             await waiterEnteredHook.Task.WaitAsync(SafetyTimeout);
-            await Task.Delay(220);
-            releaseWaiterHook.TrySetResult();
+            await Task.Delay(350);
 
-            // 2. Simultaneously launch hold-1 & hold-2 at t~220ms (deadline t+670ms) so they hold both InFlightGate permits when waiter retries attempt 1!
+            // 2. Launch hold-1 & hold-2 at t~350ms (deadline t+1250ms) BEFORE releasing waiter's hook:
+            //    PublishCore runs synchronously until its first await, so hold-1 takes the 2nd InFlightGate permit
+            //    and queues on WriteGate, and hold-2 queues as an async waiter on InFlightGate ahead of waiter's retry.
             var hold1 = transport.Publisher.Publish(CreateEnvelope("hold-1"));
             var hold2 = transport.Publisher.Publish(CreateEnvelope("hold-2"));
+
+            // 3. Release waiter's attempt 0 hook -> waiter fails pre-dispatch, releases WriteGate (waking hold-1)
+            //    and releases its InFlightGate permit (waking hold-2), so waiter attempt 1 blocks behind both holders.
+            releaseWaiterHook.TrySetResult();
             await bothHoldersInFlight.Task.WaitAsync(SafetyTimeout);
 
-            // 3. waiter times out waiting on InFlightGate at t~450ms (220ms before holders' deadlines).
+            // 4. waiter times out waiting on InFlightGate at t~900ms (~350ms before holders' deadlines).
             var timeoutEx = await Assert.ThrowsAsync<MessagingException>(() => waiterTask).WaitAsync(SafetyTimeout);
             Assert.IsType<TimeoutException>(timeoutEx.InnerException);
 
-            // 4. Release holders well before their t~670ms deadlines.
+            // 5. Release holders well before their t~1250ms deadlines.
             releaseHolders.TrySetResult();
             var h1 = await hold1.WaitAsync(SafetyTimeout);
             var h2 = await hold2.WaitAsync(SafetyTimeout);
@@ -1111,6 +1110,7 @@ public sealed class RabbitMqPublishPipeliningTests
         }
         finally
         {
+            releaseWaiterHook.TrySetResult();
             releaseHolders.TrySetResult();
         }
 
@@ -3141,7 +3141,7 @@ public sealed class RabbitMqPublishPipeliningTests
             PublisherChannelCount = 1,
             MaxInFlightPublishesPerChannel = 2,
             SeparateConsumerConnection = false,
-            PublishTimeout = TimeSpan.FromMilliseconds(450),
+            PublishTimeout = TimeSpan.FromMilliseconds(900),
             TestHooks = hooks,
         }.ConnectionString("amqp://guest:guest@localhost:5672/");
 
@@ -3151,24 +3151,24 @@ public sealed class RabbitMqPublishPipeliningTests
 
         try
         {
-            // 1. Batch starts at t=0 (deadline t+450ms), takes permit 1, waits 220ms in pre-dispatch hook (holding WriteGate).
+            // 1. Batch starts at t=0 (deadline t+900ms), takes permit 1, waits 350ms in pre-dispatch hook (holding WriteGate).
             var batchTask = batchPublisher.PublishBatch(
             [
                 new TransportBatchItem(CreateEnvelope("wait-declare-0", "orders.unseen"), Destination: null),
             ]);
             await batchEnteredHook.Task.WaitAsync(SafetyTimeout);
-            await Task.Delay(220);
+            await Task.Delay(350);
 
-            // 2. holder1 & holder2 start at t~220ms (deadline t+670ms): holder1 grabs permit 2, holder2 queues FIRST on InFlightGate.
+            // 2. holder1 & holder2 start at t~350ms (deadline t+1250ms) BEFORE releasing batch hook:
+            //    holder1 grabs permit 2 and queues on WriteGate, holder2 queues synchronously on InFlightGate.
             var holder1Task = transport.Publisher.Publish(CreateEnvelope("gate-holder-1", "orders.holder"));
             var holder2Task = transport.Publisher.Publish(CreateEnvelope("gate-holder-2", "orders.holder"));
-            await Task.Delay(20);
             releaseBatchHook.TrySetResult();
 
             // Batch fails attempt 0 pre-dispatch, releases permit 1 -> holder2 claims permit 1 ahead of batch's attempt 1!
             await bothHoldersInConfirm.Task.WaitAsync(SafetyTimeout);
 
-            // 3. Batch times out waiting on InFlightGate at t~450ms (~220ms BEFORE holders' deadlines) -> must record 0!
+            // 3. Batch times out waiting on InFlightGate at t~900ms (~350ms BEFORE holders' deadlines) -> must record 0!
             var results = await batchTask.WaitAsync(SafetyTimeout);
             var single = Assert.Single(results);
             var err = Assert.IsType<TransportUnavailableException>(single.Error);

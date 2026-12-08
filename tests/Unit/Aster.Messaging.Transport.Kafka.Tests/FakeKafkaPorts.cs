@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Threading.Channels;
 using Confluent.Kafka;
 using Confluent.Kafka.Admin;
 using Microsoft.Extensions.Logging;
@@ -289,12 +288,13 @@ internal sealed class FakeKafkaProducerPort : IKafkaProducerPort
 
 internal sealed class FakeKafkaConsumerPort : IKafkaConsumerPort
 {
-    private readonly Channel<ConsumeResult<byte[]?, byte[]>> _incoming = Channel.CreateUnbounded<ConsumeResult<byte[]?, byte[]>>();
+    private readonly Queue<ConsumeResult<byte[]?, byte[]>> _incoming = new();
     private readonly List<TopicPartition> _assignment = [];
     private readonly HashSet<TopicPartition> _paused = [];
     private readonly object _gate = new();
     private readonly ConcurrentQueue<TaskCompletionSource<TopicPartitionOffset>> _storedOffsetWaiters = new();
     private readonly ConcurrentQueue<TaskCompletionSource<TopicPartition>> _pausedWaiters = new();
+    private bool _disposed;
 
     private Action<List<TopicPartition>>? _assignedHandler;
     private Action<List<TopicPartitionOffset>>? _revokedHandler;
@@ -307,6 +307,12 @@ internal sealed class FakeKafkaConsumerPort : IKafkaConsumerPort
     public ConcurrentQueue<TopicPartition> PausedPartitions { get; } = new();
     public ConcurrentQueue<TopicPartition> ResumedPartitions { get; } = new();
     public ConcurrentQueue<TopicPartitionOffset> SeekedOffsets { get; } = new();
+    /// <summary>
+    /// Mirrors librdkafka's <c>rd_kafka_seek</c> behavior by discarding buffered/prefetched records
+    /// for the seeked <see cref="TopicPartition"/> when <see langword="true"/> (default).
+    /// Set to <see langword="false"/> only if a test explicitly needs buffered records to survive <see cref="Seek"/>.
+    /// </summary>
+    public bool PurgeBufferedOnSeek { get; set; } = true;
     public Func<TopicPartition, TimeSpan, WatermarkOffsets>? WatermarkHandler { get; set; }
     public bool Closed { get; private set; }
     public bool Disposed { get; private set; }
@@ -345,7 +351,19 @@ internal sealed class FakeKafkaConsumerPort : IKafkaConsumerPort
         _committedHandler = committedHandler;
     }
 
-    public void Enqueue(ConsumeResult<byte[]?, byte[]> result) => _incoming.Writer.TryWrite(result);
+    public void Enqueue(ConsumeResult<byte[]?, byte[]> result)
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _incoming.Enqueue(result);
+            Monitor.PulseAll(_gate);
+        }
+    }
 
     public void TriggerAssigned(params TopicPartition[] partitions)
     {
@@ -413,17 +431,38 @@ internal sealed class FakeKafkaConsumerPort : IKafkaConsumerPort
 
     public ConsumeResult<byte[]?, byte[]>? Consume(CancellationToken cancellationToken)
     {
-        return _incoming.Reader.ReadAsync(cancellationToken).AsTask().GetAwaiter().GetResult();
+        using var reg = cancellationToken.Register(static state =>
+        {
+            var self = (FakeKafkaConsumerPort)state!;
+            lock (self._gate)
+            {
+                Monitor.PulseAll(self._gate);
+            }
+        }, this);
+
+        lock (_gate)
+        {
+            while (_incoming.Count == 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (_disposed)
+                {
+                    throw new InvalidOperationException("FakeKafkaConsumerPort has been disposed.");
+                }
+
+                Monitor.Wait(_gate);
+            }
+
+            return _incoming.Dequeue();
+        }
     }
 
     public ConsumeResult<byte[]?, byte[]>? Consume(TimeSpan timeout)
     {
-        if (_incoming.Reader.TryRead(out var item))
+        lock (_gate)
         {
-            return item;
+            return _incoming.TryDequeue(out var item) ? item : null;
         }
-
-        return null;
     }
 
     public Task<TopicPartitionOffset> WaitForStoredOffsetAsync(TimeSpan timeout)
@@ -530,7 +569,26 @@ internal sealed class FakeKafkaConsumerPort : IKafkaConsumerPort
         }
     }
 
-    public void Seek(TopicPartitionOffset tpo) => SeekedOffsets.Enqueue(tpo);
+    public void Seek(TopicPartitionOffset tpo)
+    {
+        if (PurgeBufferedOnSeek)
+        {
+            lock (_gate)
+            {
+                var retained = _incoming.Count;
+                for (var i = 0; i < retained; i++)
+                {
+                    var item = _incoming.Dequeue();
+                    if (item.TopicPartition != tpo.TopicPartition)
+                    {
+                        _incoming.Enqueue(item);
+                    }
+                }
+            }
+        }
+
+        SeekedOffsets.Enqueue(tpo);
+    }
 
     public WatermarkOffsets QueryWatermarkOffsets(TopicPartition topicPartition, TimeSpan timeout)
     {
@@ -543,8 +601,12 @@ internal sealed class FakeKafkaConsumerPort : IKafkaConsumerPort
 
     public void Dispose()
     {
-        Disposed = true;
-        _incoming.Writer.TryComplete();
+        lock (_gate)
+        {
+            Disposed = true;
+            _disposed = true;
+            Monitor.PulseAll(_gate);
+        }
     }
 }
 

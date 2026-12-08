@@ -183,18 +183,24 @@ public sealed class PartitionWorkerPrefetchAndHysteresisTests
         await m0Entered.Task.WaitAsync(SafetyTimeout);
         await blockingConsumer.WaitForPausedAsync(Tp0, SafetyTimeout);
 
-        // Now block the poll loop inside Consume(PollTimeout) before releasing m0..m128.
-        blockingConsumer.BlockNextEmptyConsume = true;
-        await consumeEntered.Task.WaitAsync(SafetyTimeout);
+        try
+        {
+            // Now block the poll loop inside Consume(PollTimeout) before releasing m0..m128.
+            blockingConsumer.BlockNextEmptyConsume = true;
+            await consumeEntered.Task.WaitAsync(SafetyTimeout);
 
-        // Release m-0 so worker drains down to low-water (128) and resumes while Consume(PollTimeout) is still blocked.
-        releaseM0.TrySetResult();
+            // Release m-0 so worker drains down to low-water (128) and resumes while Consume(PollTimeout) is still blocked.
+            releaseM0.TrySetResult();
 
-        var resumeObserved = await blockingConsumer.WaitForResumedAsync(Tp0, SafetyTimeout);
-        Assert.Equal(Tp0, resumeObserved);
-        Assert.Equal(1, Volatile.Read(ref resumeCalledWhileConsumeBlocked));
+            var resumeObserved = await blockingConsumer.WaitForResumedAsync(Tp0, SafetyTimeout);
+            Assert.Equal(Tp0, resumeObserved);
+            Assert.Equal(1, Volatile.Read(ref resumeCalledWhileConsumeBlocked));
+        }
+        finally
+        {
+            allowConsumeReturn.Set();
+        }
 
-        allowConsumeReturn.Set();
         await transport.Stop();
     }
 

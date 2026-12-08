@@ -184,7 +184,7 @@ public sealed class PartitionWorkerSeekFix2Tests
         // While Seek(0) throws, m-1 and m-2 must NOT be accepted or stored past rewind target 0; m-1 fails seek #2, m-2 succeeds seek #3.
         throwingPort.Enqueue(Record(1, "m-1"));
         throwingPort.Enqueue(Record(2, "m-2"));
-        await WaitUntilAsync(() => throwingPort.SeekAttemptCount >= 3, SafetyTimeout);
+        await WaitUntilAsync(() => throwingPort.SeekAttemptCount >= 3 && !throwingPort.Inner.SeekedOffsets.IsEmpty, SafetyTimeout);
         Assert.Empty(throwingPort.Inner.StoredOffsets);
 
         // Once Seek(0) succeeds, broker delivers from 0 -> contiguous processing and StoredOffsets [1, 2, 3].
@@ -289,7 +289,7 @@ public sealed class PartitionWorkerSeekFix2Tests
         await WaitUntilAsync(() => !kafkaConsumer.HasBlockedPartitions && !throwingPort.Inner.CurrentlyPaused.Contains(Tp0), SafetyTimeout);
 
         throwingPort.Enqueue(Record(6, "m-6"));
-        await WaitUntilAsync(() => throwingPort.SeekAttemptCount >= 2, SafetyTimeout);
+        await WaitUntilAsync(() => throwingPort.SeekAttemptCount >= 2 && !throwingPort.Inner.SeekedOffsets.IsEmpty, SafetyTimeout);
         Assert.Equal([1L], throwingPort.Inner.StoredOffsets.Select(o => o.Offset.Value).ToArray());
 
         // After Seek(5) succeeds, broker delivers 5 and 6 -> contiguous StoredOffsets [1, 6, 7].

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Reflection;
 using Aster.Messaging;
 using Aster.Messaging.Transport;
 using Aster.Messaging.Transport.Kafka;
@@ -114,7 +115,7 @@ public sealed class PartitionWorkerConcurrencyFixTests
             onPause: p =>
             {
                 pauseEntered.TrySetResult();
-                pauseGate.Wait(SafetyTimeout);
+                Assert.True(pauseGate.Wait(SafetyTimeout), "Timed out waiting for pauseGate.");
                 consumer.Pause([p]);
             });
 
@@ -216,7 +217,7 @@ public sealed class PartitionWorkerConcurrencyFixTests
                 if (Interlocked.CompareExchange(ref blockNextResume, 0, 1) == 1)
                 {
                     resumeEntered.TrySetResult();
-                    resumeGate.Wait(SafetyTimeout);
+                    Assert.True(resumeGate.Wait(SafetyTimeout), "Timed out waiting for resumeGate.");
                 }
 
                 consumer.Resume([p]);
@@ -304,7 +305,7 @@ public sealed class PartitionWorkerConcurrencyFixTests
             onPause: p =>
             {
                 pauseEntered.TrySetResult();
-                pauseGate.Wait(SafetyTimeout);
+                Assert.True(pauseGate.Wait(SafetyTimeout), "Timed out waiting for pauseGate.");
                 consumer.Pause([p]);
             });
 
@@ -337,6 +338,7 @@ public sealed class PartitionWorkerConcurrencyFixTests
     {
         var ports = new FakeKafkaPortFactory();
         var m0Attempts = 0;
+        var step2Entered = NewTcs();
         var m0CrashedOnce = NewTcs();
         var preSeek2Delivered = NewTcs();
         var allProcessed = NewTcs();
@@ -347,9 +349,10 @@ public sealed class PartitionWorkerConcurrencyFixTests
             {
                 if (step == 2)
                 {
+                    step2Entered.TrySetResult();
                     // Wait until m0 has crashed and Seek(0) has been enqueued into _pollCommands,
                     // then return Record(2) BEFORE PollLoopEntry loops back to DrainPollCommands!
-                    m0CrashedOnce.Task.Wait(SafetyTimeout);
+                    Assert.True(m0CrashedOnce.Task.Wait(SafetyTimeout), "Timed out waiting for m-0 crash seek enqueue.");
                     preSeek2Delivered.TrySetResult();
                 }
             });
@@ -369,10 +372,11 @@ public sealed class PartitionWorkerConcurrencyFixTests
         var ep = new EndpointDefinition("orders", "kafka", [new MessageContractId("orders.created", 1)], null, 4, null);
         await transport.Provisioner.Provision(ep);
 
-        var consumer = transport.CreateConsumer(ep, (msg, _) =>
+        var consumer = transport.CreateConsumer(ep, async (msg, ct) =>
         {
             if (msg.Envelope.MessageId == "m-0" && Interlocked.Increment(ref m0Attempts) == 1)
             {
+                await step2Entered.Task.WaitAsync(ct);
                 throw new SimulatedCrashException("crash-at-0");
             }
 
@@ -381,35 +385,41 @@ public sealed class PartitionWorkerConcurrencyFixTests
             {
                 allProcessed.TrySetResult();
             }
-
-            return Task.CompletedTask;
         });
         await consumer.Start();
 
-        seekDelayPort.TriggerAssigned(Tp0);
-        seekDelayPort.Enqueue(Record(0, "m-0"));
-        seekDelayPort.Enqueue(Record(1, "m-1"));
-        seekDelayPort.Enqueue(Record(2, "m-2"));
+        try
+        {
+            seekDelayPort.TriggerAssigned(Tp0);
+            seekDelayPort.Enqueue(Record(0, "m-0"));
+            seekDelayPort.Enqueue(Record(1, "m-1"));
+            seekDelayPort.Enqueue(Record(2, "m-2"));
 
-        // Signal m0CrashedOnce once m0's crash has enqueued Seek(0).
-        await WaitUntilAsync(() => Volatile.Read(ref m0Attempts) == 1, SafetyTimeout);
-        // Give SeekBackIfActive a tick to enqueue Seek(0) into _pollCommands.
-        await Task.Delay(50);
-        m0CrashedOnce.TrySetResult();
+            // Ensure R1 is already queued and R2 has entered Consume before m0 crashes and runs SeekBackIfActive.
+            await step2Entered.Task.WaitAsync(SafetyTimeout);
+            var worker = GetPartitionWorker((KafkaTransportConsumer)consumer, Tp0);
+            await worker.WaitForInFlightAsync(SafetyTimeout);
+            var pollCountBeforeRelease = seekDelayPort.PollCount;
+            m0CrashedOnce.TrySetResult();
 
-        await preSeek2Delivered.Task.WaitAsync(SafetyTimeout);
-        await seekDelayPort.WaitForSeekAsync(SafetyTimeout);
+            await preSeek2Delivered.Task.WaitAsync(SafetyTimeout);
+            await seekDelayPort.WaitForSeekAndPollAsync(minSeekCount: 3, minPollCountExclusive: pollCountBeforeRelease, SafetyTimeout);
 
-        // Broker re-delivers 0, 1, 2 after Seek(0) executes on poll thread.
-        seekDelayPort.Enqueue(Record(0, "m-0"));
-        seekDelayPort.Enqueue(Record(1, "m-1"));
-        seekDelayPort.Enqueue(Record(2, "m-2"));
+            // Broker re-delivers 0, 1, 2 after Seek(0) executes on poll thread.
+            seekDelayPort.Enqueue(Record(0, "m-0"));
+            seekDelayPort.Enqueue(Record(1, "m-1"));
+            seekDelayPort.Enqueue(Record(2, "m-2"));
 
-        await allProcessed.Task.WaitAsync(SafetyTimeout);
-        await transport.Stop();
+            await allProcessed.Task.WaitAsync(SafetyTimeout);
+            await transport.Stop();
 
-        Assert.Equal(["m-0", "m-1", "m-2"], processed.ToArray());
-        Assert.Equal([1L, 2L, 3L], seekDelayPort.Inner.StoredOffsets.Select(o => o.Offset.Value).ToArray());
+            Assert.Equal(["m-0", "m-1", "m-2"], processed.ToArray());
+            Assert.Equal([1L, 2L, 3L], seekDelayPort.Inner.StoredOffsets.Select(o => o.Offset.Value).ToArray());
+        }
+        finally
+        {
+            m0CrashedOnce.TrySetResult();
+        }
     }
 
     [Fact]
@@ -456,7 +466,7 @@ public sealed class PartitionWorkerConcurrencyFixTests
                 if (Interlocked.Increment(ref seekCount) == 1)
                 {
                     firstSeekEntered.TrySetResult();
-                    seekGate.Wait(SafetyTimeout);
+                    Assert.True(seekGate.Wait(SafetyTimeout), "Timed out waiting for seekGate.");
                 }
             },
             onResume: p =>
@@ -464,7 +474,7 @@ public sealed class PartitionWorkerConcurrencyFixTests
                 if (Interlocked.Increment(ref resumeCount) == 1)
                 {
                     firstResumeEntered.TrySetResult();
-                    resumeGate.Wait(SafetyTimeout);
+                    Assert.True(resumeGate.Wait(SafetyTimeout), "Timed out waiting for resumeGate.");
                 }
 
                 consumer.Resume([p]);
@@ -735,6 +745,45 @@ public sealed class PartitionWorkerConcurrencyFixTests
         Assert.Equal([1L, 2L, 3L, 4L, 5L], consumer.StoredOffsets.Select(o => o.Offset.Value).ToArray());
     }
 
+    [Fact]
+    public void FakeKafkaConsumerPort_Seek_PurgesBufferedRecordsForSeekedPartitionOnly()
+    {
+        var tp1 = new TopicPartition("orders", 1);
+        using var port = new FakeKafkaConsumerPort();
+        Assert.True(port.PurgeBufferedOnSeek);
+
+        port.Enqueue(Record(0, "p0-0"));
+        port.Enqueue(new ConsumeResult<byte[]?, byte[]>
+        {
+            Topic = tp1.Topic,
+            Partition = tp1.Partition,
+            Offset = new Offset(0),
+            Message = Record(0, "p1-0").Message,
+        });
+        port.Enqueue(Record(1, "p0-1"));
+
+        port.Seek(new TopicPartitionOffset(Tp0, 0));
+
+        var remaining = port.Consume(TimeSpan.Zero);
+        Assert.NotNull(remaining);
+        Assert.Equal(tp1, remaining.TopicPartition);
+        Assert.Null(port.Consume(TimeSpan.Zero));
+
+        port.PurgeBufferedOnSeek = false;
+        port.Enqueue(Record(2, "p0-2"));
+        port.Seek(new TopicPartitionOffset(Tp0, 2));
+        var kept = port.Consume(TimeSpan.Zero);
+        Assert.NotNull(kept);
+        Assert.Equal(2L, kept.Offset.Value);
+    }
+
+    private static PartitionWorker GetPartitionWorker(KafkaTransportConsumer consumer, TopicPartition tp)
+    {
+        var field = typeof(KafkaTransportConsumer).GetField("_workers", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var workers = Assert.IsType<ConcurrentDictionary<TopicPartition, PartitionWorker>>(field.GetValue(consumer));
+        return workers[tp];
+    }
+
     private static async Task WaitUntilAsync(Func<bool> predicate, TimeSpan timeout)
     {
         var deadline = DateTime.UtcNow + timeout;
@@ -752,10 +801,12 @@ public sealed class PartitionWorkerConcurrencyFixTests
     private sealed class PreSeekDeliveryFakePort(Action<int> onConsumeAfterQueued) : IKafkaConsumerPort
     {
         private readonly FakeKafkaConsumerPort _inner = new();
-        private readonly ConcurrentQueue<TaskCompletionSource> _seekWaiters = new();
         private int _consumeCount;
+        private int _seekCount;
+        private long _pollCount;
 
         public FakeKafkaConsumerPort Inner => _inner;
+        public long PollCount => Volatile.Read(ref _pollCount);
 
         public void BindCallbacks(
             Action<List<TopicPartition>>? assignedHandler,
@@ -768,22 +819,10 @@ public sealed class PartitionWorkerConcurrencyFixTests
         public void TriggerAssigned(params TopicPartition[] partitions) => _inner.TriggerAssigned(partitions);
         public void Enqueue(ConsumeResult<byte[]?, byte[]> result) => _inner.Enqueue(result);
 
-        public Task WaitForSeekAsync(TimeSpan timeout)
-        {
-            if (!_inner.SeekedOffsets.IsEmpty)
-            {
-                return Task.CompletedTask;
-            }
-
-            var tcs = NewTcs();
-            _seekWaiters.Enqueue(tcs);
-            if (!_inner.SeekedOffsets.IsEmpty)
-            {
-                tcs.TrySetResult();
-            }
-
-            return tcs.Task.WaitAsync(timeout);
-        }
+        public Task WaitForSeekAndPollAsync(int minSeekCount, long minPollCountExclusive, TimeSpan timeout) =>
+            WaitUntilAsync(
+                () => Volatile.Read(ref _seekCount) >= minSeekCount && Volatile.Read(ref _pollCount) > minPollCountExclusive,
+                timeout);
 
         public void Subscribe(IEnumerable<string> topics) => _inner.Subscribe(topics);
         public void Assign(IEnumerable<TopicPartitionOffset> partitions) => _inner.Assign(partitions);
@@ -792,6 +831,7 @@ public sealed class PartitionWorkerConcurrencyFixTests
 
         public ConsumeResult<byte[]?, byte[]>? Consume(TimeSpan timeout)
         {
+            Interlocked.Increment(ref _pollCount);
             var res = _inner.Consume(timeout);
             if (res is not null)
             {
@@ -811,10 +851,7 @@ public sealed class PartitionWorkerConcurrencyFixTests
         public void Seek(TopicPartitionOffset tpo)
         {
             _inner.Seek(tpo);
-            while (_seekWaiters.TryDequeue(out var waiter))
-            {
-                waiter.TrySetResult();
-            }
+            Interlocked.Increment(ref _seekCount);
         }
 
         public WatermarkOffsets QueryWatermarkOffsets(TopicPartition topicPartition, TimeSpan timeout) =>

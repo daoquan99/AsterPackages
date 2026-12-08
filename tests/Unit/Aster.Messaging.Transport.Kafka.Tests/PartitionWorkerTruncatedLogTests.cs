@@ -512,6 +512,21 @@ public sealed class PartitionWorkerTruncatedLogTests
                 throw new KafkaException(new Error(ErrorCode.Local_State, "injected seek failure"));
             }
 
+            // Mirror librdkafka rd_kafka_seek by purging any buffered records for the seeked partition before post-seek delivery.
+            var remaining = new List<(ConsumeResult<byte[]?, byte[]> Result, bool IgnorePause)>();
+            while (_queue.Reader.TryRead(out var item))
+            {
+                if (item.Result.TopicPartition != tpo.TopicPartition)
+                {
+                    remaining.Add(item);
+                }
+            }
+
+            foreach (var item in remaining)
+            {
+                _queue.Writer.TryWrite(item);
+            }
+
             SeekedOffsets.Enqueue(tpo);
             OnSeekAction?.Invoke(tpo);
         }
