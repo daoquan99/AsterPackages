@@ -43,3 +43,10 @@ services.AddAsterMapping(cfg =>
 - [Source Generators Guide](https://github.com/daoquan99/AsterPackages/blob/main/docs/site/articles/source-generators.md)
 - [Mapping Guide](https://github.com/daoquan99/AsterPackages/blob/main/docs/site/articles/mapping.md)
 - [Repository Overview](https://github.com/daoquan99/AsterPackages/blob/main/README.md) · [Benchmarks](https://github.com/daoquan99/AsterPackages/blob/main/docs/benchmarks/README.md) · [Apache-2.0 License](https://github.com/daoquan99/AsterPackages/blob/main/LICENSE)
+
+## Legal
+
+ASTER is provided under the Apache License 2.0.
+
+See the [Disclaimer and Limitation of Liability](https://github.com/daoquan99/AsterPackages#disclaimer-and-limitation-of-liability)
+and [LICENSE](https://github.com/daoquan99/AsterPackages/blob/main/LICENSE).
