@@ -191,3 +191,50 @@ What Apache-2.0 means in practice:
 
 Third-party dependencies keep their own licenses.
 ASTER is the project name for the `Aster.*` NuGet packages published under the `AsterPackages` NuGet organization.
+
+
+## Disclaimer and Limitation of Liability
+
+ASTER is open-source software distributed under the Apache License, Version 2.0.
+
+### No Warranty
+
+ASTER is provided on an **"AS IS" and "AS AVAILABLE"** basis, without warranties or conditions of any kind, express or implied, to the maximum extent permitted by applicable law.
+
+The ASTER contributors make no guarantees regarding:
+
+- Software reliability, availability, or uninterrupted operation.
+- Accuracy, correctness, or suitability for any particular purpose.
+- Compatibility with every .NET application, runtime, database, or infrastructure environment.
+- Freedom from bugs, defects, vulnerabilities, or security issues.
+- Prevention of data loss, message loss, service interruption, or system failures.
+
+### Limitation of Liability
+
+To the maximum extent permitted by applicable law, the ASTER contributors shall not be liable for any claims, damages, or other liability arising from, out of, or in connection with the software or its use, modification, or distribution.
+
+This includes, without limitation, direct, indirect, incidental, special, or consequential damages, loss of data, loss of profits, business interruption, or system failures.
+
+### User Responsibilities
+
+Users are solely responsible for:
+
+- Evaluating the suitability of ASTER for their intended use.
+- Testing and validating the software before deploying it to production.
+- Implementing appropriate security, monitoring, backup, and disaster recovery measures.
+- Reviewing third-party dependencies and their applicable licenses.
+- Ensuring that their use of ASTER complies with applicable laws and regulations.
+
+### No Professional or Operational Guarantee
+
+ASTER is an infrastructure library, not a managed service or a substitute for professional security, compliance, or architectural review.
+
+Unless expressly agreed in a separate written agreement, no service-level agreement (SLA), guaranteed support response time, or production availability commitment is provided.
+
+### Applicable License
+
+This disclaimer does not replace or modify the Apache License, Version 2.0.
+
+Nothing in this notice excludes or limits any liability or rights that cannot be excluded or limited under applicable law.
+
+See [LICENSE](LICENSE) for the complete Apache License, Version 2.0.
